@@ -1,14 +1,9 @@
 {
   "accounts": [
     {
-      "username": "user1@example.com",
-      "password": "password1",
+      "username": "wuxin@comic.xin",
+      "password": "wuxin@123",
       "proxy": null
-    },
-    {
-      "username": "user2@example.com",
-      "password": "password2",
-      "proxy": "http://127.0.0.1:7890"
     }
   ],
   "server": {

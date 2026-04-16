@@ -97,11 +97,23 @@ class Qwen:
         }
         headers.update(kwargs.pop('headers', {}))
         kwargs.pop('chunked', True)
+        buffer = b''
         async with aiohttp.ClientSession() as session:
             async with session.request(method, self.BASE_URL + path, headers=headers, **kwargs, chunked=True,
                                        proxy=self.proxy) as r:
-                async for i in r.content.iter_chunks():
-                    yield i[0].decode()
+                async for chunk in r.content.iter_any():
+                    buffer += chunk
+                    # 按 SSE 事件边界 (\n\n) 分割，确保完整事件
+                    while b'\n\n' in buffer:
+                        idx = buffer.find(b'\n\n')
+                        event_bytes = buffer[:idx + 2]
+                        buffer = buffer[idx + 2:]
+                        yield event_bytes.decode('utf-8')
+                # 处理剩余数据（流结束时）
+                if buffer:
+                    decoded = buffer.decode('utf-8', errors='ignore')
+                    if decoded.strip():
+                        yield decoded
 
     async def get_model_list(self):
         """
@@ -198,25 +210,148 @@ class Qwen:
         resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
         return resp['data']['id']
 
+    def _convert_tools_to_qwen_format(self, tools: list[dict]) -> list[dict]:
+        """
+        将 OpenAI 格式的 tools 转换为 Qwen 格式。
+        OpenAI 格式:
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather info",
+                    "parameters": {...}
+                }
+            }
+        ]
+        Qwen 格式 (推测):
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather info",
+                    "parameters": {...}
+                }
+            }
+        ]
+        """
+        if not tools:
+            return None
+
+        qwen_tools = []
+        for tool in tools:
+            if tool.get("type") == "function":
+                func = tool.get("function", {})
+                qwen_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": func.get("name"),
+                        "description": func.get("description", ""),
+                        "parameters": func.get("parameters", {})
+                    }
+                })
+        return qwen_tools if qwen_tools else None
+
+    def _combine_messages(self, messages: list[dict]) -> str:
+        """
+        将多轮对话消息拼接成一条完整的对话上下文。
+        格式：
+        [用户]: xxx
+        [助手]: xxx
+        [用户]: xxx
+        ...
+        """
+        if not messages:
+            return ""
+
+        # 如果只有一条用户消息，直接返回
+        if len(messages) == 1 and messages[0].get("role") == "user":
+            return messages[0].get("content", "")
+
+        # 拼接多轮对话
+        parts = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+
+            # 跳过空内容
+            if not content:
+                continue
+
+            # 处理工具调用消息
+            if role == "assistant" and msg.get("tool_calls"):
+                tool_calls_str = []
+                for tc in msg["tool_calls"]:
+                    func = tc.get("function", {})
+                    tool_calls_str.append(f"{func.get('name', '')}({func.get('arguments', '')})")
+                content = f"[工具调用: {', '.join(tool_calls_str)}]"
+
+            if role == "tool":
+                tool_name = msg.get("name", "unknown")
+                content = f"[工具结果({tool_name}): {content}]"
+
+            role_name = {"user": "用户", "assistant": "助手", "system": "系统", "tool": "工具"}.get(role, role)
+            parts.append(f"[{role_name}]: {content}")
+
+        return "\n\n".join(parts)
+
     async def send_message(self, model_id, messages: list[dict], stream=True, **kwargs):
+        """
+        发送消息。
+
+        参数:
+            model_id: 模型ID
+            messages: 消息列表（客户端传入完整的对话历史）
+            stream: 是否流式输出
+            tools: OpenAI 格式的工具列表（可选）
+
+        feature_config 参数（可选）:
+            thinking_enabled, auto_thinking, thinking_mode, thinking_format, auto_search, research_mode
+
+        多轮对话处理:
+            将所有历史消息拼接成一条完整的对话上下文发送给 Qwen
+        """
+        tools = kwargs.pop('tools', None)
+
+        # 每次请求创建新的 chat_id（无状态设计）
         chat_id = await self.get_new_chat(model_id)
-        feature_config = {
-            "thinking_enabled": True,
+
+        # 从 kwargs 获取 feature_config，如果没有则使用默认值
+        feature_config = kwargs.pop('feature_config', {
+            "thinking_enabled": False,
             "output_schema": "phase",
             "research_mode": "normal",
-            "auto_thinking": True,
-            "thinking_mode": "Auto",
+            "auto_thinking": False,
+            "thinking_mode": "Disabled",
             "thinking_format": "summary",
-            "auto_search": True
-        }
+            "auto_search": False
+        })
+
+        # 拼接多轮对话为一条消息
+        combined_content = self._combine_messages(messages)
+
+        # 构建单条用户消息
+        processed_messages = [{
+            "role": "user",
+            "content": combined_content,
+            "chat_type": "t2t",
+            "feature_config": feature_config
+        }]
+
         data = {
             "chat_id": chat_id,
             "model": model_id,
-            "messages": [
-                dict(message, chat_type="t2t", feature_config=feature_config) for message in messages
-            ],
+            "messages": processed_messages,
             "stream": True,
         }
+
+        # 添加 tools 支持
+        if tools:
+            qwen_tools = self._convert_tools_to_qwen_format(tools)
+            if qwen_tools:
+                data["tools"] = qwen_tools
+
         kwargs.setdefault('temperature', 0.7)
         kwargs.setdefault('incremental_output', True)
         data.update(kwargs)
@@ -228,35 +363,46 @@ class Qwen:
         else:
             full_content = ""
             full_thinking = ""
+            full_tool_calls = []
             async for message in self.send_chunk_request("POST", "/api/v2/chat/completions", params=params, data=json.dumps(data)):
-                try:
-                    # 解析 SSE 数据
-                    if message.startswith("data:"):
-                        message = message[5:].strip()
-                    if message == "[DONE]" or not message:
+                # 处理多行 SSE 数据
+                for line in message.strip().split('\n'):
+                    if not line.startswith("data:"):
                         continue
-                    event = json.loads(message)
+                    line_data = line[5:].strip()
+                    if line_data == "[DONE]" or not line_data:
+                        continue
+                    try:
+                        event = json.loads(line_data)
+                        logger.debug(event)
 
-                    # 提取思考内容
-                    if "data" in event and isinstance(event["data"], dict):
-                        d = event["data"]
-                        if "thinking" in d and d["thinking"]:
-                            full_thinking += d["thinking"]
-                        if "reasoning_content" in d and d["reasoning_content"]:
-                            full_thinking += d["reasoning_content"]
-                        if "text" in d and d["text"]:
-                            full_content += d["text"]
+                        # 提取思考内容
+                        if "data" in event and isinstance(event["data"], dict):
+                            d = event["data"]
+                            if "thinking" in d and d["thinking"]:
+                                full_thinking += d["thinking"]
+                            if "reasoning_content" in d and d["reasoning_content"]:
+                                full_thinking += d["reasoning_content"]
+                            if "text" in d and d["text"]:
+                                full_content += d["text"]
+                            if "tool_calls" in d and d["tool_calls"]:
+                                full_tool_calls.extend(d["tool_calls"])
 
-                    # 提取普通内容
-                    if "choices" in event:
-                        for choice in event["choices"]:
-                            delta = choice.get("delta", {})
-                            if "content" in delta and delta["content"]:
-                                full_content += delta["content"]
-                except json.JSONDecodeError:
-                    continue
+                        # 提取普通内容
+                        if "choices" in event:
+                            for choice in event["choices"]:
+                                delta = choice.get("delta", {})
+                                if "content" in delta and delta["content"]:
+                                    full_content += delta["content"]
+                                if "tool_calls" in delta and delta["tool_calls"]:
+                                    full_tool_calls.extend(delta["tool_calls"])
+                    except json.JSONDecodeError:
+                        continue
 
-            yield {"content": full_content, "thinking": full_thinking}
+            result = {"content": full_content, "thinking": full_thinking}
+            if full_tool_calls:
+                result["tool_calls"] = full_tool_calls
+            yield result
 
 
 async def main():

@@ -64,7 +64,7 @@ available_models = []
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app):
     global pool, available_models
 
     # 启动时初始化
@@ -97,39 +97,92 @@ app = FastAPI(title="Qwen Reverse Proxy - OpenAI Compatible", lifespan=lifespan)
 
 
 # ============ 工具函数 ============
-def _extract_content(event_str: str) -> tuple[str, str]:
-    """从 SSE 事件中提取内容和思考。返回 (content, thinking)"""
+def _extract_content(event_str: str) -> tuple[str, str, list]:
+    """从 SSE 事件中提取内容和思考。返回 (content, thinking, tool_calls)"""
     content = ""
     thinking = ""
+    tool_calls = []
 
     try:
-        if event_str.startswith("data:"):
-            event_str = event_str[5:].strip()
-        if event_str == "[DONE]" or not event_str:
-            return content, thinking
+        # 清理换行符
+        event_str = event_str.strip()
 
-        event = json.loads(event_str)
+        # SSE 可能有多行 data，逐行处理
+        for line in event_str.split('\n'):
+            if not line.startswith("data:"):
+                continue
+            line_data = line[5:].strip()
+            if line_data == "[DONE]" or not line_data:
+                continue
 
-        # 提取思考内容
-        if "data" in event and isinstance(event["data"], dict):
-            d = event["data"]
-            if "thinking" in d and d["thinking"]:
-                thinking = d["thinking"]
-            if "reasoning_content" in d and d["reasoning_content"]:
-                thinking = d["reasoning_content"]
-            if "text" in d and d["text"]:
-                content = d["text"]
+            event = json.loads(line_data)
 
-        # 提取普通内容
-        if "choices" in event:
-            for choice in event["choices"]:
-                delta = choice.get("delta", {})
-                if "content" in delta and delta["content"]:
-                    content = delta["content"]
+            # 提取思考内容（增量累积）
+            if "data" in event and isinstance(event["data"], dict):
+                d = event["data"]
+                if "thinking" in d and d["thinking"]:
+                    thinking += d["thinking"]
+                if "reasoning_content" in d and d["reasoning_content"]:
+                    thinking += d["reasoning_content"]
+                if "text" in d and d["text"]:
+                    content += d["text"]
+                # 提取 tool_calls
+                if "tool_calls" in d and d["tool_calls"]:
+                    tool_calls.extend(d["tool_calls"])
+
+            # 提取普通内容（增量累积）
+            if "choices" in event:
+                for choice in event["choices"]:
+                    delta = choice.get("delta", {})
+                    if "content" in delta and delta["content"]:
+                        content += delta["content"]
+                    if "reasoning_content" in delta and delta["reasoning_content"]:
+                        thinking += delta["reasoning_content"]
+                    # 提取 tool_calls
+                    if "tool_calls" in delta and delta["tool_calls"]:
+                        tool_calls.extend(delta["tool_calls"])
+
+                    # Qwen 特有格式：思考内容在 extra.summary_thought.content 中
+                    extra = delta.get("extra", {})
+                    if extra:
+                        summary_thought = extra.get("summary_thought", {})
+                        if summary_thought and "content" in summary_thought:
+                            thought_content = summary_thought["content"]
+                            if isinstance(thought_content, list):
+                                thinking += "".join(thought_content)
+                            else:
+                                thinking += str(thought_content)
+
+                    # Qwen 特有格式：工具调用在 function_call 中
+                    function_call = delta.get("function_call", {})
+                    if function_call and function_call.get("name"):
+                        # 构建完整的工具调用参数
+                        func_name = function_call.get("name")
+                        func_args = function_call.get("arguments", "")
+                        # 查找是否已有相同 function_id 的工具调用
+                        func_id = delta.get("function_id", "")
+                        existing_tc = None
+                        for tc in tool_calls:
+                            if tc.get("id") == func_id:
+                                existing_tc = tc
+                                break
+                        if existing_tc:
+                            # 追加参数
+                            existing_tc["function"]["arguments"] += func_args
+                        else:
+                            # 新建工具调用
+                            tool_calls.append({
+                                "id": func_id or f"call_{len(tool_calls)}",
+                                "type": "function",
+                                "function": {
+                                    "name": func_name,
+                                    "arguments": func_args
+                                }
+                            })
     except json.JSONDecodeError:
         pass
 
-    return content, thinking
+    return content, thinking, tool_calls
 
 
 # ============ API 端点 ============
@@ -157,6 +210,15 @@ async def chat_completions(request: Request):
     messages = body.get("messages", [])
     stream = body.get("stream", False)
     temperature = body.get("temperature", 0.7)
+    tools = body.get("tools", None)
+
+    # feature_config 相关参数（默认禁用思考）
+    thinking_enabled = body.get("thinking_enabled", False)
+    auto_thinking = body.get("auto_thinking", False)
+    thinking_mode = body.get("thinking_mode", "Disabled")  # Auto, Enabled, Disabled
+    thinking_format = body.get("thinking_format", "summary")  # summary, raw
+    auto_search = body.get("auto_search", False)
+    research_mode = body.get("research_mode", "normal")  # normal, deep
 
     if not messages:
         raise HTTPException(status_code=400, detail="No messages provided")
@@ -168,9 +230,20 @@ async def chat_completions(request: Request):
     client = await pool.get_client()
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
 
+    # 构建 feature_config
+    feature_config = {
+        "thinking_enabled": thinking_enabled,
+        "output_schema": "phase",
+        "research_mode": research_mode,
+        "auto_thinking": auto_thinking,
+        "thinking_mode": thinking_mode,
+        "thinking_format": thinking_format,
+        "auto_search": auto_search
+    }
+
     if stream:
         return StreamingResponse(
-            _stream_response(client, model, messages, completion_id, temperature),
+            _stream_response(client, model, messages, completion_id, temperature, feature_config, tools),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -180,7 +253,10 @@ async def chat_completions(request: Request):
         )
     else:
         result = None
-        async for r in client.send_message(model, messages, stream=False, temperature=temperature):
+        async for r in client.send_message(
+            model, messages, stream=False, temperature=temperature,
+            feature_config=feature_config, tools=tools
+        ):
             result = r
 
         if not result:
@@ -205,11 +281,14 @@ async def chat_completions(request: Request):
         }
         if result.get("thinking"):
             resp["choices"][0]["message"]["reasoning_content"] = result["thinking"]
+        if result.get("tool_calls"):
+            resp["choices"][0]["message"]["tool_calls"] = result["tool_calls"]
+            resp["choices"][0]["finish_reason"] = "tool_calls"
 
         return JSONResponse(resp)
 
 
-async def _stream_response(client: Qwen, model: str, messages: list, completion_id: str, temperature: float):
+async def _stream_response(client: Qwen, model: str, messages: list, completion_id: str, temperature: float, feature_config: dict, tools: list = None):
     """流式响应生成器"""
     # 发送角色 chunk
     role_chunk = {
@@ -221,8 +300,12 @@ async def _stream_response(client: Qwen, model: str, messages: list, completion_
     }
     yield f"data: {json.dumps(role_chunk)}\n\n"
 
-    async for event_str in client.send_message(model, messages, stream=True, temperature=temperature):
-        content, thinking = _extract_content(event_str)
+    async for event_str in client.send_message(
+        model, messages, stream=True, temperature=temperature,
+        feature_config=feature_config, tools=tools
+    ):
+        logger.debug(event_str)
+        content, thinking, tool_calls = _extract_content(event_str)
 
         if thinking:
             thinking_chunk = {
@@ -243,6 +326,16 @@ async def _stream_response(client: Qwen, model: str, messages: list, completion_
                 "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
             }
             yield f"data: {json.dumps(content_chunk)}\n\n"
+
+        if tool_calls:
+            tool_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(tool_chunk)}\n\n"
 
     # 发送结束 chunk
     stop_chunk = {
