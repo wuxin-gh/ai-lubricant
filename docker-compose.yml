@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  qwen-proxy:
+    build: .
+    container_name: qwen-proxy
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+    # 可选：使用环境变量配置 token
+    # environment:
+    #   - QWEN_TOKEN=your_token_here
