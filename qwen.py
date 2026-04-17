@@ -1,9 +1,9 @@
 import asyncio
 import hashlib
 import json
+import re
 
 import aiohttp
-import re
 import uuid
 import datetime
 
@@ -116,85 +116,6 @@ class Qwen:
                         yield decoded
 
     async def get_model_list(self):
-        """
-        查询模型列表
-        :return:
-        [
-            {
-              "id": "qwen3.6-plus",
-              "name": "Qwen3.6-Plus",
-              "object": "model",
-              "owned_by": "qwen",
-              "info": {
-                "id": "qwen3.6-plus",
-                "user_id": "4a8cd1c0-a7f6-4cfa-b5dd-d6bdab408271",
-                "base_model_id": null,
-                "name": "Qwen3.6-Plus",
-                "meta": {
-                  "profile_image_url": "/static/favicon.png",
-                  "description": "Qwen3.6-Plus is the latest large model in the Qwen3.6 series, integrating state-of-the-art text and multimodal processing capabilities. It can autonomously invoke tools during everyday conversations and excels in webdev, artifacts, complex reasoning, role-playing, creative writing, visual reasoning, OCR, and spatial understanding.",
-                  "capabilities": {
-                    "vision": true,
-                    "document": true,
-                    "video": true,
-                    "audio": true,
-                    "thinking": true,
-                    "search": true
-                  },
-                  "short_description": "The latest large language model in the Qwen3.6 series, supporting text and multimodal tasks.",
-                  "max_context_length": 1000000,
-                  "max_summary_generation_length": 65536,
-                  "abilities": {
-                    "vision": 1,
-                    "document": 1,
-                    "video": 1,
-                    "audio": 1,
-                    "mcp": 1,
-                    "thinking": 3,
-                    "parse_url": 2
-                  },
-                  "auto_thinking": true,
-                  "auto_search": true,
-                  "thinking_format": "summary",
-                  "chat_type": [
-                    "t2t",
-                    "t2v",
-                    "t2i",
-                    "image_edit",
-                    "search",
-                    "artifacts",
-                    "web_dev",
-                    "deep_research",
-                    "travel",
-                    "learn",
-                    "slides"
-                  ],
-                  "mcp": [
-                    "image-generation",
-                    "code-interpreter",
-                    "amap",
-                    "fire-crawl"
-                  ],
-                  "modality": [
-                    "text",
-                    "image",
-                    "video"
-                  ],
-                  "think_skip": {
-                    "enable": true
-                  }
-                },
-                "access_control": null,
-                "is_active": true,
-                "is_visitor_active": true,
-                "updated_at": 1732711466,
-                "created_at": 1732711466
-              },
-              "preset": true,
-              "action_ids": []
-            }
-        ]
-        """
         resp = await self.send_request("GET", "/api/models")
         return resp['data']
 
@@ -210,67 +131,96 @@ class Qwen:
         resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
         return resp['data']['id']
 
-    def _convert_tools_to_qwen_format(self, tools: list[dict]) -> list[dict]:
+    def _generate_tools_prompt(self, tools: list[dict]) -> str:
         """
-        将 OpenAI 格式的 tools 转换为 Qwen 格式。
-        OpenAI 格式:
-        [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get weather info",
-                    "parameters": {...}
-                }
-            }
-        ]
-        Qwen 格式 (推测):
-        [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get weather info",
-                    "parameters": {...}
-                }
-            }
-        ]
+        根据 OpenAI tools 格式生成工具描述 prompt。
+        让模型知道有哪些工具可用，以及如何调用。
         """
         if not tools:
-            return None
-
-        qwen_tools = []
-        for tool in tools:
-            if tool.get("type") == "function":
-                func = tool.get("function", {})
-                qwen_tools.append({
-                    "type": "function",
-                    "function": {
-                        "name": func.get("name"),
-                        "description": func.get("description", ""),
-                        "parameters": func.get("parameters", {})
-                    }
-                })
-        return qwen_tools if qwen_tools else None
-
-    def _combine_messages(self, messages: list[dict]) -> str:
-        """
-        将多轮对话消息拼接成一条完整的对话上下文。
-        格式：
-        [用户]: xxx
-        [助手]: xxx
-        [用户]: xxx
-        ...
-        """
-        if not messages:
             return ""
 
-        # 如果只有一条用户消息，直接返回
-        if len(messages) == 1 and messages[0].get("role") == "user":
-            return messages[0].get("content", "")
+        tool_descriptions = []
+        for i, tool in enumerate(tools):
+            if tool.get("type") == "function":
+                func = tool.get("function", {})
+                name = func.get("name", "")
+                desc = func.get("description", "")
+                params = func.get("parameters", {})
 
-        # 拼接多轮对话
+                # 格式化参数描述
+                params_desc = ""
+                if params:
+                    props = params.get("properties", {})
+                    required = params.get("required", [])
+                    for prop_name, prop_info in props.items():
+                        prop_type = prop_info.get("type", "any")
+                        prop_desc = prop_info.get("description", "")
+                        req_mark = " (必需)" if prop_name in required else " (可选)"
+                        params_desc += f"    - {prop_name}: {prop_type}{req_mark} - {prop_desc}\n"
+
+                tool_descriptions.append(f"{i+1}. {name}: {desc}\n   参数:\n{params_desc}")
+
+        tools_prompt = """你可以使用以下工具来帮助回答问题：
+
+{tool_list}
+
+当你需要使用工具时，请严格按照以下 JSON 格式输出，不要输出其他内容：
+```tool_call
+{{"name": "工具名称", "arguments": {{参数对象}}}}
+```
+
+重要规则：
+1. 如果需要调用工具，必须使用上述格式，不要输出其他内容
+2. 参数必须是有效的 JSON 格式
+3. 如果不需要调用工具，直接回答用户问题即可
+4. 可以同时调用多个工具，每个工具调用单独一行
+""".format(tool_list="\n".join(tool_descriptions))
+
+        return tools_prompt
+
+    def _parse_tool_calls_from_content(self, content: str) -> tuple[str, list[dict]]:
+        """
+        从模型输出中解析工具调用。
+        返回: (清理后的内容, tool_calls列表)
+        """
+        tool_calls = []
+        # 匹配 ```tool_call ... ``` 块
+        pattern = r'```tool_call\s*(\{.*?\})\s*```'
+        matches = re.findall(pattern, content, re.DOTALL)
+
+        for i, match in enumerate(matches):
+            try:
+                tool_data = json.loads(match)
+                tool_calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {
+                        "name": tool_data.get("name", ""),
+                        "arguments": json.dumps(tool_data.get("arguments", {}))
+                    }
+                })
+            except json.JSONDecodeError:
+                logger.warning(f"无法解析工具调用: {match}")
+                continue
+
+        # 移除工具调用块，保留其他内容
+        cleaned_content = re.sub(pattern, '', content, flags=re.DOTALL).strip()
+
+        return cleaned_content, tool_calls
+
+    def _combine_messages(self, messages: list[dict], tools_prompt: str = "") -> str:
+        """
+        将多轮对话消息拼接成一条完整的对话上下文。
+        """
+        if not messages:
+            return tools_prompt
+
         parts = []
+
+        # 如果有工具 prompt，作为系统提示放在最前面
+        if tools_prompt:
+            parts.append(f"[系统]: {tools_prompt}")
+
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
@@ -328,8 +278,13 @@ class Qwen:
             "auto_search": False
         })
 
+        # 生成工具 prompt（如果有 tools）
+        tools_prompt = ""
+        if tools:
+            tools_prompt = self._generate_tools_prompt(tools)
+
         # 拼接多轮对话为一条消息
-        combined_content = self._combine_messages(messages)
+        combined_content = self._combine_messages(messages, tools_prompt)
 
         # 构建单条用户消息
         processed_messages = [{
@@ -345,12 +300,6 @@ class Qwen:
             "messages": processed_messages,
             "stream": True,
         }
-
-        # 添加 tools 支持
-        if tools:
-            qwen_tools = self._convert_tools_to_qwen_format(tools)
-            if qwen_tools:
-                data["tools"] = qwen_tools
 
         kwargs.setdefault('temperature', 0.7)
         kwargs.setdefault('incremental_output', True)
@@ -399,15 +348,46 @@ class Qwen:
                     except json.JSONDecodeError:
                         continue
 
-            result = {"content": full_content, "thinking": full_thinking}
-            if full_tool_calls:
-                result["tool_calls"] = full_tool_calls
+            # 从内容中解析工具调用
+            cleaned_content, parsed_tool_calls = self._parse_tool_calls_from_content(full_content)
+
+            result = {"content": cleaned_content, "thinking": full_thinking}
+
+            # 合并解析出的工具调用和原有的工具调用
+            all_tool_calls = full_tool_calls + parsed_tool_calls
+            if all_tool_calls:
+                result["tool_calls"] = all_tool_calls
+
             yield result
 
 
 async def main():
     qwen = Qwen('wuxin@comic.xin', 'wuxin@123')
-    async for i in qwen.send_message("qwen3.6-plus", [{'role': 'user', 'content': '你是谁'}]):
+
+    # 测试工具调用
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取指定城市的天气信息",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名称"
+                        }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }
+    ]
+
+    messages = [{'role': 'user', 'content': '北京今天天气怎么样？'}]
+
+    async for i in qwen.send_message("qwen3.6-plus", messages, tools=tools):
         print(i)
 
 

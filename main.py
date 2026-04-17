@@ -80,12 +80,6 @@ async def lifespan(_app):
         logger.info(f"已加载 {len(available_models)} 个模型")
     except Exception as e:
         logger.warning(f"获取模型列表失败，使用默认模型: {e}")
-        available_models.extend([
-            {"id": "qwen3.6-plus", "name": "Qwen3.6-Plus"},
-            {"id": "qwen-plus", "name": "Qwen-Plus"},
-            {"id": "qwen-turbo", "name": "Qwen-Turbo"},
-            {"id": "qwen-max", "name": "Qwen-Max"},
-        ])
 
     yield
 
@@ -185,6 +179,38 @@ def _extract_content(event_str: str) -> tuple[str, str, list]:
     return content, thinking, tool_calls
 
 
+def _parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
+    """
+    从模型输出中解析工具调用（使用 ```tool_call 格式）。
+    返回: (清理后的内容, tool_calls列表)
+    """
+    import re
+    tool_calls = []
+    # 匹配 ```tool_call ... ``` 块
+    pattern = r'```tool_call\s*(\{.*?\})\s*```'
+    matches = re.findall(pattern, content, re.DOTALL)
+
+    for i, match in enumerate(matches):
+        try:
+            tool_data = json.loads(match)
+            tool_calls.append({
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": tool_data.get("name", ""),
+                    "arguments": json.dumps(tool_data.get("arguments", {}))
+                }
+            })
+        except json.JSONDecodeError:
+            logger.warning(f"无法解析工具调用: {match}")
+            continue
+
+    # 移除工具调用块，保留其他内容
+    cleaned_content = re.sub(pattern, '', content, flags=re.DOTALL).strip()
+
+    return cleaned_content, tool_calls
+
+
 # ============ API 端点 ============
 
 @app.get("/v1/models")
@@ -262,6 +288,16 @@ async def chat_completions(request: Request):
         if not result:
             raise HTTPException(status_code=500, detail="No response from model")
 
+        content = result.get("content", "")
+        thinking = result.get("thinking", "")
+        tool_calls = result.get("tool_calls", [])
+
+        # 从内容中解析工具调用
+        cleaned_content, parsed_tool_calls = _parse_tool_calls_from_content(content)
+
+        # 合并工具调用
+        all_tool_calls = tool_calls + parsed_tool_calls
+
         resp = {
             "id": completion_id,
             "object": "chat.completion",
@@ -272,17 +308,17 @@ async def chat_completions(request: Request):
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": result.get("content", ""),
+                        "content": cleaned_content,
                     },
                     "finish_reason": "stop",
                 }
             ],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         }
-        if result.get("thinking"):
-            resp["choices"][0]["message"]["reasoning_content"] = result["thinking"]
-        if result.get("tool_calls"):
-            resp["choices"][0]["message"]["tool_calls"] = result["tool_calls"]
+        if thinking:
+            resp["choices"][0]["message"]["reasoning_content"] = thinking
+        if all_tool_calls:
+            resp["choices"][0]["message"]["tool_calls"] = all_tool_calls
             resp["choices"][0]["finish_reason"] = "tool_calls"
 
         return JSONResponse(resp)
@@ -300,12 +336,22 @@ async def _stream_response(client: Qwen, model: str, messages: list, completion_
     }
     yield f"data: {json.dumps(role_chunk)}\n\n"
 
+    # 累积完整内容用于解析工具调用
+    full_content = ""
+    full_thinking = ""
+    full_tool_calls = []
+
     async for event_str in client.send_message(
         model, messages, stream=True, temperature=temperature,
         feature_config=feature_config, tools=tools
     ):
         logger.debug(event_str)
         content, thinking, tool_calls = _extract_content(event_str)
+
+        # 累积内容
+        full_content += content
+        full_thinking += thinking
+        full_tool_calls.extend(tool_calls)
 
         if thinking:
             thinking_chunk = {
@@ -337,15 +383,46 @@ async def _stream_response(client: Qwen, model: str, messages: list, completion_
             }
             yield f"data: {json.dumps(tool_chunk)}\n\n"
 
-    # 发送结束 chunk
-    stop_chunk = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-    }
-    yield f"data: {json.dumps(stop_chunk)}\n\n"
+    # 流结束后，从完整内容中解析工具调用
+    cleaned_content, parsed_tool_calls = _parse_tool_calls_from_content(full_content)
+
+    # 如果解析出了工具调用，发送工具调用 chunk
+    if parsed_tool_calls:
+        # 先发送清理后的内容（如果有）
+        if cleaned_content and cleaned_content != full_content:
+            # 已经在流中发送过了，这里不再重复
+            pass
+
+        # 发送工具调用
+        tool_chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {"tool_calls": parsed_tool_calls}, "finish_reason": None}],
+        }
+        yield f"data: {json.dumps(tool_chunk)}\n\n"
+
+        # 发送结束 chunk（工具调用）
+        stop_chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        }
+        yield f"data: {json.dumps(stop_chunk)}\n\n"
+    else:
+        # 发送结束 chunk
+        stop_chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        yield f"data: {json.dumps(stop_chunk)}\n\n"
+
     yield "data: [DONE]\n\n"
 
 
