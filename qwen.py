@@ -63,7 +63,7 @@ class Qwen:
                 resp = json.loads(await r.text())
                 self.token = r.cookies.get('token').value
 
-    async def send_request(self, method, path, is_json=True, **kwargs) -> dict:
+    async def send_request(self, method, path, **kwargs) -> dict:
         if self.token is None:
             await self.sign_in()
         headers = {
@@ -117,7 +117,7 @@ class Qwen:
 
     async def get_model_list(self):
         resp = await self.send_request("GET", "/api/models")
-        return resp['data']
+        return [{"id": m["id"], "name": m.get("name", m["id"])} for m in resp['data']]
 
     async def get_new_chat(self, model_id):
         data = {

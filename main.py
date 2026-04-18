@@ -31,6 +31,8 @@ class QwenPool:
         self._lock = asyncio.Lock()
 
         for acc in accounts:
+            if acc.get('switch') is False:
+                continue
             client = Qwen(
                 username=acc["username"],
                 password=acc["password"],
@@ -76,7 +78,7 @@ async def lifespan(_app):
     try:
         client = await pool.get_client()
         models = await client.get_model_list()
-        available_models.extend([{"id": m["id"], "name": m.get("name", m["id"])} for m in models])
+        available_models.extend(models)
         logger.info(f"已加载 {len(available_models)} 个模型")
     except Exception as e:
         logger.warning(f"获取模型列表失败，使用默认模型: {e}")
@@ -345,7 +347,6 @@ async def _stream_response(client: Qwen, model: str, messages: list, completion_
         model, messages, stream=True, temperature=temperature,
         feature_config=feature_config, tools=tools
     ):
-        logger.debug(event_str)
         content, thinking, tool_calls = _extract_content(event_str)
 
         # 累积内容

@@ -3,11 +3,16 @@
     {
       "username": "wuxin@comic.xin",
       "password": "wuxin@123",
+        "switch": false,
+      "proxy": null
+    }, {
+      "username": "wuxin61@comic.xin",
+      "password": "wuxin@123",
       "proxy": null
     }
   ],
   "server": {
     "host": "0.0.0.0",
-    "port": 8000
+    "port": 8001
   }
 }
