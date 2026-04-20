@@ -1,16 +1,8 @@
-import asyncio
-import hashlib
-import json
-import re
+"""通义千问模型 - 兼容旧导入"""
+# 从 providers 导入以兼容旧代码
+from providers.qwen import QwenProvider, Qwen
 
-import aiohttp
-import uuid
-import datetime
-
-from loguru import logger
-
-
-user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+__all__ = ["QwenProvider", "Qwen"]
 
 
 class Qwen:
@@ -131,121 +123,6 @@ class Qwen:
         resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
         return resp['data']['id']
 
-    def _generate_tools_prompt(self, tools: list[dict]) -> str:
-        """
-        根据 OpenAI tools 格式生成工具描述 prompt。
-        让模型知道有哪些工具可用，以及如何调用。
-        """
-        if not tools:
-            return ""
-
-        tool_descriptions = []
-        for i, tool in enumerate(tools):
-            if tool.get("type") == "function":
-                func = tool.get("function", {})
-                name = func.get("name", "")
-                desc = func.get("description", "")
-                params = func.get("parameters", {})
-
-                # 格式化参数描述
-                params_desc = ""
-                if params:
-                    props = params.get("properties", {})
-                    required = params.get("required", [])
-                    for prop_name, prop_info in props.items():
-                        prop_type = prop_info.get("type", "any")
-                        prop_desc = prop_info.get("description", "")
-                        req_mark = " (必需)" if prop_name in required else " (可选)"
-                        params_desc += f"    - {prop_name}: {prop_type}{req_mark} - {prop_desc}\n"
-
-                tool_descriptions.append(f"{i+1}. {name}: {desc}\n   参数:\n{params_desc}")
-
-        tools_prompt = """你可以使用以下工具来帮助回答问题：
-
-{tool_list}
-
-当你需要使用工具时，请严格按照以下 JSON 格式输出，不要输出其他内容：
-```tool_call
-{{"name": "工具名称", "arguments": {{参数对象}}}}
-```
-
-重要规则：
-1. 如果需要调用工具，必须使用上述格式，不要输出其他内容
-2. 参数必须是有效的 JSON 格式
-3. 如果不需要调用工具，直接回答用户问题即可
-4. 可以同时调用多个工具，每个工具调用单独一行
-""".format(tool_list="\n".join(tool_descriptions))
-
-        return tools_prompt
-
-    def _parse_tool_calls_from_content(self, content: str) -> tuple[str, list[dict]]:
-        """
-        从模型输出中解析工具调用。
-        返回: (清理后的内容, tool_calls列表)
-        """
-        tool_calls = []
-        # 匹配 ```tool_call ... ``` 块
-        pattern = r'```tool_call\s*(\{.*?\})\s*```'
-        matches = re.findall(pattern, content, re.DOTALL)
-
-        for i, match in enumerate(matches):
-            try:
-                tool_data = json.loads(match)
-                tool_calls.append({
-                    "id": f"call_{uuid.uuid4().hex[:24]}",
-                    "type": "function",
-                    "function": {
-                        "name": tool_data.get("name", ""),
-                        "arguments": json.dumps(tool_data.get("arguments", {}))
-                    }
-                })
-            except json.JSONDecodeError:
-                logger.warning(f"无法解析工具调用: {match}")
-                continue
-
-        # 移除工具调用块，保留其他内容
-        cleaned_content = re.sub(pattern, '', content, flags=re.DOTALL).strip()
-
-        return cleaned_content, tool_calls
-
-    def _combine_messages(self, messages: list[dict], tools_prompt: str = "") -> str:
-        """
-        将多轮对话消息拼接成一条完整的对话上下文。
-        """
-        if not messages:
-            return tools_prompt
-
-        parts = []
-
-        # 如果有工具 prompt，作为系统提示放在最前面
-        if tools_prompt:
-            parts.append(f"[系统]: {tools_prompt}")
-
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-
-            # 跳过空内容
-            if not content:
-                continue
-
-            # 处理工具调用消息
-            if role == "assistant" and msg.get("tool_calls"):
-                tool_calls_str = []
-                for tc in msg["tool_calls"]:
-                    func = tc.get("function", {})
-                    tool_calls_str.append(f"{func.get('name', '')}({func.get('arguments', '')})")
-                content = f"[工具调用: {', '.join(tool_calls_str)}]"
-
-            if role == "tool":
-                tool_name = msg.get("name", "unknown")
-                content = f"[工具结果({tool_name}): {content}]"
-
-            role_name = {"user": "用户", "assistant": "助手", "system": "系统", "tool": "工具"}.get(role, role)
-            parts.append(f"[{role_name}]: {content}")
-
-        return "\n\n".join(parts)
-
     async def send_message(self, model_id, messages: list[dict], stream=True, **kwargs):
         """
         发送消息。
@@ -281,10 +158,10 @@ class Qwen:
         # 生成工具 prompt（如果有 tools）
         tools_prompt = ""
         if tools:
-            tools_prompt = self._generate_tools_prompt(tools)
+            tools_prompt = generate_tools_prompt(tools)
 
         # 拼接多轮对话为一条消息
-        combined_content = self._combine_messages(messages, tools_prompt)
+        combined_content = combine_messages(messages, tools_prompt)
 
         # 构建单条用户消息
         processed_messages = [{
@@ -349,7 +226,7 @@ class Qwen:
                         continue
 
             # 从内容中解析工具调用
-            cleaned_content, parsed_tool_calls = self._parse_tool_calls_from_content(full_content)
+            cleaned_content, parsed_tool_calls = parse_tool_calls_from_content(full_content)
 
             result = {"content": cleaned_content, "thinking": full_thinking}
 

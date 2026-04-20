@@ -1,16 +1,55 @@
 {
-  "accounts": [
-    {
-      "username": "wuxin@comic.xin",
-      "password": "wuxin@123",
-        "switch": false,
-      "proxy": null
-    }, {
-      "username": "wuxin61@comic.xin",
-      "password": "wuxin@123",
-      "proxy": null
+  "api_keys": {
+    "enabled": true,
+    "keys": [
+      {
+        "key": "sk-default-key",
+        "name": "default",
+        "rate_limit": {
+          "requests_per_minute": 60,
+          "requests_per_day": 1000
+        }
+      }
+    ]
+  },
+  "providers": {
+    "qwen": {
+      "enabled": true,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "accounts": [
+        {
+          "username": "wuxin@comic.xin",
+          "password": "wuxin@123",
+          "switch": false,
+          "proxy": null
+        },
+        {
+          "username": "wuxin61@comic.xin",
+          "password": "wuxin@123",
+          "proxy": null
+        }
+      ]
+    },
+    "xiaomi": {
+      "enabled": true,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "accounts": [
+        {
+          "username": "18668178362",
+          "password": "xiongrun@123",
+          "proxy": null
+        }
+      ]
     }
-  ],
+  },
+  "model_refresh": {
+    "enabled": true,
+    "interval_minutes": 30
+  },
   "server": {
     "host": "0.0.0.0",
     "port": 8001
