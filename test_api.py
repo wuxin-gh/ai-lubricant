@@ -5,8 +5,8 @@ from openai import OpenAI
 
 # 创建客户端，指向本地服务
 client = OpenAI(
-    api_key="any-key",  # 可以是任意值，服务端不验证
-    base_url="http://localhost:8000/v1"
+    api_key="sk-4b1b74435874f8ca5a4a5046a684547c",  # 可以是任意值，服务端不验证
+    base_url="http://localhost:8001/v1"
 )
 
 

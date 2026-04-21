@@ -10,6 +10,7 @@ from loguru import logger
 import config
 from providers import QwenProvider, XiaomiProvider
 from rate_limiter import RateLimiter, ModelClientPool
+from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from model_manager import ModelManager
 
 
@@ -131,6 +132,67 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             raise HTTPException(status_code=500, detail="模型无响应")
 
         return JSONResponse(result)
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(request: Request, authorization: Optional[str] = Header(None)):
+    """Anthropic Messages API 兼容接口"""
+
+    # 提取 API Key
+    api_key = None
+    if authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
+
+    # x-api-key header
+    x_api_key = request.headers.get("x-api-key")
+    if x_api_key and not api_key:
+        api_key = x_api_key
+
+    await validate_api_key(api_key)
+
+    body = await request.json()
+
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status_code=400, detail="缺少 model 参数")
+
+    messages = body.get("messages")
+    if not messages:
+        raise HTTPException(status_code=400, detail="缺少 messages 参数")
+
+    # 转换 Anthropic 格式 → OpenAI 格式
+    openai_messages, kwargs = anthropic_to_openai_messages(body)
+
+    # 获取可用客户端
+    client = await ModelClientPool.get_client(model)
+
+    stream = body.get("stream", False)
+
+    logger.debug(f"model: {model}, stream: {stream}, client: {client}, openai_messages: {openai_messages}, kwargs: {kwargs}")
+
+    if stream:
+        openai_stream = client.chat(model, openai_messages, stream=True, **kwargs)
+        anthropic_stream = convert_stream_to_anthropic(openai_stream, model)
+
+        return StreamingResponse(
+            anthropic_stream,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    else:
+        result = None
+        async for r in client.chat(model, openai_messages, stream=False, **kwargs):
+            result = r
+
+        if not result:
+            raise HTTPException(status_code=500, detail="模型无响应")
+
+        anthropic_result = openai_to_anthropic_response(result, model)
+        return JSONResponse(anthropic_result)
 
 
 # 兼容旧路由

@@ -106,26 +106,8 @@ class Config:
             "max_connections": 500,
         }
 
-    @classmethod
-    def get_browser_ws_endpoint(cls) -> str:
-        return os.getenv(
-            "BROWSER_WS_ENDPOINT",
-            "ws://nas.21497624.xyz:3009?proxy=residential" if cls.is_debug()
-            else "ws://10.31.2.56:3009?proxy=residential"
-        )
-
-    @classmethod
-    def get_proxy_url(cls) -> str:
-        return os.getenv(
-            "PROXY_URL",
-            "http://10.31.2.56:20171" if not cls.is_debug() else "http://127.0.0.1:7890"
-        )
-
 
 # 兼容旧代码
 is_debug = Config.is_debug()
 redis = Config.get_redis_config()
-browser_ws_endpoint = Config.get_browser_ws_endpoint()
-proxy_server_url = Config.get_proxy_url()
-tool_url = os.getenv("TOOL_URL", "http://127.0.0.1:8000" if is_debug else "http://10.31.2.56:8080")
-cf_proxy_url = os.getenv("PROXY_URL", "https://proxy.comic.xin")
+tool_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14828" if is_debug else "http://10.31.2.56:14828")

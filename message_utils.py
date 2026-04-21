@@ -2,6 +2,9 @@
 import json
 import time
 import uuid
+from typing import AsyncGenerator
+
+from loguru import logger
 
 
 def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
@@ -18,24 +21,27 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
         role = msg.get("role", "user")
         content = msg.get("content", "")
 
-        if not content:
-            continue
-
+        # assistant 的 tool_calls 即使 content 为空也需要保留
         if role == "assistant" and msg.get("tool_calls"):
             tool_calls_str = []
             for tc in msg["tool_calls"]:
                 func = tc.get("function", {})
                 tool_calls_str.append(f"{func.get('name', '')}({func.get('arguments', '')})")
-            content = f"[工具调用: {', '.join(tool_calls_str)}]"
+            content = f"[工具调用: {', '.join(tool_calls_str)}]" + (f"\n{content}" if content else "")
 
         if role == "tool":
-            tool_name = msg.get("name", "unknown")
+            tool_name = msg.get("name", "") or msg.get("tool_call_id", "unknown")
             content = f"[工具结果({tool_name}): {content}]"
+
+        if not content:
+            continue
 
         role_name = {"user": "用户", "assistant": "助手", "system": "系统", "tool": "工具"}.get(role, role)
         parts.append(f"[{role_name}]: {content}")
 
-    return "\n\n".join(parts)
+    result = "\n\n".join(parts)
+    logger.debug(f"combine_messages result: {result[:500]}")
+    return result
 
 
 def make_openai_chunk(completion_id: str, model: str, delta: dict, finish_reason: str = None) -> str:
@@ -106,3 +112,379 @@ def parse_sse_event(event_str: str) -> tuple[str, dict]:
 def generate_completion_id() -> str:
     """生成 OpenAI 格式的 completion ID。"""
     return f"chatcmpl-{uuid.uuid4().hex[:29]}"
+
+
+# ==================== Anthropic Messages API 格式 ====================
+
+def generate_anthropic_message_id() -> str:
+    """生成 Anthropic 格式的 message ID"""
+    return f"msg_{uuid.uuid4().hex[:24]}"
+
+
+def make_anthropic_sse_event(event_type: str, data: dict) -> str:
+    """生成 Anthropic 格式的 SSE 事件"""
+    return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
+    """将 Anthropic Messages API 请求转换为 OpenAI 格式。
+
+    Returns: (messages, kwargs) 元组
+    """
+    messages = []
+
+    # 处理 system prompt
+    system = body.get("system")
+    if system:
+        system_text = ""
+        if isinstance(system, str):
+            system_text = system
+        elif isinstance(system, list):
+            for block in system:
+                if block.get("type") == "text":
+                    system_text += block.get("text", "")
+        if system_text:
+            messages.append({"role": "system", "content": system_text})
+
+    # 转换 messages
+    for msg in body.get("messages", []):
+        role = msg.get("role")
+        content = msg.get("content")
+
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+        elif isinstance(content, list):
+            text_parts = []
+            tool_calls = []
+            tool_results = []
+
+            for block in content:
+                block_type = block.get("type")
+                if block_type == "text":
+                    text_parts.append(block.get("text", ""))
+                elif block_type == "tool_use":
+                    tool_calls.append({
+                        "id": block.get("id", ""),
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name", ""),
+                            "arguments": json.dumps(block.get("input", {}), ensure_ascii=False)
+                        }
+                    })
+                elif block_type == "tool_result":
+                    result_content = block.get("content", "")
+                    if isinstance(result_content, list):
+                        texts = [rb.get("text", "") for rb in result_content if rb.get("type") == "text"]
+                        result_content = "\n".join(texts)
+                    tool_results.append({
+                        "tool_use_id": block.get("tool_use_id", ""),
+                        "content": str(result_content)
+                    })
+
+            if role == "assistant":
+                msg_dict = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else ""}
+                if tool_calls:
+                    msg_dict["tool_calls"] = tool_calls
+                messages.append(msg_dict)
+            elif role == "user":
+                # Anthropic 中 tool_result 在 user 消息内，OpenAI 用 tool 角色
+                for tr in tool_results:
+                    messages.append({
+                        "role": "tool",
+                        "content": tr["content"],
+                        "tool_call_id": tr["tool_use_id"]
+                    })
+                if text_parts:
+                    messages.append({"role": "user", "content": "\n".join(text_parts)})
+
+    # 构建 kwargs
+    kwargs = {
+        "temperature": body.get("temperature", 0.7),
+        "max_tokens": body.get("max_tokens", 4096),
+        "tools": None,
+    }
+
+    # 转换 tools
+    anthropic_tools = body.get("tools")
+    if anthropic_tools:
+        openai_tools = []
+        for tool in anthropic_tools:
+            openai_tools.append({
+                "type": "function",
+                "function": {
+                    "name": tool.get("name", ""),
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("input_schema", {})
+                }
+            })
+        kwargs["tools"] = openai_tools
+
+    # 处理 thinking
+    thinking = body.get("thinking")
+    if thinking:
+        kwargs["thinking_enabled"] = thinking.get("type") == "enabled"
+        kwargs["thinking_mode"] = "Enabled" if thinking.get("type") == "enabled" else "Disabled"
+        # thinking 必须带 budget_tokens
+        budget = thinking.get("budget_tokens")
+        if budget:
+            kwargs["thinking_budget"] = budget
+
+    logger.debug(f"anthropic_to_openai_messages - messages: {messages}, kwargs: {kwargs}")
+    return messages, kwargs
+
+
+def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
+    """将 OpenAI 格式响应转换为 Anthropic Messages API 格式"""
+    choice = openai_resp.get("choices", [{}])[0]
+    message = choice.get("message", {})
+    content_str = message.get("content", "")
+    thinking_str = message.get("reasoning_content", "")
+    tool_calls = message.get("tool_calls", [])
+    finish_reason = choice.get("finish_reason", "stop")
+
+    content_blocks = []
+
+    if thinking_str:
+        content_blocks.append({
+            "type": "thinking",
+            "thinking": thinking_str,
+            "signature": ""
+        })
+
+    if content_str:
+        content_blocks.append({"type": "text", "text": content_str})
+
+    for tc in tool_calls:
+        func = tc.get("function", {})
+        try:
+            input_dict = json.loads(func.get("arguments", "{}"))
+        except json.JSONDecodeError:
+            input_dict = {}
+        content_blocks.append({
+            "type": "tool_use",
+            "id": tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}"),
+            "name": func.get("name", ""),
+            "input": input_dict
+        })
+
+    if not content_blocks:
+        content_blocks.append({"type": "text", "text": ""})
+
+    stop_reason_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+
+    return {
+        "id": generate_anthropic_message_id(),
+        "type": "message",
+        "role": "assistant",
+        "content": content_blocks,
+        "model": model,
+        "stop_reason": stop_reason_map.get(finish_reason, "end_turn"),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": openai_resp.get("usage", {}).get("prompt_tokens", 0),
+            "output_tokens": openai_resp.get("usage", {}).get("completion_tokens", 0)
+        }
+    }
+
+
+def _merge_tool_calls(partial_tool_calls: list) -> list:
+    """合并流式中的部分 tool calls"""
+    merged = {}
+    for tc in partial_tool_calls:
+        idx = tc.get("index", len(merged))
+        if idx not in merged:
+            merged[idx] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+        if tc.get("id"):
+            merged[idx]["id"] = tc["id"]
+        func = tc.get("function", {})
+        if func.get("name"):
+            merged[idx]["function"]["name"] += func["name"]
+        if func.get("arguments"):
+            merged[idx]["function"]["arguments"] += func["arguments"]
+
+    result = list(merged.values())
+    for tc in result:
+        if not tc["id"]:
+            tc["id"] = f"toolu_{uuid.uuid4().hex[:24]}"
+    return result
+
+
+async def convert_stream_to_anthropic(
+    openai_stream,
+    model: str,
+) -> AsyncGenerator[str, None]:
+    """将 OpenAI 流式响应转换为 Anthropic SSE 事件流"""
+    message_id = generate_anthropic_message_id()
+
+    block_index = 0
+    thinking_block_open = False
+    text_block_open = False
+    buffered_tool_calls = []
+    finish_reason = None
+    total_input_tokens = 0
+    total_output_tokens = 0
+
+    # message_start
+    yield make_anthropic_sse_event("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": message_id,
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": model,
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0}
+        }
+    })
+
+    yield make_anthropic_sse_event("ping", {"type": "ping"})
+
+    async for chunk_str in openai_stream:
+        if not chunk_str or not chunk_str.strip():
+            continue
+
+        logger.debug(f"Anthropic stream received chunk: {chunk_str[:200]}")
+
+        for line in chunk_str.strip().split('\n'):
+            if not line.startswith("data:"):
+                continue
+            line_data = line[5:].strip()
+            if line_data == "[DONE]" or not line_data:
+                continue
+
+            try:
+                chunk_data = json.loads(line_data)
+            except json.JSONDecodeError:
+                continue
+
+            choices = chunk_data.get("choices", [])
+            if not choices:
+                continue
+
+            delta = choices[0].get("delta", {})
+            fr = choices[0].get("finish_reason")
+
+            if fr:
+                finish_reason = fr
+
+            # 收集 usage 信息
+            usage = chunk_data.get("usage")
+            if usage:
+                total_input_tokens = usage.get("prompt_tokens", total_input_tokens)
+                total_output_tokens = usage.get("completion_tokens", total_output_tokens)
+
+            # reasoning_content → thinking block
+            reasoning = delta.get("reasoning_content", "")
+            if reasoning:
+                if not thinking_block_open:
+                    thinking_block_open = True
+                    yield make_anthropic_sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_index,
+                        "content_block": {"type": "thinking", "thinking": ""}
+                    })
+                yield make_anthropic_sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {"type": "thinking_delta", "thinking": reasoning}
+                })
+
+            # content → text block
+            content = delta.get("content", "")
+            if content:
+                if thinking_block_open:
+                    thinking_block_open = False
+                    yield make_anthropic_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": block_index
+                    })
+                    block_index += 1
+
+                if not text_block_open:
+                    text_block_open = True
+                    yield make_anthropic_sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_index,
+                        "content_block": {"type": "text", "text": ""}
+                    })
+                yield make_anthropic_sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {"type": "text_delta", "text": content}
+                })
+
+            # tool_calls → buffer
+            if delta.get("tool_calls"):
+                buffered_tool_calls.extend(delta["tool_calls"])
+
+    # 关闭未关闭的 block
+    if thinking_block_open:
+        yield make_anthropic_sse_event("content_block_stop", {
+            "type": "content_block_stop",
+            "index": block_index
+        })
+        block_index += 1
+
+    if text_block_open:
+        yield make_anthropic_sse_event("content_block_stop", {
+            "type": "content_block_stop",
+            "index": block_index
+        })
+        block_index += 1
+
+    # 发送 tool_use blocks
+    merged_tc = _merge_tool_calls(buffered_tool_calls)
+    for tc in merged_tc:
+        func = tc.get("function", {})
+        tc_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
+        tc_name = func.get("name", "")
+        tc_input = func.get("arguments", "{}")
+
+        yield make_anthropic_sse_event("content_block_start", {
+            "type": "content_block_start",
+            "index": block_index,
+            "content_block": {"type": "tool_use", "id": tc_id, "name": tc_name, "input": {}}
+        })
+        yield make_anthropic_sse_event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": block_index,
+            "delta": {"type": "input_json_delta", "partial_json": tc_input}
+        })
+        yield make_anthropic_sse_event("content_block_stop", {
+            "type": "content_block_stop",
+            "index": block_index
+        })
+        block_index += 1
+
+    # 无内容时发送空 text block
+    if block_index == 0:
+        yield make_anthropic_sse_event("content_block_start", {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        })
+        yield make_anthropic_sse_event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": ""}
+        })
+        yield make_anthropic_sse_event("content_block_stop", {
+            "type": "content_block_stop",
+            "index": 0
+        })
+        block_index += 1
+
+    # message_delta + message_stop
+    stop_reason_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+    stop_reason = stop_reason_map.get(finish_reason, "end_turn")
+
+    logger.debug(f"convert_stream_to_anthropic - finish_reason: {finish_reason}, stop_reason: {stop_reason}, block_index: {block_index}")
+
+    yield make_anthropic_sse_event("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": total_output_tokens}
+    })
+    yield make_anthropic_sse_event("message_stop", {"type": "message_stop"})

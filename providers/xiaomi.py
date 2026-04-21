@@ -102,7 +102,7 @@ class XiaomiProvider(BaseProvider):
             "query": combined_content,
             "isEditedQuery": False,
             "modelConfig": {
-                "enableThinking": False,
+                "enableThinking": kwargs.get('thinking_enabled', False),
                 "webSearchStatus": "disabled",
                 "model": model_id
             },
@@ -110,11 +110,21 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
         headers = self._build_stream_headers()
 
         async for message in self.send_sse_request(
-            "POST", url, headers, data=json.dumps(data)
+            "POST", url, headers, params=params, data=json.dumps(data)
         ):
+            # 检测非 SSE 格式错误响应
+            if message.strip().startswith("{"):
+                try:
+                    error_data = json.loads(message.strip())
+                    logger.warning(f"Xiaomi error response: code={error_data.get('code')}, msg={error_data.get('message', '')[:100]}")
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
             event_type, event_data = self.parse_sse_type(message)
 
             if event_type == "message":
@@ -162,7 +172,7 @@ class XiaomiProvider(BaseProvider):
             "query": combined_content,
             "isEditedQuery": False,
             "modelConfig": {
-                "enableThinking": False,
+                "enableThinking": kwargs.get('thinking_enabled', False),
                 "webSearchStatus": "disabled",
                 "model": model_id
             },
@@ -170,14 +180,24 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
         headers = self._build_stream_headers()
 
         full_content = ""
         full_thinking = ""
 
         async for message in self.send_sse_request(
-            "POST", url, headers, data=json.dumps(data)
+            "POST", url, headers, params=params, data=json.dumps(data)
         ):
+            # 检测非 SSE 格式错误响应
+            if message.strip().startswith("{"):
+                try:
+                    error_data = json.loads(message.strip())
+                    logger.warning(f"Xiaomi error response: code={error_data.get('code')}, msg={error_data.get('message', '')[:100]}")
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
             event_type, event_data = self.parse_sse_type(message)
 
             if event_type == "message":

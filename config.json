@@ -3,7 +3,22 @@
     "enabled": true,
     "keys": [
       {
-        "key": "sk-default-key",
+        "key": "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9",
+        "name": "default",
+        "rate_limit": {
+          "requests_per_minute": 60,
+          "requests_per_day": 1000
+        }
+      },
+        {
+        "key": "ak_live_51Mv9hK2nS3rQ4pW6tY8xZ0fB1",
+        "name": "default",
+        "rate_limit": {
+          "requests_per_minute": 60,
+          "requests_per_day": 1000
+        }
+      },{
+        "key": "sk-4b1b74435874f8ca5a4a5046a684547c",
         "name": "default",
         "rate_limit": {
           "requests_per_minute": 60,
@@ -19,17 +34,72 @@
         "requests_per_minute_per_account": 30
       },
       "accounts": [
-        {
-          "username": "wuxin@comic.xin",
-          "password": "wuxin@123",
-          "switch": false,
-          "proxy": null
-        },
-        {
-          "username": "wuxin61@comic.xin",
-          "password": "wuxin@123",
-          "proxy": null
-        }
+        {"username": "wx29@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx1@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx6@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx7@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx4@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx12@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx20@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx17@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx3@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx23@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx24@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx27@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx28@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx22@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx30@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_31@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_32@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_35@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_34@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_36@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_37@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_38@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_40@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx25@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_42@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_43@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_50@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "test1111@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wuxin60@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx26@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_33@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wuxin61@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wuxin62@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx31@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_39@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_101@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "jie.zhu@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_51@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "ping.xiong@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "yong.xiao@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx_41@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "jing.jiang@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "yang.li@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "na.ma@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "jun.shao_672@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx19@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx21@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx8@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx5@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "xia.yang@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "ming.tang@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "li.zhao@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx18@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx14@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx13@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx11@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx15@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx16@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "tao.ye@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wx2@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "gang.hu_413@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "ming.xu@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "chao.ding_361@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "wuxin@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "xiuying.qiao@comic.xin", "password": "wuxin@123", "proxy": null},
+        {"username": "gang.jiang@comic.xin", "password": "wuxin@123", "proxy": null}
       ]
     },
     "xiaomi": {
