@@ -12,11 +12,14 @@ from providers import QwenProvider, XiaomiProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from model_manager import ModelManager
+from rd import JdbcClient
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期"""
+
+    await JdbcClient.ping()
 
     # 注册提供商
     ModelClientPool.register_provider("qwen", QwenProvider)
@@ -90,10 +93,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     # 基本校验
     model = body.get("model")
     if not model:
+        logger.warning("缺少 model 参数")
         raise HTTPException(status_code=400, detail="缺少 model 参数")
 
     messages = body.get("messages")
     if not messages:
+        logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
     # 获取可用客户端（依次尝试所有提供商）
@@ -154,10 +159,12 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     model = body.get("model")
     if not model:
+        logger.warning("缺少 model 参数")
         raise HTTPException(status_code=400, detail="缺少 model 参数")
 
     messages = body.get("messages")
     if not messages:
+        logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
     # 转换 Anthropic 格式 → OpenAI 格式

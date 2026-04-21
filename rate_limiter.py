@@ -1,6 +1,8 @@
 """速率限制和账号池管理"""
 import asyncio
+import random
 import time
+import traceback
 from collections import defaultdict
 
 from fastapi import HTTPException
@@ -124,12 +126,15 @@ class ProviderPool:
 
     async def init_all(self):
         """初始化所有账号"""
-        tasks = [c.provider.init_auth() for c in self.clients]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        for i, result in enumerate(results):
-            if isinstance(result, Exception):
-                logger.error(f"{self.provider_name} {self.clients[i].username} 初始化失败: {result}")
+        for c in self.clients:
+            try:
+                # 每个账号初始化间隔随机化，避免突发限制
+                await asyncio.sleep(random.uniform(0.5, 2.0))
+                await c.provider.init_auth()
+            except:
+                logger.error(f"{self.provider_name} 账号 {c.username} 初始化失败: {traceback.format_exc()}")
+            # 增加账号间初始化间隔，降低对目标服务器压力
+            await asyncio.sleep(random.randrange(2, 5))
 
         logger.info(f"{self.provider_name} 账号池初始化完成")
 

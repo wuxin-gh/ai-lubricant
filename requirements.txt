@@ -3,3 +3,4 @@ uvicorn[standard]==0.32.0
 aiohttp==3.11.10
 loguru==0.7.2
 openai
+coredis

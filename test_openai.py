@@ -9,8 +9,8 @@ from openai import OpenAI
 
 # 配置
 BASE_URL = "http://localhost:8001/v1"
-API_KEY = "dummy"  # 本地代理不需要真实key
-MODEL = "qwen3.6-plus"  # 根据实际可用模型调整
+API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
+MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
 
 
 def get_client():

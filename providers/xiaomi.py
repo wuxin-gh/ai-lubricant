@@ -36,7 +36,7 @@ class XiaomiProvider(BaseProvider):
         if self.cookies is not None:
             return True
 
-        await JdbcClient.ping()
+        # await JdbcClient.ping()
         cached_cookies = await JdbcClient.redis.get(self._cookie_key)
 
         if cached_cookies is None:

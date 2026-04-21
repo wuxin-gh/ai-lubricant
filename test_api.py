@@ -9,6 +9,8 @@ client = OpenAI(
     base_url="http://localhost:8001/v1"
 )
 
+model = 'mimo-v2-pro'
+
 
 def test_list_models():
     """测试获取模型列表"""
