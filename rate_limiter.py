@@ -229,9 +229,10 @@ class ModelClientPool:
         providers = cls._model_providers.get(model_id)
 
         if not providers:
+            logger.debug(cls._model_providers)
             raise HTTPException(
                 status_code=400,
-                detail=f"模型 '{model_id}' 不存在"
+                detail=f"模型 `{model_id}` 不存在"
             )
 
         errors = []

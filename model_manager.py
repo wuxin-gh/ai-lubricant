@@ -64,6 +64,7 @@ class ModelManager:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
         cls._models = model_list
         cls._model_providers = _model_providers
+        ModelClientPool._model_providers = _model_providers
 
     @classmethod
     def _start_refresh_task(cls):
