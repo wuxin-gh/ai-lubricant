@@ -45,10 +45,10 @@
         {"username": "wx3@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
         {"username": "wx23@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
         {"username": "wx24@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
-        {"username": "wx27@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx28@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx22@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx30@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
+        {"username": "wx27@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx28@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx22@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx30@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
         {"username": "wx_31@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx_32@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx_35@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
@@ -120,7 +120,7 @@
       ]
     },
     "eaichat": {
-      "enabled": true,
+      "enabled": false,
       "rate_limit": {
         "requests_per_minute_per_account": 30
       },
