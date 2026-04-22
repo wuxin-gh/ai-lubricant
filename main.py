@@ -8,11 +8,66 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from loguru import logger
 
 import config
-from providers import QwenProvider, XiaomiProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from model_manager import ModelManager
 from rd import JdbcClient
+
+# 清除对话定时任务引用
+_clear_tasks: list[asyncio.Task] = []
+
+
+async def _start_clear_conversation_tasks():
+    """启动所有需要定时清除对话的提供商任务"""
+    providers_config = config.Config.get_providers()
+    for provider_name, provider_config in providers_config.items():
+        if not provider_config.get("enabled", True):
+            continue
+
+        clear_config = config.Config.get_provider_clear_conversation_config(provider_name)
+        if not clear_config.get("enabled", False):
+            continue
+
+        interval = clear_config.get("interval_minutes", 60)
+
+        async def clear_loop(pname: str, interval_min: int):
+            while True:
+                try:
+                    await asyncio.sleep(interval_min * 60)
+                    logger.info(f"[定时清除] {pname} 开始清除对话...")
+
+                    pool = ModelClientPool.get_provider_pool(pname)
+                    if not pool or not pool.clients:
+                        logger.warning(f"[定时清除] {pname} 无可用账号，跳过")
+                        continue
+
+                    # 获取该提供商类级别的锁，确保同一渠道不并发
+                    provider_class = pool.client_class
+                    if hasattr(provider_class, 'get_clear_lock'):
+                        clear_lock = provider_class.get_clear_lock()
+                        if clear_lock.locked():
+                            logger.info(f"[定时清除] {pname} 正在执行清除，跳过本次")
+                            continue
+                        async with clear_lock:
+                            # 使用第一个可用账号清除
+                            client = await pool.get_available_client()
+                            await client.clear_conversations()
+                    else:
+                        # 没有锁机制的提供商直接执行
+                        client = await pool.get_available_client()
+                        if hasattr(client, 'clear_conversations'):
+                            await client.clear_conversations()
+
+                    logger.info(f"[定时清除] {pname} 对话清除完成")
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.error(f"[定时清除] {pname} 清除失败: {e}")
+
+        task = asyncio.create_task(clear_loop(provider_name, interval))
+        _clear_tasks.append(task)
+        logger.info(f"[定时清除] {provider_name} 已启动，间隔 {interval} 分钟")
 
 
 @asynccontextmanager
@@ -24,6 +79,7 @@ async def lifespan(app: FastAPI):
     # 注册提供商
     ModelClientPool.register_provider("qwen", QwenProvider)
     ModelClientPool.register_provider("xiaomi", XiaomiProvider)
+    ModelClientPool.register_provider("eaichat", EaiChatProvider)
 
     # 添加账号
     for provider_name, provider_config in config.Config.get_providers().items():
@@ -37,12 +93,17 @@ async def lifespan(app: FastAPI):
     # 初始化模型管理器
     await ModelManager.initialize()
 
+    # 启动定时清除对话任务
+    await _start_clear_conversation_tasks()
+
     logger.info("服务启动完成")
 
     yield
 
     # 清理
     ModelManager.stop_refresh()
+    for task in _clear_tasks:
+        task.cancel()
     logger.info("服务关闭")
 
 

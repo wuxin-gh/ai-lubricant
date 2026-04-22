@@ -25,7 +25,7 @@ class BaseProvider(ABC):
     DEFAULT_HEADERS: dict = {}
     PROVIDER_NAME: str = ""
 
-    def __init__(self, username: str, password: str, proxy: str = None):
+    def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
         self.password = password
         self.proxy = proxy

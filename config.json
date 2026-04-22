@@ -41,10 +41,10 @@
         {"username": "wx4@comic.xin", "password": "wuxin@123", "proxy": null},
         {"username": "wx12@comic.xin", "password": "wuxin@123", "proxy": null},
         {"username": "wx20@comic.xin", "password": "wuxin@123", "proxy": null},
-        {"username": "wx17@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx3@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx23@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wx24@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
+        {"username": "wx17@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx3@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx23@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
+        {"username": "wx24@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
         {"username": "wx27@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx28@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx22@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
@@ -116,6 +116,26 @@
           "username": "19273417155",
           "password": "xiongrun@123",
           "proxy": null
+        }
+      ]
+    },
+    "eaichat": {
+      "enabled": true,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "clear_conversation": {
+        "enabled": true,
+        "interval_minutes": 60
+      },
+      "accounts": [
+        {
+          "username": "18668178362",
+          "password": "",
+          "proxy": null,
+          "yl_token": "",
+          "yl_ssid": "2c126cadcf80a0cab82445a0476d3cff",
+          "tenant_id": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3NDUyODcxLCJ0b2tlbiI6IllMLVNTT0lBTS1iZmNiYjgzOWIzNGE0ZmJkODg3MzVmNTJmYzg1MzMyMCJ9.yXJZH4bFSBFO5OgyF_wIWhZ04Oey3-WxTzJNJY1bs_0"
         }
       ]
     }

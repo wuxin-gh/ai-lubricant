@@ -99,7 +99,8 @@ class ProviderPool:
             provider = self.client_class(
                 username=acc["username"],
                 password=acc["password"],
-                proxy=acc.get("proxy")
+                proxy=acc.get("proxy"),
+                **{k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")}
             )
             self.clients.append(AccountClient(provider, rpm_limit))
             logger.info(f"添加账号 ({self.provider_name}): {acc['username']}")

@@ -2,5 +2,6 @@
 from providers.base import BaseProvider
 from providers.qwen import QwenProvider
 from providers.xiaomi import XiaomiProvider
+from providers.eaichat import EaiChatProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider"]

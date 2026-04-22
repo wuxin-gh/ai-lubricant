@@ -81,6 +81,14 @@ class Config:
     def model_refresh_interval(cls) -> int:
         return cls._load().get("model_refresh", {}).get("interval_minutes", 30)
 
+    @classmethod
+    def get_provider_clear_conversation_config(cls, provider: str) -> dict:
+        """获取提供商清除对话配置"""
+        provider_config = cls.get_providers().get(provider)
+        if provider_config:
+            return provider_config.get("clear_conversation", {})
+        return {}
+
     # ==================== Server ====================
     @classmethod
     def get_server_host(cls) -> str:
