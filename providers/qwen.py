@@ -42,6 +42,7 @@ class QwenProvider(BaseProvider):
             # await JdbcClient.ping()
             token = await JdbcClient.redis.get(self._cookie_key)
             if token is not None:
+                logger.debug(f"Qwen {self.username} login success")
                 self.token = token
                 return True
 

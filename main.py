@@ -18,60 +18,8 @@ from rd import JdbcClient
 _clear_tasks: list[asyncio.Task] = []
 
 
-async def _start_clear_conversation_tasks():
-    """启动所有需要定时清除对话的提供商任务"""
-    providers_config = config.Config.get_providers()
-    for provider_name, provider_config in providers_config.items():
-        if not provider_config.get("enabled", True):
-            continue
-
-        clear_config = config.Config.get_provider_clear_conversation_config(provider_name)
-        if not clear_config.get("enabled", False):
-            continue
-
-        interval = clear_config.get("interval_minutes", 60)
-
-        async def clear_loop(pname: str, interval_min: int):
-            while True:
-                try:
-                    await asyncio.sleep(interval_min * 60)
-                    logger.info(f"[定时清除] {pname} 开始清除对话...")
-
-                    pool = ModelClientPool.get_provider_pool(pname)
-                    if not pool or not pool.clients:
-                        logger.warning(f"[定时清除] {pname} 无可用账号，跳过")
-                        continue
-
-                    # 获取该提供商类级别的锁，确保同一渠道不并发
-                    provider_class = pool.client_class
-                    if hasattr(provider_class, 'get_clear_lock'):
-                        clear_lock = provider_class.get_clear_lock()
-                        if clear_lock.locked():
-                            logger.info(f"[定时清除] {pname} 正在执行清除，跳过本次")
-                            continue
-                        async with clear_lock:
-                            # 使用第一个可用账号清除
-                            client = await pool.get_available_client()
-                            await client.clear_conversations()
-                    else:
-                        # 没有锁机制的提供商直接执行
-                        client = await pool.get_available_client()
-                        if hasattr(client, 'clear_conversations'):
-                            await client.clear_conversations()
-
-                    logger.info(f"[定时清除] {pname} 对话清除完成")
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    logger.error(f"[定时清除] {pname} 清除失败: {e}")
-
-        task = asyncio.create_task(clear_loop(provider_name, interval))
-        _clear_tasks.append(task)
-        logger.info(f"[定时清除] {provider_name} 已启动，间隔 {interval} 分钟")
-
-
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app: FastAPI):
     """应用生命周期"""
 
     await JdbcClient.ping()
@@ -87,14 +35,12 @@ async def lifespan(app: FastAPI):
             accounts = provider_config.get("accounts", [])
             ModelClientPool.add_accounts(provider_name, accounts)
 
-    # 初始化账号
-    await ModelClientPool.init_all()
-
-    # 初始化模型管理器
-    await ModelManager.initialize()
-
-    # 启动定时清除对话任务
-    await _start_clear_conversation_tasks()
+    # 初始化账号与模型管理器
+    asyncio.gather(
+        ModelClientPool.init_all(),
+        ModelManager.initialize(),
+        ModelClientPool.clean_message()
+    )
 
     logger.info("服务启动完成")
 

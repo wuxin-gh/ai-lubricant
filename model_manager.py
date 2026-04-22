@@ -1,6 +1,7 @@
 """模型管理器 - 支持定时刷新"""
 import asyncio
 import time
+import traceback
 from typing import Optional
 
 from fastapi import HTTPException
@@ -24,63 +25,45 @@ class ModelManager:
     async def initialize(cls):
         """初始化"""
         # 启动各提供商初始化任务
+        await asyncio.sleep(3)
         for provider_name in ModelClientPool.get_provider_names():
-            asyncio.create_task(cls._init_provider(provider_name))
+            cls._provider_status[provider_name] = "ready"
+
+        await cls.refresh_models()
+        logger.info(f"模型初始化完成，加载 {len(cls._models)} 个模型")
 
         if config.Config.model_refresh_enabled():
             cls._start_refresh_task()
 
     @classmethod
-    async def _init_provider(cls, provider_name: str):
-        """初始化单个提供商"""
-        cls._provider_status[provider_name] = "initializing"
-        logger.info(f"开始初始化提供商: {provider_name}")
-
-        pool = ModelClientPool.get_provider_pool(provider_name)
-        if not pool:
-            cls._provider_status[provider_name] = "failed"
-            return
-
-        try:
-            # 执行账号池初始化 (非阻塞)
-            await pool.init_all()
-
-            # 获取模型列表
-            client = await pool.get_available_client()
-            models = await client.fetch_model_list()
-
-            # 原子更新模型列表
-            async with cls._lock:
-                # 移除旧的模型数据
-                cls._models = [m for m in cls._models if provider_name not in cls._model_providers.get(m["id"], [])]
-
-                # 添加新的模型数据
-                for m in models:
-                    model_id = m["id"]
-                    cls._models.append(m)
-
-                    if model_id not in cls._model_providers:
-                        cls._model_providers[model_id] = []
-                    if provider_name not in cls._model_providers[model_id]:
-                        cls._model_providers[model_id].append(provider_name)
-
-                # 注册到 pool
-                for model_id, providers in cls._model_providers.items():
-                    ModelClientPool.register_model(model_id, providers)
-
-            cls._provider_status[provider_name] = "ready"
-            logger.info(f"{provider_name} 初始化完成，加载 {len(models)} 个模型")
-
-        except Exception as e:
-            cls._provider_status[provider_name] = "failed"
-            logger.error(f"{provider_name} 初始化失败: {e}")
-
-    @classmethod
     async def refresh_models(cls):
         """刷新所有模型列表（全量）"""
-        for provider_name in ModelClientPool.get_provider_names():
-            asyncio.create_task(cls._init_provider(provider_name))
+        model_list = []
+        _model_providers = {}
 
+        for provider_name in ModelClientPool.get_provider_names():
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            if not pool:
+                cls._provider_status[provider_name] = "failed"
+                continue
+
+            try:
+                # 获取模型列表
+                client = await pool.get_available_client()
+                logger.debug(f"获取 {provider_name} 模型列表, {client}...")
+                if client is None:
+                    logger.debug(f"{provider_name}获取不到可用的客户端列表")
+                    continue
+                for model in await client.fetch_model_list():
+                    model_id = model["id"]
+                    if model_id not in _model_providers:
+                        model_list.append(model)
+                    _model_providers.setdefault(model_id, []).append(provider_name)
+            except:
+                cls._provider_status[provider_name] = "failed"
+                logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
+        cls._models = model_list
+        cls._model_providers = _model_providers
 
     @classmethod
     def _start_refresh_task(cls):

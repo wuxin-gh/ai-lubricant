@@ -38,6 +38,9 @@ class BaseProvider(ABC):
         """初始化认证，返回是否成功"""
         pass
 
+    async def clear_conversations(self):
+        ...
+
     @abstractmethod
     async def check_auth(self) -> bool:
         """检查认证状态是否有效"""
