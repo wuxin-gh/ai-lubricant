@@ -26,12 +26,23 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
             tool_calls_str = []
             for tc in msg["tool_calls"]:
                 func = tc.get("function", {})
-                tool_calls_str.append(f"{func.get('name', '')}({func.get('arguments', '')})")
+                name = func.get("name", "")
+                args_preview = func.get("arguments", "")[:100]
+                tool_calls_str.append(f"{name}({args_preview})")
             content = f"[工具调用: {', '.join(tool_calls_str)}]" + (f"\n{content}" if content else "")
 
         if role == "tool":
-            tool_name = msg.get("name", "") or msg.get("tool_call_id", "unknown")
-            content = f"[工具结果({tool_name}): {content}]"
+            # 尝试获取工具名称
+            tool_name = msg.get("name", "")
+            if not tool_name:
+                # 从 tool_call_id 推断
+                tool_call_id = msg.get("tool_call_id", "unknown")
+                tool_name = f"工具_{tool_call_id[:8]}"
+            # 截断过长的工具结果
+            content_preview = content[:2000] if len(content) > 2000 else content
+            if len(content) > 2000:
+                content_preview += f"...[已截断，原长度{len(content)}]"
+            content = f"[工具结果({tool_name}): {content_preview}]"
 
         if not content:
             continue
@@ -40,7 +51,12 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
         parts.append(f"[{role_name}]: {content}")
 
     result = "\n\n".join(parts)
-    logger.debug(f"combine_messages result: {result[:500]}")
+
+    # 记录拼接结果长度（用于调试上下文过长问题）
+    if len(result) > 50000:
+        logger.warning(f"[combine_messages] result_len={len(result)}, parts_count={len(parts)}, "
+                       f"tools_prompt_len={len(tools_prompt)}, may_cause_xiaomi_empty_response")
+
     return result
 
 
@@ -229,7 +245,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
         if budget:
             kwargs["thinking_budget"] = budget
 
-    logger.debug(f"anthropic_to_openai_messages - messages: {messages}, kwargs: {kwargs}")
+    logger.debug(f"anthropic_to_openai_messages - tools_count={len(kwargs.get('tools') or [])}, thinking_enabled={kwargs.get('thinking_enabled')}")
     return messages, kwargs
 
 
@@ -436,6 +452,9 @@ async def convert_stream_to_anthropic(
 
     # 发送 tool_use blocks
     merged_tc = _merge_tool_calls(buffered_tool_calls)
+    logger.info(f"[convert_stream_to_anthropic] buffered_tool_calls={len(buffered_tool_calls)}, "
+                f"merged_tool_calls={len(merged_tc)}, finish_reason={finish_reason}")
+
     for tc in merged_tc:
         func = tc.get("function", {})
         tc_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
@@ -480,7 +499,7 @@ async def convert_stream_to_anthropic(
     stop_reason_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
     stop_reason = stop_reason_map.get(finish_reason, "end_turn")
 
-    logger.debug(f"convert_stream_to_anthropic - finish_reason: {finish_reason}, stop_reason: {stop_reason}, block_index: {block_index}")
+    logger.debug(f"convert_stream_to_anthropic - finish_reason={finish_reason}, stop_reason={stop_reason}, block_count={block_index}")
 
     yield make_anthropic_sse_event("message_delta", {
         "type": "message_delta",

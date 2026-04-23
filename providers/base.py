@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Union
 
 import aiohttp
+from loguru import logger
 
 from message_utils import (
     parse_sse_event,
@@ -15,7 +16,7 @@ from message_utils import (
     generate_completion_id,
     combine_messages
 )
-from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
+from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, check_tool_call_start, check_tool_call_end
 
 
 class BaseProvider(ABC):
@@ -86,33 +87,163 @@ class BaseProvider(ABC):
             full_content = ""
             full_thinking = ""
             full_tool_calls = []
+            full_usage = None  # 收集 usage 信息
+            tool_buffering = False  # 是否正在缓冲工具调用文本
+            tool_buffer = ""       # 缓冲的工具调用文本
+            text_before_tool = ""  # 工具调用之前的说明文字
 
             # 调用渠道的流式实现
             async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
                 if isinstance(chunk, dict):
-                    content = chunk.get("content", "")
                     thinking = chunk.get("thinking", "")
+                    content = chunk.get("content", "")
                     tool_calls = chunk.get("tool_calls", [])
+                    usage = chunk.get("usage")  # 获取 usage 信息
 
-                    full_content += content
                     full_thinking += thinking
                     full_tool_calls.extend(tool_calls)
+
+                    # 收集 usage 信息
+                    if usage:
+                        full_usage = usage
 
                     if thinking:
                         yield make_openai_chunk(completion_id, model_id,
                                                 {"reasoning_content": thinking}, None)
-                    if content:
-                        yield make_openai_chunk(completion_id, model_id,
-                                                {"content": content}, None)
                     if tool_calls:
                         yield make_openai_chunk(completion_id, model_id,
                                                 {"tool_calls": tool_calls}, None)
+
+                    if content:
+                        if tool_buffering:
+                            tool_buffer += content
+                            if check_tool_call_end(tool_buffer):
+                                tool_buffering = False
+                                full_content += text_before_tool
+                                _, parsed = parse_tool_calls_from_content(tool_buffer)
+                                if parsed:
+                                    full_tool_calls.extend(parsed)
+                                    if text_before_tool:
+                                        yield make_openai_chunk(completion_id, model_id,
+                                                                {"content": text_before_tool}, None)
+                                    yield make_openai_chunk(completion_id, model_id,
+                                                            {"tool_calls": parsed}, None)
+                                else:
+                                    full_content += tool_buffer
+                                    yield make_openai_chunk(completion_id, model_id,
+                                                            {"content": tool_buffer}, None)
+                                tool_buffer = ""
+                                text_before_tool = ""
+                        elif check_tool_call_start(content):
+                            tool_buffering = True
+                            start_mark = '<tool_call>' if '<tool_call>' in content else '<function='
+                            idx = content.index(start_mark)
+                            text_before_tool = content[:idx]
+                            tool_buffer = content[idx:]
+                            logger.info(f"[Base.tool_buffer_start] completion_id={completion_id}, preview={content[:220]!r}")
+                            if check_tool_call_end(tool_buffer):
+                                tool_buffering = False
+                                _, parsed = parse_tool_calls_from_content(tool_buffer)
+                                full_content += text_before_tool
+                                if parsed:
+                                    full_tool_calls.extend(parsed)
+                                    if text_before_tool:
+                                        yield make_openai_chunk(completion_id, model_id,
+                                                                {"content": text_before_tool}, None)
+                                    yield make_openai_chunk(completion_id, model_id,
+                                                            {"tool_calls": parsed}, None)
+                                else:
+                                    full_content += tool_buffer
+                                    yield make_openai_chunk(completion_id, model_id,
+                                                            {"content": tool_buffer}, None)
+                                logger.info(
+                                    f"[Base.tool_buffer_end] completion_id={completion_id}, "
+                                    f"buffer_preview={tool_buffer[:260]!r}"
+                                )
+                                tool_buffer = ""
+                                text_before_tool = ""
+                        else:
+                            full_content += content
+                            yield make_openai_chunk(completion_id, model_id,
+                                                    {"content": content}, None)
                 else:
                     yield chunk
 
+            # 流结束后如果还在缓冲中（未收到 </function>），把缓冲内容也解析
+            if tool_buffering and tool_buffer:
+                _, parsed = parse_tool_calls_from_content(tool_buffer)
+                full_content += text_before_tool
+                if parsed:
+                    full_tool_calls.extend(parsed)
+                    if text_before_tool:
+                        yield make_openai_chunk(completion_id, model_id,
+                                                {"content": text_before_tool}, None)
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"tool_calls": parsed}, None)
+                else:
+                    full_content += tool_buffer
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"content": tool_buffer}, None)
+
+            # 对未使用文本式工具的渠道，从累积内容做兜底解析
+            if not full_tool_calls and full_content:
+                _, parsed_tool_calls = self.parse_tool_calls(full_content)
+                if parsed_tool_calls:
+                    full_tool_calls.extend(parsed_tool_calls)
+                    logger.info(f"[BaseProvider.chat] completion_id={completion_id}, "
+                                f"parsed_tool_calls_count={len(parsed_tool_calls)}, "
+                                f"tool_names={[tc['function']['name'] for tc in parsed_tool_calls]}")
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"tool_calls": parsed_tool_calls}, None)
+
+            # 小米流式工具调用不稳定时，使用非流式结果兜底解析 tool_calls
+            if not full_tool_calls and kwargs.get("tools") and self.PROVIDER_NAME == "xiaomi":
+                logger.warning(f"[BaseProvider.chat.tool_fallback_needed] completion_id={completion_id}, "
+                               f"provider={self.PROVIDER_NAME}, tools_count={len(kwargs.get('tools') or [])}, "
+                               f"content_len={len(full_content)}, content_tail={full_content[-200:]!r}")
+                fallback_result = await self._do_non_stream_chat(model_id, messages, **kwargs)
+                fallback_message = (fallback_result or {}).get("choices", [{}])[0].get("message", {})
+                fallback_content = fallback_message.get("content", "")
+                fallback_thinking = fallback_message.get("reasoning_content", "")
+                fallback_tool_calls = fallback_message.get("tool_calls", []) or []
+
+                if fallback_thinking and not full_thinking:
+                    full_thinking = fallback_thinking
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"reasoning_content": fallback_thinking}, None)
+
+                if fallback_content and not full_content:
+                    full_content = fallback_content
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"content": fallback_content}, None)
+
+                if fallback_tool_calls:
+                    full_tool_calls.extend(fallback_tool_calls)
+                    logger.info(f"[BaseProvider.chat.tool_fallback_success] completion_id={completion_id}, "
+                                f"tool_calls_count={len(fallback_tool_calls)}, "
+                                f"tool_names={[tc['function']['name'] for tc in fallback_tool_calls]}")
+                    yield make_openai_chunk(completion_id, model_id,
+                                            {"tool_calls": fallback_tool_calls}, None)
+
             # 结束 chunk
             finish_reason = "tool_calls" if full_tool_calls else "stop"
+            logger.info(f"[BaseProvider.chat] completion_id={completion_id}, "
+                        f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
+                        f"usage={full_usage}")
             yield make_openai_chunk(completion_id, model_id, {}, finish_reason)
+
+            # 发送 usage chunk（如果有）
+            if full_usage:
+                usage_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model_id,
+                    "choices": [],
+                    "usage": full_usage
+                }
+                yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+
             yield "data: [DONE]\n\n"
 
         else:
@@ -237,10 +368,10 @@ class BaseProvider(ABC):
         """准备消息内容"""
         return combine_messages(messages, tools_prompt)
 
-    @staticmethod
-    def build_tools_prompt(tools: list[dict]) -> str:
+    def build_tools_prompt(self, tools: list[dict]) -> str:
         """构建工具 prompt"""
-        return generate_tools_prompt(tools)
+        format_type = "xml" if self.PROVIDER_NAME == "xiaomi" else "json"
+        return generate_tools_prompt(tools, format_type=format_type)
 
     @staticmethod
     def parse_tool_calls(content: str) -> tuple[str, list]:

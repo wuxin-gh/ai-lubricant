@@ -182,7 +182,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     stream = body.get("stream", False)
 
-    logger.debug(f"model: {model}, stream: {stream}, client: {client}, openai_messages: {openai_messages}, kwargs: {kwargs}")
+    logger.info(f"[anthropic_messages] model={model}, stream={stream}, tools_count={len(kwargs.get('tools') or [])}")
 
     if stream:
         openai_stream = client.chat(model, openai_messages, stream=True, **kwargs)

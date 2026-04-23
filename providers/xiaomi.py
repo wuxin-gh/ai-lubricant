@@ -9,6 +9,7 @@ from loguru import logger
 from providers.base import BaseProvider
 from auto_tool import AutoTool
 from rd import JdbcClient
+from tool_utils import check_tool_call_start
 
 
 class XiaomiProvider(BaseProvider):
@@ -16,6 +17,31 @@ class XiaomiProvider(BaseProvider):
 
     BASE_URL = "https://aistudio.xiaomimimo.com"
     PROVIDER_NAME = "xiaomi"
+
+    # 各模型默认 max_completion_tokens（当 API 未返回 generation.maxTokens 时使用）
+    MODEL_MAX_TOKENS = {
+        "mimo-v2-flash": 65536,
+        "mimo-v2.5-pro": 131072,
+        "mimo-v2-pro": 131072,
+        "mimo-v2.5": 32768,
+        "mimo-v2-omni": 32768,
+    }
+    DEFAULT_MAX_TOKENS = 32768  # 不在列表里的模型默认值
+    TTS_MAX_TOKENS = 8192  # tts 类模型默认值
+
+    def _get_max_tokens(self, model_id: str) -> int:
+        """根据模型获取默认 max_completion_tokens"""
+        # 精确匹配
+        if model_id in self.MODEL_MAX_TOKENS:
+            return self.MODEL_MAX_TOKENS[model_id]
+        # 前缀匹配（处理 model_id 可能带后缀的情况）
+        for prefix, tokens in self.MODEL_MAX_TOKENS.items():
+            if model_id.startswith(prefix):
+                return tokens
+        # 包含 -tts 的模型使用 8K
+        if "-tts" in model_id:
+            return self.TTS_MAX_TOKENS
+        return self.DEFAULT_MAX_TOKENS
 
     DEFAULT_HEADERS = {
         'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -72,10 +98,21 @@ class XiaomiProvider(BaseProvider):
             async with session.get(url, params=params, headers=headers,
                                    proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
-                return [
-                    {"id": m["model"], "name": m.get("name", m["model"])}
-                    for m in resp['data']['modelConfigListNg']
-                ]
+                models = []
+                for m in resp['data']['modelConfigListNg']:
+                    model_id = m["model"]
+                    # 从 generation.maxTokens 获取最大输出 token
+                    generation = m.get("generation", {})
+                    max_tokens = generation.get("maxTokens")
+                    # 如果 API 没返回，使用默认值表
+                    if not max_tokens:
+                        max_tokens = self._get_max_tokens(model_id)
+                    models.append({
+                        "id": model_id,
+                        "name": m.get("name", model_id),
+                        "max_tokens": max_tokens
+                    })
+                return models
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
@@ -95,16 +132,26 @@ class XiaomiProvider(BaseProvider):
         # 准备消息
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
         combined_content = self.prepare_messages(messages, tools_prompt)
+        tool_names = [tool.get("function", {}).get("name", "") for tool in (tools or []) if tool.get("type") == "function"]
+        request_msg_id = uuid.uuid4().hex
 
+        logger.info(f"[Xiaomi.req] conv_id={conversation_id}, msg_id={request_msg_id}, model={model_id}, "
+                    f"tools_count={len(tool_names)}, tool_names={tool_names[:20]}")
+        logger.info(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, model={model_id}, "
+                    f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}, "
+                    f"query_len={len(combined_content)}")
+
+        max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
         data = {
-            "msgId": uuid.uuid4().hex,
+            "msgId": request_msg_id,
             "conversationId": conversation_id,
             "query": combined_content,
             "isEditedQuery": False,
             "modelConfig": {
                 "enableThinking": kwargs.get('thinking_enabled', False),
                 "webSearchStatus": "disabled",
-                "model": model_id
+                "model": model_id,
+                "max_completion_tokens": max_tokens
             },
             "multiMedias": []
         }
@@ -120,7 +167,8 @@ class XiaomiProvider(BaseProvider):
             if message.strip().startswith("{"):
                 try:
                     error_data = json.loads(message.strip())
-                    logger.warning(f"Xiaomi error response: code={error_data.get('code')}, msg={error_data.get('message', '')[:100]}")
+                    logger.warning(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, "
+                                    f"error_code={error_data.get('code')}, msg={error_data.get('message', '')[:80]}")
                     continue
                 except json.JSONDecodeError:
                     pass
@@ -131,6 +179,9 @@ class XiaomiProvider(BaseProvider):
                 content = event_data.get("content", "")
                 if not content:
                     continue
+
+                if "<tool" in content or "<function=" in content or "</function>" in content or "</tool_call>" in content:
+                    logger.info(f"[Xiaomi.tool_chunk] conv_id={conversation_id}, msg_id={request_msg_id}, preview={content[:220]!r}")
 
                 # 思考内容以 \u0000 开头
                 if "\u0000" in content:
@@ -147,6 +198,24 @@ class XiaomiProvider(BaseProvider):
                         "thinking": "",
                         "tool_calls": []
                     }
+
+            elif event_type == "usage":
+                # 小米返回 token usage 信息
+                prompt_tokens = event_data.get("promptTokens", 0)
+                completion_tokens = event_data.get("completionTokens", 0)
+                total_tokens = event_data.get("totalTokens", 0)
+                logger.debug(f"[Xiaomi.usage] conv_id={conversation_id}, prompt={prompt_tokens}, "
+                             f"completion={completion_tokens}, total={total_tokens}")
+                yield {
+                    "content": "",
+                    "thinking": "",
+                    "tool_calls": [],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens
+                    }
+                }
 
         # 完成对话
         await self._finish_conversation(conversation_id, combined_content)
@@ -166,6 +235,10 @@ class XiaomiProvider(BaseProvider):
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
         combined_content = self.prepare_messages(messages, tools_prompt)
 
+        logger.info(f"[Xiaomi._do_non_stream_chat] conv_id={conversation_id}, model={model_id}, "
+                    f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}")
+
+        max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
         data = {
             "msgId": uuid.uuid4().hex,
             "conversationId": conversation_id,
@@ -174,7 +247,8 @@ class XiaomiProvider(BaseProvider):
             "modelConfig": {
                 "enableThinking": kwargs.get('thinking_enabled', False),
                 "webSearchStatus": "disabled",
-                "model": model_id
+                "model": model_id,
+                "max_completion_tokens": max_tokens
             },
             "multiMedias": []
         }
@@ -212,6 +286,9 @@ class XiaomiProvider(BaseProvider):
 
         # 解析工具调用
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
+        logger.info(f"[Xiaomi._do_non_stream_chat] conv_id={conversation_id}, "
+                    f"content_len={len(cleaned_content)}, tool_calls_count={len(parsed_tool_calls)}, "
+                    f"tool_names={[tc['function']['name'] for tc in parsed_tool_calls]}")
 
         completion_id = generate_completion_id()
         return self.build_openai_response(
