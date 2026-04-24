@@ -75,7 +75,6 @@ class JiekouProvider(BaseProvider):
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
-                logger.debug(resp)
                 models = []
                 for m in resp.get("models", []):
                     model_id = m.get("modelId")

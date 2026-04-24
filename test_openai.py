@@ -10,7 +10,7 @@ from openai import OpenAI
 
 
 # 配置
-BASE_URL = "http://localhost:8001/v1"
+BASE_URL = "http://10.31.2.56:3006/v1"
 API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
 MODEL = "claude-opus-4-7"  # 根据实际可用模型调整
 

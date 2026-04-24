@@ -197,6 +197,7 @@ class ModelClientPool:
     """模型客户端池 - 一个模型可有多个提供商"""
 
     _provider_pools: dict[str, ProviderPool] = {}
+    _models: list[dict] = {}
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
     _lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -308,20 +309,14 @@ class ModelClientPool:
     @classmethod
     async def check_account(cls):
         """刷新所有模型列表（全量）"""
-        model_list = []
-        _model_providers = {}
-
         for provider_name in ModelClientPool.get_provider_names():
             pool = ModelClientPool.get_provider_pool(provider_name)
             if not pool:
                 continue
-
             try:
                 await pool.check_account()
             except:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
-        cls._models = model_list
-        cls._model_providers = _model_providers
 
     @classmethod
     async def refresh_models(cls):
