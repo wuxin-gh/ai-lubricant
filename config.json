@@ -33,6 +33,10 @@
       "rate_limit": {
         "requests_per_minute_per_account": 30
       },
+      "clear_conversation": {
+        "enabled": true,
+        "max_age_hours": 2
+      },
       "accounts": [
         {"username": "wx29@comic.xin", "password": "wuxin@123", "proxy": null},
         {"username": "wx1@comic.xin", "password": "wuxin@123", "proxy": null},
@@ -65,7 +69,7 @@
         {"username": "wuxin60@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx26@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx_33@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
-        {"username": "wuxin61@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
+        {"username": "wuxin61@comic.xin", "password": "wuxin@123", "proxy": null, "switch": true},
         {"username": "wuxin62@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx31@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
         {"username": "wx_39@comic.xin", "password": "wuxin@123", "proxy": null, "switch": false},
@@ -107,6 +111,10 @@
       "rate_limit": {
         "requests_per_minute_per_account": 30
       },
+      "clear_conversation": {
+        "enabled": true,
+        "max_age_hours": 2
+      },
       "accounts": [
         {
           "username": "18668178362",
@@ -138,10 +146,64 @@
           "tenant_id": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3NDUyODcxLCJ0b2tlbiI6IllMLVNTT0lBTS1iZmNiYjgzOWIzNGE0ZmJkODg3MzVmNTJmYzg1MzMyMCJ9.yXJZH4bFSBFO5OgyF_wIWhZ04Oey3-WxTzJNJY1bs_0"
         }
       ]
+    },
+    "jiekou": {
+      "enabled": true,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "retry_on_429": true,
+      "accounts": [
+        {
+          "username": "wuxin@comic.xin",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "O3Os6o2EP0kfFdbMBor3JHvUba1YwpZxYKnPAYIBgnGLwtVSo8SyaXtAV5_DeGqzfzzJqulRb-JpZPkMp6X23g=="
+        }, {
+          "username": "wx@comic.xin",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "fUCOL34CkjQoC7pw4h1UtB76-Yc3iW-ppKau0PPP4D8bTijJog0AhZQy4hbWGo2XYqC2EIq_DQcVmPHmii-OFA=="
+        }, {
+          "username": "810344058@qq.com",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "TIAws4teUNFMdEPZ5YnHst4fD5B9FjgLvEEqcTQdZI5uK-pXJFR7LfH8vsMHNpr8vHa4Phb1uwan485v-JGdWg=="
+        }, {
+          "username": "759574229@qq.com",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "D7k9z-XFxL-XhmiTmXoP75zXSSsMcEKG7LY7OzOX27dRyVJWK1gFPgc8wm_X93ekL7Cde7i_HcxBSohKszcwMQ=="
+        }, {
+          "username": "xiongrun@qq.com",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "Prf2DYmJneH5soh1Metv1s0cfSy3bchfpCK5r628Ap4Q-YHZyqe8SjDvCObNpgCN1VWUhpBUNZ2iXzxIJBEeHA=="
+        }, {
+          "username": "wuxin_19@yeah.net",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "wP7IyU_11GiYbFBkH4zEUh3fRyDxvxkvuZs9-7St-EdQodN7Xw6GEQ0qjCaeOtqwHyVOpe0dNLr_CqEPpE84sQ=="
+        }, {
+          "username": "cc@yeah.net",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "ZFnEm8aYiiHnl04k4IAEqWtay17o39FG9ZF-IkPXoHRTLcaKHzTIz8DBwbqLQU0PIepen6WdpTriR-onciodug=="
+        }, {
+          "username": "wj@yeah.net",
+          "password": "wuxin@123",
+          "proxy": null,
+          "token": "G_JpoO8LLudhIklIpZMOp5eheXyosdgXeIiDMd8nW9iQg34dm2nYsXgFWSt4hh-CfaSqY3QvijsY934_ZbjFYQ=="
+        }
+      ]
     }
   },
   "model_refresh": {
     "enabled": true,
+    "interval_minutes": 30
+  },
+  "message_delete": {
+     "enabled": true,
     "interval_minutes": 30
   },
   "server": {

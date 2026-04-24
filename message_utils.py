@@ -53,7 +53,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
     result = "\n\n".join(parts)
 
     # 记录拼接结果长度（用于调试上下文过长问题）
-    if len(result) > 50000:
+    if len(result) > 100000:
         logger.warning(f"[combine_messages] result_len={len(result)}, parts_count={len(parts)}, "
                        f"tools_prompt_len={len(tools_prompt)}, may_cause_xiaomi_empty_response")
 

@@ -4,6 +4,7 @@ import random
 import time
 import traceback
 from collections import defaultdict
+from typing import Optional
 
 from fastapi import HTTPException
 from loguru import logger
@@ -61,12 +62,17 @@ class AccountClient:
         self.rpm_limit = rpm_limit
         self._requests: list[float] = []
         self._lock = asyncio.Lock()
+        self._cooldown_until: float = 0  # 冷却时间戳
 
     async def is_available(self) -> bool:
         """检查是否可用"""
         now = time.time()
 
         async with self._lock:
+            # 检查是否在冷却期
+            if now < self._cooldown_until:
+                return False
+
             self._requests = [t for t in self._requests if now - t < 60]
 
             if len(self._requests) >= self.rpm_limit:
@@ -74,6 +80,10 @@ class AccountClient:
 
             self._requests.append(now)
             return True
+
+    def set_cooldown(self, seconds: int = 60):
+        """设置冷却时间（429 后暂时不可用）"""
+        self._cooldown_until = time.time() + seconds
 
     @property
     def username(self) -> str:
@@ -89,6 +99,8 @@ class ProviderPool:
         self.clients: list[AccountClient] = []
         self._current_index = 0
         self._lock = asyncio.Lock()
+        self.event = asyncio.Event()
+        self.retry_on_429 = False  # 429 重试开关
 
     def add_accounts(self, accounts: list[dict], rpm_limit: int):
         """添加账号"""
@@ -105,16 +117,26 @@ class ProviderPool:
             self.clients.append(AccountClient(provider, rpm_limit))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
-    async def get_available_client(self) -> BaseProvider | None:
-        """轮询获取可用客户端"""
+    def set_retry_on_429(self, retry: bool):
+        """设置 429 重试开关"""
+        self.retry_on_429 = retry
+
+    async def get_available_client(self, exclude_accounts: list[str] = None) -> BaseProvider | None:
+        """轮询获取可用客户端，可排除指定账号"""
         if not self.clients:
             return None
+
+        exclude_accounts = exclude_accounts or []
 
         async with self._lock:
             # 遍历所有账号
             for _ in range(len(self.clients)):
                 client = self.clients[self._current_index]
                 self._current_index = (self._current_index + 1) % len(self.clients)
+
+                # 排除指定账号
+                if client.username in exclude_accounts:
+                    continue
 
                 if await client.is_available():
                     return client.provider
@@ -125,17 +147,50 @@ class ProviderPool:
                 detail=f"{self.provider_name} 所有账号达到频率限制"
             )
 
+    def mark_account_429(self, username: str):
+        """标记账号遇到 429，设置冷却"""
+        for client in self.clients:
+            if client.username == username:
+                client.set_cooldown(60)  # 冷却 60 秒
+                logger.warning(f"[{self.provider_name}] 账号 {username} 遇到 429，已设置 60 秒冷却")
+                break
+
     async def init_all(self):
         """初始化所有账号"""
+        if len(self.clients) == 0:
+            self.event.set()
         for c in self.clients:
             try:
                 # 每个账号初始化间隔随机化，避免突发限制
                 await c.provider.init_auth()
+                if not self.event.is_set():
+                    self.event.set()
             except:
                 logger.error(f"{self.provider_name} 账号 {c.username} 初始化失败: {traceback.format_exc()}")
             await asyncio.sleep(random.uniform(2, 5))
+        self.event.set()
 
         logger.info(f"{self.provider_name} 账号池初始化完成")
+
+    async def clean_message(self, max_age_hours):
+        for c in self.clients:
+            try:
+                # 每个账号初始化间隔随机化，避免突发限制
+                if c.provider.is_init():
+                    await c.provider.clear_conversations(max_age_hours)
+            except:
+                logger.error(f"{self.provider_name} 账号 {c.username} 清除历史消息失败: {traceback.format_exc()}")
+            await asyncio.sleep(random.uniform(2, 5))
+
+    async def check_account(self):
+        for c in self.clients:
+            try:
+                # 每个账号初始化间隔随机化，避免突发限制
+                if c.provider.is_init():
+                    await c.provider.check_auth()
+            except:
+                logger.error(f"{self.provider_name} 账号 {c.username} 校验过期报错: {traceback.format_exc()}")
+            await asyncio.sleep(random.uniform(2, 5))
 
 
 class ModelClientPool:
@@ -144,6 +199,9 @@ class ModelClientPool:
     _provider_pools: dict[str, ProviderPool] = {}
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
     _lock = asyncio.Lock()
+    _refresh_task: Optional[asyncio.Task] = None
+    _delete_task: Optional[asyncio.Task] = None
+    _check_task: Optional[asyncio.Task] = None
 
     @classmethod
     def register_provider(cls, provider_name: str, client_class: type[BaseProvider]):
@@ -156,7 +214,9 @@ class ModelClientPool:
         pool = cls._provider_pools.get(provider_name)
         if pool:
             rpm = config.Config.get_provider_rpm_limit(provider_name)
+            retry_on_429 = config.Config.get_provider_retry_on_429(provider_name)
             pool.add_accounts(accounts, rpm)
+            pool.set_retry_on_429(retry_on_429)
 
     @classmethod
     def register_model(cls, model_id: str, providers: list[str]):
@@ -164,10 +224,132 @@ class ModelClientPool:
         cls._model_providers[model_id] = providers
 
     @classmethod
-    async def init_all(cls):
-        """初始化所有提供商"""
+    async def initialize(cls):
+        """初始化"""
         tasks = [pool.init_all() for pool in cls._provider_pools.values()]
-        await asyncio.gather(*tasks)
+        asyncio.gather(*tasks)
+        for provider_pool in cls._provider_pools.values():
+            await provider_pool.event.wait()
+
+        await cls.refresh_models()
+        logger.info(f"模型初始化完成，加载 {len(cls._models)} 个模型")
+
+        await ModelClientPool.clean_message()
+
+        if config.Config.model_refresh_enabled():
+            cls._refresh_task = asyncio.create_task(cls.refresh_models_loop())
+
+        if config.Config.message_delete_enabled():
+            cls._delete_task = asyncio.create_task(cls.delete_message_loop())
+
+        cls._check_task = asyncio.create_task(cls.check_account_loop())
+
+    @classmethod
+    async def check_account_loop(cls):
+        while True:
+            await asyncio.sleep(30 * 60)
+            try:
+                logger.info("定时刷新账号状态...")
+                await cls.check_account()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"刷新失败: {e}")
+
+    @classmethod
+    async def refresh_models_loop(cls):
+        interval = config.Config.model_refresh_interval()
+        logger.info(f"模型列表定时刷新启动，间隔 {interval} 分钟")
+        while True:
+            await asyncio.sleep(interval * 60)
+            try:
+                logger.info("定时刷新模型列表...")
+                await cls.refresh_models()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"刷新失败: {e}")
+
+    @classmethod
+    async def delete_message_loop(cls):
+        interval = config.Config.message_delete_interval()
+        logger.info(f"模型列表定时刷新启动，间隔 {interval} 分钟")
+        while True:
+            await asyncio.sleep(interval * 60)
+            try:
+                logger.info("删除历史消息信息...")
+                await cls.clean_message()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"刷新失败: {e}")
+
+    @classmethod
+    def stop(cls):
+        """停止定时刷新"""
+        if cls._refresh_task:
+            cls._refresh_task.cancel()
+            cls._refresh_task = None
+        if cls._delete_task:
+            cls._delete_task.cancel()
+            cls._delete_task = None
+        if cls._check_task:
+            cls._check_task.cancel()
+            cls._check_task = None
+
+    @classmethod
+    def get_models_response(cls) -> dict:
+        """获取 OpenAI 格式模型列表"""
+        return {
+            "object": "list",
+            "data": cls._models
+        }
+
+    @classmethod
+    async def check_account(cls):
+        """刷新所有模型列表（全量）"""
+        model_list = []
+        _model_providers = {}
+
+        for provider_name in ModelClientPool.get_provider_names():
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            if not pool:
+                continue
+
+            try:
+                await pool.check_account()
+            except:
+                logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
+        cls._models = model_list
+        cls._model_providers = _model_providers
+
+    @classmethod
+    async def refresh_models(cls):
+        """刷新所有模型列表（全量）"""
+        model_list = []
+        _model_providers = {}
+
+        for provider_name in ModelClientPool.get_provider_names():
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            if not pool:
+                continue
+
+            try:
+                # 获取模型列表
+                client = await pool.get_available_client()
+                logger.debug(f"获取 {provider_name} 模型列表, {client}...")
+                if client is None:
+                    logger.debug(f"{provider_name}获取不到可用的客户端列表")
+                    continue
+                for model in await client.fetch_model_list():
+                    model_id = model["id"]
+                    if model_id not in _model_providers:
+                        model_list.append(model)
+                    _model_providers.setdefault(model_id, []).append(provider_name)
+            except:
+                logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
+        cls._models = model_list
+        cls._model_providers = _model_providers
 
     @classmethod
     async def clean_message(cls):
@@ -180,51 +362,12 @@ class ModelClientPool:
             if not clear_config.get("enabled", False):
                 continue
 
-            interval = clear_config.get("interval_minutes", 60)
-            asyncio.create_task(cls.clear_loop(provider_name, interval))
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            max_age_hours = clear_config.get("max_age_hours", 2)
+            await pool.clean_message(max_age_hours)
 
     @classmethod
-    async def clear_loop(cls, provider_name, interval_min):
-        logger.info(f"[定时清除] {provider_name} 已启动，间隔 {interval_min} 分钟")
-        while True:
-            try:
-                await asyncio.sleep(interval_min * 60)
-                logger.info(f"[定时清除] {provider_name} 开始清除对话...")
-
-                pool = ModelClientPool.get_provider_pool(provider_name)
-                if not pool or not pool.clients:
-                    logger.warning(f"[定时清除] {provider_name} 无可用账号，跳过")
-                    return
-
-                # 获取该提供商类级别的锁，确保同一渠道不并发
-                provider_class = pool.client_class
-                if hasattr(provider_class, 'get_clear_lock'):
-                    clear_lock = provider_class.get_clear_lock()
-                    if clear_lock.locked():
-                        logger.info(f"[定时清除] {provider_name} 正在执行清除，跳过本次")
-                        return
-                    async with clear_lock:
-                        # 使用第一个可用账号清除
-                        client = await pool.get_available_client()
-                        if client is None:
-                            logger.debug(f"{provider_name}获取不到可用的客户端列表")
-                            continue
-                        else:
-                            await client.clear_conversations()
-                else:
-                    # 没有锁机制的提供商直接执行
-                    client = await pool.get_available_client()
-                    if client is None:
-                        logger.debug(f"{provider_name}获取不到可用的客户端列表")
-                    else:
-                        await client.clear_conversations()
-
-                logger.info(f"[定时清除] {provider_name} 对话清除完成")
-            except Exception as e:
-                logger.error(f"[定时清除] {provider_name} 清除失败: {e}")
-
-    @classmethod
-    async def get_client(cls, model_id: str) -> BaseProvider:
+    async def get_client(cls, model_id: str) -> BaseProvider | None:
         """获取模型的可用客户端，依次尝试所有提供商"""
         providers = cls._model_providers.get(model_id)
 
@@ -249,6 +392,38 @@ class ModelClientPool:
                 )
 
             return client
+        return None
+
+    @classmethod
+    async def get_client_with_provider(cls, model_id: str, exclude_accounts: list[str] = None) -> tuple[BaseProvider, str]:
+        """获取模型的可用客户端及提供商名称，支持排除账号"""
+        providers = cls._model_providers.get(model_id)
+
+        if not providers:
+            logger.debug(cls._model_providers)
+            raise HTTPException(
+                status_code=400,
+                detail=f"模型 `{model_id}` 不存在"
+            )
+
+        for provider_name in providers:
+            pool = cls._provider_pools.get(provider_name)
+            if not pool:
+                continue
+
+            client = await pool.get_available_client(exclude_accounts)
+            if client:
+                return client, provider_name
+
+        raise HTTPException(
+            status_code=429,
+            detail=f"模型 '{model_id}' 所有账号不可用"
+        )
+
+    @classmethod
+    def get_model_providers(cls, model_id: str) -> list[str]:
+        """获取模型对应的提供商列表"""
+        return cls._model_providers.get(model_id, [])
 
     @classmethod
     def get_provider_names(cls) -> list[str]:
@@ -259,3 +434,11 @@ class ModelClientPool:
     def get_provider_pool(cls, provider_name: str) -> ProviderPool:
         """获取提供商账号池"""
         return cls._provider_pools.get(provider_name)
+
+    @classmethod
+    def get_model_info(cls, model_id: str) -> dict | None:
+        """获取模型信息"""
+        for model in cls._models:
+            if model.get("id") == model_id:
+                return model
+        return None

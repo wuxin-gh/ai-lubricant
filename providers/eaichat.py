@@ -361,8 +361,15 @@ class EaiChatProvider(BaseProvider):
         return headers
 
     # ==================== 清除对话 ====================
-    async def clear_conversations(self) -> bool:
-        """清除所有对话（需通过类级别锁调用，确保同一渠道不并发）"""
+    async def clear_conversations(self, max_age_hours: int = 2) -> int:
+        """清除所有对话（需通过类级别锁调用，确保同一渠道不并发）
+
+        Args:
+            max_age_hours: EaiChat 不支持按时间清除，此参数忽略
+
+        Returns:
+            删除的对话数量（成功返回 1，失败返回 0）
+        """
         await self.init_auth()
 
         url = f"{self.BASE_URL}/ai/portal/wenc/v2/openai/chat/removeConversation"
@@ -378,10 +385,10 @@ class EaiChatProvider(BaseProvider):
 
                 if response.status == 200:
                     logger.info(f"[EaiChat] {self.username} 对话清除成功")
-                    return True
+                    return 1
                 else:
                     logger.error(f"[EaiChat] {self.username} 对话清除失败: HTTP {response.status}")
-                    return False
+                    return 0
 
 
 async def main():

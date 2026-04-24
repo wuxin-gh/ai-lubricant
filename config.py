@@ -68,6 +68,14 @@ class Config:
         return 30
 
     @classmethod
+    def get_provider_retry_on_429(cls, provider: str) -> bool:
+        """获取提供商 429 重试配置"""
+        provider_config = cls.get_providers().get(provider)
+        if provider_config:
+            return provider_config.get("retry_on_429", False)
+        return False
+
+    @classmethod
     def is_provider_enabled(cls, provider: str) -> bool:
         provider_config = cls.get_providers().get(provider)
         return provider_config.get("enabled", True) if provider_config else False
@@ -80,6 +88,15 @@ class Config:
     @classmethod
     def model_refresh_interval(cls) -> int:
         return cls._load().get("model_refresh", {}).get("interval_minutes", 30)
+
+    # ==================== Chat Delete ====================
+    @classmethod
+    def message_delete_enabled(cls) -> bool:
+        return cls._load().get("message_delete", {}).get("enabled", False)
+
+    @classmethod
+    def message_delete_interval(cls) -> int:
+        return cls._load().get("message_delete", {}).get("interval_minutes", 30)
 
     @classmethod
     def get_provider_clear_conversation_config(cls, provider: str) -> dict:

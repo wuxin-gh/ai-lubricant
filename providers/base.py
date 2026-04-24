@@ -39,8 +39,16 @@ class BaseProvider(ABC):
         """初始化认证，返回是否成功"""
         pass
 
-    async def clear_conversations(self):
-        ...
+    def is_init(self) -> bool:
+        return False
+
+    async def clear_conversations(self, max_age_hours: int = 2):
+        """清除过期对话，子类可覆盖实现
+
+        Returns:
+            删除的对话数量
+        """
+        return 0
 
     @abstractmethod
     async def check_auth(self) -> bool:

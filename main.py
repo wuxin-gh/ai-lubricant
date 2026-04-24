@@ -1,6 +1,8 @@
 """主应用"""
 import asyncio
+import time
 from contextlib import asynccontextmanager
+from collections import defaultdict
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Header, Request
@@ -8,14 +10,23 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from loguru import logger
 
 import config
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
-from model_manager import ModelManager
 from rd import JdbcClient
 
-# 清除对话定时任务引用
-_clear_tasks: list[asyncio.Task] = []
+
+# Token 使用统计
+_token_stats: dict[str, dict] = defaultdict(lambda: {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "requests": 0})
+
+
+def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int):
+    """更新 token 统计"""
+    stats = _token_stats[api_key]
+    stats["total_tokens"] += prompt_tokens + completion_tokens
+    stats["prompt_tokens"] += prompt_tokens
+    stats["completion_tokens"] += completion_tokens
+    stats["requests"] += 1
 
 
 @asynccontextmanager
@@ -28,6 +39,7 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("qwen", QwenProvider)
     ModelClientPool.register_provider("xiaomi", XiaomiProvider)
     ModelClientPool.register_provider("eaichat", EaiChatProvider)
+    ModelClientPool.register_provider("jiekou", JiekouProvider)
 
     # 添加账号
     for provider_name, provider_config in config.Config.get_providers().items():
@@ -36,10 +48,8 @@ async def lifespan(_app: FastAPI):
             ModelClientPool.add_accounts(provider_name, accounts)
 
     # 初始化账号与模型管理器
-    asyncio.gather(
-        ModelClientPool.init_all(),
-        ModelManager.initialize(),
-        ModelClientPool.clean_message()
+    asyncio.create_task(
+        ModelClientPool.initialize(),
     )
 
     logger.info("服务启动完成")
@@ -47,9 +57,7 @@ async def lifespan(_app: FastAPI):
     yield
 
     # 清理
-    ModelManager.stop_refresh()
-    for task in _clear_tasks:
-        task.cancel()
+    ModelClientPool.stop()
     logger.info("服务关闭")
 
 
@@ -77,12 +85,14 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
 
 
 @app.get("/v1/models")
+@app.get("/models")
 async def list_models():
     """获取模型列表"""
-    return ModelManager.get_models_response()
+    return ModelClientPool.get_models_response()
 
 
 @app.post("/v1/chat/completions")
+@app.post("/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
     """聊天补全"""
 
@@ -108,8 +118,18 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
-    # 获取可用客户端（依次尝试所有提供商）
-    client = await ModelClientPool.get_client(model)
+    # max_tokens 校验
+    requested_max_tokens = body.get("max_tokens")
+    if requested_max_tokens:
+        model_info = ModelClientPool.get_model_info(model)
+        if model_info:
+            model_max_tokens = model_info.get("max_tokens")
+            if model_max_tokens and requested_max_tokens > model_max_tokens:
+                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
+                )
 
     # 提取参数
     stream = body.get("stream", False)
@@ -124,26 +144,56 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         "research_mode": body.get("research_mode", "normal"),
     }
 
-    # 调用渠道 chat 方法
-    if stream:
-        return StreamingResponse(
-            client.chat(model, messages, stream=True, **kwargs),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-    else:
-        result = None
-        async for r in client.chat(model, messages, stream=False, **kwargs):
-            result = r
+    # 429 重试逻辑
+    max_retries = 3
+    tried_accounts = []
+    last_error = None
+    current_client = None
+    current_provider_name = None
 
-        if not result:
-            raise HTTPException(status_code=500, detail="模型无响应")
+    for retry_count in range(max_retries):
+        try:
+            # 获取可用客户端，排除已尝试的账号
+            current_client, current_provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
 
-        return JSONResponse(result)
+            # 调用渠道 chat 方法
+            if stream:
+                return StreamingResponse(
+                    current_client.chat(model, messages, stream=True, **kwargs),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+            else:
+                result = None
+                async for r in current_client.chat(model, messages, stream=False, **kwargs):
+                    result = r
+
+                if not result:
+                    raise HTTPException(status_code=500, detail="模型无响应")
+
+                return JSONResponse(result)
+
+        except HTTPException as e:
+            last_error = e
+            # 如果是 429 且开启了重试
+            if e.status_code == 429:
+                pool = ModelClientPool.get_provider_pool(current_provider_name)
+                if pool and pool.retry_on_429 and current_client:
+                    # 标记当前账号冷却，添加到已尝试列表
+                    username = current_client.username
+                    tried_accounts.append(username)
+                    pool.mark_account_429(username)
+                    logger.info(f"[429_retry] 账号 {username} 遇到 429，尝试切换账号 (retry={retry_count + 1}/{max_retries})")
+                    continue
+            # 非 429 或未开启重试，直接抛出
+            raise
+
+    # 所有重试都失败
+    raise last_error or HTTPException(status_code=429, detail="所有账号均不可用")
 
 
 @app.post("/v1/messages")
@@ -174,6 +224,19 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
+    # max_tokens 校验
+    requested_max_tokens = body.get("max_tokens")
+    if requested_max_tokens:
+        model_info = ModelClientPool.get_model_info(model)
+        if model_info:
+            model_max_tokens = model_info.get("max_tokens")
+            if model_max_tokens and requested_max_tokens > model_max_tokens:
+                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
+                )
+
     # 转换 Anthropic 格式 → OpenAI 格式
     openai_messages, kwargs = anthropic_to_openai_messages(body)
 
@@ -188,8 +251,13 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         openai_stream = client.chat(model, openai_messages, stream=True, **kwargs)
         anthropic_stream = convert_stream_to_anthropic(openai_stream, model)
 
+        # 流式模式下收集 usage
+        async def anthropic_stream_with_usage():
+            async for chunk in anthropic_stream:
+                yield chunk
+
         return StreamingResponse(
-            anthropic_stream,
+            anthropic_stream_with_usage(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -205,26 +273,82 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         if not result:
             raise HTTPException(status_code=500, detail="模型无响应")
 
+        # 收集 usage 信息
+        if api_key and result and "usage" in result:
+            usage_info = result["usage"]
+            update_token_stats(
+                api_key,
+                usage_info.get("prompt_tokens", 0),
+                usage_info.get("completion_tokens", 0)
+            )
+
         anthropic_result = openai_to_anthropic_response(result, model)
         return JSONResponse(anthropic_result)
 
 
-# 兼容旧路由
-@app.get("/models")
-async def legacy_list_models():
-    return await list_models()
+@app.get("/v1/dashboard/billing/usage")
+@app.get("/dashboard/billing/usage")
+async def billing_usage(authorization: Optional[str] = Header(None)):
+    """获取 billing 用量信息"""
+    # 提取 API Key
+    api_key = None
+    if authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
+
+    # 如果没有有效 API Key，返回空统计
+    if not api_key or not config.Config.get_api_key_config(api_key):
+        api_key = "anonymous"
+
+    stats = _token_stats.get(api_key, {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "requests": 0})
+
+    return {
+        "object": "billing_usage",
+        "total_tokens": stats["total_tokens"],
+        "prompt_tokens": stats["prompt_tokens"],
+        "completion_tokens": stats["completion_tokens"],
+        "requests": stats["requests"],
+        "timestamp": int(time.time())
+    }
 
 
-@app.post("/chat/completions")
-async def legacy_chat_completions(request: Request, authorization: Optional[str] = Header(None)):
-    return await chat_completions(request, authorization)
+@app.post("/v1/token/count")
+@app.post("/token/count")
+async def token_count(request: Request, authorization: Optional[str] = Header(None)):
+    """计算 token 数量（估算）"""
+    body = await request.json()
+
+    # 提取 API Key
+    api_key = None
+    if authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
+
+    messages = body.get("messages", [])
+    model = body.get("model", "unknown")
+
+    # 简单估算：中文约 1.5 字符/token，英文约 4 字符/token
+    # 这里使用一个简单的估算公式
+    total_chars = 0
+    for msg in messages:
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    total_chars += len(item.get("text", ""))
+
+    # 估算 token 数量 (混合中英文，使用约 2 字符/token 的估算)
+    estimated_tokens = total_chars // 2
+
+    return {
+        "object": "token_count",
+        "model": model,
+        "estimated_tokens": estimated_tokens,
+        "message_count": len(messages),
+        "timestamp": int(time.time())
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
-
-    uvicorn.run(
-        app,
-        host=config.Config.get_server_host(),
-        port=config.Config.get_server_port()
-    )
+    uvicorn.run(app, host=config.Config.get_server_host(), port=config.Config.get_server_port())

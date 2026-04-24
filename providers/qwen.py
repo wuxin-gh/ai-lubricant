@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import random
+import time
 import traceback
 import uuid
 
@@ -32,6 +33,23 @@ class QwenProvider(BaseProvider):
         self._cookie_key = f"model-api:qwen:{username}"
         self._hashed_password = hashlib.sha256(password.encode('utf-8')).hexdigest()
 
+    # ==================== 内部方法 ====================
+    def _build_auth_headers(self) -> dict:
+        """构建认证 headers"""
+        resp = {
+            "Content-Type": "application/json",
+
+            'User-Agent': self.DEFAULT_HEADERS['User-Agent'],
+            'Source': 'web',
+            'Version': '0.2.27',
+            'X-Request-Id': str(uuid.uuid4()),
+            'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
+        }
+        if self.token is not None:
+            resp["Authorization"] = f"Bearer {self.token}"
+            resp['Cookie'] = f"token={self.token}"
+        return resp
+
     # ==================== 认证相关 ====================
     async def init_auth(self, is_force: bool = False) -> bool:
         """登录获取 token"""
@@ -51,19 +69,8 @@ class QwenProvider(BaseProvider):
             "email": self.username,
             "password": self._hashed_password
         }
-        headers = {
-            'Origin': self.BASE_URL,
-            'Referer': self.BASE_URL,
-            "Content-Type": "application/json",
-            'User-Agent': self.DEFAULT_HEADERS['User-Agent'],
-            'Source': 'web',
-            'Version': '0.2.27',
-            'Cookie': 'acw_tc=0a06abd617767826355853471e0577cae4471880d0c88f2eb9a044df035bc4; x-ap=na-vancouver-pop; cnaui=3af80c87-a6e4-4f14-8bfc-a08b90704d6b; aui=3af80c87-a6e4-4f14-8bfc-a08b90704d6b; sca=e6b86a72; _bl_uid=mymwboC888mqCnivC9bk4tXd4h27; qwen-theme=light; qwen-locale=zh-CN; cna=LXtuIlvs02gCAdBX8jmWmSLf; xlly_s=1; atpsida=4d7f314acdd0d4a5627b0a27_1776782752_3; ssxmod_itna=1-iqGxgQ0QGQi=ohD4qewxiKiQ4BKGOC=WdDzxC5iOODu1xjKiddDUmQT21r_ux7q5DCFe_DmxmSc75D/AAeGzDiqKGhDBeo7qDb7yN4_ecCAx3MQjGiT4Ck_FZGPZFfF6pnLksyz2PnEXTHDCPDExGkQib8mDiiFx0rD0eDPxDYDG_aD7PDoxDrCRYDjWgIsK8pN_4DKx0kDY5DwhbfDiPD7aoPZnqxa40WDWPDi=oDbhoxDGHerjDPW=DDEWEve/3324D1oBoPWWoD964DscDg/4DCpstxmSOysdZbN98LDCKDjrdvKKMQ7RWG_rbweQ7oofddDYmAx=oxWDYYAYZBYFAxK0DZ7xq0DCGeYGx1ixo75mAdIEdqqmpj5M0Qq7HmAzBksafsVweQn4VEtD3xCitGE5DhqKirMGq/YYqExxEw=QwaQA=Ae3lA4D; ssxmod_itna2=1-iqGxgQ0QGQi=ohD4qewxiKiQ4BKGOC=WdDzxC5iOODu1xjKiddDUmQT21r_ux7q5DCFe_DmxmScGeDAY6AHNbKKx7P5D64PDs0AG6daKC5jG3jehH0ZhOjiBRhGOXhM=UxathxIGkan=QGspaF49caNFPFsYf74D2c4Ra9D5bx8PbGsBov71E5PdKOA18Gs7PSk00rAprhHkbavQb2DRIIsAcEI1aK7oixH7cO00QC7C0pUWEimy9w8RxFG/1diod1OkPSX=ApXWfE6v6vFAx9DzXj79tLFw58xIsLlKQ5aDEovQLF_RZ0MUv7FvIFvGFv83Tvb9SWy6KYZneE4wIWYae2yz7PXaqmAC8pEjGKcbq0Tfne5YAFBGX0q0FEXfa749DjHHjcdO0C0O0FDl9cybWXAAFADzS4iN8_bisWSQc_iEib=wZQWDHPr5vkSuBCOstHhlIn_HslPtaug0Ox=wzzwFu8k4wGQduILO3m1KdaKh14afK2EfMPTbjiwfm877KXIYdc_Cmq4Clz64qSLLf8NZkapAsakK1T4ERbyAdPduIooQW4W4_=ioP1aM2fd8AC=zShZzaYhCaK25oDPSk6M6mRT081qR6xjyTbGGzPaC6R6HC92DYwyzpuqErqohsapA6udS4Ga0df4WT6BCWzPoY0M1RtBGN4Ri8iifOlhs4mNxeD; tfstk=gEEnIOXViyuBGFANmQoCWTWpzIQ9ADiS-7K-w0hP7fl_v7QIwPmz3S0-zwaLs02Y37FuF9Mra7PowyQODJwIV05vqiIYdOv86TPH8vSNUYHHLO3EzrB4i05AMGHXw1RI4JFTIO2aQfMkYvkUafSZ1xTr4Xuy_Fkq_boza3ywQvMma3-EaO2Z1YDE40PrbOD-_bor47yZQdtriur_bs5hilLosVriK2c4IZtBvHMMMjwFb3tzjP0ngnhM43riK8-Wn0-cyjzj9q33_GKnqRku9fFV0hmZorw-EWjHYDUa5kiLXsA--7cEyl3GPn3gQkiaYrvy4RmnOqDI-BfigkwaccuO0t2afWeQj8pP4AFx_JZEqiWjxDlEjAZR1Hlu7zrKR0OFM2wzS5Dn0glX7Eldi3MNel8WP2ksIjIcIiOdrJw4AOXMlwgECvCAIOYWP2ksIjBGIEOI8AMdM; isg=BPz8DtGwuWhfLI2UXbth35TKzZqu9aAfGqGA6tZ_EOfKoZ8r9QbPr7UXgcnZ6dh3',
-            'X-Request-Id': str(uuid.uuid4()),
-            'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
-        }
-
         resp_text = ""
+        headers = self._build_auth_headers()
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=data, headers=headers,
@@ -82,22 +89,46 @@ class QwenProvider(BaseProvider):
             logger.debug(resp_text)
             return False
 
+    async def send_request(self, method, path, **kwargs):
+        headers = self._build_auth_headers()
+
+        resp_text = ""
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.request(method, f"{self.BASE_URL}{path}", headers=headers, proxy=self.proxy,
+                                           **kwargs) as response:
+                    resp = json.loads(await response.text())
+                    return resp
+        except Exception:
+            logger.error(f"Qwen {self.username} send {method} request {path}, {kwargs},发送请求失败: {traceback.format_exc()}")
+            logger.debug(resp_text)
+
     async def check_auth(self) -> bool:
         """检查认证状态"""
+        return await self.send_request("GET", "/api/v1/auths/")
+
+    def is_init(self):
         return self.token is not None
 
     # ==================== 模型列表 ====================
     async def fetch_model_list(self, retry=0) -> list[dict]:
         """获取模型列表"""
         await self.init_auth()
-
-        url = f"{self.BASE_URL}/api/models"
-        headers = self._build_auth_headers()
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, proxy=self.proxy) as response:
-                resp = json.loads(await response.text())
-                return [{"id": m["id"], "name": m.get("name", m["id"])} for m in resp['data']]
+        resp = await self.send_request("GET", "/api/models", )
+        return [
+            {
+                "id": m["id"], "name": m.get("name", m["id"]),
+                "max_context_tokens": m.get('meta', {}).get('max_context_length', 65536),
+                "max_tokens": m.get('meta', {}).get('max_context_length', 65536),
+                'owned_by': 'qwen',
+                "object": "model",
+                "created": int(time.time()),
+                'auto_search': m.get('meta', {}).get('auto_search', False),
+                'auto_thinking': m.get('meta', {}).get('auto_thinking', False),
+                'capabilities': m.get('meta', {}).get('capabilities', {}),
+                'multimodal': m.get('meta', {}).get('modality', ["text"]),
+                'function_calling': True,
+            } for m in resp['data']]
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
@@ -231,24 +262,35 @@ class QwenProvider(BaseProvider):
             tool_calls=all_tool_calls if all_tool_calls else None
         )
 
-    # ==================== 内部方法 ====================
-    def _build_auth_headers(self) -> dict:
-        """构建认证 headers"""
-        return {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.token}",
-            'Cookie': f"token={self.token}",
-            'User-Agent': self.DEFAULT_HEADERS['User-Agent'],
-            'Source': 'web',
-            'Version': '0.2.27',
-            'X-Request-Id': str(uuid.uuid4()),
-            'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
-        }
+    async def clear_conversations(self, max_age_hours: int = 2):
+        resp = await self.send_request("GET", "/api/v2/chats/", params={'page': 1, 'exclude_project': 'true'})
+        conversations = resp['data']
+        if isinstance(conversations, list) is False:
+            logger.error(resp)
+        if len(conversations) == 0:
+            logger.info(f"[qwen.clear] {self.username} no conversations")
+            return
+
+        # 找出过期的对话
+        cutoff_time = time.time() - max_age_hours * 3600
+
+        delete_count = 0
+        for conv in conversations:
+            update_time = conv.get('updateTime', '')
+            if not update_time:
+                continue
+            if update_time < cutoff_time:
+                resp = await self.send_request("DELETE", f"/api/v2/chats/{conv['id']}")
+                if not resp.get('success'):
+                    logger.warning(f"[qwen.clear] {self.username} delete failure")
+                delete_count += 1
+                await asyncio.sleep(1)
+        if delete_count > 0:
+            logger.info(f"[qwen.clear] {self.username} found {len(conversations)} "
+                        f"expired to delete (total={delete_count})")
 
     async def _create_chat(self, model_id: str) -> str:
         """创建新对话"""
-        url = f"{self.BASE_URL}/api/v2/chats/new"
-        headers = self._build_auth_headers()
 
         data = {
             "title": "新建对话",
@@ -256,12 +298,8 @@ class QwenProvider(BaseProvider):
             "chat_mode": "normal",
             "chat_type": "t2t",
         }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, data=json.dumps(data), headers=headers,
-                                    proxy=self.proxy) as response:
-                resp = json.loads(await response.text())
-                return resp['data']['id']
+        resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
+        return resp['data']['id']
 
 
 # 兼容旧导入
@@ -272,9 +310,13 @@ from message_utils import generate_completion_id
 
 
 async def main():
-    qwen = QwenProvider("wx29@comic.xin", "wuxin@123")
+    await JdbcClient.ping()
+    qwen = QwenProvider("wx1@comic.xin", "wuxin@123")
     await qwen.init_auth()
-    print(qwen.token)
+    logger.debug(qwen.token)
+    logger.debug(await qwen.fetch_model_list())
+    logger.debug(await qwen.check_auth())
+    logger.debug(await qwen.clear_conversations())
 
 
 if __name__ == "__main__":

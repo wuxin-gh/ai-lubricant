@@ -1,6 +1,8 @@
 """小米 AI Studio 模型提供商"""
 import json
+import time
 import uuid
+from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 
 import aiohttp
@@ -56,6 +58,9 @@ class XiaomiProvider(BaseProvider):
         self.xiaomichatbot_ph = None
         self._cookie_key = f"xiaomi:aistudio:{username}"
 
+    def is_init(self):
+        return self.cookies is not None
+
     # ==================== 认证相关 ====================
     async def init_auth(self) -> bool:
         """初始化 cookies"""
@@ -85,6 +90,78 @@ class XiaomiProvider(BaseProvider):
         """检查认证状态"""
         return self.cookies is not None
 
+    async def clear_conversations(self, max_age_hours: int = 2) -> int:
+        """清除过期对话
+
+        Args:
+            max_age_hours: 超过多少小时的对话需要删除，默认 2 小时
+
+        Returns:
+            删除的对话数量
+        """
+        await self.init_auth()
+
+        # 获取对话列表
+        url = f"{self.BASE_URL}/open-apis/chat/conversation/list"
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        headers = self._build_headers()
+        data = {
+            "pageInfo": {
+                "pageNum": 1,
+                "pageSize": 100  # 一次获取 100 条
+            }
+        }
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, params=params, json=data,
+                                    headers=headers, proxy=self.proxy) as response:
+                resp = json.loads(await response.text())
+                if resp.get('code') != 0:
+                    logger.warning(f"[Xiaomi.clear] {self.username} get list failed: {resp}")
+                    return 0
+
+                conversations = resp.get('data', {}).get('dataList', [])
+                if not conversations:
+                    logger.info(f"[Xiaomi.clear] {self.username} no conversations")
+                    return 0
+
+                # 找出过期的对话
+                now = datetime.now()
+                cutoff_time = now - timedelta(hours=max_age_hours)
+                to_delete = []
+
+                for conv in conversations:
+                    update_time_str = conv.get('updateTime', '')
+                    if not update_time_str:
+                        continue
+                    try:
+                        update_time = datetime.strptime(update_time_str, "%Y-%m-%d %H:%M:%S")
+                        if update_time < cutoff_time:
+                            to_delete.append(conv.get('conversationId'))
+                    except ValueError:
+                        continue
+
+                if not to_delete:
+                    logger.info(f"[Xiaomi.clear] {self.username} no expired "
+                                f"(total={len(conversations)}, cutoff={max_age_hours}h)")
+                    return 0
+
+                logger.info(f"[Xiaomi.clear] {self.username} found {len(to_delete)} "
+                            f"expired to delete (total={len(conversations)})")
+
+                # 批量删除
+                delete_url = f"{self.BASE_URL}/open-apis/chat/conversation/delete"
+                async with session.post(delete_url, params=params, json=to_delete,
+                                        headers=headers, proxy=self.proxy) as del_response:
+                    del_resp = json.loads(await del_response.text())
+                    if del_resp.get('code') == 0:
+                        deleted_count = del_resp.get('data', len(to_delete))
+                        logger.info(f"[Xiaomi.clear] {self.username} deleted {deleted_count}")
+                        return deleted_count
+                    else:
+                        logger.warning(f"[Xiaomi.clear] {self.username} delete failed: {del_resp}")
+                        return 0
+
     # ==================== 模型列表 ====================
     async def fetch_model_list(self) -> list[dict]:
         """获取模型列表"""
@@ -107,10 +184,24 @@ class XiaomiProvider(BaseProvider):
                     # 如果 API 没返回，使用默认值表
                     if not max_tokens:
                         max_tokens = self._get_max_tokens(model_id)
+                    multimodal = []
+                    if m.get('pageType') == 'chat':
+                        multimodal = ["text", "image", "video"]
+                    elif m.get('pageType') == 'tts':
+                        multimodal = ["video"]
                     models.append({
                         "id": model_id,
                         "name": m.get("name", model_id),
-                        "max_tokens": max_tokens
+                        'owned_by': 'xiaomi',
+                        "created": int(time.time()),
+                        "object": "model",
+                        "max_tokens": max_tokens,
+                        "max_context_tokens": max_tokens,
+                        'auto_search': m.get('features', {}).get('webSearch', 0) == 1,
+                        'auto_thinking': m.get('features', {}).get('thinking', 0) == 1,
+                        'capabilities': {},
+                        'multimodal': multimodal,
+                        'function_calling': True,
                     })
                 return models
 

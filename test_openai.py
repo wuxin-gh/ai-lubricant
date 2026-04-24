@@ -4,13 +4,15 @@ OpenAI API 测试脚本
 """
 import asyncio
 import json
+import traceback
+
 from openai import OpenAI
 
 
 # 配置
 BASE_URL = "http://localhost:8001/v1"
 API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
-MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
+MODEL = "claude-opus-4-7"  # 根据实际可用模型调整
 
 
 def get_client():
@@ -52,6 +54,8 @@ def test_stream_completion():
 
     print("Stream response: ", end="")
     for chunk in stream:
+        if len(chunk.choices) == 0:
+            continue
         if chunk.choices[0].delta.content:
             print(chunk.choices[0].delta.content, end="", flush=True)
     print()
@@ -116,6 +120,8 @@ def test_tool_call():
         stream=False
     )
 
+    print(response.choices)
+
     message = response.choices[0].message
     if message.tool_calls:
         print("Tool calls detected:")
@@ -162,6 +168,8 @@ def test_tool_call_stream():
     print("Stream response: ", end="")
     tool_calls = []
     for chunk in stream:
+        if len(chunk.choices) == 0:
+            continue
         delta = chunk.choices[0].delta
         if delta.content:
             print(delta.content, end="", flush=True)
@@ -402,7 +410,7 @@ def main():
                 try:
                     func()
                 except Exception as e:
-                    print(f"Error: {e}")
+                    print(f"Error: {traceback.format_exc()}")
         else:
             try:
                 idx = int(choice)

@@ -1,88 +1,25 @@
-import datetime
-import uuid
-
 import requests
-import json
 
-token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6IjlmNzkxOGJlLTRlYzMtNDI2My1iNzMzLTAwNjk4NGUwNzY4MCIsImxhc3RfcGFzc3dvcmRfY2hhbmdlIjoxNzc0ODU4NjQzLCJleHAiOjE3Nzg5MTMyMTN9.x5_VWqfou4_Uh6PnhhY61Zna1bSVSSuu2akftXu9jGc'
-user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
-
-def get_chat_response():
-    # 1. 设置 API 端点
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        'Cookie': f"token={token}",
-        'User-Agent': user_agent,
-        'Source': 'web',
-        'Version': '0.2.27',
-        'X-Request-Id': str(uuid.uuid4()),
-        'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
-    }
-    data = {
-        "title": "新建对话",
-        "models": [
-            "qwen3.6-plus"
-        ],
-        "chat_mode": "normal",
-        "chat_type": "t2t",
-    }
-    response = requests.post(f"https://chat.qwen.ai/api/v2/chats/new", headers=headers, data=json.dumps(data))
-
-    chat_id = response.json()['data']['id']
-
-    print(chat_id)
-    url = f"https://chat.qwen.ai/api/v2/chat/completions?chat_id={chat_id}"
-
-    # 2. 设置请求头 (确保替换为你的真实 API Key)
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        'Cookie': f"token={token}",
-        'User-Agent': user_agent,
-        'Source': 'web',
-        'Version': '0.2.27',
-        'X-Request-Id': str(uuid.uuid4()),
-        'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
-    }
-
-    # 3. 设置请求体
-    data = {
-        "chat_id": chat_id,
-        "model": "qwen3.6-plus",  # 或者是 qwen-plus, qwen-turbo 等
-        "messages": [
-            {
-
-                "role": "user",
-                "content": "你好",
-                "chat_type": "t2t",
-                "feature_config": {
-                    "thinking_enabled": True,
-                    "output_schema": "phase",
-                    "research_mode": "normal",
-                    "auto_thinking": True,
-                    "thinking_mode": "Auto",
-                    "thinking_format": "summary",
-                    "auto_search": True
-                },
-            }
-        ],
-        "incremental_output": True,
-        "stream": True,
-        "temperature": 0.7
-    }
-
-    try:
-        # 4. 发送 POST 请求
-        response = requests.post(url, headers=headers, data=json.dumps(data), stream=True)
-
-        for i in response.iter_lines():
-            print(i)
-
-    except Exception as e:
-        print(f"发生错误: {e}")
-
-
-if __name__ == "__main__":
-    get_chat_response()
+data = {
+    "email": "wuxin@comic.xin",
+    "password": "wuxin@123",
+    "campaignId": "",
+    "campaignName": "",
+    "medium": "",
+    "ref": "",
+    "collect": "",
+    "source": "accounts.google.com",
+    "landingPage": "https://jiekou.ai/",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+    "templateId": "",
+    "sharer": "",
+    "redirectUrl": "/user/login",
+    "cloudflareToken": "1.2uUVci3DK4_pVlYuYlqaHgNr-e1LlChzPKHvYNZo0VDItPgTYc3fyd9PuSraZaG77lKfawLbUozaXHJ1Ssk_Xmxc-e61sQXKLNSvooLTyTMW5WxMp0ZB0zb4TtxpxDSpJkg3K22IbnsRJYFj-j0oIy4kvEqiQUG-WDN2r8ftm2-5sjH6Yoy6d6MLk9d8xnu1d_ihoAtN_0V5uGZ1DGKhdLAuQ769xBiDpO9_xjbE-wIXTKOMciiLhYFbkE_e7fmbMaGatxBSrKWqgV4_eL3934d5wsklrPY2U5oycmkKSRSraA88OcEbMCOe-Vu352JIa-y8syqPpkS301B89xlaLbjFkTi_Q47CNYqnaEPw9VxthBDYHYYSxzLcr4pgq4bACmonP01v1zQyFuz_4Gr3T2Dr1b2D7qLE5v1mixEQvgYtYDB0QS_T63G0lmZzk2uTaPaeCfz-m7qmbGh9YtqxakPHBIA2Z5dX9xWYDuz1qk07SY_6fMWcnTPcXWaRA9G7yOksxSMa7JaAyQoIxKlxA8gyaMp65j6XsZeD5nRV4lFafNAOmlCisSZ569nEsoi-_F4poxJmibyGzNnaCTlhJAd_AUld2EJFpgtLZmWGDpGWcPUjzDNdSHaSNmfSNvFr.vYbvYC3e8dAe_0_5_72dvQ.8fb679afa38e6a76570c5c310173d2419bef1948baa99dff96e7f5c356655a4d",
+    "fromInviteCode": ""
+}
+headers = {
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+    'referer': 'https://jiekou.ai/'
+}
+r = requests.post('https://api-server.jiekou.ai/v1/user/login', json=data, headers=headers)
+print(r.text)
