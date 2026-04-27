@@ -206,8 +206,27 @@
         "enabled": true,
         "max_age_hours": 2
       },
-      "model_aliases": {},
-      "model_whitelist": [],
+      "model_aliases": {
+        "glm-4.7-flash-free": "glm-4.7-flash",
+        "z-ai/glm-4.6v-flash-free": "glm-4.6v-flash",
+        "deepseek/deepseek-reasoner": "deepseek-v3.2"
+      },
+      "model_whitelist": [
+        "gpt-image-2",
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "glm-4.7-flash",
+        "glm-4.7",
+        "MiniMax-M2.1",
+        "mimo-v2-flash",
+        "glm-4.6v-flash",
+        "glm-4.6v-flashx",
+        "ring-1t",
+        "ling-1t",
+        "ling-mini-2.0",
+        "ring-mini-2.0",
+        "step-3"
+      ],
       "accounts": [
         {
           "username": "wx@comic.xin",
