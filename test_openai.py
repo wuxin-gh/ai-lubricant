@@ -10,9 +10,10 @@ from openai import OpenAI
 
 
 # 配置
-BASE_URL = "http://10.31.2.56:3006/v1"
+BASE_URL = "http://127.0.0.1:8001/v1"
 API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
-MODEL = "claude-opus-4-7"  # 根据实际可用模型调整
+MODEL = "deepseek/deepseek-v4-pro"  # 根据实际可用模型调整
+MODEL = "kimi-k2.6"  # 根据实际可用模型调整
 
 
 def get_client():
@@ -23,6 +24,33 @@ def print_separator(title):
     print("\n" + "=" * 60)
     print(f"  {title}")
     print("=" * 60)
+
+
+def format_tool_call_arguments(arguments):
+    if arguments is None:
+        return "None"
+    if isinstance(arguments, str):
+        try:
+            return json.dumps(json.loads(arguments), ensure_ascii=False, indent=2)
+        except Exception:
+            return arguments
+    try:
+        return json.dumps(arguments, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(arguments)
+
+
+def print_tool_calls(tool_calls):
+    if not tool_calls:
+        print("No tool calls detected")
+        return
+
+    print("Tool calls detected:")
+    for i, tc in enumerate(tool_calls, 1):
+        func = tc.function
+        print(f"  [{i}] ID: {getattr(tc, 'id', None)}")
+        print(f"      Function: {getattr(func, 'name', None)}")
+        print(f"      Arguments: {format_tool_call_arguments(getattr(func, 'arguments', None))}")
 
 
 # ============ 测试函数 ============
@@ -120,14 +148,9 @@ def test_tool_call():
         stream=False
     )
 
-    print(response.choices)
-
     message = response.choices[0].message
     if message.tool_calls:
-        print("Tool calls detected:")
-        for tc in message.tool_calls:
-            print(f"  - Function: {tc.function.name}")
-            print(f"    Arguments: {tc.function.arguments}")
+        print_tool_calls(message.tool_calls)
     else:
         print(f"Response: {message.content}")
 
@@ -154,12 +177,37 @@ def test_tool_call_stream():
                     "required": ["expression"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取指定城市的天气信息",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名称"
+                        },
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                            "description": "温度单位"
+                        }
+                    },
+                    "required": ["city"]
+                }
+            }
         }
     ]
 
     stream = client.chat.completions.create(
         model=MODEL,
-        messages=[{"role": "user", "content": "帮我计算 123 * 456 等于多少"}],
+        messages=[{
+            "role": "user",
+            "content": "先帮我计算 123 * 456，再查询北京今天天气。请优先使用工具完成。"
+        }],
         tools=tools,
         tool_choice="auto",
         stream=True
@@ -176,13 +224,74 @@ def test_tool_call_stream():
         if delta.tool_calls:
             tool_calls.extend(delta.tool_calls)
 
+    print()
     if tool_calls:
-        print("\nTool calls detected:")
-        for tc in tool_calls:
-            print(f"  - Function: {tc.function.name}")
-            print(f"    Arguments: {tc.function.arguments}")
+        print_tool_calls(tool_calls)
+
+
+def test_multi_tool_call():
+    """测试多工具调用（非流式）"""
+    print_separator("6. 多工具调用 (Non-Stream)")
+    client = get_client()
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "执行数学计算",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "数学表达式，如：2+3*4"
+                        }
+                    },
+                    "required": ["expression"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取指定城市的天气信息",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名称"
+                        },
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                            "description": "温度单位"
+                        }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }
+    ]
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[{
+            "role": "user",
+            "content": "先帮我计算 123 * 456，再查询北京今天天气。请优先使用工具完成。"
+        }],
+        tools=tools,
+        tool_choice="auto",
+        stream=False
+    )
+
+    message = response.choices[0].message
+    if message.tool_calls:
+        print_tool_calls(message.tool_calls)
     else:
-        print()
+        print(f"Response: {message.content}")
 
 
 def test_thinking_disabled():
@@ -310,8 +419,8 @@ def test_thinking_stream():
 
 
 def test_combined_features():
-    """测试组合功能：工具调用 + 思考 + 流式"""
-    print_separator("12. 组合功能 (Tool + Thinking + Stream)")
+    """测试组合功能：多工具调用 + 思考 + 流式"""
+    print_separator("13. 组合功能 (Multi Tool + Thinking + Stream)")
     client = get_client()
 
     tools = [
@@ -331,12 +440,32 @@ def test_combined_features():
                     "required": ["query"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "执行数学计算",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "数学表达式"
+                        }
+                    },
+                    "required": ["expression"]
+                }
+            }
         }
     ]
 
     stream = client.chat.completions.create(
         model=MODEL,
-        messages=[{"role": "user", "content": "帮我搜索一下Python最新的版本信息"}],
+        messages=[{
+            "role": "user",
+            "content": "先帮我计算 2024 * 12，再搜索一下 Python 最新稳定版本。"
+        }],
         tools=tools,
         stream=True,
         extra_body={
@@ -346,15 +475,21 @@ def test_combined_features():
     )
 
     print("Stream response:")
+    tool_calls = []
     for chunk in stream:
+        if len(chunk.choices) == 0:
+            continue
         delta = chunk.choices[0].delta
         if hasattr(delta, 'reasoning_content') and delta.reasoning_content:
             print(f"[Thinking] {delta.reasoning_content}", end="", flush=True)
         if delta.content:
             print(f"[Content] {delta.content}", end="", flush=True)
         if delta.tool_calls:
-            print(f"\n[Tool] {delta.tool_calls}")
+            tool_calls.extend(delta.tool_calls)
+
     print()
+    if tool_calls:
+        print_tool_calls(tool_calls)
 
 
 def test_list_models():
@@ -384,6 +519,7 @@ def main():
         ("多消息体", test_multi_messages),
         ("工具调用(非流式)", test_tool_call),
         ("工具调用(流式)", test_tool_call_stream),
+        ("多工具调用(非流式)", test_multi_tool_call),
         ("关闭思考", test_thinking_disabled),
         ("开启思考", test_thinking_enabled),
         ("关闭搜索", test_search_disabled),

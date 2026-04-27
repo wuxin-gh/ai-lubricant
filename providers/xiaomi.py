@@ -52,7 +52,7 @@ class XiaomiProvider(BaseProvider):
         'Origin': 'https://aistudio.xiaomimimo.com/',
     }
 
-    def __init__(self, username: str, password: str, proxy: str = None):
+    def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy)
         self.cookies = None
         self.xiaomichatbot_ph = None

@@ -196,6 +196,26 @@
           "token": "G_JpoO8LLudhIklIpZMOp5eheXyosdgXeIiDMd8nW9iQg34dm2nYsXgFWSt4hh-CfaSqY3QvijsY934_ZbjFYQ=="
         }
       ]
+    },
+    "zenmux": {
+      "enabled": true,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "clear_conversation": {
+        "enabled": true,
+        "max_age_hours": 2
+      },
+      "model_aliases": {},
+      "model_whitelist": [],
+      "accounts": [
+        {
+          "username": "wx@comic.xin",
+          "password": "xiongrun@123",
+          "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227;sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg",
+          "proxy": null
+        }
+      ]
     }
   },
   "model_refresh": {

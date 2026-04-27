@@ -102,17 +102,21 @@ class ProviderPool:
         self.event = asyncio.Event()
         self.retry_on_429 = False  # 429 重试开关
 
-    def add_accounts(self, accounts: list[dict], rpm_limit: int):
+    def add_accounts(self, accounts: list[dict], rpm_limit: int, provider_extra: dict = None):
         """添加账号"""
+        provider_extra = provider_extra or {}
         for acc in accounts:
             if acc.get('switch') is False:
                 continue
+
+            extra = dict(provider_extra)
+            extra.update({k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")})
 
             provider = self.client_class(
                 username=acc["username"],
                 password=acc["password"],
                 proxy=acc.get("proxy"),
-                **{k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")}
+                **extra
             )
             self.clients.append(AccountClient(provider, rpm_limit))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
@@ -193,6 +197,7 @@ class ProviderPool:
             await asyncio.sleep(random.uniform(2, 5))
 
 
+
 class ModelClientPool:
     """模型客户端池 - 一个模型可有多个提供商"""
 
@@ -216,7 +221,12 @@ class ModelClientPool:
         if pool:
             rpm = config.Config.get_provider_rpm_limit(provider_name)
             retry_on_429 = config.Config.get_provider_retry_on_429(provider_name)
-            pool.add_accounts(accounts, rpm)
+            model_aliases = config.Config.get_provider_model_aliases(provider_name)
+            model_whitelist = config.Config.get_provider_model_whitelist(provider_name)
+            pool.add_accounts(accounts, rpm, {
+                "model_aliases": model_aliases,
+                "model_whitelist": model_whitelist
+            })
             pool.set_retry_on_429(retry_on_429)
 
     @classmethod

@@ -27,7 +27,7 @@ class QwenProvider(BaseProvider):
         'Version': '0.2.27'
     }
 
-    def __init__(self, username: str, password: str, proxy: str = None):
+    def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy)
         self.token = None
         self._cookie_key = f"model-api:qwen:{username}"

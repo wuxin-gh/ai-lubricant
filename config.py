@@ -76,6 +76,22 @@ class Config:
         return False
 
     @classmethod
+    def get_provider_model_aliases(cls, provider: str) -> dict:
+        """获取提供商模型别名配置（配置文件固定映射）"""
+        provider_config = cls.get_providers().get(provider)
+        if provider_config:
+            return provider_config.get("model_aliases", {})
+        return {}
+
+    @classmethod
+    def get_provider_model_whitelist(cls, provider: str) -> list[str]:
+        """获取提供商模型白名单"""
+        provider_config = cls.get_providers().get(provider)
+        if provider_config:
+            return provider_config.get("model_whitelist", [])
+        return []
+
+    @classmethod
     def is_provider_enabled(cls, provider: str) -> bool:
         provider_config = cls.get_providers().get(provider)
         return provider_config.get("enabled", True) if provider_config else False

@@ -14,7 +14,8 @@ from message_utils import (
     make_openai_chunk,
     make_openai_response,
     generate_completion_id,
-    combine_messages
+    combine_messages,
+    _merge_tool_calls,
 )
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, check_tool_call_start, check_tool_call_end
 
@@ -95,6 +96,7 @@ class BaseProvider(ABC):
             full_content = ""
             full_thinking = ""
             full_tool_calls = []
+            stream_tool_calls = []
             full_usage = None  # 收集 usage 信息
             tool_buffering = False  # 是否正在缓冲工具调用文本
             tool_buffer = ""       # 缓冲的工具调用文本
@@ -109,7 +111,6 @@ class BaseProvider(ABC):
                     usage = chunk.get("usage")  # 获取 usage 信息
 
                     full_thinking += thinking
-                    full_tool_calls.extend(tool_calls)
 
                     # 收集 usage 信息
                     if usage:
@@ -119,8 +120,36 @@ class BaseProvider(ABC):
                         yield make_openai_chunk(completion_id, model_id,
                                                 {"reasoning_content": thinking}, None)
                     if tool_calls:
-                        yield make_openai_chunk(completion_id, model_id,
-                                                {"tool_calls": tool_calls}, None)
+                        stream_tool_calls.extend(tool_calls)
+                        merged_tool_calls = _merge_tool_calls(stream_tool_calls)
+                        completed_tool_calls = []
+                        for idx, merged_tool_call in enumerate(merged_tool_calls):
+                            current_function = merged_tool_call.get("function", {})
+                            current_name = current_function.get("name", "")
+                            current_arguments = current_function.get("arguments", "")
+
+                            previous = full_tool_calls[idx] if idx < len(full_tool_calls) else None
+                            previous_function = previous.get("function", {}) if previous else {}
+                            previous_name = previous_function.get("name", "")
+                            previous_arguments = previous_function.get("arguments", "")
+
+                            if current_name == previous_name and current_arguments == previous_arguments:
+                                continue
+
+                            if not current_name or not current_arguments:
+                                continue
+
+                            try:
+                                json.loads(current_arguments)
+                            except (TypeError, json.JSONDecodeError):
+                                continue
+
+                            completed_tool_calls.append(merged_tool_call)
+
+                        full_tool_calls = merged_tool_calls
+                        if completed_tool_calls:
+                            yield make_openai_chunk(completion_id, model_id,
+                                                    {"tool_calls": completed_tool_calls}, None)
 
                     if content:
                         if tool_buffering:
@@ -238,20 +267,25 @@ class BaseProvider(ABC):
             logger.info(f"[BaseProvider.chat] completion_id={completion_id}, "
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}")
-            yield make_openai_chunk(completion_id, model_id, {}, finish_reason)
 
-            # 发送 usage chunk（如果有）
+            # OpenAI SDK 期望结束 chunk 里仍然带有 choices[0]
+            # usage 信息单独通过额外 chunk 返回，同时保持 choices 结构存在
             if full_usage:
                 usage_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": int(time.time()),
                     "model": model_id,
-                    "choices": [],
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": None
+                    }],
                     "usage": full_usage
                 }
                 yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
 
+            yield make_openai_chunk(completion_id, model_id, {}, finish_reason)
             yield "data: [DONE]\n\n"
 
         else:
