@@ -17,12 +17,12 @@ class XiaoMiModel:
         'Origin': 'https://aistudio.xiaomimimo.com/',
     }
 
-    def __init__(self, username, password, proxy=None):
+    def __init__(self, username, password, proxy=None, cookies=None):
         self.proxy = proxy
         self.username = username
         self.password = password
         self.cookie_key = f"xiaomi:aistudio:{username}"
-        self.cookies = None
+        self.cookies = cookies
         self.xiaomichatbot_ph = None
 
     async def _init_cookies(self):

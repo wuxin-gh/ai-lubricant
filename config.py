@@ -152,3 +152,4 @@ class Config:
 is_debug = Config.is_debug()
 redis = Config.get_redis_config()
 tool_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14828" if is_debug else "http://10.31.2.56:14828")
+tool_url = "http://localhost:8000"

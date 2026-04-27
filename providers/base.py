@@ -36,7 +36,7 @@ class BaseProvider(ABC):
 
     # ==================== 认证相关 ====================
     @abstractmethod
-    async def init_auth(self) -> bool:
+    async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证，返回是否成功"""
         pass
 

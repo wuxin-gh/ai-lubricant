@@ -34,7 +34,8 @@ class AutoTool:
 
 
 async def test():
-    cookies = await AutoTool.get_aistudio_cookies('18668178362', 'xiongrun@123')
+    # cookies = await AutoTool.get_aistudio_cookies('19266898851', 'xiongrun@123')
+    cookies = await AutoTool.get_aistudio_cookies('wx@comic.xin', 'xiongrun@123')
     # cookies = await AutoTool.get_wps_cookies('18668178362', 'xiongrun@123')
     print(cookies)
 

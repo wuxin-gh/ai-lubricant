@@ -44,7 +44,7 @@ class ZenmuxProvider(BaseProvider):
     def is_init(self) -> bool:
         return bool(self.token or self.cookie)
 
-    async def init_auth(self) -> bool:
+    async def init_auth(self, is_check: bool = False) -> bool:
         return self.is_init()
 
     async def check_auth(self) -> bool:
@@ -116,10 +116,10 @@ class ZenmuxProvider(BaseProvider):
                     alias = self._get_alias(real_id)
 
                     # 白名单过滤：白名单为空时不过滤，非空时只保留白名单内的模型
-                    if self.model_whitelist:
-                        if alias not in self.model_whitelist and real_id not in self.model_whitelist:
-                            continue
 
+                    if self.model_whitelist is not None and alias not in self.model_whitelist and \
+                            real_id not in self.model_whitelist:
+                        continue
                     if alias in seen_aliases:
                         continue
                     seen_aliases.add(alias)

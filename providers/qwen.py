@@ -51,10 +51,12 @@ class QwenProvider(BaseProvider):
         return resp
 
     # ==================== 认证相关 ====================
-    async def init_auth(self, is_force: bool = False) -> bool:
+    async def init_auth(self, is_check: bool = False, is_force: bool = False) -> bool:
         """登录获取 token"""
         if is_force is False:
-            if self.token is not None:
+            if self.token is not None and is_check and await self.check_token():
+                return True
+            elif self.token is not None and is_check is False:
                 return True
 
             # await JdbcClient.ping()
@@ -105,7 +107,8 @@ class QwenProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        return await self.send_request("GET", "/api/v1/auths/")
+        resp = await self.send_request("GET", "/api/v1/auths/")
+        logger.debug(resp)
 
     def is_init(self):
         return self.token is not None

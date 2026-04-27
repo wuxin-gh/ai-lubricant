@@ -166,7 +166,7 @@ class ProviderPool:
         for c in self.clients:
             try:
                 # 每个账号初始化间隔随机化，避免突发限制
-                await c.provider.init_auth()
+                await c.provider.init_auth(True)
                 if not self.event.is_set():
                     self.event.set()
             except:
@@ -195,7 +195,6 @@ class ProviderPool:
             except:
                 logger.error(f"{self.provider_name} 账号 {c.username} 校验过期报错: {traceback.format_exc()}")
             await asyncio.sleep(random.uniform(2, 5))
-
 
 
 class ModelClientPool:
@@ -346,7 +345,10 @@ class ModelClientPool:
                 if client is None:
                     logger.debug(f"{provider_name}获取不到可用的客户端列表")
                     continue
-                for model in await client.fetch_model_list():
+
+                _model_list = await client.fetch_model_list()
+                logger.debug(f"{provider_name} 模型列表: {[i['id'] for i in _model_list]}")
+                for model in _model_list:
                     model_id = model["id"]
                     if model_id not in _model_providers:
                         model_list.append(model)

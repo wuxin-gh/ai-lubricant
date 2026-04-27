@@ -62,7 +62,7 @@ class EaiChatProvider(BaseProvider):
         return cls._clear_lock
 
     # ==================== 认证相关 ====================
-    async def init_auth(self) -> bool:
+    async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证 - 直接使用配置中的 cookie"""
         if not self.yl_token:
             logger.error(f"[EaiChat] {self.username} 缺少 yl_token 配置")

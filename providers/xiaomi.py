@@ -52,20 +52,29 @@ class XiaomiProvider(BaseProvider):
         'Origin': 'https://aistudio.xiaomimimo.com/',
     }
 
-    def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
+    def __init__(self, username: str, password: str, proxy: str = None, cookies=None, **kwargs):
         super().__init__(username, password, proxy)
-        self.cookies = None
+        self.cookies = cookies
         self.xiaomichatbot_ph = None
+        if self.cookies is not None:
+            cookie = SimpleCookie()
+            cookie.load(self.cookies)
+            cookie_dict = {k: v.value for k, v in cookie.items()}
+            self.xiaomichatbot_ph = cookie_dict['xiaomichatbot_ph'].replace('"', '')
         self._cookie_key = f"xiaomi:aistudio:{username}"
 
     def is_init(self):
         return self.cookies is not None
 
     # ==================== 认证相关 ====================
-    async def init_auth(self) -> bool:
+    async def init_auth(self, is_check_auth=False) -> bool:
         """初始化 cookies"""
+        # logger.debug(f"[Xiaomi.init_auth] {self.username} cookies found, {is_check_auth}, {self.cookies}")
         if self.cookies is not None:
-            return True
+
+            if (is_check_auth and await self.check_auth() is False) or (is_check_auth is False):
+                return True
+        logger.debug(f"[Xiaomi.init_auth] {self.username} cookies found, {is_check_auth}, {self.cookies}")
 
         # await JdbcClient.ping()
         cached_cookies = await JdbcClient.redis.get(self._cookie_key)
@@ -88,7 +97,17 @@ class XiaomiProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        return self.cookies is not None
+        # 获取对话列表
+        url = f"{self.BASE_URL}/open-apis/user/mi/get"
+        headers = self._build_headers()
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, proxy=self.proxy) as response:
+                resp = json.loads(await response.text())
+                if resp.get('code') != 0:
+                    logger.warning(f"[Xiaomi.clear] {self.username} check auth failed: {resp}")
+                    return True
+        return False
 
     async def clear_conversations(self, max_age_hours: int = 2) -> int:
         """清除过期对话

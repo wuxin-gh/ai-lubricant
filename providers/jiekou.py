@@ -34,7 +34,7 @@ class JiekouProvider(BaseProvider):
         return self.token is not None
 
     # ==================== 认证相关 ====================
-    async def init_auth(self) -> bool:
+    async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证"""
         return self.token is not None
 
