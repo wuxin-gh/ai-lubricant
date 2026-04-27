@@ -5,11 +5,11 @@ from openai import OpenAI
 
 # 创建客户端，指向本地服务
 client = OpenAI(
-    api_key="sk-4b1b74435874f8ca5a4a5046a684547c",  # 可以是任意值，服务端不验证
-    base_url="http://localhost:8001/v1"
+    api_key="sk-ai-v1-06012290fdc0d954c013acca6104d0470e7ad987d785d8c75a19fdb7c3374b37",  # 可以是任意值，服务端不验证
+    base_url="https://zenmux.ai/api/v1"
 )
 
-model = 'mimo-v2-pro'
+model = 'deepseek/deepseek-v4-pro-free'
 
 
 def test_list_models():
