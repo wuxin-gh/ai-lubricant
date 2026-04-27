@@ -207,7 +207,9 @@
         "max_age_hours": 2
       },
       "model_aliases": {},
-      "model_whitelist": [],
+      "model_whitelist": [
+
+      ],
       "accounts": [
         {
           "username": "wx@comic.xin",
