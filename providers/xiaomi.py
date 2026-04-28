@@ -241,7 +241,7 @@ class XiaomiProvider(BaseProvider):
 
         # 准备消息
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.prepare_messages(messages, tools_prompt)
+        combined_content = self.get_latest_user_message(messages, tools_prompt)
         tool_names = [tool.get("function", {}).get("name", "") for tool in (tools or []) if tool.get("type") == "function"]
         request_msg_id = uuid.uuid4().hex
 
@@ -343,7 +343,7 @@ class XiaomiProvider(BaseProvider):
 
         conversation_id = await self._create_conversation()
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.prepare_messages(messages, tools_prompt)
+        combined_content = self.get_latest_user_message(messages, tools_prompt)
 
         logger.info(f"[Xiaomi._do_non_stream_chat] conv_id={conversation_id}, model={model_id}, "
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}")

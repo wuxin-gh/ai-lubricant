@@ -148,6 +148,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     Returns: (messages, kwargs) 元组
     """
     messages = []
+    input_summaries = []
 
     # 处理 system prompt
     system = body.get("system")
@@ -166,11 +167,41 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     for msg in body.get("messages", []):
         role = msg.get("role")
         content = msg.get("content")
+        reasoning_content = msg.get("reasoning_content", "")
+
+        if isinstance(content, list):
+            input_summaries.append({
+                "role": role,
+                "blocks": [
+                    {
+                        "type": block.get("type"),
+                        "keys": sorted(block.keys()),
+                        "text_len": len(block.get("text", "")),
+                        "thinking_len": len(block.get("thinking", "")),
+                        "data_len": len(block.get("data", "")),
+                        "has_signature": bool(block.get("signature")),
+                    }
+                    for block in content
+                ],
+                "top_reasoning_len": len(reasoning_content),
+            })
+        else:
+            input_summaries.append({
+                "role": role,
+                "content_type": type(content).__name__,
+                "content_len": len(content) if isinstance(content, str) else 0,
+                "top_reasoning_len": len(reasoning_content),
+            })
 
         if isinstance(content, str):
-            messages.append({"role": role, "content": content})
+            msg_dict = {"role": role, "content": content}
+            if role == "assistant" and reasoning_content:
+                msg_dict["reasoning_content"] = reasoning_content
+            messages.append(msg_dict)
         elif isinstance(content, list):
             text_parts = []
+            thinking_parts = []
+            redacted_thinking_parts = []
             tool_calls = []
             tool_results = []
 
@@ -178,6 +209,14 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                 block_type = block.get("type")
                 if block_type == "text":
                     text_parts.append(block.get("text", ""))
+                elif block_type == "thinking":
+                    thinking = block.get("thinking", "")
+                    if thinking:
+                        thinking_parts.append(thinking)
+                elif block_type == "redacted_thinking":
+                    redacted = block.get("data", "")
+                    if redacted:
+                        redacted_thinking_parts.append(redacted)
                 elif block_type == "tool_use":
                     tool_calls.append({
                         "id": block.get("id", ""),
@@ -199,6 +238,9 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
             if role == "assistant":
                 msg_dict = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else ""}
+                thinking = reasoning_content or "\n".join(thinking_parts) or "\n".join(redacted_thinking_parts)
+                if thinking:
+                    msg_dict["reasoning_content"] = thinking
                 if tool_calls:
                     msg_dict["tool_calls"] = tool_calls
                 messages.append(msg_dict)
@@ -245,7 +287,17 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
         if budget:
             kwargs["thinking_budget"] = budget
 
-    logger.debug(f"anthropic_to_openai_messages - tools_count={len(kwargs.get('tools') or [])}, thinking_enabled={kwargs.get('thinking_enabled')}")
+    assistant_reasoning_count = sum(
+        1 for msg in messages
+        if msg.get("role") == "assistant" and msg.get("reasoning_content")
+    )
+    input_summary_json = json.dumps(input_summaries, ensure_ascii=False)
+    if len(input_summary_json) > 4000:
+        input_summary_json = input_summary_json[:4000] + "...[truncated]"
+    logger.debug(f"anthropic_to_openai_messages - tools_count={len(kwargs.get('tools') or [])}, "
+                 f"thinking_enabled={kwargs.get('thinking_enabled')}, "
+                 f"messages_count={len(messages)}, assistant_reasoning_count={assistant_reasoning_count}, "
+                 f"input_summaries={input_summary_json}")
     return messages, kwargs
 
 

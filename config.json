@@ -133,7 +133,7 @@
       ]
     },
     "eaichat": {
-      "enabled": false,
+      "enabled": true,
       "rate_limit": {
         "requests_per_minute_per_account": 30
       },
@@ -146,9 +146,8 @@
           "username": "18668178362",
           "password": "",
           "proxy": null,
-          "yl_token": "",
-          "yl_ssid": "2c126cadcf80a0cab82445a0476d3cff",
-          "tenant_id": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3NDUyODcxLCJ0b2tlbiI6IllMLVNTT0lBTS1iZmNiYjgzOWIzNGE0ZmJkODg3MzVmNTJmYzg1MzMyMCJ9.yXJZH4bFSBFO5OgyF_wIWhZ04Oey3-WxTzJNJY1bs_0"
+          "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTUxODM3LCJ0b2tlbiI6IllMLVNTT0lBTS04MTkyZGQwODcwZWM0NjQ3YjYwYTYwMTEwNzkzN2Q4MyJ9.-R2Xxj2V7i6W6G6pyDDskBsRg3wO2d5UEGPBpAFxQ88",
+          "sk": "73158b0bd8194d0598a1718a1151bf64"
         }
       ]
     },

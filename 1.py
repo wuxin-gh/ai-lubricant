@@ -1,21 +1,57 @@
+import hashlib
 import json
+import base64
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
 
-import requests
-from loguru import logger
 
-user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
+def decrypt_skcache(skcache_base64, client_key):
+    key = client_key.encode('utf-8')
+    ciphertext = base64.b64decode(skcache_base64)
+    cipher = AES.new(key, AES.MODE_ECB)
+    plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
+    return plaintext.decode('utf-8')
 
-headers = {
-        'User-Agent': user_agent,
-        'Origin': 'https://zenmux.ai',
-        'Referer': 'https://zenmux.ai/',
-        'x-zenmux-accept-processing': 'true',
-        'x-zenmux-apikey-source': 'subscription',
-    'Cookie': 'sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227;sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg',
-    }
-r = requests.get('https://zenmux.ai/api/frontend/model/available/list?ctoken=bigfish_ctoken_1a8b4ed8d1&sort=newest', headers=headers)
-for item in r.json()['data']:
-    flags = item.get('flags', '')
-    model_name = item.get('model_slug') or item.get('name')
-    if 'disallow_role_developer' in flags and 'role_system_only_to_user' not in flags:
-        logger.error(model_name)
+
+def generate_signature(sk, params=None, data=None,
+                       given_random="PzHibUJB",
+                       given_timestamp=1777345910867):
+    # 1. 参数排序拼接
+    param_str = ""
+    if params:
+        filtered = {k: v for k, v in params.items() if v is not None}
+        sorted_params = sorted(filtered.items(), key=lambda x: x[0])
+        param_str = "&".join(f"{k}={v}" for k, v in sorted_params)
+
+    # 2. data 的 MD5
+    data_md5 = ""
+    if data:
+        if isinstance(data, dict):
+            data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
+        elif not isinstance(data, str):
+            data = str(data)
+        data_md5 = hashlib.md5(data.encode('utf-8')).hexdigest()
+
+    # 3. 拼接
+    combined = param_str
+    if data_md5:
+        combined = f"{combined}&{data_md5}" if combined else data_md5
+
+    # 4. 构建签名字符串
+    if combined:
+        sign_str = f"{combined}&{sk}&{given_timestamp}&{given_random}"
+    else:
+        sign_str = f"{sk}&{given_timestamp}&{given_random}"
+
+    # 5. SHA256
+    sign = hashlib.sha256(sign_str.encode('utf-8')).hexdigest()
+
+    return sign
+
+
+if __name__ == "__main__":
+    SKCACHE = "HqvXq1qdIFoStTw0r0v39B6/Lz7HaQhKDjADU0Ou4nn2pwMaeU5xCWjHO9Si z5nw"
+    CLIENT_KEY = r"8St~O?{;,sc}~+4v"
+
+    real_sk = decrypt_skcache(SKCACHE, CLIENT_KEY)
+    print(f"解密后的 sk: {real_sk}")

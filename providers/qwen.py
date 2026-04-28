@@ -108,7 +108,8 @@ class QwenProvider(BaseProvider):
     async def check_auth(self) -> bool:
         """检查认证状态"""
         resp = await self.send_request("GET", "/api/v1/auths/")
-        logger.debug(resp)
+        if resp.get('id') is None:
+            logger.error(f"账号：{self.username} 检查登录态异常")
 
     def is_init(self):
         return self.token is not None
@@ -219,7 +220,7 @@ class QwenProvider(BaseProvider):
 
         chat_id = await self._create_chat(model_id)
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.prepare_messages(messages, tools_prompt)
+        combined_content = self.get_latest_user_message(messages, tools_prompt)
 
         request_messages = [{
             "role": "user",

@@ -19,6 +19,7 @@ class ZenmuxProvider(BaseProvider):
     BASE_URL = "https://zenmux.ai"
     API_URL = "https://zenmux.ai/api"
     PROVIDER_NAME = "zenmux"
+    SUPPORTS_MULTI_MESSAGES = True
 
     DEFAULT_HEADERS = {
         'User-Agent': user_agent,
@@ -279,7 +280,7 @@ class ZenmuxProvider(BaseProvider):
     def _build_chat_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         payload = {
             "model": model_id,
-            "messages": messages,
+            "messages": self.prepare_provider_messages(messages),
             "stream": stream,
             "temperature": kwargs.get('temperature', 0.7),
         }
@@ -314,9 +315,22 @@ class ZenmuxProvider(BaseProvider):
                 reasoning['max_tokens'] = thinking_budget
             payload['reasoning'] = reasoning
         else:
-            reasoning = {
-                "enabled": True,
-            }
+            missing_reasoning_count = sum(
+                1 for msg in messages
+                if msg.get('role') == 'assistant' and not msg.get('reasoning_content')
+            )
+            if missing_reasoning_count:
+                logger.warning(
+                    f"[Zenmux.reasoning_disabled] assistant history missing reasoning_content, "
+                    f"count={missing_reasoning_count}, messages_count={len(messages)}"
+                )
+                reasoning = {
+                    "enabled": False,
+                }
+            else:
+                reasoning = {
+                    "enabled": True,
+                }
             thinking_budget = kwargs.get('thinking_budget') or kwargs.get('max_tokens')
             if thinking_budget:
                 reasoning['max_tokens'] = thinking_budget

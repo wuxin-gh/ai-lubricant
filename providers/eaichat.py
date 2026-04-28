@@ -1,17 +1,22 @@
 """天翼云 EAI Chat 模型提供商"""
 import asyncio
-import hashlib
-import json
 import time
 import traceback
 import uuid
 from typing import AsyncGenerator
-
+import hashlib
+import json
+import base64
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
 import aiohttp
 from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
+
+
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
 
 class EaiChatProvider(BaseProvider):
@@ -25,9 +30,8 @@ class EaiChatProvider(BaseProvider):
     _clear_lock: asyncio.Lock = None
 
     DEFAULT_HEADERS = {
-        'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+        'User-Agent': user_agent,
         'X-Timezone': 'Asia/Shanghai',
-        # 'Referer': 'https://eaichat.ctyun.cn/',
         'Referer': 'https://eaichat.ctyun.cn/chat/',
         'Origin': 'https://eaichat.ctyun.cn/',
     }
@@ -37,9 +41,8 @@ class EaiChatProvider(BaseProvider):
         'X-Eai-Env-Code': 'x-eai-gw-code',
         'X-Eai-Mode': 'eai',
         'X-Eai-Source': 'web-eai',
-        'X-Eai-Tenant-id': '250432',
         'X-Eai-Version': '202050902',
-        'X-User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+        'X-User-Agent': user_agent,
         'Yl-Main-Version': '202050902',
         'Yl-Product-Id': '5',
         "x-eai-env-code": "",
@@ -49,10 +52,10 @@ class EaiChatProvider(BaseProvider):
     def __init__(self, username: str, password: str, proxy: str = None, **extra):
         super().__init__(username, password, proxy)
         # cookie 参数直接从配置读取
-        self.yl_token = extra.get('yl_token')
-        self.yl_ssid = extra.get('yl_ssid')
-        self.tenant_id = extra.get('tenant_id')
-        self.ai_token = extra.get('ai_token')
+        self.token = extra.get('token')
+        self.tenant_id = None
+        self.xuid = uuid.uuid4()
+        self.sk = extra.get('sk')
 
     @classmethod
     def get_clear_lock(cls) -> asyncio.Lock:
@@ -64,53 +67,123 @@ class EaiChatProvider(BaseProvider):
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证 - 直接使用配置中的 cookie"""
-        if not self.yl_token:
-            logger.error(f"[EaiChat] {self.username} 缺少 yl_token 配置")
-            raise Exception(f"EaiChat 账号 {self.username} 缺少 yl_token 配置")
-        logger.debug(f"[EaiChat] {self.username} 使用配置 cookie: yl_token={self.yl_token[:30]}..., yl_ssid={self.yl_ssid[:30] if self.yl_ssid else 'None'}..., tenant_id={self.tenant_id}")
+        if self.tenant_id is None:
+            self.tenant_id = await self.get_tenant_info()
+
         return True
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        return self.yl_token is not None
+        return self.token is not None
+
+    async def send_request(self, method, path, params=None, data=None, is_auth=True):
+        if is_auth:
+            await self.init_auth()
+        url = f"{self.BASE_URL}{path}"
+        headers = self._build_chat_headers(params, data)
+        async with aiohttp.ClientSession() as session:
+            async with session.request(method, url, headers=headers, params=params, proxy=self.proxy) as response:
+                resp_text = await response.text()
+                logger.debug(resp_text)
+                return json.loads(resp_text)
 
     # ==================== 模型列表 ====================
+    # 模型ID别名映射：将渠道返回的原始模型ID映射为友好的别名
+    MODEL_ALIAS_MAP: dict[str, str] = {
+        # DeepSeek 系列
+        "deepseek-v4-hw-api": "deepseek-v4",
+        "deepseek-v4-api": "deepseek-v4",
+        "sglang-deepseek-v4-self-api": "deepseek-v4",
+        "deepseek-v4-ctyunmass-api": "deepseek-v4",
+        "baidu-deepseek": "deepseek-v3.2",
+        "siliconflow-deepseek-reasoner": "deepseek-v3.2",
+        "hs-deepseek-r1": "deepseek-v3.2",
+        "ctyun-deepseek-v3.2": "deepseek-v3.2",
+        # GLM 系列
+        "glm-5": "glm-5",
+        "ctyun-glm5": "glm-5",
+        "ctyun-glm5-20260312-api": "glm-5",
+        # Qwen 系列
+        "qwen3.5-plus": "qwen3.5-plus",
+        "ctyun-qwen3.5": "qwen3.5-plus",
+        "ctyun-qwen3.5-plus": "qwen3.5-plus",
+        "qwen3:30b": "qwen3-32b",
+        "qwen3:32b": "qwen3-32b",
+    }
+
     async def fetch_model_list(self) -> list[dict]:
         """获取模型列表"""
-        await self.init_auth()
-
         params = {'type': 'all'}
-        url = f"{self.BASE_URL}/ai/portal/wenc/v2/openai/chat/queryModels"
-        headers = self._build_chat_headers(params)
+        resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/queryModels", params)
+        model_list = resp.get('data', [])
 
-        logger.debug(f"[EaiChat] {self.username} 获取模型列表")
+        models = []
+        seen_aliases = set()
+        EaiChatProvider._model_key_map.clear()
 
-        async with aiohttp.ClientSession() as session:
-            logger.debug(f"{url}\nparams: {params},headers: {json.dumps(headers, ensure_ascii=False, indent=4) }")
-            async with session.get(url, headers=headers, params=params, proxy=self.proxy) as response:
-                resp_text = await response.text()
-                logger.debug(f"[EaiChat] 模型列表响应: status={response.status}, body={resp_text[:500]}")
+        for m in model_list:
+            raw_model = m.get('model', '')
+            key_model = m.get('keyModel', '')
+            model_name = m.get('modelName', m.get('name', ''))
 
-                resp = json.loads(resp_text)
-                model_list = resp.get('data', [])
+            if not raw_model:
+                continue
 
-                models = []
-                for m in model_list:
-                    model_name = m.get('model', m.get('name', ''))
-                    key_model = m.get('keyModel', '')
-                    models.append({"id": model_name, "name": model_name})
-                    # 更新类级别的 keyModel 映射
-                    EaiChatProvider._model_key_map[model_name] = key_model
+            # 解析 model 字段: "id1,id2;weight1,weight2" -> 提取模型ID列表
+            model_ids = raw_model.split(';')[0].split(',') if ';' in raw_model else raw_model.split(',')
 
-                logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
-                return models
+            for mid in model_ids:
+                mid = mid.strip()
+                if not mid:
+                    continue
+
+                # 获取别名
+                alias = self.MODEL_ALIAS_MAP.get(mid, mid)
+
+                if alias in seen_aliases:
+                    # 已存在，追加 keyModel 映射
+                    if mid not in EaiChatProvider._model_key_map:
+                        EaiChatProvider._model_key_map[mid] = key_model
+                    continue
+
+                seen_aliases.add(alias)
+                EaiChatProvider._model_key_map[mid] = key_model
+                # 别名也映射到同一个 keyModel
+                if alias != mid:
+                    EaiChatProvider._model_key_map[alias] = key_model
+
+                metadata = {}
+                try:
+                    metadata = json.loads(m.get('metadata', '{}'))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+                models.append({
+                    "id": alias,
+                    "name": model_name or alias,
+                    "owned_by": "eaichat",
+                    "created": int(time.time()),
+                    "object": "model",
+                    "max_tokens": 131072,
+                    "function_calling": True,
+                    "auto_search": True,
+                    "auto_thinking": metadata.get('hasThinkMode', False),
+                    "capabilities": {},
+                })
+
+        logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
+        return models
+
+    async def get_tenant_info(self):
+        resp = await self.send_request("GET", "/ai/portal/wenc/v2/user/queryUserTenantInfo", is_auth=False)
+        return resp['data']['data'][0]['tenantId']
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
-        self,
-        model_id: str,
-        messages: list[dict],
-        **kwargs
+            self,
+            model_id: str,
+            messages: list[dict],
+            **kwargs
     ) -> AsyncGenerator[dict, None]:
         """EAI Chat 流式聊天"""
         await self.init_auth()
@@ -125,35 +198,26 @@ class EaiChatProvider(BaseProvider):
 
         # 合并消息
         tools = kwargs.get('tools')
-        tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.prepare_messages(messages, tools_prompt)
 
         data = {
             "key_model": key_model,
             "messages": [
-                {
-                    "role": "user",
-                    "content": combined_content,
-                    "verify_id": "",
-                    "ref": ""
-                }
+                dict(i, verify_id=str(uuid.uuid4()), ref=dict(type="file", file=[]))
+                for i in messages
             ],
             "stream": True,
-            "client_retry": False,
-            "web_search": kwargs.get('auto_search', False),
+            "client_retry": True,
+            "web_search": kwargs.get('auto_search', True),
             "tenantId": self.tenant_id,
+            "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
 
         url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
-        headers = self._build_chat_headers(data=data)
+        send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
+        headers = self._build_chat_headers(data=send_data)
 
-        logger.debug(f"[EaiChat] stream request: key_model={key_model}, content_len={len(combined_content)}, enable_thinking={data['enable_thinking']}, tenantId={self.tenant_id}")
-        logger.debug(f"[EaiChat] stream request body: {json.dumps(data, ensure_ascii=False)[:500]}")
-
-        async for message in self.send_sse_request(
-            "POST", url, headers, data=json.dumps(data)
-        ):
+        async for message in self.send_sse_request("POST", url, headers, data=send_data):
             logger.debug(f"[EaiChat] SSE raw: {message[:300]}")
 
             if not message.strip():
@@ -163,7 +227,8 @@ class EaiChatProvider(BaseProvider):
             if message.strip().startswith("{"):
                 try:
                     error_data = json.loads(message.strip())
-                    logger.warning(f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                    logger.warning(
+                        f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
                     continue
                 except json.JSONDecodeError:
                     pass
@@ -177,12 +242,14 @@ class EaiChatProvider(BaseProvider):
                 # 可能是状态事件（如 conversation_id, status 等）
                 status = event_data.get("status", "")
                 if status:
-                    logger.debug(f"[EaiChat] SSE status event: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+                    logger.debug(
+                        f"[EaiChat] SSE status event: status={status}, conversation_id={event_data.get('conversation_id', '')}")
                 continue
 
             delta = choices[0].get("delta", {})
             content = delta.get("content", "")
             delta_type = delta.get("type", "text")
+            tool_calls = delta.get("tool_calls", [])
 
             # type="thinking" 表示思考内容
             if delta_type == "thinking":
@@ -191,6 +258,14 @@ class EaiChatProvider(BaseProvider):
             # reasoning_content (OpenAI 格式兼容)
             elif delta.get("reasoning_content"):
                 yield {"thinking": delta["reasoning_content"], "content": "", "tool_calls": []}
+            # tool_calls
+            elif tool_calls:
+                # eaichat 返回的 arguments 是 dict，转成 JSON 字符串
+                for tc in tool_calls:
+                    func = tc.get("function", {})
+                    if isinstance(func.get("arguments"), dict):
+                        func["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
+                yield {"content": "", "thinking": "", "tool_calls": tool_calls}
             # type="text" 或无 type，常规内容
             elif content:
                 yield {"content": content, "thinking": "", "tool_calls": []}
@@ -201,10 +276,10 @@ class EaiChatProvider(BaseProvider):
                 logger.debug(f"[EaiChat] SSE: status={status}, conversation_id={event_data.get('conversation_id', '')}")
 
     async def _do_non_stream_chat(
-        self,
-        model_id: str,
-        messages: list[dict],
-        **kwargs
+            self,
+            model_id: str,
+            messages: list[dict],
+            **kwargs
     ) -> dict:
         """EAI Chat 非流式聊天"""
         await self.init_auth()
@@ -218,37 +293,32 @@ class EaiChatProvider(BaseProvider):
         logger.debug(f"[EaiChat] non-stream chat: model_id={model_id}, key_model={key_model}")
 
         tools = kwargs.get('tools')
-        tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.prepare_messages(messages, tools_prompt)
 
         data = {
             "key_model": key_model,
             "messages": [
-                {
-                    "role": "user",
-                    "content": combined_content,
-                    "verify_id": "",
-                    "ref": ""
-                }
+                dict(i, verify_id=str(uuid.uuid4()), ref=dict(type="file", file=[]))
+                for i in messages
             ],
             "stream": False,
             "client_retry": False,
             "web_search": kwargs.get('auto_search', False),
             "tenantId": self.tenant_id,
+            "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
 
         url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
-        headers = self._build_chat_headers(data=data)
+        send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
+        headers = self._build_chat_headers(data=send_data)
 
-        logger.debug(f"[EaiChat] non-stream request body: {json.dumps(data, ensure_ascii=False)[:500]}")
+        logger.debug(f"[EaiChat] non-stream request body: {send_data[:500]}")
 
         full_content = ""
         full_thinking = ""
+        full_tool_calls = []
 
-        async for message in self.send_sse_request(
-            "POST", url, headers, data=json.dumps(data)
-        ):
+        async for message in self.send_sse_request("POST", url, headers, data=send_data):
             logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
 
             if not message.strip():
@@ -258,9 +328,11 @@ class EaiChatProvider(BaseProvider):
             if message.strip().startswith("{"):
                 try:
                     error_data = json.loads(message.strip())
-                    logger.warning(f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                    logger.warning(
+                        f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
                     continue
                 except json.JSONDecodeError:
+                    logger.debug(message)
                     pass
 
             event_type, event_data = self.parse_sse_type(message)
@@ -271,26 +343,34 @@ class EaiChatProvider(BaseProvider):
             if not choices:
                 continue
 
-            delta = choices[0].get("delta", {})
+            # 非流式响应用 message，流式用 delta，两者都尝试
+            delta = choices[0].get("delta") or choices[0].get("message", {})
             content = delta.get("content", "")
             delta_type = delta.get("type", "text")
+            tool_calls = delta.get("tool_calls", [])
 
             if delta_type == "thinking":
                 full_thinking += content
             elif delta.get("reasoning_content"):
                 full_thinking += delta["reasoning_content"]
+            elif tool_calls:
+                full_tool_calls.extend(tool_calls)
             elif content:
                 full_content += content
 
-        logger.debug(f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}")
+        logger.debug(f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}, tool_calls={len(full_tool_calls)}")
 
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
+        if parsed_tool_calls:
+            full_tool_calls.extend(parsed_tool_calls)
+
+        all_tool_calls = full_tool_calls if full_tool_calls else (parsed_tool_calls or None)
 
         completion_id = generate_completion_id()
         return self.build_openai_response(
             completion_id, model_id, cleaned_content,
             thinking=full_thinking,
-            tool_calls=parsed_tool_calls if parsed_tool_calls else None
+            tool_calls=all_tool_calls
         )
 
     # ==================== 内部方法 ====================
@@ -303,65 +383,47 @@ class EaiChatProvider(BaseProvider):
         # 动态 headers
         headers['Web-Random'] = random_str = uuid.uuid4().hex[:8]
         headers['Web-Timestamp'] = timestamp = str(int(time.time() * 1000) + 1)
+        if self.tenant_id is not None:
+            headers['X-Eai-Tenant-id'] = str(self.tenant_id)
         headers['X-Client-Trace-Id'] = str(uuid.uuid4())
-        # headers['X-Eai-Xuid'] = f"pubweb_{uuid.uuid4()}"
-        headers['X-Eai-Xuid'] = "pubweb_ce81d0b3-8c3b-4a02-8522-7988cb605ba5"
-
-        # 使用配置的 tenant_id 替换默认值
-        if self.tenant_id:
-            headers['X-Eai-Tenant-Id'] = str(self.tenant_id)
-
-        # Cookie
-        cookie_parts = []
-        if self.yl_token:
-            cookie_parts.append(f"YL-Token={self.yl_token}")
-        if self.yl_ssid:
-            cookie_parts.append(f"YL-Ssid={self.yl_ssid}")
-            cookie_parts.append(f"ai_token={self.ai_token}")
-        if cookie_parts:
-            headers['Cookie'] = '; '.join(cookie_parts)
-
-        sk = 'xrBgolGYkoyGvW83sSb139v5r3mS7/ui050zI/V24r4rWAeyGG/CIFto6Ruk 34jf'
-        sign_dict = {
-            "timestamp": timestamp,
-            "random": random_str,
-            "sk": sk
-        }
-
-        # 混入 params
-        if params:
-            sign_dict.update(params)
-
-        # 混入 data (如果是 JSON 格式，通常需要先序列化或平铺)
-        if data:
-            if isinstance(data, dict):
-                sign_dict.update(data)
-            else:
-                # 某些实现中，非字典类型的 data 可能会有不同的处理逻辑
-                pass
-
-        # 3. 字典序排序并拼接字符串
-        # 逻辑：将所有 key 按字母顺序排列，拼成 k1=v1&k2=v2...
-        sorted_keys = sorted(sign_dict.keys())
-        sign_str = "&".join([f"{k}={sign_dict[k]}" for k in sorted_keys if sign_dict[k] is not None])
-
+        headers['X-Eai-Xuid'] = f"pubweb_{self.xuid}"
+        headers['Cookie'] = f'YL-Token={self.token};'
         # 4. 计算 MD5 哈希
-        signature = hashlib.md5(sign_str.encode('utf-8')).hexdigest()
-
+        signature = self.generate_signature(random_str, timestamp, params, data)
         headers['Web-Signature'] = signature
-        headers['Cookue'] = 'vid=4vqDKRhXvpQIyWKa5zW3nHueCxWFIDcxinYcgRUMn6aLq5mWceaPyeI5CKRnfUPO; ct_m_track=source_googleGDN-medium_cpm-content_se1557149; desktopUuid=a1b4499d-abb3-4436-8d61-fdcf13dedb9b; ct_tgc=bd30e2ea-7be4-46aa-a9de-0e4d336668e3; ct_m_dvc_id=71c866a325ec522d4a18d097b6226fec; Hm_lvt_4b4ce93f1c92033213556e55cb65769f=1775711657,1776649520; HMACCOUNT=26694EDD60124996; ct-r-site=prod; ct_m_cat2_time=1776649949902; ct_m_cat2_id=10001.0.32; ct_ss=YQC7cHnP3tXiNaNYdcX2yIwuFZe9LdZk; ct_current=dBUWKPXorQy6EpN8; AuthProxySessionId=3fe98d46-1595-44a5-b01d-5864f23e8fdd; AuthProxyTenantSessionId=3fe98d46-1595-44a5-b01d-5864f23e8fdd; ai_token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJ1aWQiOiI1NzE2NyIsImFjY291bnRJZCI6IjM5OTg4ZmJjMDUzNjQ2YzE5OWY0NDUxZDBiMGNiZWYwIiwicm9sZSI6IiIsImV4cCI6MTc3NjkxMzgyMiwidXNlck5hbWUiOiLnhormtqYiLCJ1c2VySWQiOiI5YWZlYjE1MWE1MGY0ZDczOTNhMzhkN2IwYmZkZThlZCIsImVtYWlsIjoiOTc4NzA1MzcxM0BjbG91ZGNvbXB1dGVyLmNoaW5hdGVsZWNvbS5jbiJ9.-V7AsAOI3vxdM0yQ0a6sS8Bt04GVMgs-iZBum3jwuuL6ypyMFyzNZhqrO4J-9LqJ3J9zo-3Ln8pXHspTmvnQHQ; ct_user=57167; ct_m_sid2=1776654623993-qaJ9gVucmh; Hm_lpvt_4b4ce93f1c92033213556e55cb65769f=1776654768; ct_m_pvid=15; ct_m_label_id=41; ct_tt=1776654805310; YL-Ssid=49457e3454fae0f2083de43f24f76db8; YL-Token=eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3NDQyMTkxLCJ0b2tlbiI6IllMLVNTT0lBTS1lMGYxYmY5NTVjNzg0YzFmODFkODQ5Mjk2OWVmYTA1NyJ9.CZbRwzUs4P_rfTZfWRUOBTNt572MistJol2A5aK8wQc'
-
-        cookie_parts += [
-            "AuthProxySessionId=3fe98d46-1595-44a5-b01d-5864f23e8fdd",
-            "AuthProxyTenantSessionId=3fe98d46-1595-44a5-b01d-5864f23e8fdd",
-            "vid=4vqDKRhXvpQIyWKa5zW3nHueCxWFIDcxinYcgRUMn6aLq5mWceaPyeI5CKRnfUPO",
-        ]
-
-        logger.debug(f"[EaiChat] chat headers: Cookie={headers.get('Cookie', '')[:80]}, x-eai-tenant-id={headers.get('x-eai-tenant-id')}")
         return headers
 
+    def generate_signature(self, random_str, timestamp, params=None, data=None):
+        # 1. 参数排序拼接
+        param_str = ""
+        if params:
+            filtered = {k: v for k, v in params.items() if v is not None}
+            sorted_params = sorted(filtered.items(), key=lambda x: x[0])
+            param_str = "&".join(f"{k}={v}" for k, v in sorted_params)
+
+        # 2. data 的 MD5
+        data_md5 = ""
+        if data:
+            data_md5 = hashlib.md5(data.encode('utf-8')).hexdigest()
+
+        # 3. 拼接
+        combined = param_str
+        if data_md5:
+            combined = f"{combined}&{data_md5}" if combined else data_md5
+
+        # 4. 构建签名字符串
+        if combined:
+            sign_str = f"{combined}&{self.sk}&{timestamp}&{random_str}"
+        else:
+            sign_str = f"{self.sk}&{timestamp}&{random_str}"
+
+        # 5. SHA256
+        sign = hashlib.sha256(sign_str.encode('utf-8')).hexdigest()
+
+        return sign
+
     # ==================== 清除对话 ====================
-    async def clear_conversations(self, max_age_hours: int = 2) -> int:
+    async def clear_conversations(self, max_age_hours: int = 2):
         """清除所有对话（需通过类级别锁调用，确保同一渠道不并发）
 
         Args:
@@ -370,106 +432,80 @@ class EaiChatProvider(BaseProvider):
         Returns:
             删除的对话数量（成功返回 1，失败返回 0）
         """
-        await self.init_auth()
-
-        url = f"{self.BASE_URL}/ai/portal/wenc/v2/openai/chat/removeConversation"
         params = {'isClearAll': 'true'}
-        headers = self._build_chat_headers(params)
+        resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
+        if resp.get('resultCode') != 0:
+            logger.error(f"{self.username}清除历史对话失败")
+        return 1 if resp.get('resultCode') == 0 else 0
 
-        logger.info(f"[EaiChat] {self.username} 清除所有对话")
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, headers=headers, proxy=self.proxy) as response:
-                resp_text = await response.text()
-                logger.debug(f"[EaiChat] {self.username} 清除对话响应: status={response.status}, body={resp_text[:200]}")
-
-                if response.status == 200:
-                    logger.info(f"[EaiChat] {self.username} 对话清除成功")
-                    return 1
-                else:
-                    logger.error(f"[EaiChat] {self.username} 对话清除失败: HTTP {response.status}")
-                    return 0
+def decrypt_skcache(skcache_base64, client_key):
+    key = client_key.encode('utf-8')
+    ciphertext = base64.b64decode(skcache_base64)
+    cipher = AES.new(key, AES.MODE_ECB)
+    plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
+    return plaintext.decode('utf-8')
 
 
 async def main():
-    # ===== 在这里填写你的 cookie 参数 =====
-    YL_TOKEN = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3NDUyODcxLCJ0b2tlbiI6IllMLVNTT0lBTS1iZmNiYjgzOWIzNGE0ZmJkODg3MzVmNTJmYzg1MzMyMCJ9.yXJZH4bFSBFO5OgyF_wIWhZ04Oey3-WxTzJNJY1bs_0"
-    YL_SSID = "2c126cadcf80a0cab82445a0476d3cff"
-    ai_token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJ1aWQiOiI1NzE2NyIsImFjY291bnRJZCI6IjM5OTg4ZmJjMDUzNjQ2YzE5OWY0NDUxZDBiMGNiZWYwIiwicm9sZSI6IiIsImV4cCI6MTc3NjkxMzgyMiwidXNlck5hbWUiOiLnhormtqYiLCJ1c2VySWQiOiI5YWZlYjE1MWE1MGY0ZDczOTNhMzhkN2IwYmZkZThlZCIsImVtYWlsIjoiOTc4NzA1MzcxM0BjbG91ZGNvbXB1dGVyLmNoaW5hdGVsZWNvbS5jbiJ9.-V7AsAOI3vxdM0yQ0a6sS8Bt04GVMgs-iZBum3jwuuL6ypyMFyzNZhqrO4J-9LqJ3J9zo-3Ln8pXHspTmvnQHQ"
-    TENANT_ID = ""
+    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTUxODM3LCJ0b2tlbiI6IllMLVNTT0lBTS04MTkyZGQwODcwZWM0NjQ3YjYwYTYwMTEwNzkzN2Q4MyJ9.-R2Xxj2V7i6W6G6pyDDskBsRg3wO2d5UEGPBpAFxQ88"
+    sk = '73158b0bd8194d0598a1718a1151bf64'
     USERNAME = "test"
 
     provider = EaiChatProvider(
         username=USERNAME,
         password="",
-        yl_token=YL_TOKEN,
-        yl_ssid=YL_SSID,
-        ai_token=ai_token,
-        tenant_id=TENANT_ID,
+        token=token,
+        sk=sk
     )
-
-    # 1. 验证 cookie
-    print("=" * 60)
-    print("Step 1: 验证 cookie")
-    print("=" * 60)
-    try:
-        await provider.init_auth()
-        print(f"✅ cookie 配置有效")
-        print(f"  yl_token: {provider.yl_token[:30]}...")
-        print(f"  yl_ssid: {provider.yl_ssid[:30] if provider.yl_ssid else 'None'}...")
-        print(f"  tenant_id: {provider.tenant_id}")
-    except Exception as e:
-        print(f"❌ cookie 配置无效: {e}")
-        return
 
     # 2. 获取模型列表
     print("=" * 60)
     print("Step 2: 获取模型列表")
     print("=" * 60)
-    try:
-        models = await provider.fetch_model_list()
-        print(f"✅ 获取到 {len(models)} 个模型")
-        for m in models:
-            key_model = EaiChatProvider._model_key_map.get(m['id'], '???')
-            print(f"  {m['id']} → keyModel={key_model}")
-    except Exception as e:
-        print(f"❌ 获取模型列表失败: {traceback.format_exc()}")
-        return
+    models = await provider.fetch_model_list()
+    print(f"✅ 获取到 {len(models)} 个模型")
+    logger.debug(models)
 
-    # 3. 获取 tenantId (单独调用查询接口)
-    print("=" * 60)
-    print("Step 3: 获取 tenantId")
-    print("=" * 60)
-    try:
-        url = f"{EaiChatProvider.BASE_URL}/ai/portal/wenc/v2/openai/chat/queryTenantId"
-        headers = provider._build_chat_headers()
-        import aiohttp
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, proxy=provider.proxy) as response:
-                resp_text = await response.text()
-                print(f"  HTTP status: {response.status}")
-                print(f"  Response: {resp_text[:300]}")
-                try:
-                    resp = json.loads(resp_text)
-                    tenant_id_from_api = resp.get('data', {}).get('tenantId', resp.get('data', {}).get('tenant_id'))
-                    print(f"  tenantId from API: {tenant_id_from_api}")
-                except json.JSONDecodeError:
-                    pass
-    except Exception as e:
-        print(f"❌ 获取 tenantId 失败: {e}")
-
-    # 4. 流式聊天测试
     print("=" * 60)
     print("Step 4: 流式聊天测试")
     print("=" * 60)
 
-    # 选择第一个模型进行测试
-    if not models:
-        print("❌ 无可用模型，跳过聊天测试")
-        return
-
     test_model = models[0]['id']
-    test_messages = [{"role": "user", "content": "你好，请简单介绍一下你自己"}]
+    # test_messages = [{"role": "user", "content": "你好，请简单介绍一下你自己"}]
+    test_messages = [
+        {"role": "system", "content": "你是一个专业的Python编程助手"},
+        {"role": "user", "content": "什么是装饰器？"},
+        {"role": "assistant", "content": "装饰器是Python中一种用于修改函数行为的语法糖..."},
+        {"role": "user", "content": "请给我一个简单的装饰器示例"}
+    ]
+
+    test_messages = [{"role": "user", "content": "今天北京天气怎么样？"}]
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取指定城市的天气信息",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名称，如：北京、上海"
+                        },
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                            "description": "温度单位"
+                        }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }
+    ]
 
     print(f"  测试模型: {test_model}")
     print(f"  测试消息: {test_messages}")
@@ -478,7 +514,7 @@ async def main():
     try:
         full_content = ""
         full_thinking = ""
-        async for chunk in provider._do_stream_chat(test_model, test_messages):
+        async for chunk in provider._do_stream_chat(test_model, test_messages, tools=tools):
             if chunk.get("thinking"):
                 full_thinking += chunk["thinking"]
                 print(f"[思考] {chunk['thinking']}")
@@ -489,7 +525,7 @@ async def main():
         print(f"  总内容长度: {len(full_content)}")
         print(f"  总思考长度: {len(full_thinking)}")
     except Exception as e:
-        print(f"❌ 流式聊天失败: {e}")
+        print(f"❌ 流式聊天失败: {traceback.format_exc()}")
 
     # 5. 清除对话
     print("=" * 60)

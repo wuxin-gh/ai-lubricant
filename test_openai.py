@@ -14,7 +14,7 @@ BASE_URL = "http://127.0.0.1:8001/v1"
 # BASE_URL = "http://10.31.2.56:3006/v1"
 API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
 MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
-MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
+MODEL = "deepseek-v4"  # 根据实际可用模型调整
 
 
 def get_client():
