@@ -186,7 +186,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 if pool and pool.retry_on_429 and current_client:
                     # 标记当前账号冷却，添加到已尝试列表
                     username = current_client.username
-                    tried_accounts.append(username)
+                    tried_accounts.append((current_provider_name, username))
                     pool.mark_account_429(username)
                     logger.info(f"[429_retry] 账号 {username} 遇到 429，尝试切换账号 (retry={retry_count + 1}/{max_retries})")
                     continue

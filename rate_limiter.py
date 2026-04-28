@@ -64,7 +64,7 @@ class AccountClient:
         self._lock = asyncio.Lock()
         self._cooldown_until: float = 0  # 冷却时间戳
 
-    async def is_available(self) -> bool:
+    async def is_available(self, record_request: bool = True) -> bool:
         """检查是否可用"""
         now = time.time()
 
@@ -78,7 +78,8 @@ class AccountClient:
             if len(self._requests) >= self.rpm_limit:
                 return False
 
-            self._requests.append(now)
+            if record_request:
+                self._requests.append(now)
             return True
 
     def set_cooldown(self, seconds: int = 60):
@@ -374,8 +375,8 @@ class ModelClientPool:
             await pool.clean_message(max_age_hours)
 
     @classmethod
-    async def get_client(cls, model_id: str) -> BaseProvider | None:
-        """获取模型的可用客户端，依次尝试所有提供商"""
+    async def _get_random_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
+        """直接从支持模型的所有可用账号中随机获取客户端及提供商名称"""
         providers = cls._model_providers.get(model_id)
 
         if not providers:
@@ -385,46 +386,42 @@ class ModelClientPool:
                 detail=f"模型 `{model_id}` 不存在"
             )
 
-        errors = []
+        exclude_accounts = exclude_accounts or []
+        available_clients = []
+
         for provider_name in providers:
             pool = cls._provider_pools.get(provider_name)
             if not pool:
                 continue
 
-            client = await pool.get_available_client()
-            if client is None:
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"模型 '{model_id}' 所有提供商不可用: {', '.join(errors)}"
-                )
+            for account_client in pool.clients:
+                if (provider_name, account_client.username) in exclude_accounts:
+                    continue
 
-            return client
-        return None
+                if await account_client.is_available(record_request=False):
+                    available_clients.append((provider_name, account_client))
 
-    @classmethod
-    async def get_client_with_provider(cls, model_id: str, exclude_accounts: list[str] = None) -> tuple[BaseProvider, str]:
-        """获取模型的可用客户端及提供商名称，支持排除账号"""
-        providers = cls._model_providers.get(model_id)
-
-        if not providers:
+        if not available_clients:
             raise HTTPException(
-                status_code=400,
-                detail=f"模型 `{model_id}` 不存在"
+                status_code=429,
+                detail=f"模型 '{model_id}' 所有账号不可用"
             )
 
-        for provider_name in providers:
-            pool = cls._provider_pools.get(provider_name)
-            if not pool:
-                continue
+        provider_name, account_client = random.choice(available_clients)
+        if not await account_client.is_available():
+            return await cls._get_random_available_client_with_provider(model_id, exclude_accounts)
+        return account_client.provider, provider_name
 
-            client = await pool.get_available_client(exclude_accounts)
-            if client:
-                return client, provider_name
+    @classmethod
+    async def get_client(cls, model_id: str) -> BaseProvider | None:
+        """直接从支持模型的所有可用账号中随机获取客户端"""
+        client, _ = await cls._get_random_available_client_with_provider(model_id)
+        return client
 
-        raise HTTPException(
-            status_code=429,
-            detail=f"模型 '{model_id}' 所有账号不可用"
-        )
+    @classmethod
+    async def get_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
+        """直接从支持模型的所有可用账号中随机获取客户端及提供商名称，支持排除账号"""
+        return await cls._get_random_available_client_with_provider(model_id, exclude_accounts)
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:

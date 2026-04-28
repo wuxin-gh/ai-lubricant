@@ -84,17 +84,16 @@ class EaiChatProvider(BaseProvider):
         async with aiohttp.ClientSession() as session:
             async with session.request(method, url, headers=headers, params=params, proxy=self.proxy) as response:
                 resp_text = await response.text()
-                logger.debug(resp_text)
                 return json.loads(resp_text)
 
     # ==================== 模型列表 ====================
     # 模型ID别名映射：将渠道返回的原始模型ID映射为友好的别名
     MODEL_ALIAS_MAP: dict[str, str] = {
         # DeepSeek 系列
-        "deepseek-v4-hw-api": "deepseek-v4",
-        "deepseek-v4-api": "deepseek-v4",
-        "sglang-deepseek-v4-self-api": "deepseek-v4",
-        "deepseek-v4-ctyunmass-api": "deepseek-v4",
+        "deepseek-v4-hw-api": "deepseek-v4-pro",
+        "deepseek-v4-api": "deepseek-v4-pro",
+        "sglang-deepseek-v4-self-api": "deepseek-v4-pro",
+        "deepseek-v4-ctyunmass-api": "deepseek-v4-pro",
         "baidu-deepseek": "deepseek-v3.2",
         "siliconflow-deepseek-reasoner": "deepseek-v3.2",
         "hs-deepseek-r1": "deepseek-v3.2",
@@ -540,4 +539,5 @@ async def main():
 
 # ==================== 调试脚本 ====================
 if __name__ == "__main__":
-    asyncio.run(main())
+    print(decrypt_skcache('X/BTsTs3uh36qkVzzsmzIE+1NnOF2PWWDvnjIt5JR5V0721dj/v1+Vd/DT0L rAZD', "iJ:M%w38}SPsqOoG"))
+    # asyncio.run(main())
