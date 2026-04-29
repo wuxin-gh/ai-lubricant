@@ -14,6 +14,7 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
+from model_metadata import apply_model_metadata
 
 
 user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
@@ -157,18 +158,16 @@ class EaiChatProvider(BaseProvider):
                 except (json.JSONDecodeError, TypeError):
                     pass
 
-                models.append({
+                model = {
                     "id": alias,
                     "name": model_name or alias,
                     "owned_by": "eaichat",
                     "created": int(time.time()),
                     "object": "model",
-                    "max_tokens": 131072,
-                    "function_calling": True,
-                    "auto_search": True,
                     "auto_thinking": metadata.get('hasThinkMode', False),
                     "capabilities": {},
-                })
+                }
+                models.append(apply_model_metadata(self.PROVIDER_NAME, model))
 
         logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
         return models

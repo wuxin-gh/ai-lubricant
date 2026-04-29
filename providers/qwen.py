@@ -13,6 +13,7 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from rd import JdbcClient
+from model_metadata import apply_model_metadata
 
 
 class QwenProvider(BaseProvider):
@@ -119,10 +120,10 @@ class QwenProvider(BaseProvider):
         await self.init_auth()
         resp = await self.send_request("GET", "/api/models", )
         return [
-            {
+            apply_model_metadata(self.PROVIDER_NAME, {
                 "id": m["id"], "name": m.get("name", m["id"]),
-                "max_context_tokens": m.get('meta', {}).get('max_context_length', 65536),
-                "max_tokens": m.get('meta', {}).get('max_context_length', 65536),
+                "max_context_tokens": m.get('meta', {}).get('max_context_length'),
+                "max_tokens": m.get('meta', {}).get('max_context_length'),
                 'owned_by': 'qwen',
                 "object": "model",
                 "created": int(time.time()),
@@ -131,7 +132,7 @@ class QwenProvider(BaseProvider):
                 'capabilities': m.get('meta', {}).get('capabilities', {}),
                 'multimodal': m.get('meta', {}).get('modality', ["text"]),
                 'function_calling': True,
-            } for m in resp['data']]
+            }) for m in resp['data']]
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(

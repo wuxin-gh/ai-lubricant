@@ -285,6 +285,20 @@
           "proxy": null
         }
       ]
+    },
+    "puter": {
+      "enabled": false,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "accounts": [
+        {
+          "username": "759574229@qq.com",
+          "password": "Wuxin@123",
+          "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXBlIjoiZ3VpIiwidmVyc2lvbiI6IjAuMC4wIiwidXVpZCI6IjU2MzJjNGYyLTkyYzAtNDgxYi04N2YwLWQ1YzQ4MTJjNDc3MCIsInVzZXJfdWlkIjoiY2JiM2Q1OGQtOTA3ZS00NTFkLWE4YzAtNWI4YWUxMGJhMzRiIiwiaWF0IjoxNzc3NDU4NjM4fQ.JrrUPP8a8d-ygtRKx4EPCZkiTa1Wc6YswGkFLkz1TBY",
+          "proxy": null
+        }
+      ]
     }
   },
   "model_refresh": {

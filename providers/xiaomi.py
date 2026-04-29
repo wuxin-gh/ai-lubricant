@@ -12,6 +12,7 @@ from providers.base import BaseProvider
 from auto_tool import AutoTool
 from rd import JdbcClient
 from tool_utils import check_tool_call_start
+from model_metadata import apply_model_metadata
 
 
 class XiaomiProvider(BaseProvider):
@@ -106,8 +107,8 @@ class XiaomiProvider(BaseProvider):
                 resp = json.loads(await response.text())
                 if resp.get('code') != 0:
                     logger.warning(f"[Xiaomi.clear] {self.username} check auth failed: {resp}")
-                    return True
-        return False
+                    return False
+        return True
 
     async def clear_conversations(self, max_age_hours: int = 2) -> int:
         """清除过期对话
@@ -208,7 +209,7 @@ class XiaomiProvider(BaseProvider):
                         multimodal = ["text", "image", "video"]
                     elif m.get('pageType') == 'tts':
                         multimodal = ["video"]
-                    models.append({
+                    model = {
                         "id": model_id,
                         "name": m.get("name", model_id),
                         'owned_by': 'xiaomi',
@@ -221,7 +222,8 @@ class XiaomiProvider(BaseProvider):
                         'capabilities': {},
                         'multimodal': multimodal,
                         'function_calling': True,
-                    })
+                    }
+                    models.append(apply_model_metadata(self.PROVIDER_NAME, model))
                 return models
 
     # ==================== 聊天接口 ====================

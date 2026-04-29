@@ -10,6 +10,7 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
+from model_metadata import apply_model_metadata
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
@@ -145,7 +146,7 @@ class ZenmuxProvider(BaseProvider):
                         'input_modalities': item.get('input_modalities', ['text']),
                         'output_modalities': item.get('output_modalities', ['text']),
                     }
-                    models.append(_model)
+                    models.append(apply_model_metadata(self.PROVIDER_NAME, _model))
                 return models
 
     def _resolve_model_id(self, model_id: str) -> str:

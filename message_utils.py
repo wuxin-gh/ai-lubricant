@@ -292,8 +292,8 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
         if msg.get("role") == "assistant" and msg.get("reasoning_content")
     )
     input_summary_json = json.dumps(input_summaries, ensure_ascii=False)
-    if len(input_summary_json) > 4000:
-        input_summary_json = input_summary_json[:4000] + "...[truncated]"
+    if len(input_summary_json) > 500:
+        input_summary_json = input_summary_json[:500] + "...[truncated]"
     logger.debug(f"anthropic_to_openai_messages - tools_count={len(kwargs.get('tools') or [])}, "
                  f"thinking_enabled={kwargs.get('thinking_enabled')}, "
                  f"messages_count={len(messages)}, assistant_reasoning_count={assistant_reasoning_count}, "

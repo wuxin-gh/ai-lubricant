@@ -1,6 +1,7 @@
 """Jiekou AI 模型提供商"""
 import asyncio
 import json
+import time
 import uuid
 
 import aiohttp
@@ -8,6 +9,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 from providers.base import BaseProvider
+from model_metadata import apply_model_metadata
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
@@ -79,12 +81,16 @@ class JiekouProvider(BaseProvider):
                 for m in resp.get("models", []):
                     model_id = m.get("modelId")
                     if model_id and m.get("hasQuota"):
-                        models.append({
+                        model = {
                             "id": model_id,
                             "name": model_id,
+                            "owned_by": "jiekou",
+                            "created": int(time.time()),
+                            "object": "model",
                             "rpm_limit": m.get("rpmLimit", 3),
                             "has_quota": m.get("hasQuota", True)
-                        })
+                        }
+                        models.append(apply_model_metadata(self.PROVIDER_NAME, model))
                 return models
 
     # ==================== 聊天接口 ====================
