@@ -17,6 +17,9 @@ MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
 MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
 IMAGE_MODEL = "gpt-image-2"
 
+BASE_URL = 'https://api-ai.gitcode.com/v1'
+API_KEY = 'xatibPk2E4KzKwjVgPsKfDbA'
+MODEL = 'zai-org/GLM-5-FP8'
 
 def get_client():
     return OpenAI(base_url=BASE_URL, api_key=API_KEY)
@@ -67,6 +70,7 @@ def test_basic_completion():
         messages=[{"role": "user", "content": "你好，请用一句话介绍你自己"}],
         stream=False
     )
+    print(response)
 
     print(f"Response: {response.choices[0].message.content}")
 

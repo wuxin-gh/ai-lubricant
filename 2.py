@@ -1,9 +1,5 @@
-import requests
+import json
 
-API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"
-headers = {
-    "Authorization": f"Bearer {API_KEY}"
-}
-r = requests.get('http://localhost:8001/v1/models',headers=headers)
-print(r.text)
-
+with open('model_metadata.json', 'r') as f:
+    data = {i['id']: i for i in json.load(f)['models']['data']}
+    print(json.dumps(data, indent=4, ensure_ascii=False))

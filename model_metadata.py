@@ -6,6 +6,8 @@
 import json
 from pathlib import Path
 
+from loguru import logger
+
 CONFIG_PATH = Path(__file__).with_name("model_metadata.json")
 
 FALLBACK_DEFAULT_MODEL_METADATA = {

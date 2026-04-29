@@ -296,8 +296,7 @@ async def main():
         }
     provider = PuterProvider(**config)
     model_list = await provider.fetch_model_list()
-    for model in model_list:
-        logger.debug(model_list)
+    provider.send_sse_request()
 
 if __name__ == '__main__':
     asyncio.run(main())

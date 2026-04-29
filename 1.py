@@ -50,7 +50,7 @@ data = {
       "size": "1280x720",
       "prompt": "赛博朋克城市夜景，细雨蒙蒙，湿润的街道倒映着霓虹灯光，一个身穿透明发光雨衣的独行者站在路中央，四周是高耸的全息广告牌，中文字符和日文字符闪烁，电影级冷蓝与霓虹紫调色，体积雾，浅景深，照片级真实，8K超精细"
     },
-    "auth_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXBlIjoiZ3VpIiwidmVyc2lvbiI6IjAuMC4wIiwidXVpZCI6IjZjMjcyMGVkLWZmMWEtNDY4OC04YmI3LWRjNTQyMDY4ZGMwYSIsInVzZXJfdWlkIjoiYWNkNmM5ZWQtZjdmNi00YTViLThlMDktNmZlNTcxYWI4ODAzIiwiaWF0IjoxNzc2NzYxOTQ3fQ.DVFNBnEyHc31LoxBQSA69WfoO6wpTKh3ENgMrMUNEyI"
+    # "auth_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXBlIjoiZ3VpIiwidmVyc2lvbiI6IjAuMC4wIiwidXVpZCI6IjZjMjcyMGVkLWZmMWEtNDY4OC04YmI3LWRjNTQyMDY4ZGMwYSIsInVzZXJfdWlkIjoiYWNkNmM5ZWQtZjdmNi00YTViLThlMDktNmZlNTcxYWI4ODAzIiwiaWF0IjoxNzc2NzYxOTQ3fQ.DVFNBnEyHc31LoxBQSA69WfoO6wpTKh3ENgMrMUNEyI"
 }
 r = requests.post('https://api.puter.com/drivers/call', data=json.dumps(data, ensure_ascii=False), headers=headers)
 print(r.text)
