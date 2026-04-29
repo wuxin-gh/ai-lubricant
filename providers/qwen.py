@@ -54,7 +54,7 @@ class QwenProvider(BaseProvider):
     async def init_auth(self, is_check: bool = False, is_force: bool = False) -> bool:
         """登录获取 token"""
         if is_force is False:
-            if self.token is not None and is_check and await self.check_token():
+            if self.token is not None and is_check and await self.check_auth():
                 return True
             elif self.token is not None and is_check is False:
                 return True
@@ -108,8 +108,7 @@ class QwenProvider(BaseProvider):
     async def check_auth(self) -> bool:
         """检查认证状态"""
         resp = await self.send_request("GET", "/api/v1/auths/")
-        if resp.get('id') is None:
-            logger.error(f"账号：{self.username} 检查登录态异常")
+        return resp.get('id') is not None
 
     def is_init(self):
         return self.token is not None

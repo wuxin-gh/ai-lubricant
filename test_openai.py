@@ -14,7 +14,8 @@ BASE_URL = "http://127.0.0.1:8001/v1"
 # BASE_URL = "http://10.31.2.56:3006/v1"
 API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
 MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
-MODEL = "deepseek-v4"  # 根据实际可用模型调整
+MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
+IMAGE_MODEL = "gpt-image-2"
 
 
 def get_client():
@@ -504,6 +505,46 @@ def test_list_models():
         print(f"  - {model.id}")
 
 
+def test_image_generation():
+    """测试图片生成"""
+    print_separator("14. 图片生成")
+    client = get_client()
+
+    response = client.images.generate(
+        model=IMAGE_MODEL,
+        prompt="A serene landscape with mountains and a lake at sunset",
+        size="1024x1024",
+        quality="standard",
+        n=1,
+        response_format="url"
+    )
+
+    print(f"Created: {response.created}")
+    for i, img in enumerate(response.data):
+        url = img.url
+        print(f"  [{i}] url={url[:100]}..." if len(url) > 100 else f"  [{i}] url={url}")
+
+
+def test_image_generation_b64():
+    """测试图片生成 (b64_json)"""
+    print_separator("15. 图片生成 (b64_json)")
+    client = get_client()
+
+    response = client.images.generate(
+        model=IMAGE_MODEL,
+        prompt="A cute cat sitting on a desk",
+        size="1024x1024",
+        quality="standard",
+        n=1,
+        response_format="b64_json"
+    )
+
+    print(f"Created: {response.created}")
+    for i, img in enumerate(response.data):
+        b64 = img.b64_json or ""
+        print(f"  [{i}] b64_json len={len(b64)}, preview={b64[:50]}...")
+
+
 # ============ 主函数 ============
 
 def main():
@@ -528,6 +569,8 @@ def main():
         ("深度研究", test_deep_research),
         ("思考模式(流式)", test_thinking_stream),
         ("组合功能", test_combined_features),
+        ("图片生成", test_image_generation),
+        ("图片生成(b64_json)", test_image_generation_b64),
     ]
 
     print("\n可用测试:")

@@ -1,4 +1,5 @@
 """Zenmux AI 模型提供商"""
+import asyncio
 import json
 import time
 import uuid
@@ -55,7 +56,8 @@ class ZenmuxProvider(BaseProvider):
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=await response.text())
+                    logger.error(f"zenmux check {self.username} auth error, status code: {response.status}, detail: {await response.text()}")
+                    return False
                 return True
 
     async def clear_conversations(self, max_age_hours: int = 2) -> int:
@@ -127,8 +129,7 @@ class ZenmuxProvider(BaseProvider):
 
                     self._real_to_alias[real_id] = alias
                     self._alias_to_real[alias] = real_id
-
-                    models.append({
+                    _model = {
                         "id": alias,
                         "name": item.get("name", alias),
                         "owned_by": "zenmux",
@@ -140,8 +141,11 @@ class ZenmuxProvider(BaseProvider):
                         'auto_search': False,
                         'auto_thinking': True,
                         'capabilities': {},
-                        'multimodal': item['input_modalities'],
-                    })
+                        'icon_url': item.get('icon_url'),
+                        'input_modalities': item.get('input_modalities', ['text']),
+                        'output_modalities': item.get('output_modalities', ['text']),
+                    }
+                    models.append(_model)
                 return models
 
     def _resolve_model_id(self, model_id: str) -> str:
@@ -277,6 +281,182 @@ class ZenmuxProvider(BaseProvider):
         headers.update(self.extra_headers)
         return headers
 
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        """OpenAI 图片生成接口适配
+
+        OpenAI 入参: prompt, size, quality, n, response_format
+        Zenmux 接口: /api/v1/publishers/openai/models/{model}/predict
+        """
+        headers = self._build_headers()
+        real_model_id = self._resolve_model_id(model_id)
+        url = f"{self.API_URL}/v1/publishers/openai/models/{real_model_id}:predict"
+
+        # OpenAI size -> zenmux aspectRatio + sampleImageSize
+        size = kwargs.get("size", "1024x1024")
+        aspect_ratio = "1:1"
+        sample_image_size = "1K"
+        if size:
+            parts = size.split("x")
+            if len(parts) == 2:
+                w, h = int(parts[0]), int(parts[1])
+                if w == h:
+                    aspect_ratio = "1:1"
+                    if w >= 1792:
+                        sample_image_size = "2K"
+                    else:
+                        sample_image_size = "1K"
+                elif w > h:
+                    aspect_ratio = "16:9" if w / h >= 1.7 else "4:3"
+                    sample_image_size = "2K" if w >= 1792 else "1K"
+                else:
+                    aspect_ratio = "9:16" if h / w >= 1.7 else "3:4"
+                    sample_image_size = "2K" if h >= 1792 else "1K"
+
+        # OpenAI quality -> zenmux compressionQuality
+        quality = kwargs.get("quality", "standard")
+        compression_quality = 75 if quality == "standard" else 90
+
+        # OpenAI n -> zenmux sampleCount
+        sample_count = kwargs.get("n", 1)
+
+        # OpenAI response_format -> zenmux mimeType
+        response_format = kwargs.get("response_format", "url")
+        if response_format == "b64_json":
+            mime_type = "image/jpeg"
+        else:
+            mime_type = "image/jpeg"
+
+        payload = {
+            "instances": [
+                {"prompt": prompt}
+            ],
+            "parameters": {
+                "sampleCount": sample_count,
+                "aspectRatio": aspect_ratio,
+                "outputOptions": {
+                    "mimeType": mime_type,
+                    "compressionQuality": compression_quality,
+                },
+                "sampleImageSize": sample_image_size,
+            }
+        }
+
+        logger.info(f"[Zenmux.generate_image] url={url}, model={real_model_id}, "
+                    f"size={size}, aspect_ratio={aspect_ratio}, "
+                    f"sample_count={sample_count}, response_format={response_format}")
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+                text = await response.text()
+                if response.status != 200:
+                    logger.error(f"[Zenmux.generate_image] {url =}, {payload = }\n{headers = }")
+                    logger.debug(f"[Zenmux.generate_image] {text}")
+                    raise HTTPException(status_code=response.status, detail=text)
+                logger.debug(f"[Zenmux.generate_image] {text}")
+
+                resp = json.loads(text)
+                predictions = resp.get("predictions", [])
+
+                # 构建 OpenAI 兼容的图片生成响应
+                data = []
+                for pred in predictions:
+                    b64_data = pred.get("bytesBase64Encoded", "")
+                    mime = pred.get("mimeType", "image/jpeg")
+                    if response_format == "b64_json":
+                        data.append({"b64_json": b64_data})
+                    else:
+                        data.append({"url": f"data:{mime};base64,{b64_data}"})
+
+                return {
+                    "created": int(time.time()),
+                    "data": data,
+                }
+
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        """OpenAI 图片生成接口适配
+
+        OpenAI 入参: prompt, size, quality, n, response_format
+        Zenmux 接口: /api/v1/publishers/openai/models/{model}/predict
+        """
+        headers = self._build_headers()
+        real_model_id = self._resolve_model_id(model_id)
+        url = f"{self.API_URL}/v1/publishers/openai/models/{real_model_id}:predict"
+
+        # OpenAI size -> zenmux aspectRatio + sampleImageSize
+        size = kwargs.get("size", "1024x1024")
+        aspect_ratio = "1:1"
+        sample_image_size = "1K"
+        if size:
+            parts = size.split("x")
+            if len(parts) == 2:
+                try:
+                    w, h = int(parts[0]), int(parts[1])
+                except ValueError:
+                    w, h = 1024, 1024
+                if w == h:
+                    aspect_ratio = "1:1"
+                    sample_image_size = "2K" if w >= 1792 else "1K"
+                elif w > h:
+                    aspect_ratio = "16:9" if w / h >= 1.7 else "4:3"
+                    sample_image_size = "2K" if w >= 1792 else "1K"
+                else:
+                    aspect_ratio = "9:16" if h / w >= 1.7 else "3:4"
+                    sample_image_size = "2K" if h >= 1792 else "1K"
+
+        # OpenAI quality -> zenmux compressionQuality
+        quality = kwargs.get("quality", "standard")
+        compression_quality = 90 if quality == "hd" else 75
+
+        # OpenAI n -> zenmux sampleCount
+        sample_count = kwargs.get("n", 1)
+
+        # OpenAI response_format -> 输出格式
+        response_format = kwargs.get("response_format", "url")
+        mime_type = "image/jpeg"
+
+        payload = {
+            "instances": [
+                {"prompt": prompt}
+            ],
+            "parameters": {
+                "sampleCount": sample_count,
+                "aspectRatio": aspect_ratio,
+                "outputOptions": {
+                    "mimeType": mime_type,
+                    "compressionQuality": compression_quality,
+                },
+                "sampleImageSize": sample_image_size,
+            }
+        }
+
+        logger.info(f"[Zenmux.generate_image] url={url}, model={real_model_id}, "
+                    f"prompt_len={len(prompt)}, size={size}, aspect_ratio={aspect_ratio}, "
+                    f"sample_count={sample_count}, response_format={response_format}")
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+                text = await response.text()
+                if response.status != 200:
+                    logger.error(f"[Zenmux.generate_image] {url =}, {payload = }\n{headers = }")
+                    raise HTTPException(status_code=response.status, detail=text)
+
+                resp = json.loads(text)
+                predictions = resp.get("predictions", [])
+
+                data = []
+                for pred in predictions:
+                    b64_data = pred.get("bytesBase64Encoded", "")
+                    mime = pred.get("mimeType", "image/jpeg")
+                    if response_format == "b64_json":
+                        data.append({"b64_json": b64_data})
+                    else:
+                        data.append({"url": f"data:{mime};base64,{b64_data}"})
+
+                return {
+                    "created": int(time.time()),
+                    "data": data,
+                }
+
     def _build_chat_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         payload = {
             "model": model_id,
@@ -340,3 +520,37 @@ class ZenmuxProvider(BaseProvider):
 
 
 ZenmuxModel = ZenmuxProvider
+
+
+async def main():
+    null = None
+    config = {
+      "username": "wx@comic.xin",
+      "password": "wuxin@123",
+      "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227;sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg; locale=zh-CN;",
+      "proxy": null
+    }
+    model_whitelist = [
+        "gpt-image-2",
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "glm-4.7-flash",
+        "glm-4.7",
+        "MiniMax-M2.1",
+        "mimo-v2-flash",
+        "glm-4.6v-flash",
+        "glm-4.6v-flashx",
+        "ring-1t",
+        "ling-1t",
+        "ling-mini-2.0",
+        "ring-mini-2.0",
+        "step-3",
+        "step-3.5-flash",
+        "step-3.5-flash-free"
+      ]
+    provider = ZenmuxProvider(model_whitelist=model_whitelist, **config)
+    logger.debug(await provider.fetch_model_list())
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

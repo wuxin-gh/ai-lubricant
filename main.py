@@ -350,6 +350,47 @@ async def token_count(request: Request, authorization: Optional[str] = Header(No
     }
 
 
+@app.post("/v1/images/generations")
+@app.post("/images/generations")
+async def images_generations(request: Request, authorization: Optional[str] = Header(None)):
+    """OpenAI 图片生成接口"""
+
+    # 提取 API Key
+    api_key = None
+    if authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
+
+    await validate_api_key(api_key)
+
+    body = await request.json()
+
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status_code=400, detail="缺少 model 参数")
+
+    prompt = body.get("prompt")
+    if not prompt:
+        raise HTTPException(status_code=400, detail="缺少 prompt 参数")
+
+    # 获取可用客户端
+    client, provider_name = await ModelClientPool.get_client_with_provider(model)
+
+    # 提取图片生成参数
+    kwargs = {
+        "size": body.get("size", "1024x1024"),
+        "quality": body.get("quality", "standard"),
+        "n": body.get("n", 1),
+        "response_format": body.get("response_format", "url"),
+    }
+
+    # 调用渠道 generate_image 方法
+    if hasattr(client, 'generate_image'):
+        result = await client.generate_image(model, prompt, **kwargs)
+        return JSONResponse(result)
+    else:
+        raise HTTPException(status_code=400, detail=f"渠道 {provider_name} 不支持图片生成")
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=config.Config.get_server_host(), port=config.Config.get_server_port())

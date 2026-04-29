@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 import config
+from notice import NoticeUtil
 from providers.base import BaseProvider
 
 
@@ -188,14 +189,21 @@ class ProviderPool:
             await asyncio.sleep(random.uniform(2, 5))
 
     async def check_account(self):
+        is_not_auth_list = {}
         for c in self.clients:
             try:
                 # 每个账号初始化间隔随机化，避免突发限制
                 if c.provider.is_init():
-                    await c.provider.check_auth()
+                    is_auth = await c.provider.check_auth()
+                    if is_auth is False:
+                        is_not_auth_list.setdefault(c.provider.PROVIDER_NAME, []).append(c.provider.username)
             except:
                 logger.error(f"{self.provider_name} 账号 {c.username} 校验过期报错: {traceback.format_exc()}")
             await asyncio.sleep(random.uniform(2, 5))
+        for provider_name, not_auth_user_list in is_not_auth_list.items():
+            if len(not_auth_user_list) > 0:
+                message = f"渠道： {provider_name}, 这些账号({','.join(not_auth_user_list)})已经退登，请检查原因"
+                await NoticeUtil.send_title_notice("模型平台账号检查异常", message, 'wechat')
 
 
 class ModelClientPool:
