@@ -109,6 +109,7 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
     格式1: ```tool_call {"name": "...", "arguments": {...}} ```
     格式2: <tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>
     格式3: <function=name><parameter=key>value</parameter>...</function>
+    格式4: function=name><parameter=key>value</parameter></function>
 
     返回:
         tuple[str, list[dict]]: (清理后的内容, 工具调用列表)
@@ -132,7 +133,7 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
             logger.warning(f"[parse_tool_calls] format1 json error: {match[:100]}")
 
     content_for_parse = re.sub(r'<tool_call>(.*?)</tool_call>', r'\1', content, flags=re.DOTALL)
-    xml_matches = list(re.finditer(r'<function=([\w_]+)>(.*?)</function>', content_for_parse, re.DOTALL))
+    xml_matches = list(re.finditer(r'<?function=([\w_]+)>(.*?)</function>', content_for_parse, re.DOTALL))
     for func_match in xml_matches:
         func_name = func_match.group(1)
         arguments = {}
@@ -154,24 +155,70 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
         for tc in tool_calls:
             logger.info(f"[parse_tool_calls.detail] name={tc['function']['name']}, "
                         f"arguments={tc['function']['arguments'][:200]}")
-    if "<tool_call>" in content or "<function=" in content or "```tool_call" in content:
+    if "<tool_call>" in content or "<function=" in content or "function=" in content or "```tool_call" in content:
         logger.info(f"[parse_tool_calls.input] len={len(content)}, preview={content[:260]!r}")
 
     cleaned = re.sub(pattern1, '', content, flags=re.DOTALL)
     cleaned = re.sub(r'<tool_call>.*?</tool_call>', '', cleaned, flags=re.DOTALL)
-    cleaned = re.sub(r'<function=([\w_]+)>.*?</function>', '', cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r'<?function=([\w_]+)>.*?</function>', '', cleaned, flags=re.DOTALL)
     cleaned = re.sub(r'<parameter=([\w_]+)>.*?</parameter>', '', cleaned, flags=re.DOTALL)
+    cleaned = cleaned.replace('</tool_call>', '')
     return cleaned.strip(), tool_calls
 
 
+def find_tool_call_start(content: str) -> int:
+    """返回工具调用起始位置，未找到返回 -1。兼容流式分块导致丢失 '<' 的 function=。"""
+    indexes = [idx for idx in (
+        content.find('<tool_call>'),
+        content.find('<function='),
+        content.find('function='),
+    ) if idx >= 0]
+    return min(indexes) if indexes else -1
+
+
+def extract_complete_tool_calls(content: str) -> tuple[str, list[str], str]:
+    """从缓冲文本中切出完整工具调用，返回 (前置文本, 完整块列表, 剩余未完成文本)。"""
+    start = find_tool_call_start(content)
+    if start < 0:
+        return content, [], ""
+
+    prefix = content[:start].replace('</tool_call>', '')
+    rest = content[start:]
+    blocks = []
+
+    while rest:
+        start = find_tool_call_start(rest)
+        if start < 0:
+            return prefix, blocks, rest
+        if start > 0:
+            prefix += rest[:start]
+            rest = rest[start:]
+
+        end_tag = '</tool_call>' if rest.startswith('<tool_call>') else '</function>'
+        end = rest.find(end_tag)
+        if end < 0:
+            return prefix, blocks, rest
+
+        end += len(end_tag)
+        block = rest[:end]
+        blocks.append(block)
+        rest = rest[end:]
+        if rest.startswith('</tool_call>'):
+            rest = rest[len('</tool_call>'):]
+
+    return prefix, blocks, ""
+
+
 def check_tool_call_start(content: str) -> bool:
-    """检测内容是否包含工具调用开始标记（支持 <tool_call> 或 <function=）。"""
-    return '<tool_call>' in content or '<function=' in content
+    """检测内容是否包含工具调用开始标记。"""
+    return find_tool_call_start(content) >= 0
 
 
 def check_tool_call_end(content: str) -> bool:
-    """检测内容是否包含工具调用结束标记（支持 </tool_call> 或 </function>）。"""
-    return '</tool_call>' in content or '</function>' in content
+    """检测内容是否包含完整工具调用结束标记。"""
+    if '<tool_call>' in content:
+        return '</tool_call>' in content
+    return '</function>' in content
 
 
 def build_tool_result_message(tool_call_id: str, name: str, result: str) -> dict:

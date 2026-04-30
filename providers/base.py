@@ -18,7 +18,7 @@ from message_utils import (
     combine_messages,
     _merge_tool_calls,
 )
-from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, check_tool_call_start, check_tool_call_end
+from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
 
 
 class BaseProvider(ABC):
@@ -102,9 +102,7 @@ class BaseProvider(ABC):
             full_tool_calls = []
             stream_tool_calls = []
             full_usage = None  # 收集 usage 信息
-            tool_buffering = False  # 是否正在缓冲工具调用文本
-            tool_buffer = ""       # 缓冲的工具调用文本
-            text_before_tool = ""  # 工具调用之前的说明文字
+            pending_content = ""   # 内容缓冲，用于处理跨 chunk 的工具调用起始标签
             chunk_count = 0  # 统计从渠道收到的 chunk 数
 
             logger.info(f"[Base.stream_start] completion_id={completion_id}, model={model_id}, provider={self.PROVIDER_NAME}, "
@@ -125,10 +123,13 @@ class BaseProvider(ABC):
                         full_usage = usage
 
                     if thinking:
-                        tc = make_openai_chunk(completion_id, model_id,
-                                                {"reasoning_content": thinking}, None)
-                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking, len={len(thinking)}, preview={thinking[:100]!r}")
-                        yield tc
+                        if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:
+                            content = thinking + content
+                        else:
+                            tc = make_openai_chunk(completion_id, model_id,
+                                                    {"reasoning_content": thinking}, None)
+                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking, len={len(thinking)}, preview={thinking[:100]!r}")
+                            yield tc
                     if tool_calls:
                         stream_tool_calls.extend(tool_calls)
                         merged_tool_calls = _merge_tool_calls(stream_tool_calls)
@@ -164,65 +165,39 @@ class BaseProvider(ABC):
                             yield tc
 
                     if content:
-                        if tool_buffering:
-                            tool_buffer += content
-                            if check_tool_call_end(tool_buffer):
-                                tool_buffering = False
-                                full_content += text_before_tool
-                                _, parsed = parse_tool_calls_from_content(tool_buffer)
-                                if parsed:
-                                    full_tool_calls.extend(parsed)
-                                    if text_before_tool:
+                        if kwargs.get("tools"):
+                            pending_content += content
+                            prefix, complete_blocks, remaining = extract_complete_tool_calls(pending_content)
+                            if complete_blocks:
+                                pending_content = remaining
+                                if prefix and not full_tool_calls:
+                                    full_content += prefix
+                                    tc = make_openai_chunk(completion_id, model_id,
+                                                            {"content": prefix}, None)
+                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool, len={len(prefix)}")
+                                    yield tc
+                                for block in complete_blocks:
+                                    _, parsed = parse_tool_calls_from_content(block)
+                                    if parsed:
+                                        full_tool_calls.extend(parsed)
                                         tc = make_openai_chunk(completion_id, model_id,
-                                                                {"content": text_before_tool}, None)
-                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool_buf, len={len(text_before_tool)}")
+                                                                {"tool_calls": parsed}, None)
+                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_stream, count={len(parsed)}")
                                         yield tc
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"tool_calls": parsed}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_buf, count={len(parsed)}")
-                                    yield tc
-                                else:
-                                    full_content += tool_buffer
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"content": tool_buffer}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_buffer_fallback, len={len(tool_buffer)}")
-                                    yield tc
-                                tool_buffer = ""
-                                text_before_tool = ""
-                        elif check_tool_call_start(content):
-                            tool_buffering = True
-                            start_mark = '<tool_call>' if '<tool_call>' in content else '<function='
-                            idx = content.index(start_mark)
-                            text_before_tool = content[:idx]
-                            tool_buffer = content[idx:]
-                            logger.info(f"[Base.tool_buffer_start] completion_id={completion_id}, preview={content[:220]!r}")
-                            if check_tool_call_end(tool_buffer):
-                                tool_buffering = False
-                                _, parsed = parse_tool_calls_from_content(tool_buffer)
-                                full_content += text_before_tool
-                                if parsed:
-                                    full_tool_calls.extend(parsed)
-                                    if text_before_tool:
-                                        tc = make_openai_chunk(completion_id, model_id,
-                                                                {"content": text_before_tool}, None)
-                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool_start, len={len(text_before_tool)}")
-                                        yield tc
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"tool_calls": parsed}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_start, count={len(parsed)}")
-                                    yield tc
-                                else:
-                                    full_content += tool_buffer
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"content": tool_buffer}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_buffer_fallback_start, len={len(tool_buffer)}")
-                                    yield tc
-                                logger.info(
-                                    f"[Base.tool_buffer_end] completion_id={completion_id}, "
-                                    f"buffer_preview={tool_buffer[:260]!r}"
-                                )
-                                tool_buffer = ""
-                                text_before_tool = ""
+                                    else:
+                                        full_content += block
+                                        logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}, preview={block[:220]!r}")
+                            elif find_tool_call_start(pending_content) < 0 and len(pending_content) > 4096:
+                                if full_tool_calls:
+                                    full_content += pending_content
+                                    pending_content = ""
+                                    continue
+                                full_content += pending_content
+                                tc = make_openai_chunk(completion_id, model_id,
+                                                        {"content": pending_content}, None)
+                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_flush, len={len(pending_content)}")
+                                yield tc
+                                pending_content = ""
                         else:
                             full_content += content
                             tc = make_openai_chunk(completion_id, model_id,
@@ -232,27 +207,22 @@ class BaseProvider(ABC):
                 else:
                     yield chunk
 
-            # 流结束后如果还在缓冲中（未收到 </function>），把缓冲内容也解析
-            if tool_buffering and tool_buffer:
-                _, parsed = parse_tool_calls_from_content(tool_buffer)
-                full_content += text_before_tool
+            # 流结束后处理剩余内容缓冲
+            if pending_content:
+                _, parsed = parse_tool_calls_from_content(pending_content)
                 if parsed:
                     full_tool_calls.extend(parsed)
-                    if text_before_tool:
-                        tc = make_openai_chunk(completion_id, model_id,
-                                                {"content": text_before_tool}, None)
-                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool_drain, len={len(text_before_tool)}")
-                        yield tc
                     tc = make_openai_chunk(completion_id, model_id,
                                             {"tool_calls": parsed}, None)
                     logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_drain, count={len(parsed)}")
                     yield tc
                 else:
-                    full_content += tool_buffer
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"content": tool_buffer}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_buffer_drain, len={len(tool_buffer)}")
-                    yield tc
+                    full_content += pending_content
+                    if not full_tool_calls:
+                        tc = make_openai_chunk(completion_id, model_id,
+                                                {"content": pending_content}, None)
+                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_drain, len={len(pending_content)}")
+                        yield tc
 
             # 对未使用文本式工具的渠道，从累积内容做兜底解析
             if not full_tool_calls and full_content:

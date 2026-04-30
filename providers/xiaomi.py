@@ -11,7 +11,6 @@ from loguru import logger
 from providers.base import BaseProvider
 from auto_tool import AutoTool
 from rd import JdbcClient
-from tool_utils import check_tool_call_start
 from model_metadata import apply_model_metadata
 
 
@@ -295,13 +294,20 @@ class XiaomiProvider(BaseProvider):
                 if "<tool" in content or "<function=" in content or "</function>" in content or "</tool_call>" in content:
                     logger.info(f"[Xiaomi.tool_chunk] conv_id={conversation_id}, msg_id={request_msg_id}, preview={content[:220]!r}")
 
-                # 思考内容以 \u0000 开头
+                # 思考内容以 \u0000 分隔；\u0000 后可能紧跟正式内容/工具调用，不能整体当作 thinking
                 if "\u0000" in content:
-                    thinking_content = content.replace("\u0000", "")
+                    thinking_content, normal_content = content.split("\u0000", 1)
+                    thinking_content = thinking_content.replace("</think>", "")
                     if thinking_content:
                         yield {
                             "thinking": thinking_content,
                             "content": "",
+                            "tool_calls": []
+                        }
+                    if normal_content:
+                        yield {
+                            "content": normal_content,
+                            "thinking": "",
                             "tool_calls": []
                         }
                 else:
