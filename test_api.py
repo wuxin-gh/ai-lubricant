@@ -5,11 +5,11 @@ from openai import OpenAI
 
 # 创建客户端，指向本地服务
 client = OpenAI(
-    api_key="sk-ai-v1-06012290fdc0d954c013acca6104d0470e7ad987d785d8c75a19fdb7c3374b37",  # 可以是任意值，服务端不验证
-    base_url="https://zenmux.ai/api/v1"
+    api_key="xatibPk2E4KzKwjVgPsKfDbA",  # 可以是任意值，服务端不验证
+    base_url="https://api-ai.gitcode.com/v1"
 )
 
-model = 'deepseek/deepseek-v4-pro-free'
+model = 'MiniMax-AI/MiniMax-M2.7'
 
 
 def test_list_models():
@@ -37,7 +37,7 @@ def test_chat_completion():
     print("=" * 50)
 
     response = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=False
     )
@@ -59,7 +59,7 @@ def test_chat_completion_stream():
     print("=" * 50)
 
     stream = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=True
     )
@@ -85,7 +85,7 @@ def test_multi_turn_conversation():
     print(f"第一轮消息: {[m['content'] for m in messages]}")
 
     response1 = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=False
     )
@@ -99,7 +99,7 @@ def test_multi_turn_conversation():
     print(f"第二轮消息: {[m.get('role', '') + ': ' + m.get('content', '')[:20] for m in messages]}")
 
     response2 = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=False
     )
@@ -113,7 +113,7 @@ def test_multi_turn_conversation():
     print(f"第三轮消息: {[m.get('role', '') + ': ' + m.get('content', '')[:20] for m in messages]}")
 
     response3 = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=False
     )
@@ -136,7 +136,7 @@ def test_multi_turn_stream():
     print(f"用户: {messages[-1]['content']}")
 
     stream = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=True
     )
@@ -155,7 +155,7 @@ def test_multi_turn_stream():
     print(f"用户: {messages[-1]['content']}")
 
     stream = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         stream=True
     )
@@ -201,7 +201,7 @@ def test_tool_calling():
     print("=" * 50)
 
     response = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=messages,
         tools=tools,
         stream=False
@@ -222,7 +222,7 @@ def test_thinking_disabled():
     print("=" * 50)
 
     response = client.chat.completions.create(
-        model="qwen3.6-plus",
+        model=model,
         messages=[{"role": "user", "content": "1+1等于多少？"}],
         stream=False,
         extra_body={"thinking_mode": "Disabled"}
@@ -234,7 +234,7 @@ def test_thinking_disabled():
 
 if __name__ == "__main__":
     try:
-        test_list_models()
+        # test_list_models()
         test_chat_completion()
         test_chat_completion_stream()
         test_multi_turn_conversation()

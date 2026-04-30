@@ -20,8 +20,8 @@ def generate_tools_prompt(tools: list[dict], format_type: str = "json") -> str:
 
             params_desc = ""
             if params:
-                props = params.get("properties", {})
-                required = params.get("required", [])
+                props = params.get("properties") or {}
+                required = params.get("required") or []
                 for prop_name, prop_info in props.items():
                     prop_type = prop_info.get("type", "any")
                     prop_desc = prop_info.get("description", "")
