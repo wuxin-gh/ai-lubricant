@@ -1,6 +1,7 @@
 """模型提供商基类"""
 import asyncio
 import json
+import random
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -41,6 +42,10 @@ class BaseProvider(ABC):
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证，返回是否成功"""
         pass
+
+    @property
+    def invitation_interval(self):
+        return random.uniform(2, 5)
 
     def is_init(self) -> bool:
         return False

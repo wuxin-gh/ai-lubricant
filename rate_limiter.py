@@ -174,7 +174,7 @@ class ProviderPool:
             except:
                 await NoticeUtil.send_title_notice(f"{c.provider.PROVIDER_NAME}渠道 {self.provider_name} 账号初始化失败", f"账号 {c.username} 初始化失败", 'wechat')
                 logger.error(f"{self.provider_name} 账号 {c.username} 初始化失败: {traceback.format_exc()}")
-            await asyncio.sleep(random.uniform(2, 5))
+            await asyncio.sleep(c.provider.invitation_interval)
         self.event.set()
 
         logger.info(f"{self.provider_name} 账号池初始化完成")

@@ -1,5 +1,6 @@
 """天翼云 EAI Chat 模型提供商"""
 import asyncio
+import random
 import time
 import traceback
 import uuid
@@ -65,6 +66,10 @@ class EaiChatProvider(BaseProvider):
             cls._clear_lock = asyncio.Lock()
         return cls._clear_lock
 
+    @property
+    def invitation_interval(self):
+        return random.uniform(10, 20)
+
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证 - 直接使用配置中的 cookie"""
@@ -85,7 +90,11 @@ class EaiChatProvider(BaseProvider):
         async with aiohttp.ClientSession() as session:
             async with session.request(method, url, headers=headers, params=params, proxy=self.proxy) as response:
                 resp_text = await response.text()
-                return json.loads(resp_text)
+                try:
+                    return json.loads(resp_text)
+                except Exception as e:
+                    logger.error(f"{self.PROVIDER_NAME} 请求错误, 状态码: {response.status}, 返回: {resp_text}")
+                    raise e
 
     # ==================== 模型列表 ====================
     # 模型ID别名映射：将渠道返回的原始模型ID映射为友好的别名
@@ -540,5 +549,5 @@ async def main():
 
 # ==================== 调试脚本 ====================
 if __name__ == "__main__":
-    print(decrypt_skcache('rB2Ne+Gr/THkHZP1A+x0HeehbET0BdKKEC8tqfHNo9qOYkfTLTD0G+tOV1EE ZD/R', "BH4PODOYV@&Il [7"))
+    print(decrypt_skcache('DBezYOSacOaly1Xr76FSuXB214yo/GGeO9P2Q1M1PGeqMqd3jzodGFh25KEj V7oM', "JI!jj@}OYgE4}N4Y"))
     # asyncio.run(main())
