@@ -363,7 +363,9 @@ class BaseProvider(ABC):
             ) as response:
                 if response.status != 200:
                     message = await response.text()
-                    logger.debug(f"send sse request error, method: {method}, url: {url}, \nheaders: {json.dumps(headers, ensure_ascii=False, indent=4)}, \nkwargs: {json.dumps(kwargs, ensure_ascii=False, indent=4)}")
+                    header_text = json.dumps(headers, ensure_ascii=False, indent=4)
+                    kw_text = json.dumps(kwargs, ensure_ascii=False, indent=4)
+                    logger.debug(f"send sse request error, method: {method}, url: {url}, \nheaders: {header_text[:100]}, \nkwargs: {kw_text[:100]}")
                     raise HTTPException(status_code=response.status, detail=message)
                 async for chunk in response.content.iter_any():
                     buffer += chunk

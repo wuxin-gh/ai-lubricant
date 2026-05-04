@@ -13,6 +13,7 @@ from Crypto.Util.Padding import unpad
 import aiohttp
 from loguru import logger
 
+from fastapi import HTTPException
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
 from model_metadata import apply_model_metadata
@@ -224,63 +225,73 @@ class EaiChatProvider(BaseProvider):
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
         headers = self._build_chat_headers(data=send_data)
 
-        async for message in self.send_sse_request("POST", url, headers, data=send_data):
-            logger.debug(f"[EaiChat] SSE raw: {message[:300]}")
+        try:
+            async for message in self.send_sse_request("POST", url, headers, data=send_data):
+                logger.debug(f"[EaiChat] SSE raw: {message[:300]}")
 
-            if not message.strip():
-                continue
-
-            # 检测非 SSE 格式错误响应
-            if message.strip().startswith("{"):
-                try:
-                    error_data = json.loads(message.strip())
-                    logger.warning(
-                        f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                if not message.strip():
                     continue
-                except json.JSONDecodeError:
-                    pass
 
-            event_type, event_data = self.parse_sse_type(message)
-            if not event_data:
-                continue
+                # 检测非 SSE 格式错误响应
+                if message.strip().startswith("{"):
+                    try:
+                        error_data = json.loads(message.strip())
+                        logger.warning(
+                            f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                        continue
+                    except json.JSONDecodeError:
+                        pass
 
-            choices = event_data.get("choices", [])
-            if not choices:
-                # 可能是状态事件（如 conversation_id, status 等）
+                event_type, event_data = self.parse_sse_type(message)
+                if not event_data:
+                    continue
+
+                choices = event_data.get("choices", [])
+                if not choices:
+                    # 可能是状态事件（如 conversation_id, status 等）
+                    status = event_data.get("status", "")
+                    if status:
+                        logger.debug(
+                            f"[EaiChat] SSE status event: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+                    continue
+
+                delta = choices[0].get("delta", {})
+                content = delta.get("content", "")
+                delta_type = delta.get("type", "text")
+                tool_calls = delta.get("tool_calls", [])
+
+                # type="thinking" 表示思考内容
+                if delta_type == "thinking":
+                    if content:
+                        yield {"thinking": content, "content": "", "tool_calls": []}
+                # reasoning_content (OpenAI 格式兼容)
+                elif delta.get("reasoning_content"):
+                    yield {"thinking": delta["reasoning_content"], "content": "", "tool_calls": []}
+                # tool_calls
+                elif tool_calls:
+                    # eaichat 返回的 arguments 是 dict，转成 JSON 字符串
+                    for tc in tool_calls:
+                        func = tc.get("function", {})
+                        if isinstance(func.get("arguments"), dict):
+                            func["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
+                    yield {"content": "", "thinking": "", "tool_calls": tool_calls}
+                # type="text" 或无 type，常规内容
+                elif content:
+                    yield {"content": content, "thinking": "", "tool_calls": []}
+
+                # 日志记录状态
                 status = event_data.get("status", "")
-                if status:
-                    logger.debug(
-                        f"[EaiChat] SSE status event: status={status}, conversation_id={event_data.get('conversation_id', '')}")
-                continue
-
-            delta = choices[0].get("delta", {})
-            content = delta.get("content", "")
-            delta_type = delta.get("type", "text")
-            tool_calls = delta.get("tool_calls", [])
-
-            # type="thinking" 表示思考内容
-            if delta_type == "thinking":
-                if content:
-                    yield {"thinking": content, "content": "", "tool_calls": []}
-            # reasoning_content (OpenAI 格式兼容)
-            elif delta.get("reasoning_content"):
-                yield {"thinking": delta["reasoning_content"], "content": "", "tool_calls": []}
-            # tool_calls
-            elif tool_calls:
-                # eaichat 返回的 arguments 是 dict，转成 JSON 字符串
-                for tc in tool_calls:
-                    func = tc.get("function", {})
-                    if isinstance(func.get("arguments"), dict):
-                        func["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
-                yield {"content": "", "thinking": "", "tool_calls": tool_calls}
-            # type="text" 或无 type，常规内容
-            elif content:
-                yield {"content": content, "thinking": "", "tool_calls": []}
-
-            # 日志记录状态
-            status = event_data.get("status", "")
-            if status in ("complete", "generating"):
-                logger.debug(f"[EaiChat] SSE: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+                if status in ("complete", "generating"):
+                    logger.debug(f"[EaiChat] SSE: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+        except HTTPException as e:
+            if e.status_code == 500:
+                try:
+                    detail = json.loads(e.detail) if isinstance(e.detail, str) else e.detail
+                    if detail.get("resultCode") == 1000 and "系统繁忙" in str(detail.get("resultMsg", "")):
+                        raise HTTPException(status_code=429, detail=e.detail)
+                except (json.JSONDecodeError, AttributeError):
+                    pass
+            raise e
 
     async def _do_non_stream_chat(
             self,

@@ -163,8 +163,10 @@ class ZenmuxProvider(BaseProvider):
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
                 if response.status != 200:
-                    logger.error(f"{url =}, {payload = }\n{headers = }")
-                    raise HTTPException(status_code=response.status, detail=await response.text())
+                    resp_text = await response.text() or ''
+                    logger.error(f"{self.username = }, {url =}, {payload[:100] = }\n{headers = }")
+                    logger.error(resp_text)
+                    raise HTTPException(status_code=response.status, detail=resp_text)
 
                 buffer = b''
                 async for chunk in response.content.iter_any():

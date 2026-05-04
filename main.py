@@ -86,6 +86,56 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
     return True
 
 
+async def _extract_api_key(request: Request, authorization: Optional[str], support_x_api_key: bool = False) -> Optional[str]:
+    """提取并校验 API Key，支持 Bearer token 和可选的 x-api-key header"""
+    api_key = None
+    if authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
+
+    if support_x_api_key and not api_key:
+        api_key = request.headers.get("x-api-key")
+
+    await validate_api_key(api_key)
+    return api_key
+
+
+def _validate_chat_request(body: dict):
+    """校验 chat 请求的 model、messages、max_tokens 参数，返回 (model, messages)"""
+    model = body.get("model")
+    if not model:
+        logger.warning("缺少 model 参数")
+        raise HTTPException(status_code=400, detail="缺少 model 参数")
+
+    messages = body.get("messages")
+    if not messages:
+        logger.warning("缺少 messages 参数")
+        raise HTTPException(status_code=400, detail="缺少 messages 参数")
+
+    requested_max_tokens = body.get("max_tokens")
+    if requested_max_tokens:
+        model_info = ModelClientPool.get_model_info(model)
+        if model_info:
+            model_max_tokens = model_info.get("max_tokens")
+            if model_max_tokens and requested_max_tokens > model_max_tokens:
+                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
+                )
+
+    return model, messages
+
+
+async def _collect_non_stream_result(stream_gen):
+    """收集非流式结果，若为空则抛出 500"""
+    result = None
+    async for r in stream_gen:
+        result = r
+    if not result:
+        raise HTTPException(status_code=500, detail="模型无响应")
+    return result
+
+
 @app.get("/v1/models")
 @app.get("/models")
 async def list_models():
@@ -98,42 +148,11 @@ async def list_models():
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
     """聊天补全"""
 
-    # 提取 API Key
-    api_key = None
-    if authorization and authorization.startswith("Bearer "):
-        api_key = authorization[7:]
+    api_key = await _extract_api_key(request, authorization)
 
-    # 校验 API Key
-    await validate_api_key(api_key)
-
-    # 获取请求体
     body = await request.json()
+    model, messages = _validate_chat_request(body)
 
-    # 基本校验
-    model = body.get("model")
-    if not model:
-        logger.warning("缺少 model 参数")
-        raise HTTPException(status_code=400, detail="缺少 model 参数")
-
-    messages = body.get("messages")
-    if not messages:
-        logger.warning("缺少 messages 参数")
-        raise HTTPException(status_code=400, detail="缺少 messages 参数")
-
-    # max_tokens 校验
-    requested_max_tokens = body.get("max_tokens")
-    if requested_max_tokens:
-        model_info = ModelClientPool.get_model_info(model)
-        if model_info:
-            model_max_tokens = model_info.get("max_tokens")
-            if model_max_tokens and requested_max_tokens > model_max_tokens:
-                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
-                )
-
-    # 提取参数
     stream = body.get("stream", False)
     kwargs = {
         "temperature": body.get("temperature", 0.7),
@@ -146,114 +165,82 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         "research_mode": body.get("research_mode", "normal"),
     }
 
-    # 429 重试逻辑
+    stream_gen = _chat_with_retry(model, messages, stream, **kwargs)
+
+    if stream:
+        return StreamingResponse(
+            stream_gen,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    result = await _collect_non_stream_result(stream_gen)
+
+    # 记录 token 用量统计
+    if api_key and "usage" in result:
+        usage_info = result["usage"]
+        update_token_stats(
+            api_key,
+            usage_info.get("prompt_tokens", 0),
+            usage_info.get("completion_tokens", 0)
+        )
+
+    return JSONResponse(result)
+
+
+async def _chat_with_retry(model, messages, stream, **kwargs):
+    """带 429 自动切换账号的 chat 请求"""
     max_retries = 3
     tried_accounts = []
     last_error = None
-    current_client = None
-    current_provider_name = None
 
     for retry_count in range(max_retries):
         try:
-            # 获取可用客户端，排除已尝试的账号
-            current_client, current_provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
-
-            # 调用渠道 chat 方法
-            if stream:
-                return StreamingResponse(
-                    current_client.chat(model, messages, stream=True, **kwargs),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Accel-Buffering": "no",
-                    },
-                )
-            else:
-                result = None
-                async for r in current_client.chat(model, messages, stream=False, **kwargs):
-                    result = r
-
-                if not result:
-                    raise HTTPException(status_code=500, detail="模型无响应")
-
-                return JSONResponse(result)
-
+            client, provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
+            async for chunk in client.chat(model, messages, stream=stream, **kwargs):
+                yield chunk
+            return
         except HTTPException as e:
             last_error = e
-            # 如果是 429 且开启了重试
             if e.status_code == 429:
-                pool = ModelClientPool.get_provider_pool(current_provider_name)
-                if pool and pool.retry_on_429 and current_client:
-                    # 标记当前账号冷却，添加到已尝试列表
-                    username = current_client.username
-                    tried_accounts.append((current_provider_name, username))
+                username = getattr(client, 'username', None)
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool and username:
                     pool.mark_account_429(username)
-                    logger.info(f"[429_retry] 账号 {username} 遇到 429，尝试切换账号 (retry={retry_count + 1}/{max_retries})")
-                    continue
-            # 非 429 或未开启重试，直接抛出
+                logger.info(f"[429_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
+                continue
             raise
 
-    # 所有重试都失败
     raise last_error or HTTPException(status_code=429, detail="所有账号均不可用")
 
 
 @app.post("/v1/messages")
+@app.post("/messages")
 async def anthropic_messages(request: Request, authorization: Optional[str] = Header(None)):
     """Anthropic Messages API 兼容接口"""
 
-    # 提取 API Key
-    api_key = None
-    if authorization and authorization.startswith("Bearer "):
-        api_key = authorization[7:]
-
-    # x-api-key header
-    x_api_key = request.headers.get("x-api-key")
-    if x_api_key and not api_key:
-        api_key = x_api_key
-
-    await validate_api_key(api_key)
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
 
     body = await request.json()
-
-    model = body.get("model")
-    if not model:
-        logger.warning("缺少 model 参数")
-        raise HTTPException(status_code=400, detail="缺少 model 参数")
-
-    messages = body.get("messages")
-    if not messages:
-        logger.warning("缺少 messages 参数")
-        raise HTTPException(status_code=400, detail="缺少 messages 参数")
-
-    # max_tokens 校验
-    requested_max_tokens = body.get("max_tokens")
-    if requested_max_tokens:
-        model_info = ModelClientPool.get_model_info(model)
-        if model_info:
-            model_max_tokens = model_info.get("max_tokens")
-            if model_max_tokens and requested_max_tokens > model_max_tokens:
-                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
-                )
+    model, _ = _validate_chat_request(body)
 
     # 转换 Anthropic 格式 → OpenAI 格式
     openai_messages, kwargs = anthropic_to_openai_messages(body)
-
-    # 获取可用客户端
-    client = await ModelClientPool.get_client(model)
 
     stream = body.get("stream", False)
 
     logger.info(f"[anthropic_messages] model={model}, stream={stream}, tools_count={len(kwargs.get('tools') or [])}")
 
+    openai_stream = _chat_with_retry(model, openai_messages, stream, **kwargs)
+
     if stream:
-        openai_stream = client.chat(model, openai_messages, stream=True, **kwargs)
         anthropic_stream = convert_stream_to_anthropic(openai_stream, model)
 
-        # 流式模式下收集 usage
         async def anthropic_stream_with_usage():
             async for chunk in anthropic_stream:
                 yield chunk
@@ -267,25 +254,20 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 "X-Accel-Buffering": "no",
             },
         )
-    else:
-        result = None
-        async for r in client.chat(model, openai_messages, stream=False, **kwargs):
-            result = r
 
-        if not result:
-            raise HTTPException(status_code=500, detail="模型无响应")
+    result = await _collect_non_stream_result(openai_stream)
 
-        # 收集 usage 信息
-        if api_key and result and "usage" in result:
-            usage_info = result["usage"]
-            update_token_stats(
-                api_key,
-                usage_info.get("prompt_tokens", 0),
-                usage_info.get("completion_tokens", 0)
-            )
+    # 收集 usage 信息
+    if api_key and "usage" in result:
+        usage_info = result["usage"]
+        update_token_stats(
+            api_key,
+            usage_info.get("prompt_tokens", 0),
+            usage_info.get("completion_tokens", 0)
+        )
 
-        anthropic_result = openai_to_anthropic_response(result, model)
-        return JSONResponse(anthropic_result)
+    anthropic_result = openai_to_anthropic_response(result, model)
+    return JSONResponse(anthropic_result)
 
 
 @app.get("/v1/dashboard/billing/usage")
