@@ -1,5 +1,6 @@
 """主应用"""
 import asyncio
+import sys
 import time
 from contextlib import asynccontextmanager
 from collections import defaultdict
@@ -10,7 +11,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from loguru import logger
 
 import config
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from rd import JdbcClient
@@ -42,6 +43,7 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("jiekou", JiekouProvider)
     ModelClientPool.register_provider("zenmux", ZenmuxProvider)
     ModelClientPool.register_provider("puter", PuterProvider)
+    ModelClientPool.register_provider("gemini", GeminiProvider)
 
     # 添加账号
     for provider_name, provider_config in config.Config.get_providers().items():
@@ -143,6 +145,21 @@ async def list_models():
     return ModelClientPool.get_models_response()
 
 
+def _build_openai_kwargs(body: dict) -> dict:
+    """从请求体构建统一的 OpenAI kwargs"""
+    return {
+        "temperature": body.get("temperature", 0.7),
+        "max_tokens": body.get("max_tokens"),
+        "tools": body.get("tools"),
+        "thinking_enabled": body.get("thinking_enabled", False),
+        "auto_thinking": body.get("auto_thinking", False),
+        "thinking_mode": body.get("thinking_mode", "Disabled"),
+        "thinking_format": body.get("thinking_format", "summary"),
+        "auto_search": body.get("auto_search", False),
+        "research_mode": body.get("research_mode", "normal"),
+    }
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
@@ -154,16 +171,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     model, messages = _validate_chat_request(body)
 
     stream = body.get("stream", False)
-    kwargs = {
-        "temperature": body.get("temperature", 0.7),
-        "tools": body.get("tools"),
-        "thinking_enabled": body.get("thinking_enabled", False),
-        "auto_thinking": body.get("auto_thinking", False),
-        "thinking_mode": body.get("thinking_mode", "Disabled"),
-        "thinking_format": body.get("thinking_format", "summary"),
-        "auto_search": body.get("auto_search", False),
-        "research_mode": body.get("research_mode", "normal"),
-    }
+    kwargs = _build_openai_kwargs(body)
 
     stream_gen = _chat_with_retry(model, messages, stream, **kwargs)
 
@@ -201,8 +209,10 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
     for retry_count in range(max_retries):
         try:
             client, provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
+            logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={getattr(client, 'username', None)}, retry={retry_count}/{max_retries}")
             async for chunk in client.chat(model, messages, stream=stream, **kwargs):
                 yield chunk
+            logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except HTTPException as e:
             last_error = e
@@ -212,7 +222,7 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool and username:
                     pool.mark_account_429(username)
-                logger.info(f"[429_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
+                logger.info(f"[429重试._chat_with_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
                 continue
             raise
 
@@ -229,24 +239,56 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     body = await request.json()
     model, _ = _validate_chat_request(body)
 
+    # 客户端原始请求统计
+    client_messages = body.get("messages", [])
+    client_system = body.get("system", "")
+    client_tools = body.get("tools", [])
+    client_msg_count = len(client_messages)
+    client_system_len = len(client_system) if isinstance(client_system, str) else sum(len(b.get("text", "")) for b in client_system if isinstance(b, dict) and b.get("type") == "text")
+    logger.info(f"[API.anthropic_messages] <<客户端请求>> model={model}, stream={body.get('stream', False)}, "
+                f"client_msg_count={client_msg_count}, client_system_len={client_system_len}, "
+                f"client_tools_count={len(client_tools)}, max_tokens={body.get('max_tokens')}")
+
     # 转换 Anthropic 格式 → OpenAI 格式
     openai_messages, kwargs = anthropic_to_openai_messages(body)
 
+    # 用 _build_openai_kwargs 补全 anthropic_to_openai_messages 缺失的参数
+    full_kwargs = _build_openai_kwargs(body)
+    full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools、thinking 等已正确转换）
+
     stream = body.get("stream", False)
 
-    logger.info(f"[anthropic_messages] model={model}, stream={stream}, tools_count={len(kwargs.get('tools') or [])}")
+    # 转换后的实际请求统计
+    actual_msg_count = len(openai_messages)
+    actual_tools_count = len(full_kwargs.get('tools') or [])
+    logger.info(f"[API.anthropic_messages] <<转换后请求>> model={model}, stream={stream}, "
+                f"actual_msg_count={actual_msg_count} (客户端={client_msg_count}), "
+                f"actual_tools_count={actual_tools_count}, "
+                f"thinking_enabled={full_kwargs.get('thinking_enabled')}, max_tokens={full_kwargs.get('max_tokens')}")
 
-    openai_stream = _chat_with_retry(model, openai_messages, stream, **kwargs)
+    openai_stream = _chat_with_retry(model, openai_messages, stream, **full_kwargs)
 
     if stream:
         anthropic_stream = convert_stream_to_anthropic(openai_stream, model)
 
-        async def anthropic_stream_with_usage():
-            async for chunk in anthropic_stream:
-                yield chunk
+        async def anthropic_stream_with_error():
+            try:
+                chunk_count = 0
+                async for chunk in anthropic_stream:
+                    chunk_count += 1
+                    yield chunk
+                logger.info(f"[anthropic_stream] stream completed, total_chunks={chunk_count}")
+            except Exception as e:
+                logger.error(f"[anthropic_stream] error after {chunk_count} chunks: {type(e).__name__}: {e}")
+                logger.exception(e)
+                from message_utils import make_anthropic_sse_event
+                yield make_anthropic_sse_event("error", {
+                    "type": "error",
+                    "error": {"type": "api_error", "message": str(e)}
+                })
 
         return StreamingResponse(
-            anthropic_stream_with_usage(),
+            anthropic_stream_with_error(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

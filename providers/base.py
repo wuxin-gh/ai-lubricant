@@ -97,11 +97,7 @@ class BaseProvider(ABC):
         completion_id = generate_completion_id()
 
         if stream:
-            # 发送角色 chunk
             role_chunk = make_openai_chunk(completion_id, model_id, {"role": "assistant"}, None)
-            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=role, chunk={role_chunk[:200]!r}")
-            yield role_chunk
-
             full_content = ""
             full_thinking = ""
             full_tool_calls = []
@@ -109,108 +105,143 @@ class BaseProvider(ABC):
             full_usage = None  # 收集 usage 信息
             pending_content = ""   # 内容缓冲，用于处理跨 chunk 的工具调用起始标签
             chunk_count = 0  # 统计从渠道收到的 chunk 数
+            role_sent = False
 
-            logger.info(f"[Base.stream_start] completion_id={completion_id}, model={model_id}, provider={self.PROVIDER_NAME}, "
-                        f"messages_count={len(messages)}, tools_count={len(kwargs.get('tools') or [])}")
+            # 统计输入消息详情
+            user_msg_count = sum(1 for m in messages if m.get("role") == "user")
+            assistant_msg_count = sum(1 for m in messages if m.get("role") == "assistant")
+            system_msg_count = sum(1 for m in messages if m.get("role") == "system")
+            tool_msg_count = sum(1 for m in messages if m.get("role") == "tool")
+            user_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "user")
+            assistant_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "assistant")
+            system_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "system")
+            total_msg_len = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+            tool_defs_len = sum(len(json.dumps(t, ensure_ascii=False)) for t in (kwargs.get('tools') or []))
+
+            logger.info(f"[Base.stream_start] ======== 渠道开始流式请求 ======== completion_id={completion_id}, model={model_id}, provider={self.PROVIDER_NAME}, "
+                        f"messages_count={len(messages)} (system={system_msg_count}, user={user_msg_count}, assistant={assistant_msg_count}, tool={tool_msg_count}), "
+                        f"tools_count={len(kwargs.get('tools') or [])}, "
+                        f"system_content_len={system_content_len}, user_content_len={user_content_len}, assistant_content_len={assistant_content_len}, "
+                        f"total_msg_len={total_msg_len}, tool_defs_len={tool_defs_len}, "
+                        f"max_tokens={kwargs.get('max_tokens')}, thinking_enabled={kwargs.get('thinking_enabled')}")
             # 调用渠道的流式实现
-            async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
-                chunk_count += 1
-                if isinstance(chunk, dict):
-                    thinking = chunk.get("thinking", "")
-                    content = chunk.get("content", "")
-                    tool_calls = chunk.get("tool_calls", [])
-                    usage = chunk.get("usage")  # 获取 usage 信息
+            try:
+                async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
+                    # 渠道 yield 空字典表示连接成功，此时才发送启动消息
+                    if isinstance(chunk, dict) and not chunk:
+                        if not role_sent:
+                            role_sent = True
+                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=role, chunk={role_chunk[:200]!r}")
+                            yield role_chunk
+                        continue
 
-                    full_thinking += thinking
+                    # 首个非空 chunk 时如果还没发过 role chunk（兜底），发送之
+                    if not role_sent:
+                        role_sent = True
+                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=role, chunk={role_chunk[:200]!r}")
+                        yield role_chunk
 
-                    # 收集 usage 信息
-                    if usage:
-                        full_usage = usage
+                    chunk_count += 1
+                    if isinstance(chunk, dict):
+                        thinking = chunk.get("thinking", "")
+                        content = chunk.get("content", "")
+                        tool_calls = chunk.get("tool_calls", [])
+                        usage = chunk.get("usage")  # 获取 usage 信息
 
-                    if thinking:
-                        if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:
-                            content = thinking + content
-                        else:
-                            tc = make_openai_chunk(completion_id, model_id,
-                                                    {"reasoning_content": thinking}, None)
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking, len={len(thinking)}, preview={thinking[:100]!r}")
-                            yield tc
-                    if tool_calls:
-                        stream_tool_calls.extend(tool_calls)
-                        merged_tool_calls = _merge_tool_calls(stream_tool_calls)
-                        completed_tool_calls = []
-                        for idx, merged_tool_call in enumerate(merged_tool_calls):
-                            current_function = merged_tool_call.get("function", {})
-                            current_name = current_function.get("name", "")
-                            current_arguments = current_function.get("arguments", "")
+                        full_thinking += thinking
 
-                            previous = full_tool_calls[idx] if idx < len(full_tool_calls) else None
-                            previous_function = previous.get("function", {}) if previous else {}
-                            previous_name = previous_function.get("name", "")
-                            previous_arguments = previous_function.get("arguments", "")
+                        # 收集 usage 信息
+                        if usage:
+                            full_usage = usage
 
-                            if current_name == previous_name and current_arguments == previous_arguments:
-                                continue
-
-                            if not current_name or not current_arguments:
-                                continue
-
-                            try:
-                                json.loads(current_arguments)
-                            except (TypeError, json.JSONDecodeError):
-                                continue
-
-                            completed_tool_calls.append(merged_tool_call)
-
-                        full_tool_calls = merged_tool_calls
-                        if completed_tool_calls:
-                            tc = make_openai_chunk(completion_id, model_id,
-                                                    {"tool_calls": completed_tool_calls}, None)
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls, count={len(completed_tool_calls)}, names={[tc['function']['name'] for tc in completed_tool_calls]}")
-                            yield tc
-
-                    if content:
-                        if kwargs.get("tools"):
-                            pending_content += content
-                            prefix, complete_blocks, remaining = extract_complete_tool_calls(pending_content)
-                            if complete_blocks:
-                                pending_content = remaining
-                                if prefix and not full_tool_calls:
-                                    full_content += prefix
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"content": prefix}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool, len={len(prefix)}")
-                                    yield tc
-                                for block in complete_blocks:
-                                    _, parsed = parse_tool_calls_from_content(block)
-                                    if parsed:
-                                        full_tool_calls.extend(parsed)
-                                        tc = make_openai_chunk(completion_id, model_id,
-                                                                {"tool_calls": parsed}, None)
-                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_stream, count={len(parsed)}")
-                                        yield tc
-                                    else:
-                                        full_content += block
-                                        logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}, preview={block[:220]!r}")
-                            elif find_tool_call_start(pending_content) < 0 and len(pending_content) > 4096:
-                                if full_tool_calls:
-                                    full_content += pending_content
-                                    pending_content = ""
-                                    continue
-                                full_content += pending_content
+                        if thinking:
+                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:
+                                content = thinking + content
+                            else:
                                 tc = make_openai_chunk(completion_id, model_id,
-                                                        {"content": pending_content}, None)
-                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_flush, len={len(pending_content)}")
+                                                        {"reasoning_content": thinking}, None)
+                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking, len={len(thinking)}, preview={thinking[:100]!r}")
                                 yield tc
-                                pending_content = ""
-                        else:
-                            full_content += content
-                            tc = make_openai_chunk(completion_id, model_id,
-                                                    {"content": content}, None)
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content, len={len(content)}, preview={content[:100]!r}")
-                            yield tc
-                else:
-                    yield chunk
+                        if tool_calls:
+                            stream_tool_calls.extend(tool_calls)
+                            merged_tool_calls = _merge_tool_calls(stream_tool_calls)
+                            completed_tool_calls = []
+                            for idx, merged_tool_call in enumerate(merged_tool_calls):
+                                current_function = merged_tool_call.get("function", {})
+                                current_name = current_function.get("name", "")
+                                current_arguments = current_function.get("arguments", "")
+
+                                previous = full_tool_calls[idx] if idx < len(full_tool_calls) else None
+                                previous_function = previous.get("function", {}) if previous else {}
+                                previous_name = previous_function.get("name", "")
+                                previous_arguments = previous_function.get("arguments", "")
+
+                                if current_name == previous_name and current_arguments == previous_arguments:
+                                    continue
+
+                                if not current_name or not current_arguments:
+                                    continue
+
+                                try:
+                                    json.loads(current_arguments)
+                                except (TypeError, json.JSONDecodeError):
+                                    continue
+
+                                completed_tool_calls.append(merged_tool_call)
+
+                            full_tool_calls = merged_tool_calls
+                            if completed_tool_calls:
+                                tc = make_openai_chunk(completion_id, model_id,
+                                                        {"tool_calls": completed_tool_calls}, None)
+                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls, count={len(completed_tool_calls)}, names={[tc['function']['name'] for tc in completed_tool_calls]}")
+                                yield tc
+
+                        if content:
+                            if kwargs.get("tools"):
+                                logger.debug(f"[Base.stream_content_with_tools] completion_id={completion_id}, chunk_len={len(content)}, preview={content[:200]!r}")
+                                pending_content += content
+                                prefix, complete_blocks, remaining = extract_complete_tool_calls(pending_content)
+                                if complete_blocks:
+                                    pending_content = remaining
+                                    if prefix and not full_tool_calls:
+                                        full_content += prefix
+                                        tc = make_openai_chunk(completion_id, model_id,
+                                                                {"content": prefix}, None)
+                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool, len={len(prefix)}")
+                                        yield tc
+                                    for block in complete_blocks:
+                                        _, parsed = parse_tool_calls_from_content(block)
+                                        if parsed:
+                                            full_tool_calls.extend(parsed)
+                                            tc = make_openai_chunk(completion_id, model_id,
+                                                                    {"tool_calls": parsed}, None)
+                                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_stream, count={len(parsed)}")
+                                            yield tc
+                                        else:
+                                            full_content += block
+                                            logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}, preview={block[:220]!r}")
+                                elif find_tool_call_start(pending_content) < 0 and len(pending_content) > 4096:
+                                    if full_tool_calls:
+                                        full_content += pending_content
+                                        pending_content = ""
+                                        continue
+                                    full_content += pending_content
+                                    tc = make_openai_chunk(completion_id, model_id,
+                                                            {"content": pending_content}, None)
+                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_flush, len={len(pending_content)}")
+                                    yield tc
+                                    pending_content = ""
+                            else:
+                                full_content += content
+                                tc = make_openai_chunk(completion_id, model_id,
+                                                        {"content": content}, None)
+                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content, len={len(content)}, preview={content[:100]!r}")
+                                yield tc
+                    else:
+                        yield chunk
+            except Exception as e:
+                logger.error(f"[Base.stream_error] completion_id={completion_id}, error={type(e).__name__}: {e}")
+                raise
 
             # 流结束后处理剩余内容缓冲
             if pending_content:
@@ -279,10 +310,11 @@ class BaseProvider(ABC):
 
             # 结束 chunk
             finish_reason = "tool_calls" if full_tool_calls else "stop"
-            logger.info(f"[BaseProvider.chat] completion_id={completion_id}, "
+            logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}, chunk_count_from_provider={chunk_count}, "
-                        f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}")
+                        f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}, "
+                        f"content_preview={full_content[:300]!r}, thinking_preview={full_thinking[:200]!r}")
 
             # OpenAI SDK 期望结束 chunk 里仍然带有 choices[0]
             # usage 信息单独通过额外 chunk 返回，同时保持 choices 结构存在

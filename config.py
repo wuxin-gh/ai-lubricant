@@ -122,6 +122,11 @@ class Config:
             return provider_config.get("clear_conversation", {})
         return {}
 
+    # ==================== Logging ====================
+    @classmethod
+    def get_log_level(cls) -> str:
+        return cls._load().get("logging", {}).get("level", "DEBUG").upper()
+
     # ==================== Server ====================
     @classmethod
     def get_server_host(cls) -> str:

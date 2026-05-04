@@ -93,6 +93,9 @@ class PuterProvider(BaseProvider):
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
 
+                # 连接成功，发送空信号
+                yield {}
+
                 buffer = ""
                 async for chunk in response.content.iter_any():
                     buffer += chunk.decode('utf-8', errors='ignore')

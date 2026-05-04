@@ -89,12 +89,17 @@ class EaiChatProvider(BaseProvider):
         url = f"{self.BASE_URL}{path}"
         headers = self._build_chat_headers(params, data)
         async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, headers=headers, params=params, proxy=self.proxy) as response:
+            async with session.request(method, url, headers=headers, params=params, proxy=self.proxy, json=data) as response:
                 resp_text = await response.text()
                 try:
                     return json.loads(resp_text)
                 except Exception as e:
-                    logger.error(f"{self.PROVIDER_NAME} 请求错误, 状态码: {response.status}, 返回: {resp_text}")
+                    headers_text = json.dumps(headers, ensure_ascii=False)[:200]
+                    # headers_text = json.dumps(headers, ensure_ascii=False)
+                    params_text = json.dumps(params, ensure_ascii=False)[:200]
+                    data_text = json.dumps(data, ensure_ascii=False)[:200]
+                    logger.debug(f"{path}, {headers_text = }, \n{params_text = }, \n{data_text = }")
+                    logger.error(f"{self.PROVIDER_NAME} 响应非 JSON 数据, 状态码: {response.status}, 返回: {resp_text}")
                     raise e
 
     # ==================== 模型列表 ====================
@@ -226,7 +231,11 @@ class EaiChatProvider(BaseProvider):
         headers = self._build_chat_headers(data=send_data)
 
         try:
+            chunk_count = 0
             async for message in self.send_sse_request("POST", url, headers, data=send_data):
+                if chunk_count == 0:
+                    yield {}
+                chunk_count += 1
                 logger.debug(f"[EaiChat] SSE raw: {message[:300]}")
 
                 if not message.strip():
@@ -336,45 +345,55 @@ class EaiChatProvider(BaseProvider):
         full_thinking = ""
         full_tool_calls = []
 
-        async for message in self.send_sse_request("POST", url, headers, data=send_data):
-            logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
+        try:
+            async for message in self.send_sse_request("POST", url, headers, data=send_data):
+                logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
 
-            if not message.strip():
-                continue
-
-            # 检测非 SSE 格式错误响应
-            if message.strip().startswith("{"):
-                try:
-                    error_data = json.loads(message.strip())
-                    logger.warning(
-                        f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                if not message.strip():
                     continue
-                except json.JSONDecodeError:
-                    logger.debug(message)
+
+                # 检测非 SSE 格式错误响应
+                if message.strip().startswith("{"):
+                    try:
+                        error_data = json.loads(message.strip())
+                        logger.warning(
+                            f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
+                        continue
+                    except json.JSONDecodeError:
+                        logger.debug(message)
+                        pass
+
+                event_type, event_data = self.parse_sse_type(message)
+                if not event_data:
+                    continue
+
+                choices = event_data.get("choices", [])
+                if not choices:
+                    continue
+
+                # 非流式响应用 message，流式用 delta，两者都尝试
+                delta = choices[0].get("delta") or choices[0].get("message", {})
+                content = delta.get("content", "")
+                delta_type = delta.get("type", "text")
+                tool_calls = delta.get("tool_calls", [])
+
+                if delta_type == "thinking":
+                    full_thinking += content
+                elif delta.get("reasoning_content"):
+                    full_thinking += delta["reasoning_content"]
+                elif tool_calls:
+                    full_tool_calls.extend(tool_calls)
+                elif content:
+                    full_content += content
+        except HTTPException as e:
+            if e.status_code == 500:
+                try:
+                    detail = json.loads(e.detail) if isinstance(e.detail, str) else e.detail
+                    if detail.get("resultCode") == 1000 and "系统繁忙" in str(detail.get("resultMsg", "")):
+                        raise HTTPException(status_code=429, detail=e.detail)
+                except (json.JSONDecodeError, AttributeError):
                     pass
-
-            event_type, event_data = self.parse_sse_type(message)
-            if not event_data:
-                continue
-
-            choices = event_data.get("choices", [])
-            if not choices:
-                continue
-
-            # 非流式响应用 message，流式用 delta，两者都尝试
-            delta = choices[0].get("delta") or choices[0].get("message", {})
-            content = delta.get("content", "")
-            delta_type = delta.get("type", "text")
-            tool_calls = delta.get("tool_calls", [])
-
-            if delta_type == "thinking":
-                full_thinking += content
-            elif delta.get("reasoning_content"):
-                full_thinking += delta["reasoning_content"]
-            elif tool_calls:
-                full_tool_calls.extend(tool_calls)
-            elif content:
-                full_content += content
+            raise e
 
         logger.debug(f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}, tool_calls={len(full_tool_calls)}")
 
@@ -466,8 +485,8 @@ def decrypt_skcache(skcache_base64, client_key):
 
 
 async def main():
-    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwNTMxLCJ0b2tlbiI6IllMLVNTT0lBTS1mMzZiOGNlZjNlNDQ0MmZmOWQzNGQ5NTRlNjRlMGMwZSJ9.ggka7H0adMlG2ijZwwt3DWTER13F9R9CE6fApjHxJOA"
-    sk = 'f48afe892f124b82aa89bb59760db060'
+    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ"
+    sk = 'b95852060ab241f8aa4b99af55aaeadf'
     USERNAME = "test"
 
     provider = EaiChatProvider(
@@ -560,5 +579,5 @@ async def main():
 
 # ==================== 调试脚本 ====================
 if __name__ == "__main__":
-    print(decrypt_skcache('DBezYOSacOaly1Xr76FSuXB214yo/GGeO9P2Q1M1PGeqMqd3jzodGFh25KEj V7oM', "JI!jj@}OYgE4}N4Y"))
-    # asyncio.run(main())
+    # print(decrypt_skcache('X/BTsTs3uh36qkVzzsmzIE+1NnOF2PWWDvnjIt5JR5V0721dj/v1+Vd/DT0L rAZD', "iJ:M%w38}SPsqOoG"))
+    asyncio.run(main())

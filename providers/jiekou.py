@@ -151,6 +151,9 @@ class JiekouProvider(BaseProvider):
                     yield {"content": f"Error: {response.status}", "thinking": "", "tool_calls": []}
                     return
 
+                # 连接成功，发送空信号
+                yield {}
+
                 # 读取 SSE 流
                 buffer = b''
                 async for chunk in response.content.iter_any():

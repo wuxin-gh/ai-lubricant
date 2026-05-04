@@ -10,12 +10,13 @@ from openai import OpenAI
 
 
 # 配置
-# BASE_URL = "http://127.0.0.1:8001/v1"
-API_KEY = "sk-JvKvSGOnvSiREb9YPoPEZ3vspblpDB8QXuS0HcQq8F5gJUfB"  # 本地代理不需要真实key
-BASE_URL = "https://yyds.215.im/v1"
-BASE_URL = 'https://newapi.grep.dpdns.org/v1'
-MODEL = "gpt-5.2"  # 根据实际可用模型调整
-# MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
+BASE_URL = "http://127.0.0.1:8001/v1"
+API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实key
+# API_KEY = "sk-JvKvSGOnvSiREb9YPoPEZ3vspblpDB8QXuS0HcQq8F5gJUfB"  # 本地代理不需要真实key
+# BASE_URL = "https://yyds.215.im/v1"
+# BASE_URL = 'https://newapi.grep.dpdns.org/v1'
+# MODEL = "gpt-5.2"  # 根据实际可用模型调整
+MODEL = "gemini-3-pro"  # 根据实际可用模型调整
 # IMAGE_MODEL = "gpt-image-2"
 
 def get_client():

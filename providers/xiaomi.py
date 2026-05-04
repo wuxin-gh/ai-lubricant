@@ -271,9 +271,13 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
         headers = self._build_stream_headers()
 
+        chunk_count = 0
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data)
         ):
+            if chunk_count == 0:
+                yield {}
+            chunk_count += 1
             # 检测非 SSE 格式错误响应
             if message.strip().startswith("{"):
                 try:

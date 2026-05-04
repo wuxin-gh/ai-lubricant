@@ -5,3 +5,4 @@ loguru==0.7.2
 openai
 coredis
 pycryptodome
+gemini_webapi

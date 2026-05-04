@@ -6,5 +6,6 @@ from providers.eaichat import EaiChatProvider
 from providers.jiekou import JiekouProvider
 from providers.zenmux import ZenmuxProvider
 from providers.puter import PuterProvider
+from providers.gemini import GeminiProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider"]

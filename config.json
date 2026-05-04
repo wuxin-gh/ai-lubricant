@@ -283,6 +283,46 @@
           "password": "wuxin@123",
           "cookie": "sessionId=9e57225e-8367-4725-a5e8-5580255b93b0; sessionId.sig=sVdi_3uzHAZS5qidYtCpNYqp_T5sViNlEwkQK6rggyM; locale=zh-CN;",
           "proxy": null
+        },{
+          "username": "wx11@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=8940c30e-3d92-4c83-91a6-670b09a0118f; sessionId.sig=uD3mEv-vyt9K2vJ8iH5WzgzJAHpjaed4zKmdLpcKb4I; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "rb@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=ea7f8502-0119-414b-b4cc-198408e3639b; sessionId.sig=Vx2qqvrbYPJ028ZxS7yrSEo3M4jaINIRobpGoIZQTOI; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "837@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=2d21a784-d8c7-4a44-8e3d-35535a0cbe23; sessionId.sig=nDWI9H6JGd27yAc2M9QIwwNfyZbKeIsIViaVcG7CzoU; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "wo90@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=fa67fcfb-eefb-4a7f-bae0-bbd8954da16d; sessionId.sig=-cgZixF9V39CYzn_H_dgA_slt9Bpjr2HO0EeylXc0j4; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "180aa@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=68a00e75-d2ce-4b54-8832-6ba05edbca50; sessionId.sig=pWfad6O4W_GOozijANb7tOwfesvuqtnirNAu2Uba8iA; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "xiongna@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=93442bee-9e3c-4abc-8dc6-ea8d438efbb7; sessionId.sig=Md66x1QyfN6dPBwWRrecKxRrRYlyfKy3bbQp-OlQ_pI; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "ljy@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=9fa641dc-9fe9-4b6b-95a1-7d0983a70946; sessionId.sig=FT-HucRIWsp6J3YUbJha6iqY34u6gi7_zxR4u6LdpRg; locale=zh-CN;",
+          "proxy": null
+        },{
+          "username": "lzz@comic.xin",
+          "password": "wuxin@123",
+          "cookie": "sessionId=112f3121-315f-484c-a47f-dd9feacb9058; sessionId.sig=f29g0udt4Iav3p74ex8I8Ch6VajlDAGpDSBPQhtV2p0; locale=zh-CN;",
+          "proxy": null
         }
       ]
     },
@@ -299,6 +339,21 @@
           "proxy": null
         }
       ]
+    },
+    "gemini": {
+      "enabled": false,
+      "rate_limit": {
+        "requests_per_minute_per_account": 30
+      },
+      "accounts": [
+        {
+          "username": "wuxin1903@gmail.com",
+          "password": "",
+          "secure_1psid": "g.a0009givo6TSniTq9hCDToQFpOOvwCdLp53Ug43g2voM79OVvjB2YpCkRlmnNNsKZLsKzbawUgACgYKAXASARcSFQHGX2Mi5M0M6QtReJixOTzQBbKwoxoVAUF8yKoqheeZBKqx2RIQuxmbvtbh0076",
+          "secure_1psidts": "sidts-CjcBhkeRd1comPY8k8RuYyFUB7r3j6nUa4hcp6SgFRApHbU1cfkqguKSYguhyQAqyQwWkfZkFW6FEAA",
+          "proxy": "http://10.31.2.56:20171"
+        }
+      ]
     }
   },
   "model_refresh": {
@@ -312,5 +367,8 @@
   "server": {
     "host": "0.0.0.0",
     "port": 8001
+  },
+  "logging": {
+    "level": "DEBUG"
   }
 }

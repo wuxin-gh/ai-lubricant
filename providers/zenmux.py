@@ -1,6 +1,8 @@
 """Zenmux AI 模型提供商"""
 import asyncio
 import json
+import random
+import string
 import time
 import uuid
 
@@ -26,15 +28,20 @@ class ZenmuxProvider(BaseProvider):
     DEFAULT_HEADERS = {
         'User-Agent': user_agent,
         'Origin': 'https://zenmux.ai',
-        'Referer': 'https://zenmux.ai/',
-        'x-zenmux-accept-processing': 'true',
-        'x-zenmux-apikey-source': 'subscription',
+        'Referer': 'https://zenmux.ai/platform/chat',
+        'X-Zenmux-Accept-Processing': 'true',
+        'X-Zenmux-ApiKey-Source': 'subscription',
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None,
                  cookie: str = None, headers: dict = None, providers: list[str] = None,
                  model_aliases: dict = None, model_whitelist: list[str] = None, **kwargs):
         super().__init__(username, password, proxy)
+        chars = string.ascii_lowercase + string.digits
+        suffix = ''.join(random.choices(chars, k=10))
+        self.ctoken = f"bigfish_ctoken_{suffix}"
+        if 'ctoken' not in cookie:
+            cookie = f"{cookie};ctoken={self.ctoken}"
         self.token = token
         self.cookie = cookie
         self.extra_headers = headers or {}
@@ -55,10 +62,13 @@ class ZenmuxProvider(BaseProvider):
         headers = self._build_headers()
         url = f"{self.API_URL}/frontend/provider/listAndModel"
 
+        params = {'ctoken': self.ctoken}
+
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, proxy=self.proxy) as response:
+            async with session.get(url, headers=headers, params=params, proxy=self.proxy) as response:
                 if response.status != 200:
-                    logger.error(f"zenmux check {self.username} auth error, status code: {response.status}, detail: {await response.text()}")
+                    logger.error(
+                        f"zenmux check {self.username} auth error, status code: {response.status}, detail: {await response.text()}")
                     return False
                 return True
 
@@ -98,7 +108,8 @@ class ZenmuxProvider(BaseProvider):
         headers = self._build_headers()
         url = f"{self.API_URL}/frontend/model/available/list"
         params = {
-            'sort': 'newest'
+            'sort': 'newest',
+            'ctoken': self.ctoken
         }
 
         self._real_to_alias = {}
@@ -159,19 +170,49 @@ class ZenmuxProvider(BaseProvider):
         url = f"{self.API_URL}/v1/chat/completions"
         real_model_id = self._resolve_model_id(model_id)
         payload = self._build_chat_payload(real_model_id, messages, True, **kwargs)
+        params = {'ctoken': self.ctoken}
+
+        payload_len = len(json.dumps(payload, ensure_ascii=False))
+        messages_json_len = len(json.dumps(payload.get('messages', []), ensure_ascii=False))
+        tools_json_len = len(json.dumps(payload.get('tools', []), ensure_ascii=False))
+        estimated_input_tokens = payload_len // 3  # 粗略估算：~3字节/token（混合中英文+JSON结构）
+        logger.info(f"[Zenmux._do_stream_chat] ======== zenmux发起HTTP请求 ======== username={self.username}, model={real_model_id}, "
+                    f"payload_len={payload_len}, estimated_input_tokens≈{estimated_input_tokens}, "
+                    f"messages_json_len={messages_json_len}, tools_json_len={tools_json_len}, "
+                    f"messages_count={len(messages)}, tools_count={len(kwargs.get('tools') or [])}, "
+                    f"max_tokens={kwargs.get('max_tokens')}, reasoning={payload.get('reasoning')}")
 
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 if response.status != 200:
                     resp_text = await response.text() or ''
-                    payload_text = json.dumps(payload, ensure_ascii=False)
-                    logger.error(f"{self.username = }, {url =}, {payload_text[:100] = }\n{headers = }")
-                    logger.error(resp_text)
-                    raise HTTPException(status_code=response.status, detail=resp_text)
+                    logger.error(f"[Zenmux._do_stream_chat] HTTP请求失败 username={self.username}, url={url}, status={response.status}, "
+                                 f"resp_text={resp_text[:500]}")
+                    raise HTTPException(status_code=response.status, detail=resp_text[:200])
 
                 buffer = b''
+                raw_response_chunks = []  # 收集原始响应用于空响应诊断
+                # 连接成功，发送空信号
+                yield {}
+                zenmux_chunk_count = 0
+                zenmux_content_len = 0
+                zenmux_thinking_len = 0
+                zenmux_tool_call_count = 0
+                zenmux_usage = None
+                html_check_done = False
                 async for chunk in response.content.iter_any():
+                    raw_response_chunks.append(chunk)
                     buffer += chunk
+
+                    # 首个 chunk 检测：如果返回的是 HTML 而非 SSE，直接报错
+                    if not html_check_done:
+                        html_check_done = True
+                        preview = buffer.lstrip()[:200].decode('utf-8', errors='ignore')
+                        if preview.startswith('<!DOCTYPE') or preview.startswith('<html'):
+                            raw_text = buffer[:500].decode('utf-8', errors='replace')
+                            logger.error(f"[Zenmux._do_stream_chat] zenmux返回HTML而非SSE！username={self.username}, "
+                                         f"model={real_model_id}, raw_preview={raw_text[:300]}")
+                            raise HTTPException(status_code=429, detail=f"zenmux返回HTML页面，可能被WAF拦截或触发频率限制: {raw_text[:200]}")
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
                         message = buffer[:idx + 2].decode('utf-8', errors='ignore')
@@ -197,8 +238,10 @@ class ZenmuxProvider(BaseProvider):
 
                             usage = event.get('usage')
                             choices = event.get('choices', [])
+                            zenmux_chunk_count += 1
                             if not choices:
                                 if usage:
+                                    zenmux_usage = usage
                                     yield {
                                         "content": "",
                                         "thinking": "",
@@ -211,6 +254,13 @@ class ZenmuxProvider(BaseProvider):
                             content = delta.get('content', '')
                             thinking = delta.get('reasoning_content', '')
                             tool_calls = delta.get('tool_calls', [])
+
+                            zenmux_content_len += len(content)
+                            zenmux_thinking_len += len(thinking)
+                            if tool_calls:
+                                zenmux_tool_call_count += len(tool_calls)
+                            if usage:
+                                zenmux_usage = usage
 
                             chunk_data = {
                                 "content": content,
@@ -228,6 +278,7 @@ class ZenmuxProvider(BaseProvider):
                             event = json.loads(decoded[5:].strip())
                             usage = event.get('usage')
                             if usage:
+                                zenmux_usage = usage
                                 yield {
                                     "content": "",
                                     "thinking": "",
@@ -237,14 +288,28 @@ class ZenmuxProvider(BaseProvider):
                         except json.JSONDecodeError:
                             logger.debug(f"[Zenmux._do_stream_chat] remaining buffer: {decoded[:200]}")
 
+                # 空响应时打印原始数据，便于诊断
+                raw_total_len = sum(len(c) for c in raw_response_chunks)
+                if zenmux_chunk_count == 0 and raw_total_len > 0:
+                    raw_preview = b''.join(raw_response_chunks[:5])[:500].decode('utf-8', errors='replace')
+                    logger.warning(f"[Zenmux._do_stream_chat] ⚠️ 空响应诊断: raw_total_len={raw_total_len}, raw_preview={raw_preview!r}")
+
+                log_level = "warning" if zenmux_chunk_count == 0 else "info"
+                getattr(logger, log_level)(
+                    f"[Zenmux._do_stream_chat] ======== zenmux请求完成 ======== username={self.username}, model={real_model_id}, "
+                    f"chunk_count={zenmux_chunk_count}, content_len={zenmux_content_len}, "
+                    f"thinking_len={zenmux_thinking_len}, tool_calls={zenmux_tool_call_count}, "
+                    f"usage={zenmux_usage}, raw_response_bytes={raw_total_len}")
+
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         headers = self._build_headers()
         url = f"{self.API_URL}/v1/chat/completions"
         real_model_id = self._resolve_model_id(model_id)
         payload = self._build_chat_payload(real_model_id, messages, False, **kwargs)
+        params = {'ctoken': self.ctoken}
 
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 text = await response.text()
                 if response.status != 200:
                     logger.error(f"{url =}, {payload = }\n{headers = }")
@@ -350,8 +415,10 @@ class ZenmuxProvider(BaseProvider):
                     f"size={size}, aspect_ratio={aspect_ratio}, "
                     f"sample_count={sample_count}, response_format={response_format}")
 
+        params = {'ctoken': self.ctoken}
+
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 text = await response.text()
                 if response.status != 200:
                     logger.error(f"[Zenmux.generate_image] {url =}, {payload = }\n{headers = }")
@@ -437,9 +504,10 @@ class ZenmuxProvider(BaseProvider):
         logger.info(f"[Zenmux.generate_image] url={url}, model={real_model_id}, "
                     f"prompt_len={len(prompt)}, size={size}, aspect_ratio={aspect_ratio}, "
                     f"sample_count={sample_count}, response_format={response_format}")
+        params = {'ctoken': self.ctoken}
 
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 text = await response.text()
                 if response.status != 200:
                     logger.error(f"[Zenmux.generate_image] {url =}, {payload = }\n{headers = }")
@@ -506,7 +574,7 @@ class ZenmuxProvider(BaseProvider):
             thinking_budget = kwargs.get('thinking_budget') or kwargs.get('max_tokens')
             if thinking_budget:
                 reasoning['max_tokens'] = thinking_budget
-            payload['reasoning'] = reasoning
+
         else:
             missing_reasoning_count = sum(
                 1 for msg in messages
@@ -527,7 +595,9 @@ class ZenmuxProvider(BaseProvider):
             thinking_budget = kwargs.get('thinking_budget') or kwargs.get('max_tokens')
             if thinking_budget:
                 reasoning['max_tokens'] = thinking_budget
-            payload['reasoning'] = reasoning
+
+        reasoning.setdefault("max_tokens", 1024)
+        payload['reasoning'] = reasoning
 
         return payload
 
@@ -538,10 +608,10 @@ ZenmuxModel = ZenmuxProvider
 async def main():
     null = None
     config = {
-      "username": "wx@comic.xin",
-      "password": "wuxin@123",
-      "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227;sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg; locale=zh-CN;",
-      "proxy": null
+        "username": "wx@comic.xin",
+        "password": "wuxin@123",
+        "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227; sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg; locale=zh-CN;receive-cookie-deprecation=1; ",
+        "proxy": null
     }
     model_whitelist = [
         "gpt-image-2",
@@ -560,9 +630,126 @@ async def main():
         "step-3",
         "step-3.5-flash",
         "step-3.5-flash-free"
-      ]
+    ]
     provider = ZenmuxProvider(model_whitelist=model_whitelist, **config)
-    logger.debug(await provider.fetch_model_list())
+    await provider.init_auth()
+
+    # ========== 模拟大 payload 测试（模拟 Claude Code 的 26 个 tools + 长 system prompt） ==========
+
+    # 生成 26 个模拟 tool definitions（约 74KB，模拟 Claude Code 的工具集）
+    fake_tools = []
+    tool_names = [
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "Agent", "WebFetch", "WebSearch",
+        "NotebookEdit", "EnterPlanMode", "ExitPlanMode", "AskUserQuestion",
+        "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
+        "Skill", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+        "EnterWorktree", "ExitWorktree", "TodoWrite", "Memory"
+    ]
+    for i, name in enumerate(tool_names):
+        fake_tools.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": f"这是模拟工具 {name} 的描述。" * 30,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "文件路径参数" * 8},
+                        "content": {"type": "string", "description": "内容参数" * 8},
+                        "pattern": {"type": "string", "description": "搜索模式参数" * 5},
+                        "options": {
+                            "type": "object",
+                            "properties": {
+                                "verbose": {"type": "boolean", "description": "是否输出详细日志"},
+                                "timeout": {"type": "integer", "description": "超时时间，单位秒"},
+                                "recursive": {"type": "boolean", "description": "是否递归"},
+                            }
+                        }
+                    },
+                    "required": ["file_path"]
+                }
+            }
+        })
+
+    # 生成大 system prompt（约 27KB，模拟 Claude Code 的系统提示）
+    base_prompt = (
+        "You are Claude Code, Anthropic's official CLI for Claude.\n"
+        "You are an interactive agent that helps users with software engineering tasks.\n"
+        "Use the instructions below and the tools available to you to assist the user.\n"
+    )
+    system_prompt = base_prompt * 800
+
+    # 模拟 Claude Code 的多轮对话消息
+    test_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "帮我分析这个项目的代码结构，看看有哪些主要模块"},
+        {"role": "assistant", "content": "我来帮你分析项目结构。让我先查看项目根目录的文件列表。"},
+        {"role": "user", "content": "继续，深入分析一下"},
+    ]
+
+    payload_len = len(json.dumps({"messages": test_messages, "tools": fake_tools}, ensure_ascii=False))
+    print(f"\n{'='*60}")
+    print(f"测试配置: model=deepseek-v4-pro")
+    print(f"  messages_count={len(test_messages)}")
+    print(f"  tools_count={len(fake_tools)}")
+    print(f"  payload_len≈{payload_len} bytes ({payload_len//1024}KB)")
+    print(f"  estimated_input_tokens≈{payload_len // 3}")
+    print(f"{'='*60}\n")
+
+    # 测试 1: 带 tools 的大 payload（完全模拟生产环境的 Claude Code 请求）
+    print("--- 测试1: 大 payload (26 tools + 长 system prompt) ---")
+    chunk_count = 0
+    content_len = 0
+    try:
+        async for result in provider.chat("deepseek-v4-pro", test_messages, stream=True, tools=fake_tools):
+            if isinstance(result, dict):
+                if result.get("content"):
+                    content_len += len(result["content"])
+                chunk_count += 1
+                preview = result.get("content", "")[:80] or result.get("thinking", "")[:80] or f"tool_calls={len(result.get('tool_calls',[]))}"
+                print(f"  chunk#{chunk_count}: {preview}")
+            elif isinstance(result, str) and "data:" in result:
+                print(f"  sse: {result[:120]}")
+    except Exception as e:
+        print(f"  !! 测试1异常: {type(e).__name__}: {e}")
+    print(f"--- 测试1完成: chunk_count={chunk_count}, content_len={content_len} ---\n")
+
+    # 测试 2: 不带 tools，只测大 system prompt（对比测试）
+    print("--- 测试2: 大 system prompt (无 tools，对比) ---")
+    chunk_count = 0
+    content_len = 0
+    try:
+        async for result in provider.chat("deepseek-v4-pro", test_messages, stream=True):
+            if isinstance(result, dict):
+                if result.get("content"):
+                    content_len += len(result["content"])
+                chunk_count += 1
+                preview = result.get("content", "")[:80] or result.get("thinking", "")[:80]
+                print(f"  chunk#{chunk_count}: {preview}")
+            elif isinstance(result, str) and "data:" in result:
+                print(f"  sse: {result[:120]}")
+    except Exception as e:
+        print(f"  !! 测试2异常: {type(e).__name__}: {e}")
+    print(f"--- 测试2完成: chunk_count={chunk_count}, content_len={content_len} ---\n")
+
+    # 测试 3: 简单请求（基准对照）
+    print("--- 测试3: 简单请求 (基准对照) ---")
+    simple_messages = [{"role": "user", "content": "请写一首关于春天的短诗"}]
+    chunk_count = 0
+    content_len = 0
+    try:
+        async for result in provider.chat("deepseek-v4-pro", simple_messages, stream=True):
+            if isinstance(result, dict):
+                if result.get("content"):
+                    content_len += len(result["content"])
+                chunk_count += 1
+                preview = result.get("content", "")[:80] or result.get("thinking", "")[:80]
+                print(f"  chunk#{chunk_count}: {preview}")
+            elif isinstance(result, str) and "data:" in result:
+                print(f"  sse: {result[:120]}")
+    except Exception as e:
+        print(f"  !! 测试3异常: {type(e).__name__}: {e}")
+    print(f"--- 测试3完成: chunk_count={chunk_count}, content_len={content_len} ---\n")
 
 
 if __name__ == '__main__':

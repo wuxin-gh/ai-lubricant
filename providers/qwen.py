@@ -184,10 +184,14 @@ class QwenProvider(BaseProvider):
         headers = self._build_auth_headers()
         params = {'chat_id': chat_id}
 
+        chunk_count = 0
         async for message in self.send_sse_request(
             "POST", url, headers,
             params=params, data=json.dumps(data)
         ):
+            if chunk_count == 0:
+                yield {}
+            chunk_count += 1
             content, thinking, tool_calls = self.parse_sse_data(message)
             if content or thinking or tool_calls:
                 yield {

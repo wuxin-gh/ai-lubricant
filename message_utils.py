@@ -27,7 +27,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
             for tc in msg["tool_calls"]:
                 func = tc.get("function", {})
                 name = func.get("name", "")
-                args_preview = func.get("arguments", "")[:100]
+                args_preview = func.get("arguments", "")
                 tool_calls_str.append(f"{name}({args_preview})")
             content = f"[工具调用: {', '.join(tool_calls_str)}]" + (f"\n{content}" if content else "")
 
@@ -38,11 +38,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
                 # 从 tool_call_id 推断
                 tool_call_id = msg.get("tool_call_id", "unknown")
                 tool_name = f"工具_{tool_call_id[:8]}"
-            # 截断过长的工具结果
-            content_preview = content[:2000] if len(content) > 2000 else content
-            if len(content) > 2000:
-                content_preview += f"...[已截断，原长度{len(content)}]"
-            content = f"[工具结果({tool_name}): {content_preview}]"
+            content = f"[工具结果({tool_name}): {content}]"
 
         if not content:
             continue
