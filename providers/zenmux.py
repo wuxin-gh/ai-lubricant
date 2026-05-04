@@ -48,7 +48,8 @@ class ZenmuxProvider(BaseProvider):
         return bool(self.token or self.cookie)
 
     async def init_auth(self, is_check: bool = False) -> bool:
-        return self.is_init()
+        self.is_init()
+        return await self.check_auth()
 
     async def check_auth(self) -> bool:
         headers = self._build_headers()
@@ -467,7 +468,15 @@ class ZenmuxProvider(BaseProvider):
         }
 
         if kwargs.get('tools') is not None:
-            payload['tools'] = kwargs.get('tools')
+            tools = kwargs.get('tools')
+            # 兜底：修复空 parameters 导致 API 400 错误
+            # 上游可能传入 parameters={}，但 API 要求完整的 JSON Schema
+            for tool in tools:
+                func = tool.get("function", {})
+                params = func.get("parameters")
+                if params is not None and (not isinstance(params, dict) or not params):
+                    func["parameters"] = {"type": "object", "properties": {}}
+            payload['tools'] = tools
 
         if stream:
             payload["stream_options"] = {

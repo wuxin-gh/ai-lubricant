@@ -324,10 +324,14 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
 
     for tc in tool_calls:
         func = tc.get("function", {})
-        try:
-            input_dict = json.loads(func.get("arguments", "{}"))
-        except json.JSONDecodeError:
-            input_dict = {}
+        raw_args = func.get("arguments", "{}")
+        if isinstance(raw_args, dict):
+            input_dict = raw_args
+        else:
+            try:
+                input_dict = json.loads(raw_args)
+            except json.JSONDecodeError:
+                input_dict = {}
         content_blocks.append({
             "type": "tool_use",
             "id": tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}"),
