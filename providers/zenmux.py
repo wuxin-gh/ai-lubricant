@@ -164,7 +164,8 @@ class ZenmuxProvider(BaseProvider):
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
                 if response.status != 200:
                     resp_text = await response.text() or ''
-                    logger.error(f"{self.username = }, {url =}, {payload[:100] = }\n{headers = }")
+                    payload_text = json.dumps(payload, ensure_ascii=False)
+                    logger.error(f"{self.username = }, {url =}, {payload_text[:100] = }\n{headers = }")
                     logger.error(resp_text)
                     raise HTTPException(status_code=response.status, detail=resp_text)
 
