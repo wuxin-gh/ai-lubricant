@@ -172,6 +172,7 @@ class ProviderPool:
                 if not self.event.is_set():
                     self.event.set()
             except:
+                await NoticeUtil.send_title_notice(f"{c.provider.PROVIDER_NAME}渠道 {self.provider_name} 账号初始化失败", f"账号 {c.username} 初始化失败", 'wechat')
                 logger.error(f"{self.provider_name} 账号 {c.username} 初始化失败: {traceback.format_exc()}")
             await asyncio.sleep(random.uniform(2, 5))
         self.event.set()

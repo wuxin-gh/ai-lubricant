@@ -75,7 +75,7 @@ class EaiChatProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        return self.token is not None
+        return self.token is not None and self.tenant_id is not None
 
     async def send_request(self, method, path, params=None, data=None, is_auth=True):
         if is_auth:
@@ -446,8 +446,8 @@ def decrypt_skcache(skcache_base64, client_key):
 
 
 async def main():
-    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTUxODM3LCJ0b2tlbiI6IllMLVNTT0lBTS04MTkyZGQwODcwZWM0NjQ3YjYwYTYwMTEwNzkzN2Q4MyJ9.-R2Xxj2V7i6W6G6pyDDskBsRg3wO2d5UEGPBpAFxQ88"
-    sk = '73158b0bd8194d0598a1718a1151bf64'
+    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwNTMxLCJ0b2tlbiI6IllMLVNTT0lBTS1mMzZiOGNlZjNlNDQ0MmZmOWQzNGQ5NTRlNjRlMGMwZSJ9.ggka7H0adMlG2ijZwwt3DWTER13F9R9CE6fApjHxJOA"
+    sk = 'f48afe892f124b82aa89bb59760db060'
     USERNAME = "test"
 
     provider = EaiChatProvider(
@@ -456,6 +456,8 @@ async def main():
         token=token,
         sk=sk
     )
+
+    logger.debug(await provider.init_auth())
 
     # 2. 获取模型列表
     print("=" * 60)
@@ -538,5 +540,5 @@ async def main():
 
 # ==================== 调试脚本 ====================
 if __name__ == "__main__":
-    print(decrypt_skcache('X/BTsTs3uh36qkVzzsmzIE+1NnOF2PWWDvnjIt5JR5V0721dj/v1+Vd/DT0L rAZD', "iJ:M%w38}SPsqOoG"))
+    print(decrypt_skcache('rB2Ne+Gr/THkHZP1A+x0HeehbET0BdKKEC8tqfHNo9qOYkfTLTD0G+tOV1EE ZD/R', "BH4PODOYV@&Il [7"))
     # asyncio.run(main())
