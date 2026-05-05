@@ -351,7 +351,7 @@
           "password": "",
           "secure_1psid": "g.a0009givo6TSniTq9hCDToQFpOOvwCdLp53Ug43g2voM79OVvjB2YpCkRlmnNNsKZLsKzbawUgACgYKAXASARcSFQHGX2Mi5M0M6QtReJixOTzQBbKwoxoVAUF8yKoqheeZBKqx2RIQuxmbvtbh0076",
           "secure_1psidts": "sidts-CjcBhkeRd1comPY8k8RuYyFUB7r3j6nUa4hcp6SgFRApHbU1cfkqguKSYguhyQAqyQwWkfZkFW6FEAA",
-          "proxy": "http://10.31.2.56:20171"
+          "proxy": "http://127.0.0.1:7890"
         }
       ]
     }
