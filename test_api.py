@@ -5,11 +5,11 @@ from openai import OpenAI
 
 # 创建客户端，指向本地服务
 client = OpenAI(
-    api_key="xatibPk2E4KzKwjVgPsKfDbA",  # 可以是任意值，服务端不验证
-    base_url="https://api-ai.gitcode.com/v1"
+    api_key="sk_cvTVDxYvlgUwChd6F8Xi0Uq2N5PRYJBIMo8GSoSPVks",  # 可以是任意值，服务端不验证
+    base_url="https://api.jiekou.ai/openai/v1"
 )
 
-model = 'MiniMax-AI/MiniMax-M2.7'
+model = 'claude-opus-4-7'
 
 
 def test_list_models():

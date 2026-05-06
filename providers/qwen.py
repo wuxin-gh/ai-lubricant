@@ -224,7 +224,7 @@ class QwenProvider(BaseProvider):
 
         chat_id = await self._create_chat(model_id)
         tools_prompt = self.build_tools_prompt(tools) if tools else ""
-        combined_content = self.get_latest_user_message(messages, tools_prompt)
+        combined_content = self.prepare_messages(messages, tools_prompt)
 
         request_messages = [{
             "role": "user",

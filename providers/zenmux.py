@@ -16,6 +16,52 @@ from model_metadata import apply_model_metadata
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
+# JSON Schema 中必须是数组的字段名
+_ARRAY_FIELDS = {"required", "enum", "allOf", "anyOf", "oneOf", "items"}
+
+
+def _sanitize_tool_schemas(tools: list[dict]) -> list[dict]:
+    """递归清理 tool schema 中的 null 值，避免 API 400 错误。
+
+    上游可能传入 required=null、enum=null、items=null 等非法值，
+    但部分 API（如 zenmux）要求这些字段必须是合法的 JSON Schema 类型。
+    """
+    for tool in tools:
+        func = tool.get("function", {})
+        params = func.get("parameters")
+        if params is not None and (not isinstance(params, dict) or not params):
+            func["parameters"] = {"type": "object", "properties": {}}
+        if isinstance(params, dict):
+            _sanitize_schema_node(params)
+    return tools
+
+
+def _sanitize_schema_node(node: dict):
+    """递归清理单个 schema 节点中的 null 字段"""
+    if not isinstance(node, dict):
+        return
+    # 删除值为 null 的数组类型字段
+    for field in list(node.keys()):
+        if field in _ARRAY_FIELDS and node[field] is None:
+            del node[field]
+    # 递归处理 properties
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for prop_val in props.values():
+            if isinstance(prop_val, dict):
+                _sanitize_schema_node(prop_val)
+    # 递归处理 items
+    items = node.get("items")
+    if isinstance(items, dict):
+        _sanitize_schema_node(items)
+    # 递归处理 allOf / anyOf / oneOf 中的元素
+    for field in ("allOf", "anyOf", "oneOf"):
+        arr = node.get(field)
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, dict):
+                    _sanitize_schema_node(item)
+
 
 class ZenmuxProvider(BaseProvider):
     """Zenmux AI 模型提供商"""
@@ -540,13 +586,9 @@ class ZenmuxProvider(BaseProvider):
 
         if kwargs.get('tools') is not None:
             tools = kwargs.get('tools')
-            # 兜底：修复空 parameters 导致 API 400 错误
-            # 上游可能传入 parameters={}，但 API 要求完整的 JSON Schema
-            for tool in tools:
-                func = tool.get("function", {})
-                params = func.get("parameters")
-                if params is not None and (not isinstance(params, dict) or not params):
-                    func["parameters"] = {"type": "object", "properties": {}}
+            # 兜底：递归清理 tool schema 中的 null 值，避免 API 400 错误
+            # 上游可能传入 required=null、enum=null 等，但 API 要求这些字段必须是数组
+            tools = _sanitize_tool_schemas(tools)
             payload['tools'] = tools
 
         if stream:
@@ -610,7 +652,7 @@ async def main():
     config = {
         "username": "wx@comic.xin",
         "password": "wuxin@123",
-        "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227; sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg; locale=zh-CN;receive-cookie-deprecation=1; ",
+        "cookie": "sessionId=c847bea0-75a4-42b2-bcaf-3f7ae923d736; sessionId.sig=gC0lbyNeecOX75VhAgKaiFCwscPU-iROSLLiICNLvPQ; locale=zh-CN;receive-cookie-deprecation=1; ",
         "proxy": null
     }
     model_whitelist = [
@@ -633,6 +675,99 @@ async def main():
     ]
     provider = ZenmuxProvider(model_whitelist=model_whitelist, **config)
     await provider.init_auth()
+
+    # ========== 测试 0: 复现 + 验证修复 ==========
+    print("--- 测试0: 验证 schema 清理 (null required/enum/items) ---")
+    dirty_tools = [{
+        "type": "function",
+        "function": {
+            "name": "code_run",
+            "description": "执行代码",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "要执行的代码"},
+                    "args": {
+                        "type": "array",
+                        "items": None,  # null items!
+                        "description": "参数列表"
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": None,  # null enum!
+                        "description": "语言"
+                    },
+                    "nested": {
+                        "type": "object",
+                        "properties": {
+                            "flag": {
+                                "type": "boolean",
+                                "required": None,  # null required in nested!
+                            }
+                        },
+                        "required": None  # null required!
+                    }
+                },
+                "required": None  # null required!
+            }
+        }
+    }]
+
+    # 0a: 先用原始 dirty_tools 直接构造 payload 发给 zenmux，复现 400 错误
+    print("  [0a] 发送带 null 的原始 schema（期望被 zenmux 拒绝 400）...")
+    raw_payload = {
+        "model": "deepseek-v4-pro",
+        "messages": [{"role": "user", "content": "你好"}],
+        "stream": False,
+        "tools": dirty_tools,
+    }
+    headers = provider._build_headers()
+    url = f"{provider.API_URL}/v1/chat/completions"
+    params = {'ctoken': provider.ctoken}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=raw_payload, proxy=provider.proxy, params=params) as resp:
+                resp_text = await resp.text()
+                print(f"  [0a] status={resp.status}, resp={resp_text[:300]}")
+                if resp.status == 400:
+                    print("  [0a] ✓ 复现成功：zenmux 确实拒绝了 null schema（400）")
+                elif resp.status == 200:
+                    print("  [0a] ⚠ zenmux 居然接受了 null schema，可能不需要修复")
+                else:
+                    print(f"  [0a] ⚠ 意外状态码: {resp.status}")
+    except Exception as e:
+        print(f"  [0a] 请求异常: {type(e).__name__}: {e}")
+
+    # 0b: 验证清理逻辑
+    import copy
+    clean = _sanitize_tool_schemas(copy.deepcopy(dirty_tools))
+    clean_params = clean[0]["function"]["parameters"]
+    print(f"  [0b] 清理后 parameters: {json.dumps(clean_params, ensure_ascii=False)}")
+    assert "required" not in clean_params, "顶级 required=null 应被删除"
+    assert "required" not in clean_params["properties"]["nested"], "嵌套 required=null 应被删除"
+    assert "enum" not in clean_params["properties"]["lang"], "enum=null 应被删除"
+    assert "items" not in clean_params["properties"]["args"], "items=null 应被删除"
+    print("  [0b] ✓ schema 清理逻辑验证通过")
+
+    # 0c: 用清理后的 dirty_tools 发请求（通过 provider.chat，会自动 sanitize）
+    print("  [0c] 发送经过 sanitize 的 schema（期望请求成功）...")
+    simple_messages2 = [{"role": "user", "content": "你好，简短回复"}]
+    chunk_count = 0
+    content_len = 0
+    try:
+        async for result in provider.chat("deepseek-v4-pro", simple_messages2, stream=True, tools=dirty_tools):
+            if isinstance(result, dict):
+                if result.get("content"):
+                    content_len += len(result["content"])
+                chunk_count += 1
+                preview = result.get("content", "")[:80] or result.get("thinking", "")[:80] or f"tool_calls={len(result.get('tool_calls',[]))}"
+                print(f"  chunk#{chunk_count}: {preview}")
+            elif isinstance(result, str) and "data:" in result:
+                print(f"  sse: {result[:120]}")
+        print(f"  [0c] ✓ 修复后请求成功: chunk_count={chunk_count}, content_len={content_len}")
+    except Exception as e:
+        print(f"  [0c] !! 修复后仍然异常: {type(e).__name__}: {e}")
+    print(f"--- 测试0完成 ---\n")
 
     # ========== 模拟大 payload 测试（模拟 Claude Code 的 26 个 tools + 长 system prompt） ==========
 

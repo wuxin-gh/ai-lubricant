@@ -102,8 +102,7 @@ class JiekouProvider(BaseProvider):
     ):
         """Jiekou 流式聊天"""
         if not self.token:
-            yield {"content": "", "thinking": "", "tool_calls": []}
-            return
+            raise TypeError('请配置token')
 
         # 转换消息格式
         jiekou_messages = self._convert_messages(messages)
@@ -125,7 +124,7 @@ class JiekouProvider(BaseProvider):
             "tools": jiekou_tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
             "isReasoningModel": kwargs.get('thinking_enabled', False),
-            "id": f"playground-{uuid.uuid4().hex[:8]}",
+            "id": f"playground-none",
             "messages": jiekou_messages,
             "trigger": "submit-message"
         }
@@ -137,6 +136,7 @@ class JiekouProvider(BaseProvider):
         full_thinking = ""
         current_text_id = None
         is_thinking = False
+        tool_input_buffers = {}  # toolCallId -> 累积的 arguments 字符串
 
         # 使用 aiohttp 直接发送请求，检查状态码
         async with aiohttp.ClientSession() as session:
@@ -208,15 +208,52 @@ class JiekouProvider(BaseProvider):
                                     current_text_id = None
                                     is_thinking = False
 
+                                elif event_type == "tool-input-start":
+                                    # 工具调用开始，初始化缓冲区
+                                    tool_id = event.get("toolCallId", "")
+                                    tool_name = event.get("toolName", "")
+                                    tool_input_buffers[tool_id] = {
+                                        "name": tool_name,
+                                        "arguments": ""
+                                    }
+
+                                elif event_type == "tool-input-delta":
+                                    # 工具调用参数增量
+                                    tool_id = event.get("toolCallId", "")
+                                    delta = event.get("inputTextDelta", "")
+                                    if tool_id in tool_input_buffers:
+                                        tool_input_buffers[tool_id]["arguments"] += delta
+
+                                elif event_type == "tool-input-available":
+                                    # 工具调用参数完整可用
+                                    tool_id = event.get("toolCallId", "")
+                                    tool_name = event.get("toolName", "")
+                                    tool_input = event.get("input", {})
+
+                                    if tool_id in tool_input_buffers:
+                                        arguments = tool_input_buffers[tool_id]["arguments"]
+                                    else:
+                                        arguments = json.dumps(tool_input, ensure_ascii=False) if isinstance(tool_input, dict) else str(tool_input)
+
+                                    openai_tool_call = {
+                                        "id": tool_id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tool_name,
+                                            "arguments": arguments
+                                        }
+                                    }
+                                    yield {"content": "", "thinking": "", "tool_calls": [openai_tool_call]}
+
                                 elif event_type == "tool-call":
-                                    # 处理工具调用
+                                    # 兼容旧格式工具调用
                                     tool_call = event.get("tool_call", {})
                                     if tool_call:
                                         openai_tool_call = self._convert_tool_call_to_openai(tool_call)
                                         yield {"content": "", "thinking": "", "tool_calls": [openai_tool_call]}
 
                                 elif event_type == "tool-call-delta":
-                                    # 工具调用的增量更新
+                                    # 兼容旧格式工具调用的增量更新
                                     tool_call_delta = event.get("tool_call", {})
                                     if tool_call_delta:
                                         openai_tool_call = self._convert_tool_call_to_openai(tool_call_delta)
@@ -357,6 +394,51 @@ async def main():
           "token": "G_JpoO8LLudhIklIpZMOp5eheXyosdgXeIiDMd8nW9iQg34dm2nYsXgFWSt4hh-CfaSqY3QvijsY934_ZbjFYQ=="
         })
     await model.check_auth()
+    messages = [{"role": "user", "content": "你好，请用一句话介绍你自己"}]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "执行数学计算",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "数学表达式，如：2+3*4"
+                        }
+                    },
+                    "required": ["expression"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取指定城市的天气信息",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名称"
+                        },
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                            "description": "温度单位"
+                        }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }
+    ]
+    print(json.dumps(model._convert_tools(tools), ensure_ascii=False, indent=4))
+    # async for message in model.chat('gpt-5.4-pro', messages):
+    #     logger.debug(message)
 
 if __name__ == '__main__':
     asyncio.run(main())
