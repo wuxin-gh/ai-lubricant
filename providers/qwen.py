@@ -80,7 +80,11 @@ class QwenProvider(BaseProvider):
                                         proxy=self.proxy) as response:
                     resp_text = await response.text()
                     resp = json.loads(resp_text)
-                    self.token = response.cookies.get('token').value
+                    token_cookie = response.cookies.get('token')
+                    if token_cookie is None:
+                        logger.debug(self.username)
+                        logger.debug(resp)
+                    self.token = token_cookie.value
                     await JdbcClient.redis.set(self._cookie_key, self.token, ex=(30 * 24 - random.randint(1, 10)) * 60 * 60)
                     if resp.get('success'):
                         logger.debug(f"Qwen {self.username} login response: {resp['data']['name']} - {resp['data']['id']}")

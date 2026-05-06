@@ -1,6 +1,8 @@
 """天翼云 EAI Chat 模型提供商"""
 import asyncio
 import random
+import secrets
+import string
 import time
 import traceback
 import uuid
@@ -11,13 +13,15 @@ import base64
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 import aiohttp
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 from loguru import logger
-
+from urllib.parse import urlparse, parse_qs
 from fastapi import HTTPException
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
 from model_metadata import apply_model_metadata
-
+from rd import JdbcClient
 
 user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
@@ -26,6 +30,8 @@ class EaiChatProvider(BaseProvider):
     """天翼云 EAI Chat 模型提供商"""
 
     BASE_URL = "https://eaichat.ctyun.cn"
+    LOGIN_URL = "https://desk.ctyun.cn"
+    GWY_URL = 'https://gwyilian.ctyun.cn'
     PROVIDER_NAME = "eaichat"
 
     # 类级别共享：模型 keyModel 映射 & 清除对话锁
@@ -36,29 +42,28 @@ class EaiChatProvider(BaseProvider):
         'User-Agent': user_agent,
         'X-Timezone': 'Asia/Shanghai',
         'Referer': 'https://eaichat.ctyun.cn/chat/',
-        'Origin': 'https://eaichat.ctyun.cn/',
+        # 'Origin': 'https://eaichat.ctyun.cn/',
     }
 
     EAI_HEADERS = {
         'X-Eai-Env': 'pubWeb',
-        'X-Eai-Env-Code': 'x-eai-gw-code',
         'X-Eai-Mode': 'eai',
         'X-Eai-Source': 'web-eai',
         'X-Eai-Version': '202050902',
         'X-User-Agent': user_agent,
         'Yl-Main-Version': '202050902',
         'Yl-Product-Id': '5',
-        "x-eai-env-code": "",
-        "x-eai-gw-code": ""
+        "X-Eai-Env-Code": "",
+        "X-Eai-Gw-Code": ""
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, **extra):
         super().__init__(username, password, proxy)
         # cookie 参数直接从配置读取
-        self.token = extra.get('token')
-        self.tenant_id = None
+        self.tenant_id = ''
         self.xuid = uuid.uuid4()
-        self.sk = extra.get('sk')
+        self.token = None
+        self.sk = None
 
     @classmethod
     def get_clear_lock(cls) -> asyncio.Lock:
@@ -74,9 +79,10 @@ class EaiChatProvider(BaseProvider):
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证 - 直接使用配置中的 cookie"""
+        if self.sk is None or self.token is None:
+            await self.login()
         if self.tenant_id is None:
             self.tenant_id = await self.get_tenant_info()
-
         return True
 
     async def check_auth(self) -> bool:
@@ -89,7 +95,8 @@ class EaiChatProvider(BaseProvider):
         url = f"{self.BASE_URL}{path}"
         headers = self._build_chat_headers(params, data)
         async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, headers=headers, params=params, proxy=self.proxy, json=data) as response:
+            async with session.request(method, url, headers=headers, params=params, proxy=self.proxy,
+                                       json=data) as response:
                 resp_text = await response.text()
                 try:
                     return json.loads(resp_text)
@@ -291,7 +298,8 @@ class EaiChatProvider(BaseProvider):
                 # 日志记录状态
                 status = event_data.get("status", "")
                 if status in ("complete", "generating"):
-                    logger.debug(f"[EaiChat] SSE: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+                    logger.debug(
+                        f"[EaiChat] SSE: status={status}, conversation_id={event_data.get('conversation_id', '')}")
         except HTTPException as e:
             if e.status_code == 500:
                 try:
@@ -395,7 +403,8 @@ class EaiChatProvider(BaseProvider):
                     pass
             raise e
 
-        logger.debug(f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}, tool_calls={len(full_tool_calls)}")
+        logger.debug(
+            f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}, tool_calls={len(full_tool_calls)}")
 
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
         if parsed_tool_calls:
@@ -411,23 +420,21 @@ class EaiChatProvider(BaseProvider):
         )
 
     # ==================== 内部方法 ====================
-    def _build_chat_headers(self, params=None, data=None) -> dict:
+    def _build_chat_headers(self, params=None, data=None, is_signature=True) -> dict:
         """构建聊天请求 headers"""
         headers = dict(self.DEFAULT_HEADERS)
         headers.update(self.EAI_HEADERS)
         headers['Content-Type'] = 'application/json'
-
-        # 动态 headers
-        headers['Web-Random'] = random_str = uuid.uuid4().hex[:8]
-        headers['Web-Timestamp'] = timestamp = str(int(time.time() * 1000) + 1)
-        if self.tenant_id is not None:
-            headers['X-Eai-Tenant-id'] = str(self.tenant_id)
+        headers['X-Eai-Tenant-id'] = str(self.tenant_id)
         headers['X-Client-Trace-Id'] = str(uuid.uuid4())
         headers['X-Eai-Xuid'] = f"pubweb_{self.xuid}"
-        headers['Cookie'] = f'YL-Token={self.token};'
         # 4. 计算 MD5 哈希
-        signature = self.generate_signature(random_str, timestamp, params, data)
-        headers['Web-Signature'] = signature
+        if is_signature:
+            headers['Web-Random'] = random_str = uuid.uuid4().hex[:8]
+            headers['Web-Timestamp'] = timestamp = str(int(time.time() * 1000) + 1)
+            headers['Cookie'] = f'YL-Token={self.token};'
+            signature = self.generate_signature(random_str, timestamp, params, data)
+            headers['Web-Signature'] = signature
         return headers
 
     def generate_signature(self, random_str, timestamp, params=None, data=None):
@@ -473,30 +480,170 @@ class EaiChatProvider(BaseProvider):
         resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
         if resp.get('resultCode') != 0:
             logger.error(f"{self.username}清除历史对话失败")
+        logger.debug(resp)
         return 1 if resp.get('resultCode') == 0 else 0
 
+    async def login(self):
+        ticket = JdbcClient.redis.get(f'model-api:eaichat:{self.username}:ticket')
+        if ticket is None:
+            ticket = await self.get_ticket()
+            token, sk = await self.ticket_authorize(ticket)
+        else:
+            token, sk = await self.ticket_authorize(ticket)
+            if token is None:
+                ticket = await self.get_ticket()
+            token, sk = await self.ticket_authorize(ticket)
+        if token is None:
+            raise TypeError(f'{self.username}登录失败，获取token失败')
+        self.token = token
+        self.sk = sk
 
-def decrypt_skcache(skcache_base64, client_key):
-    key = client_key.encode('utf-8')
-    ciphertext = base64.b64decode(skcache_base64)
-    cipher = AES.new(key, AES.MODE_ECB)
-    plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
-    return plaintext.decode('utf-8')
+    async def get_ticket(self):
+        url = self.LOGIN_URL + "/cloudB/dy/iam/api/auth/iam/login"
+        headers = {
+            'User-Agent': user_agent,
+            'X-Timezone': 'Asia/Shanghai',
+            'Referer': 'https://desk.ctyun.cn/cloudB/dy/iam/',
+            'cookie': 'ssoClient-returnUrl=https://eaichat.ctyun.cn:443/chat/#/aichat',
+            'Origin': 'https://eaichat.ctyun.cn/',
+        }
+        code = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
+        data = {
+            'deviceCode': f"iam:{code}",
+            'deviceName': "iam:web",
+            'password': hashlib.sha256(self.password.encode('utf-8')).hexdigest(),
+            'userAccount': self.username,
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=data, proxy=self.proxy) as response:
+                resp_text = await response.text()
+                resp = json.loads(resp_text)
+                return_url = resp['data']['returnUrl']
+                return self.extract_ticket(return_url)
+
+    @staticmethod
+    def extract_ticket(url):
+        """
+        从包含片段标识符的URL中提取ticket参数的值
+        """
+        # 解析URL
+        parsed = urlparse(url)
+        # 获取片段部分（#之后的内容）
+        fragment = parsed.fragment
+        # 片段格式为 "/aichat?ticket=ST-xxx"，分离路径和查询字符串
+        if '?' in fragment:
+            # 取?之后的部分作为查询字符串
+            query_string = fragment.split('?', 1)[1]
+            # 解析查询参数
+            params = parse_qs(query_string)
+            # 返回ticket的第一个值
+            return params.get('ticket', [None])[0]
+        return None
+
+    async def ticket_authorize(self, ticket):
+        sys_info = await self.get_sys_info()
+        ssopk, ssopkid = sys_info['ssopk'], sys_info['ssopkid']
+        raw_client_key, client_key = self.generate_client_key(ssopk)
+
+        data = {
+            'loginType': 'iamTicket',
+            'clientId': 'eaiapp',
+            'iamTicket': ticket,
+            'redirectUri': 'https://eaichat.ctyun.cn:443/chat/#/aichat',
+            'clientKeyId': ssopkid,
+            'clientKey': client_key
+        }
+        logger.debug(data)
+        headers = self._build_chat_headers()
+        headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
+        logger.debug(headers)
+        url = self.BASE_URL + "/sso/login/v2/iam/ticketAuthorize"
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, proxy=self.proxy, data=data) as response:
+                resp_text = await response.text()
+                response = json.loads(resp_text)
+                if response.get('resultCode') != 0:
+                    return None, None
+                sessionKey = response['data']['sessionKey']
+                token = response.cookies.get('YL-Token').value
+        sk = self.decrypt_skcache(sessionKey, raw_client_key)
+        return token, sk
+
+    async def get_sys_info(self):
+        headers = self._build_chat_headers()
+        url = self.GWY_URL + "/server/eaiSysInfo"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, proxy=self.proxy) as response:
+                resp_text = await response.text()
+                return json.loads(self.decrypt_sysinfo(json.loads(resp_text)['data']))['sso']
+
+    @classmethod
+    def decrypt_sysinfo(cls, encrypted_str):
+        key = b'chinatelecom@cnn'   # 固定密钥（16字节）
+        cipher = AES.new(key, AES.MODE_ECB)
+        # 直接对 Base64 解码后的数据进行解密
+        raw = base64.b64decode(encrypted_str)
+        decrypted = cipher.decrypt(raw)
+        # 去掉 PKCS7 填充
+        plaintext = unpad(decrypted, AES.block_size)
+        return plaintext.decode('utf-8')
+
+    @staticmethod
+    def generate_client_key(ssopk_pem: str) -> tuple[str, str]:
+        """
+        生成 clientKey 和对应的 raw_client_key。
+        自动处理 PEM 格式问题。
+        """
+        # 1. 生成 16 位随机明文
+        alphabet = string.ascii_letters + string.digits
+        raw_client_key = ''.join(secrets.choice(alphabet) for _ in range(16))
+
+        # 2. 自动修复 PEM 格式
+        pem_header = "-----BEGIN PUBLIC KEY-----"
+        pem_footer = "-----END PUBLIC KEY-----"
+        if not ssopk_pem.startswith(pem_header):
+            ssopk_pem = pem_header + "\n" + ssopk_pem
+        if not ssopk_pem.endswith(pem_footer):
+            ssopk_pem = ssopk_pem + "\n" + pem_footer
+
+        # 3. 加载公钥并加密
+        public_key = serialization.load_pem_public_key(ssopk_pem.encode())
+        encrypted = public_key.encrypt(
+            raw_client_key.encode('utf-8'),
+            padding.PKCS1v15()
+        )
+
+        return raw_client_key, encrypted.hex()
+
+    @classmethod
+    def decrypt_skcache(cls, skcache_base64, client_key):
+        key = client_key.encode('utf-8')
+        ciphertext = base64.b64decode(skcache_base64)
+        cipher = AES.new(key, AES.MODE_ECB)
+        plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
+        return plaintext.decode('utf-8')
 
 
 async def main():
     token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ"
-    sk = 'b95852060ab241f8aa4b99af55aaeadf'
-    USERNAME = "test"
+    sk = "b95852060ab241f8aa4b99af55aaeadf"
+    USERNAME = "18668178362"
+    password = 'A@1866817'
+
+    token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VySW5mbyI6IntcImVuY3J5cHRlZFwiOnRydWUsXCJsb2dpblR5cGVcIjoxLFwibWVudU1vZHVsZXNcIjpbXCJkZXNrdG9wXCJdLFwib3JnSWRcIjozMDAwMyxcIm9yZ1N5c0NvZGVcIjpcIjMwMDAzXCIsXCJvd25lckxldmVsXCI6MixcInBoeVJlc1Bvb2xJZFwiOjIsXCJyZWdpb25JZExpc3RcIjpbM10sXCJyb2xlSWRzXCI6WzMyMDI1XSxcInRlbmFudENvZGVcIjpcIkNUR0lUQkpcIixcInRlbmFudElkXCI6MTQsXCJ0ZW5hbnROYW1lXCI6XCIwMkQ3NTE1NzNEMjVDNDlCNTkwRjBDOUQ3NDExNzc0RVwiLFwidGVuYW50VHlwZVwiOlwicGVyc29uXCIsXCJ0Z2NcIjpcIlRHQy03MmEwZWE2ODA5ZWE0MTVhOWMyNDNjODJmYmIyYzVhOVwiLFwidXNlckFjY291bnRcIjpcInlkbl9jXzIwMjYwNDIwX2o3NmM0MVwiLFwidXNlckNvZGVcIjpcInVzci1qYTRsY2N5emp2ank2ZDdvaDRiZHZcIixcInVzZXJJZFwiOjE4Mjg4NTU5LFwidXNlck5hbWVcIjpcIjJEM0IwQjVBRDZDMDg5MzdFRjY5QzYxRjBFQzI2OTlCMzFBODZDNERGNzUxNUVBNTI4MERFNDFGOTJBMTY4QzBcIixcInVzZXJUeXBlXCI6MH0iLCJpc3MiOiJjdGdjZCIsInJlZnJlc2giOjE3NzgwNjI3NzQ5MTUsImV4cCI6MTc3ODA4MDc3NH0.SAGQCDfC2AlZvtF1oEfAdCBZ7mp2bIVCSYwCNnDDPEY"
 
     provider = EaiChatProvider(
         username=USERNAME,
-        password="",
-        token=token,
-        sk=sk
+        password=password,
     )
+    # logger.debug(await provider.test_login())
+    logger.debug(await provider.ticket_authorize('123123123'))
+    #
+    return
 
     logger.debug(await provider.init_auth())
+
+    await provider.clear_conversations()
 
     # 2. 获取模型列表
     print("=" * 60)
@@ -579,5 +726,6 @@ async def main():
 
 # ==================== 调试脚本 ====================
 if __name__ == "__main__":
-    # print(decrypt_skcache('X/BTsTs3uh36qkVzzsmzIE+1NnOF2PWWDvnjIt5JR5V0721dj/v1+Vd/DT0L rAZD', "iJ:M%w38}SPsqOoG"))
+    # print(decrypt_skcache('HqvXq1qdIFoStTw0r0v39B6/Lz7HaQhKDjADU0Ou4nn2pwMaeU5xCWjHO9Si z5nw', "8St~O?{;,sc}~+4v"))
+    # print(decrypt_sysinfo("39BvvmrbP7UzKvS7u4zsITtar4Oh4F77EZ7X3ED05oEwQOoKFR62UhOq+vAHVYfEvNOjg8NCRPYl\r\nyLrsAdH0VGmJpnoMlevBPBgCF7KdXX6SPQZveecfnLWCwaAufErkXTx2FA5sEpCfQdSlbDOScg3j\r\nxqHUY6BymMuYpqvHUAjTgkI+3TsksbcZu/1gvUE32DJominenAoesMNJxzusNVg8yADPWaGIqc/F\r\ndrXvW6/Q1NxBvISt6qNeyE5oGGe1FNrrz0Orh4R8HwsqSF73iKK+naShI2jg99jouaQD0H4ed7FY\r\naaD9+rBnJvndMqaxGCnIF5fPV9hUnX+YNVEzKJsEqbJDCp014BC/XUhKF/IkvaGIWlxrIC+wxjrL\r\nkekoDoVrdAhbTEvzrOppGxJ3xEaBRVHWwZMQmW7Hnuh8URMKgFvVM1vGAoMnRL+T59xNT72NqvMC\r\niHGyF4ouWv8DEztar4Oh4F77EZ7X3ED05oEwQOoKFR62UhOq+vAHVYfEvNOjg8NCRPYlyLrsAdH0\r\nVGmJpnoMlevBPBgCF7KdXX6XCeK05gtV/a76tFLnIgHfmbLC3Bqx+LY7b4Y+mO5+I3IWvsX9M8px\r\nZN9eLLctZqn1fqUtMXMuypHaeH5xI+M8NiORaH/zUOUyOGZjzl4+pxKtQHrPZoC4xRSVqD1ilclo\r\n78kpIS0nDFMhA/76svHN0HU9jUVjFqR+9b0Cudr6449DBayJS4R5T5TAAZwTdGCpCBBQjxvSbqQ3\r\n1cTgBKKqBB+myxNkv1eXNFo0OTmoF0vsN8TmoIcCuUQ0bfcv6xcGcJlOZI2+rK5b28ORP94Q3thN\r\njQpMUsmMaWoWrRLlxK5nKIYjEYf3tW1JEs18Gof9lR6bsoEcA6UKtmB2fXws2+dsDbkKY2Wsh26D\r\nJUfOvZULbu2OZ1GXWDVr6fFm5KQhUJ/adYKo4MOO8FGQZEDB3UU7gjc21bi6nKRe5dviYD2PehQg\r\nJ8On5se59TzDSCdAAInLXILJ1TaOz1ZLRLaPLmqEbt+E0lzsX+BCHUjM24m+bCRlbFP0bULPm5vN\r\naBOGkz5GaXrsFrC4FRgEEpn/vpUePRtCQVfwimCjKLOUFg=="))
     asyncio.run(main())
