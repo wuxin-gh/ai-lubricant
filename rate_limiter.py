@@ -213,7 +213,9 @@ class ModelClientPool:
     _provider_pools: dict[str, ProviderPool] = {}
     _models: list[dict] = {}
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
+    _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _lock = asyncio.Lock()
+    _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
     _delete_task: Optional[asyncio.Task] = None
     _check_task: Optional[asyncio.Task] = None
@@ -384,8 +386,8 @@ class ModelClientPool:
             await pool.clean_message(max_age_hours)
 
     @classmethod
-    async def _get_random_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
-        """直接从支持模型的所有可用账号中随机获取客户端及提供商名称"""
+    async def _get_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
+        """轮询获取模型的可用客户端及提供商名称"""
         providers = cls._model_providers.get(model_id)
 
         if not providers:
@@ -416,21 +418,29 @@ class ModelClientPool:
                 detail=f"模型 '{model_id}' 所有账号不可用"
             )
 
-        provider_name, account_client = random.choice(available_clients)
+        # 轮询选择
+        async with cls._rr_lock:
+            idx = cls._model_rr_index.get(model_id, 0)
+            idx = idx % len(available_clients)
+            cls._model_rr_index[model_id] = idx + 1
+
+        provider_name, account_client = available_clients[idx]
         if not await account_client.is_available():
-            return await cls._get_random_available_client_with_provider(model_id, exclude_accounts)
+            # 当前选中的已被占满，递归重试（排除已知不可用的）
+            exclude_accounts.append((provider_name, account_client.username))
+            return await cls._get_available_client_with_provider(model_id, exclude_accounts)
         return account_client.provider, provider_name
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
-        """直接从支持模型的所有可用账号中随机获取客户端"""
-        client, _ = await cls._get_random_available_client_with_provider(model_id)
+        """轮询获取模型的可用客户端"""
+        client, _ = await cls._get_available_client_with_provider(model_id)
         return client
 
     @classmethod
     async def get_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
-        """直接从支持模型的所有可用账号中随机获取客户端及提供商名称，支持排除账号"""
-        return await cls._get_random_available_client_with_provider(model_id, exclude_accounts)
+        """轮询获取模型的可用客户端及提供商名称，支持排除账号"""
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts)
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:

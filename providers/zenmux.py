@@ -96,6 +96,9 @@ class ZenmuxProvider(BaseProvider):
         self.model_whitelist = model_whitelist or []
         self._real_to_alias = {}
         self._alias_to_real = {}
+        self._model_raw_data = {}      # alias -> 原始模型数据 (用于 chat/add 的 modelInfo)
+        self._model_providers = {}     # alias -> provider slug 列表 (如 ["deepseek"])
+        self._chat_id_cache = {}       # alias -> chatId (每次请求重新创建，但缓存以防万一)
 
     def is_init(self) -> bool:
         return bool(self.token or self.cookie)
@@ -160,6 +163,8 @@ class ZenmuxProvider(BaseProvider):
 
         self._real_to_alias = {}
         self._alias_to_real = {}
+        self._model_raw_data = {}
+        self._model_providers = {}
 
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, proxy=self.proxy, params=params) as response:
@@ -188,6 +193,12 @@ class ZenmuxProvider(BaseProvider):
 
                     self._real_to_alias[real_id] = alias
                     self._alias_to_real[alias] = real_id
+                    self._model_raw_data[alias] = item
+                    # 提取 provider slug (如 "deepseek")
+                    provider_slug = item.get("provider_slug")
+                    if not provider_slug:
+                        provider_slug = real_id.split('/')[0] if '/' in real_id else ''
+                    self._model_providers[alias] = [provider_slug] if provider_slug else []
                     _model = {
                         "id": alias,
                         "name": item.get("name", alias),
@@ -211,11 +222,107 @@ class ZenmuxProvider(BaseProvider):
         """将别名解析为真实模型ID"""
         return self._alias_to_real.get(model_id, model_id)
 
-    async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+    def _get_system_prompt(self, messages: list[dict]) -> str:
+        """从消息列表中提取 system prompt"""
+        for msg in messages:
+            if msg.get("role") == "system":
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    return " ".join(texts)
+                return content
+        return ""
+
+    def _get_first_user_message(self, messages: list[dict]) -> str:
+        """获取第一条用户消息内容作为 chat name"""
+        for msg in messages:
+            if msg.get("role") == "user":
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    return " ".join(texts)[:50]
+                return str(content)[:50]
+        return "new chat"
+
+    def _build_chat_add_payload(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        """构建 /frontend/chat/add 请求体
+        model_id: 别名 (如 deepseek-v4-pro)
+        """
+        real_id = self._resolve_model_id(model_id)  # slug (如 deepseek/deepseek-v4-pro)
+        ts = int(time.time() * 1000)
+        rand_suffix = random.randint(100, 999)
+        sub_chat_id = f"sub_chat_{ts}_{rand_suffix}"
+        chat_model_id = f"{real_id}_{ts}"
+
+        provider_slugs = self._model_providers.get(model_id, [])
+        raw_data = self._model_raw_data.get(model_id, {})
+        system_prompt = self._get_system_prompt(messages)
+        chat_name = self._get_first_user_message(messages)
+
+        chat_model = {
+            "id": chat_model_id,
+            "provider": {"order": provider_slugs},
+            "modelInfo": raw_data,
+            "suitableApi": "messages",
+            "isllmRouter": False,
+            "isSync": True,
+            "userChanged": True,
+            "isSubscription": True,
+        }
+        if system_prompt:
+            chat_model["systemPrompt"] = system_prompt
+
+        # reasoning 参数
+        reasoning = {}
+        thinking_budget = kwargs.get('thinking_budget') or kwargs.get('max_tokens')
+        if thinking_budget:
+            reasoning["max_tokens"] = thinking_budget
+        if reasoning:
+            chat_model["reasoning"] = reasoning
+
+        # 采样参数
+        sampling = {}
+        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+            val = kwargs.get(key)
+            if val is not None:
+                sampling[key] = val
+        if sampling:
+            chat_model["samplingParameters"] = sampling
+
+        extra = json.dumps({"subChats": [{"subChatId": sub_chat_id, "chatModel": chat_model}]}, ensure_ascii=False)
+
+        return {
+            "name": chat_name,
+            "extra": extra,
+        }
+
+    async def _create_chat(self, model_id: str, messages: list[dict], **kwargs) -> str:
+        """调用 /frontend/chat/add 创建会话，返回 chatId"""
         headers = self._build_headers()
+        url = f"{self.API_URL}/frontend/chat/add"
+        payload = self._build_chat_add_payload(model_id, messages, **kwargs)
+        params = {'ctoken': self.ctoken}
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
+                if response.status != 200:
+                    resp_text = await response.text() or ''
+                    logger.warning(f"[Zenmux._create_chat] 创建会话失败 username={self.username}, "
+                                   f"status={response.status}, resp={resp_text[:300]}")
+                    return None
+                resp = json.loads(await response.text())
+                chat_id = resp.get('chatId')
+                logger.info(f"[Zenmux._create_chat] 创建会话成功 username={self.username}, "
+                            f"model={model_id}, chatId={chat_id}")
+                return chat_id
+
+    async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+        # 先创建会话获取 chatId
+        chat_id = await self._create_chat(model_id, messages, **kwargs)
+        headers = self._build_headers(chat_id)
         url = f"{self.API_URL}/v1/chat/completions"
         real_model_id = self._resolve_model_id(model_id)
-        payload = self._build_chat_payload(real_model_id, messages, True, **kwargs)
+        payload = self._build_chat_payload(model_id, messages, True, **kwargs)
         params = {'ctoken': self.ctoken}
 
         payload_len = len(json.dumps(payload, ensure_ascii=False))
@@ -258,7 +365,7 @@ class ZenmuxProvider(BaseProvider):
                             raw_text = buffer[:500].decode('utf-8', errors='replace')
                             logger.error(f"[Zenmux._do_stream_chat] zenmux返回HTML而非SSE！username={self.username}, "
                                          f"model={real_model_id}, raw_preview={raw_text[:300]}")
-                            raise HTTPException(status_code=429, detail=f"zenmux返回HTML页面，可能被WAF拦截或触发频率限制: {raw_text[:200]}")
+                            raise HTTPException(status_code=429, detail="请稍后再试")
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
                         message = buffer[:idx + 2].decode('utf-8', errors='ignore')
@@ -348,10 +455,11 @@ class ZenmuxProvider(BaseProvider):
                     f"usage={zenmux_usage}, raw_response_bytes={raw_total_len}")
 
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
-        headers = self._build_headers()
+        chat_id = await self._create_chat(model_id, messages, **kwargs)
+        headers = self._build_headers(chat_id)
         url = f"{self.API_URL}/v1/chat/completions"
         real_model_id = self._resolve_model_id(model_id)
-        payload = self._build_chat_payload(real_model_id, messages, False, **kwargs)
+        payload = self._build_chat_payload(model_id, messages, False, **kwargs)
         params = {'ctoken': self.ctoken}
 
         async with aiohttp.ClientSession() as session:
@@ -387,8 +495,10 @@ class ZenmuxProvider(BaseProvider):
                     result['usage'] = resp['usage']
                 return result
 
-    def _build_headers(self) -> dict:
+    def _build_headers(self, chat_id: str = None) -> dict:
         headers = dict(self.DEFAULT_HEADERS)
+        if chat_id:
+            headers['Referer'] = f'https://zenmux.ai/platform/chat?chatId={chat_id}'
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
         if self.cookie:
@@ -577,17 +687,19 @@ class ZenmuxProvider(BaseProvider):
                 }
 
     def _build_chat_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        """
+        model_id: 别名 (如 deepseek-v4-pro)
+        """
+        real_model_id = self._resolve_model_id(model_id)
         payload = {
-            "model": model_id,
-            "messages": self.prepare_provider_messages(messages),
+            "model": real_model_id,
+            "messages": messages,
             "stream": stream,
             "temperature": kwargs.get('temperature', 0.7),
         }
 
         if kwargs.get('tools') is not None:
             tools = kwargs.get('tools')
-            # 兜底：递归清理 tool schema 中的 null 值，避免 API 400 错误
-            # 上游可能传入 required=null、enum=null 等，但 API 要求这些字段必须是数组
             tools = _sanitize_tool_schemas(tools)
             payload['tools'] = tools
 
@@ -600,7 +712,8 @@ class ZenmuxProvider(BaseProvider):
         if max_tokens:
             payload['max_tokens'] = max_tokens
 
-        provider_names = kwargs.get('providers') or self.routing_providers
+        # provider 路由：优先从模型列表获取，其次从配置
+        provider_names = self._model_providers.get(model_id, []) or self.routing_providers
         if provider_names:
             payload['provider'] = {
                 "routing": {
@@ -609,6 +722,13 @@ class ZenmuxProvider(BaseProvider):
                 }
             }
 
+        # 采样参数
+        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+            val = kwargs.get(key)
+            if val is not None:
+                payload[key] = val
+
+        # reasoning
         if 'thinking_enabled' not in kwargs or kwargs.get('thinking_enabled') is False:
             reasoning = {
                 "enabled": False,

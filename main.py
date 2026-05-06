@@ -147,7 +147,7 @@ async def list_models():
 
 def _build_openai_kwargs(body: dict) -> dict:
     """从请求体构建统一的 OpenAI kwargs"""
-    return {
+    kwargs = {
         "temperature": body.get("temperature", 0.7),
         "max_tokens": body.get("max_tokens"),
         "tools": body.get("tools"),
@@ -158,6 +158,12 @@ def _build_openai_kwargs(body: dict) -> dict:
         "auto_search": body.get("auto_search", False),
         "research_mode": body.get("research_mode", "normal"),
     }
+    # 透传可选采样参数（供 zenmux 等渠道使用）
+    for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+        val = body.get(key)
+        if val is not None:
+            kwargs[key] = val
+    return kwargs
 
 
 @app.post("/v1/chat/completions")

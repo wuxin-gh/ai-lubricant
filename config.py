@@ -5,12 +5,14 @@ from pathlib import Path
 from typing import Optional
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
+CONFIG_DIR = Path(__file__).parent / "config"
 
 
 class Config:
     """配置管理 - 静态类"""
 
     _config: dict = None
+    _providers: dict = None
 
     @classmethod
     def _load(cls) -> dict:
@@ -23,9 +25,29 @@ class Config:
         return cls._config
 
     @classmethod
+    def _load_providers(cls) -> dict:
+        """从 config/ 目录加载各渠道独立配置文件"""
+        if cls._providers is not None:
+            return cls._providers
+
+        cls._providers = {}
+        if not CONFIG_DIR.exists():
+            return cls._providers
+
+        for config_file in sorted(CONFIG_DIR.glob("*.json")):
+            provider_name = config_file.stem
+            try:
+                with open(config_file, "r", encoding="utf-8") as f:
+                    cls._providers[provider_name] = json.load(f)
+            except Exception:
+                pass
+        return cls._providers
+
+    @classmethod
     def reload(cls) -> dict:
         """重新加载配置"""
         cls._config = None
+        cls._providers = None
         return cls._load()
 
     # ==================== API Key ====================
@@ -51,7 +73,7 @@ class Config:
     # ==================== Providers ====================
     @classmethod
     def get_providers(cls) -> dict:
-        return cls._load().get("providers", {})
+        return cls._load_providers()
 
     @classmethod
     def get_provider_accounts(cls, provider: str) -> list[dict]:
