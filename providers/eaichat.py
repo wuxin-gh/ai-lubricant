@@ -87,7 +87,13 @@ class EaiChatProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        return self.token is not None and self.tenant_id is not None
+        if self.token is not None and self.tenant_id is not None:
+            return await self.check_me()
+        return False
+
+    async def check_me(self):
+        resp = await self.send_request('GET', '/ai/portal/wenc/v1/user/queryUserInfo', is_auth=False)
+        return resp['resultCode'] == 0
 
     async def send_request(self, method, path, params=None, data=None, is_auth=True):
         if is_auth:
@@ -195,7 +201,7 @@ class EaiChatProvider(BaseProvider):
         return models
 
     async def get_tenant_info(self):
-        resp = await self.send_request("GET", "/ai/portal/wenc/v2/user/queryUserTenantInfo", is_auth=False)
+        resp = await self.send_request("GET", "/ai/portal/wenc/v2/user/queryUserTenantInfo")
         return resp['data']['data'][0]['tenantId']
 
     # ==================== 聊天接口 ====================
@@ -480,11 +486,20 @@ class EaiChatProvider(BaseProvider):
         resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
         if resp.get('resultCode') != 0:
             logger.error(f"{self.username}清除历史对话失败")
-        logger.debug(resp)
         return 1 if resp.get('resultCode') == 0 else 0
 
     async def login(self):
-        ticket = JdbcClient.redis.get(f'model-api:eaichat:{self.username}:ticket')
+        ticket = await JdbcClient.redis.get(f'{self.redis_prefix}:ticket')
+        token = await JdbcClient.redis.get(f'{self.redis_prefix}:token')
+        sk = await JdbcClient.redis.get(f'{self.redis_prefix}:sk')
+        if token is not None and sk is not None:
+            self.token = token
+            self.sk = sk
+            if await self.check_me():
+                return
+            self.token = None
+            self.sk = None
+        logger.debug(f"{ticket = }, {token = }, {sk = }")
         if ticket is None:
             ticket = await self.get_ticket()
             token, sk = await self.ticket_authorize(ticket)
@@ -492,7 +507,7 @@ class EaiChatProvider(BaseProvider):
             token, sk = await self.ticket_authorize(ticket)
             if token is None:
                 ticket = await self.get_ticket()
-            token, sk = await self.ticket_authorize(ticket)
+                token, sk = await self.ticket_authorize(ticket)
         if token is None:
             raise TypeError(f'{self.username}登录失败，获取token失败')
         self.token = token
@@ -518,8 +533,13 @@ class EaiChatProvider(BaseProvider):
             async with session.post(url, headers=headers, json=data, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
+                if resp.get('resultCode') != 0:
+                    logger.debug(resp)
+                    raise TypeError(f'登录错误：{resp.get("msg", "未知原因")}')
                 return_url = resp['data']['returnUrl']
-                return self.extract_ticket(return_url)
+                ticket = self.extract_ticket(return_url)
+                await JdbcClient.redis.set(f'{self.redis_prefix}:ticket', ticket, ex=30 * 24 * 3600)
+                return ticket
 
     @staticmethod
     def extract_ticket(url):
@@ -553,20 +573,21 @@ class EaiChatProvider(BaseProvider):
             'clientKeyId': ssopkid,
             'clientKey': client_key
         }
-        logger.debug(data)
         headers = self._build_chat_headers()
         headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
-        logger.debug(headers)
         url = self.BASE_URL + "/sso/login/v2/iam/ticketAuthorize"
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=headers, proxy=self.proxy, data=data) as response:
                 resp_text = await response.text()
-                response = json.loads(resp_text)
-                if response.get('resultCode') != 0:
+                resp = json.loads(resp_text)
+                if resp.get('resultCode') != 0:
                     return None, None
-                sessionKey = response['data']['sessionKey']
+                sessionKey = resp['data']['sessionKey']
                 token = response.cookies.get('YL-Token').value
         sk = self.decrypt_skcache(sessionKey, raw_client_key)
+        await JdbcClient.redis.set(f'model-api:eaichat:{self.username}:token', token, ex=7 * 24 * 3600)
+        await JdbcClient.redis.set(f'model-api:eaichat:{self.username}:sk', sk, ex=7 * 24 * 3600)
+        logger.debug(f"{self.username} 账号登录成功")
         return token, sk
 
     async def get_sys_info(self):
@@ -627,8 +648,10 @@ class EaiChatProvider(BaseProvider):
 async def main():
     token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ"
     sk = "b95852060ab241f8aa4b99af55aaeadf"
-    USERNAME = "18668178362"
+    USERNAME = "18668178361"
     password = 'A@1866817'
+
+    await JdbcClient.ping()
 
     token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VySW5mbyI6IntcImVuY3J5cHRlZFwiOnRydWUsXCJsb2dpblR5cGVcIjoxLFwibWVudU1vZHVsZXNcIjpbXCJkZXNrdG9wXCJdLFwib3JnSWRcIjozMDAwMyxcIm9yZ1N5c0NvZGVcIjpcIjMwMDAzXCIsXCJvd25lckxldmVsXCI6MixcInBoeVJlc1Bvb2xJZFwiOjIsXCJyZWdpb25JZExpc3RcIjpbM10sXCJyb2xlSWRzXCI6WzMyMDI1XSxcInRlbmFudENvZGVcIjpcIkNUR0lUQkpcIixcInRlbmFudElkXCI6MTQsXCJ0ZW5hbnROYW1lXCI6XCIwMkQ3NTE1NzNEMjVDNDlCNTkwRjBDOUQ3NDExNzc0RVwiLFwidGVuYW50VHlwZVwiOlwicGVyc29uXCIsXCJ0Z2NcIjpcIlRHQy03MmEwZWE2ODA5ZWE0MTVhOWMyNDNjODJmYmIyYzVhOVwiLFwidXNlckFjY291bnRcIjpcInlkbl9jXzIwMjYwNDIwX2o3NmM0MVwiLFwidXNlckNvZGVcIjpcInVzci1qYTRsY2N5emp2ank2ZDdvaDRiZHZcIixcInVzZXJJZFwiOjE4Mjg4NTU5LFwidXNlck5hbWVcIjpcIjJEM0IwQjVBRDZDMDg5MzdFRjY5QzYxRjBFQzI2OTlCMzFBODZDNERGNzUxNUVBNTI4MERFNDFGOTJBMTY4QzBcIixcInVzZXJUeXBlXCI6MH0iLCJpc3MiOiJjdGdjZCIsInJlZnJlc2giOjE3NzgwNjI3NzQ5MTUsImV4cCI6MTc3ODA4MDc3NH0.SAGQCDfC2AlZvtF1oEfAdCBZ7mp2bIVCSYwCNnDDPEY"
 
@@ -636,12 +659,7 @@ async def main():
         username=USERNAME,
         password=password,
     )
-    # logger.debug(await provider.test_login())
-    logger.debug(await provider.ticket_authorize('123123123'))
-    #
-    return
-
-    logger.debug(await provider.init_auth())
+    await provider.init_auth()
 
     await provider.clear_conversations()
 
@@ -650,7 +668,7 @@ async def main():
     print("Step 2: 获取模型列表")
     print("=" * 60)
     models = await provider.fetch_model_list()
-    print(f"✅ 获取到 {len(models)} 个模型")
+    print(f"✅ 获取到 {len(models)} 个模型({[i['name'] for i in models]})")
     logger.debug(models)
 
     print("=" * 60)
@@ -700,7 +718,8 @@ async def main():
     try:
         full_content = ""
         full_thinking = ""
-        async for chunk in provider._do_stream_chat(test_model, test_messages, tools=tools):
+        async for chunk in provider.chat(test_model, test_messages, tools=tools):
+            logger.debug(chunk)
             if chunk.get("thinking"):
                 full_thinking += chunk["thinking"]
                 print(f"[思考] {chunk['thinking']}")
