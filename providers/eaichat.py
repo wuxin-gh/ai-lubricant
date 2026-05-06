@@ -533,7 +533,7 @@ class EaiChatProvider(BaseProvider):
             async with session.post(url, headers=headers, json=data, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
-                if resp.get('resultCode') != 0:
+                if resp.get('code') != 0:
                     logger.debug(resp)
                     raise TypeError(f'登录错误：{resp.get("msg", "未知原因")}')
                 return_url = resp['data']['returnUrl']
@@ -648,12 +648,10 @@ class EaiChatProvider(BaseProvider):
 async def main():
     token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ"
     sk = "b95852060ab241f8aa4b99af55aaeadf"
-    USERNAME = "18668178361"
+    USERNAME = "18668172265"
     password = 'A@1866817'
 
     await JdbcClient.ping()
-
-    token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VySW5mbyI6IntcImVuY3J5cHRlZFwiOnRydWUsXCJsb2dpblR5cGVcIjoxLFwibWVudU1vZHVsZXNcIjpbXCJkZXNrdG9wXCJdLFwib3JnSWRcIjozMDAwMyxcIm9yZ1N5c0NvZGVcIjpcIjMwMDAzXCIsXCJvd25lckxldmVsXCI6MixcInBoeVJlc1Bvb2xJZFwiOjIsXCJyZWdpb25JZExpc3RcIjpbM10sXCJyb2xlSWRzXCI6WzMyMDI1XSxcInRlbmFudENvZGVcIjpcIkNUR0lUQkpcIixcInRlbmFudElkXCI6MTQsXCJ0ZW5hbnROYW1lXCI6XCIwMkQ3NTE1NzNEMjVDNDlCNTkwRjBDOUQ3NDExNzc0RVwiLFwidGVuYW50VHlwZVwiOlwicGVyc29uXCIsXCJ0Z2NcIjpcIlRHQy03MmEwZWE2ODA5ZWE0MTVhOWMyNDNjODJmYmIyYzVhOVwiLFwidXNlckFjY291bnRcIjpcInlkbl9jXzIwMjYwNDIwX2o3NmM0MVwiLFwidXNlckNvZGVcIjpcInVzci1qYTRsY2N5emp2ank2ZDdvaDRiZHZcIixcInVzZXJJZFwiOjE4Mjg4NTU5LFwidXNlck5hbWVcIjpcIjJEM0IwQjVBRDZDMDg5MzdFRjY5QzYxRjBFQzI2OTlCMzFBODZDNERGNzUxNUVBNTI4MERFNDFGOTJBMTY4QzBcIixcInVzZXJUeXBlXCI6MH0iLCJpc3MiOiJjdGdjZCIsInJlZnJlc2giOjE3NzgwNjI3NzQ5MTUsImV4cCI6MTc3ODA4MDc3NH0.SAGQCDfC2AlZvtF1oEfAdCBZ7mp2bIVCSYwCNnDDPEY"
 
     provider = EaiChatProvider(
         username=USERNAME,
