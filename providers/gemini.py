@@ -4,13 +4,11 @@ import json
 import random
 import time
 import traceback
-from typing import AsyncGenerator
 
+from typing import AsyncGenerator
 from loguru import logger
 from fastapi import HTTPException
 from gemini_webapi import GeminiClient
-from gemini_webapi.constants import Model
-
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
 from model_metadata import apply_model_metadata
@@ -312,9 +310,9 @@ async def main():
     config = {
         "username": "test@gmail.com",
         "password": "",
-        "proxy": null,
-        "secure_1psid": "YOUR_1PSID_VALUE",
-        "secure_1psidts": "YOUR_1PSIDTS_VALUE",
+        "proxy": 'http://10.31.2.56:20171',
+        "secure_1psid": "g.a0009givo6TSniTq9hCDToQFpOOvwCdLp53Ug43g2voM79OVvjB2YpCkRlmnNNsKZLsKzbawUgACgYKAXASARcSFQHGX2Mi5M0M6QtReJixOTzQBbKwoxoVAUF8yKoqheeZBKqx2RIQuxmbvtbh0076",
+        "secure_1psidts": "sidts-CjcBhkeRd1comPY8k8RuYyFUB7r3j6nUa4hcp6SgFRApHbU1cfkqguKSYguhyQAqyQwWkfZkFW6FEAA",
     }
     provider = GeminiProvider(**config)
 

@@ -10,34 +10,28 @@
   "accounts": [
     {
       "username": "18668178362",
-      "password": "",
-      "proxy": null,
-      "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc4NTA2ODI1LCJ0b2tlbiI6IllMLVNTT0lBTS04MTkyZGQwODcwZWM0NjQ3YjYwYTYwMTEwNzkzN2Q4MyJ9.uAyEKbqHZBob7wiVVDx498DFmOqErnOeEbeW01o26Ww",
-      "sk": "73158b0bd8194d0598a1718a1151bf64"
+      "password": "A@1866817",
+      "proxy": null
     },{
       "username": "18668172265",
-      "password": "",
-      "proxy": null,
-      "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc4NDc3MjI4LCJ0b2tlbiI6IllMLVNTT0lBTS1iZDI0Mjc5MjhkZGM0ZmE1YjNmZTBiMzRhMTUwN2VkOSJ9.yU-pbAxu1wClhckyYXeiF6lxPHwDTK0I_3B_fGpThQM",
-      "sk": "827a1a2b76c94c208564ba148a57aacd"
+      "password": "A@1866817",
+      "proxy": null
     },{
       "username": "19273417155",
-      "password": "",
-      "proxy": null,
-      "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc4NDY5NzQ3LCJ0b2tlbiI6IllMLVNTT0lBTS1lZDk0YmQzNDYzNzU0YWE0ODlkYmY1MDE2YzJhNDQ1ZiJ9.oFGbQyGWsiZCpKGJNHL2n3YkT3NfQs4v0OP0avKNetY",
-      "sk": "3b6e051aef3c4aa5a136193808d2f05c"
+      "password": "A@1866817",
+      "proxy": null
     },{
       "username": "19270518662",
-      "password": "",
-      "proxy": null,
-      "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc4NDcwMDIyLCJ0b2tlbiI6IllMLVNTT0lBTS04MWJkYzMwMGI0NDc0MmU1YWJhNzNhYzZhNGNlNmFlMSJ9.nTButdP1X7rmppK694ocsUdyx2CAtuoEWRASRzSHdbs",
-      "sk": "4e7c0ffb4cc14f0db00e7ffdec034e1f"
+      "password": "A@1866817",
+      "proxy": null
     },{
       "username": "19266898851",
-      "password": "",
-      "proxy": null,
-      "token": "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ",
-      "sk": "b95852060ab241f8aa4b99af55aaeadf"
+      "password": "A@1866817",
+      "proxy": null
+    },{
+      "username": "13736654246",
+      "password": "A@1866817",
+      "proxy": null
     }
   ]
 }

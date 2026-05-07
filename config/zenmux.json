@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "rate_limit": {
-    "requests_per_minute_per_account": 30
+    "requests_per_minute_per_account": 10
   },
   "clear_conversation": {
     "enabled": true,
