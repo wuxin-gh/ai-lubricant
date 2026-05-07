@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "rate_limit": {
     "requests_per_minute_per_account": 10
   },
@@ -131,7 +131,7 @@
       "username": "wuxin_19@yeah.net",
       "password": "wuxin@123",
       "cookie": "sessionId=a411a648-6cf4-4929-88a3-3da90b75a41c; sessionId.sig=s2cTNiALXQOz_6fS4RDoJb-F7XHLWKSF11eCqGZ8uwU; locale=zh-CN;",
-      "proxy": null
+      "proxy": null, "switch": false
     },{
       "username": "wuxin_20@yeah.net",
       "password": "wuxin@123",

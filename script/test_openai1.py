@@ -10,14 +10,10 @@ from openai import OpenAI
 
 
 # 配置
-BASE_URL = "http://nas.21497624.xyz:3003/v1"
-API_KEY = "sk-3olLV2UfTL0PKkDwYhCX0RBr31hXlnAclpQRAL8K"  # 本地代理不需要真实key
-# API_KEY = "sk-JvKvSGOnvSiREb9YPoPEZ3vspblpDB8QXuS0HcQq8F5gJUfB"  # 本地代理不需要真实key
-# BASE_URL = "https://yyds.215.im/v1"
-# BASE_URL = 'https://newapi.grep.dpdns.org/v1'
-# MODEL = "gpt-5.2"  # 根据实际可用模型调整
-MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
-# IMAGE_MODEL = "gpt-image-2"
+BASE_URL = "https://zenmux.ai/api/v1"
+API_KEY = "sk-ai-v1-93b619fd154f82d3b39a959b2fb2c5fa355b8ba3d3b8099b6043033fc609c66a"  # 本地代理不需要真实key
+MODEL = "inclusionai/ling-2.6-1t"  # 根据实际可用模型调整
+
 
 def get_client():
     return OpenAI(base_url=BASE_URL, api_key=API_KEY)

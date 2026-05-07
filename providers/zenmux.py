@@ -770,10 +770,10 @@ ZenmuxModel = ZenmuxProvider
 async def main():
     null = None
     config = {
-        "username": "wx@comic.xin",
-        "password": "wuxin@123",
-        "cookie": "sessionId=c847bea0-75a4-42b2-bcaf-3f7ae923d736; sessionId.sig=gC0lbyNeecOX75VhAgKaiFCwscPU-iROSLLiICNLvPQ; locale=zh-CN;receive-cookie-deprecation=1; ",
-        "proxy": null
+      "username": "wuxin_19@yeah.net",
+      "password": "wuxin@123",
+      "cookie": "sessionId=a411a648-6cf4-4929-88a3-3da90b75a41c; sessionId.sig=s2cTNiALXQOz_6fS4RDoJb-F7XHLWKSF11eCqGZ8uwU; locale=zh-CN;",
+      "proxy": null
     }
     model_whitelist = [
         "gpt-image-2",
