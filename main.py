@@ -212,6 +212,7 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
     tried_accounts = []
     last_error = None
 
+    client = None
     for retry_count in range(max_retries):
         try:
             client, provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
@@ -223,12 +224,13 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
         except HTTPException as e:
             last_error = e
             if e.status_code == 429:
-                username = getattr(client, 'username', None)
-                tried_accounts.append((provider_name, username))
-                pool = ModelClientPool.get_provider_pool(provider_name)
-                if pool and username:
-                    pool.mark_account_429(username)
-                logger.info(f"[429重试._chat_with_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
+                if client is not None:
+                    username = getattr(client, 'username', None)
+                    tried_accounts.append((provider_name, username))
+                    pool = ModelClientPool.get_provider_pool(provider_name)
+                    if pool and username:
+                        pool.mark_account_429(username)
+                    logger.info(f"[429重试._chat_with_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
                 continue
             raise
 
