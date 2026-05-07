@@ -6,24 +6,24 @@
         "key": "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9",
         "name": "default",
         "rate_limit": {
-          "requests_per_minute": 60,
-          "requests_per_day": 1000
+          "requests_per_minute": 6000,
+          "requests_per_day": 10000000
         }
       },
       {
         "key": "ak_live_51Mv9hK2nS3rQ4pW6tY8xZ0fB1",
         "name": "default",
         "rate_limit": {
-          "requests_per_minute": 60,
-          "requests_per_day": 1000
+          "requests_per_minute": 6000,
+          "requests_per_day": 10000000
         }
       },
       {
         "key": "sk-4b1b74435874f8ca5a4a5046a684547c",
         "name": "default",
         "rate_limit": {
-          "requests_per_minute": 60,
-          "requests_per_day": 1000
+          "requests_per_minute": 6000,
+          "requests_per_day": 10000000
         }
       }
     ]
