@@ -85,6 +85,9 @@ class EaiChatProvider(BaseProvider):
             self.tenant_id = await self.get_tenant_info()
         return True
 
+    def is_init(self):
+        return self.token is not None and self.tenant_id is not None
+
     async def check_auth(self) -> bool:
         """检查认证状态"""
         if self.token is not None and self.tenant_id is not None:
@@ -657,7 +660,8 @@ async def main():
         username=USERNAME,
         password=password,
     )
-    await provider.init_auth()
+    print(await provider.init_auth())
+    print(await provider.check_auth())
 
     await provider.clear_conversations()
 

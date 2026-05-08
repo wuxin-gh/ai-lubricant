@@ -1,0 +1,649 @@
+"""配置管理 API - 热更新 + 认证 + 账号状态"""
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+from functools import wraps
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+import config
+from rate_limiter import ModelClientPool, AccountClient, ProviderPool
+
+CONFIG_FILE = Path(__file__).parent / "config.json"
+CONFIG_DIR = Path(__file__).parent / "config"
+
+router = APIRouter(prefix="/admin")
+
+# admin 登录 session: token -> {"expires_at": float}
+_admin_sessions: dict[str, dict] = {}
+
+
+def _read_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json(path: Path, data: dict):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    config.Config.reload()
+
+
+def _hash_password(password: str, salt: str = "") -> tuple[str, str]:
+    """返回 (hash, salt)"""
+    if not salt:
+        salt = secrets.token_hex(16)
+    h = hashlib.sha256(f"{salt}:{password}".encode()).hexdigest()
+    return h, salt
+
+
+def _get_admin_config() -> dict:
+    return _read_json(CONFIG_FILE).get("admin", {})
+
+
+def _save_admin_config(admin_cfg: dict):
+    cfg = _read_json(CONFIG_FILE)
+    cfg["admin"] = admin_cfg
+    _write_json(CONFIG_FILE, cfg)
+
+
+def _require_admin(authorization: Optional[str] = Header(None)):
+    """admin 接口鉴权依赖"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="需要登录")
+    token = authorization[7:]
+    session = _admin_sessions.get(token)
+    if not session or time.time() > session["expires_at"]:
+        _admin_sessions.pop(token, None)
+        raise HTTPException(status_code=401, detail="会话已过期，请重新登录")
+    return token
+
+
+# ==================== 热更新辅助 ====================
+
+def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict):
+    """将单个账号热加载到运行中的 ProviderPool"""
+    pool = ModelClientPool.get_provider_pool(provider_name)
+    if not pool:
+        return
+
+    username = acc.get("username", "")
+    # 移除旧账号
+    pool.clients = [c for c in pool.clients if c.username != username]
+
+    if acc.get("switch") is False:
+        return
+
+    extra_copy = dict(extra)
+    extra_copy.update({k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")})
+
+    provider = pool.client_class(
+        username=acc["username"],
+        password=acc.get("password", ""),
+        proxy=acc.get("proxy"),
+        **extra_copy
+    )
+    client = AccountClient(provider, rpm)
+    pool.clients.append(client)
+
+    async def _init_account():
+        now = time.time()
+        try:
+            await provider.init_auth(True)
+            client.auth_ok = True
+            client.auth_checked_at = now
+            client.auth_error = ""
+        except Exception as e:
+            client.auth_ok = False
+            client.auth_checked_at = now
+            client.auth_error = f"初始化失败: {e}"
+
+    asyncio.create_task(_init_account())
+
+
+def _remove_account_from_pool(provider_name: str, username: str):
+    """从运行中的 pool 移除账号"""
+    pool = ModelClientPool.get_provider_pool(provider_name)
+    if pool:
+        pool.clients = [c for c in pool.clients if c.username != username]
+
+
+def _update_pool_rpm(provider_name: str, rpm: int):
+    """热更新 pool 中所有账号的 RPM"""
+    pool = ModelClientPool.get_provider_pool(provider_name)
+    if pool:
+        for c in pool.clients:
+            c.rpm_limit = rpm
+
+
+def _update_pool_retry(provider_name: str, retry: bool):
+    """热更新 pool 的 429 重试开关"""
+    pool = ModelClientPool.get_provider_pool(provider_name)
+    if pool:
+        pool.retry_on_429 = retry
+
+
+def _update_pool_extra(provider_name: str, model_aliases: dict, model_whitelist: list):
+    """热更新 pool 中所有 provider 的别名和白名单"""
+    pool = ModelClientPool.get_provider_pool(provider_name)
+    if pool:
+        for c in pool.clients:
+            c.provider.model_aliases = model_aliases
+            c.provider.model_whitelist = model_whitelist
+
+
+# ==================== 认证 ====================
+
+@router.post("/login")
+async def admin_login(data: dict):
+    """管理员登录"""
+    password = data.get("password", "")
+    admin_cfg = _get_admin_config()
+
+    if not admin_cfg.get("password_hash"):
+        # 首次使用：设置初始密码
+        h, s = _hash_password(password)
+        admin_cfg["password_hash"] = h
+        admin_cfg["password_salt"] = s
+        _save_admin_config(admin_cfg)
+    else:
+        h, _ = _hash_password(password, admin_cfg.get("password_salt", ""))
+        if h != admin_cfg["password_hash"]:
+            raise HTTPException(status_code=401, detail="密码错误")
+
+    token = secrets.token_hex(32)
+    duration = admin_cfg.get("session_duration_hours", 24) * 3600
+    _admin_sessions[token] = {"expires_at": time.time() + duration}
+    return {"token": token, "expires_in": int(duration)}
+
+
+@router.post("/change-password")
+async def change_admin_password(data: dict, authorization: Optional[str] = Header(None)):
+    """修改管理员密码"""
+    _require_admin(authorization)
+    old_pw = data.get("old_password", "")
+    new_pw = data.get("new_password", "")
+    if not new_pw or len(new_pw) < 4:
+        raise HTTPException(status_code=400, detail="新密码至少4位")
+
+    admin_cfg = _get_admin_config()
+    h, _ = _hash_password(old_pw, admin_cfg.get("password_salt", ""))
+    if h != admin_cfg.get("password_hash", ""):
+        raise HTTPException(status_code=401, detail="旧密码错误")
+
+    new_h, new_s = _hash_password(new_pw)
+    admin_cfg["password_hash"] = new_h
+    admin_cfg["password_salt"] = new_s
+    _save_admin_config(admin_cfg)
+    return {"ok": True}
+
+
+@router.get("/config/admin")
+async def get_admin_config(authorization: Optional[str] = Header(None)):
+    """获取管理员配置（不含密码哈希）"""
+    _require_admin(authorization)
+    cfg = _get_admin_config()
+    return {
+        "session_duration_hours": cfg.get("session_duration_hours", 24),
+    }
+
+
+@router.put("/config/admin/session")
+async def update_admin_session(duration_hours: int = 24, authorization: Optional[str] = Header(None)):
+    """修改 session 有效时长"""
+    _require_admin(authorization)
+    if duration_hours < 1 or duration_hours > 720:
+        raise HTTPException(status_code=400, detail="时长范围: 1-720 小时")
+    admin_cfg = _get_admin_config()
+    admin_cfg["session_duration_hours"] = duration_hours
+    _save_admin_config(admin_cfg)
+    return {"ok": True}
+
+
+@router.post("/logout")
+async def admin_logout(authorization: Optional[str] = Header(None)):
+    """退出登录"""
+    if authorization and authorization.startswith("Bearer "):
+        _admin_sessions.pop(authorization[7:], None)
+    return {"ok": True}
+
+
+@router.get("/check-auth")
+async def check_auth(token: str = Header(None, alias="Authorization")):
+    """检查登录状态"""
+    try:
+        _require_admin(token)
+        return {"ok": True}
+    except HTTPException:
+        return JSONResponse({"ok": False}, status_code=401)
+
+
+# ==================== 页面 ====================
+
+@router.get("")
+async def admin_page():
+    return FileResponse(Path(__file__).parent / "static" / "admin.html")
+
+
+# ==================== 主配置 ====================
+
+@router.get("/config/main")
+async def get_main_config(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    return _read_json(CONFIG_FILE)
+
+
+@router.put("/config/main")
+async def update_main_config(data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    try:
+        _write_json(CONFIG_FILE, data)
+        return {"ok": True}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/config/main/server")
+async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("server", {})["host"] = host
+    cfg["server"]["port"] = port
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/main/logging")
+async def update_logging_config(level: str = "DEBUG", token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("logging", {})["level"] = level.upper()
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/main/model-refresh")
+async def update_model_refresh(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("model_refresh", {})["enabled"] = enabled
+    cfg["model_refresh"]["interval_minutes"] = interval_minutes
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/main/message-delete")
+async def update_message_delete(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("message_delete", {})["enabled"] = enabled
+    cfg["message_delete"]["interval_minutes"] = interval_minutes
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+# ==================== API Keys ====================
+
+@router.get("/config/api-keys")
+async def get_api_keys(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    return _read_json(CONFIG_FILE).get("api_keys", {})
+
+
+@router.put("/config/api-keys/enabled")
+async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("api_keys", {})["enabled"] = enabled
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/api-keys/add")
+async def add_api_key(data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
+    keys.append(data)
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/api-keys/{index}")
+async def update_api_key(index: int, data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
+    if index < 0 or index >= len(keys):
+        raise HTTPException(status_code=404, detail="key 索引不存在")
+    keys[index] = data
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.delete("/config/api-keys/{index}")
+async def delete_api_key(index: int, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
+    if index < 0 or index >= len(keys):
+        raise HTTPException(status_code=404, detail="key 索引不存在")
+    keys.pop(index)
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+# ==================== Provider 列表 + 状态 ====================
+
+@router.get("/providers")
+async def list_providers_with_status(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    result = []
+    provider_configs = config.Config.get_providers()
+
+    for name in sorted(ModelClientPool.get_provider_names()):
+        pool = ModelClientPool.get_provider_pool(name)
+        cfg = provider_configs.get(name, {})
+        enabled = cfg.get("enabled", True)
+        accounts = []
+
+        for client in (pool.clients if pool else []):
+            now = time.time()
+            rpm_used = len([t for t in client._requests if now - t < 60])
+            in_cooldown = now < client._cooldown_until
+
+            accounts.append({
+                "username": client.username,
+                "switch": True,
+                "auth": client.auth_ok,
+                "auth_checked_at": client.auth_checked_at,
+                "auth_error": client.auth_error,
+                "rpm_limit": client.rpm_limit,
+                "rpm_used": rpm_used,
+                "rpm_available": max(0, client.rpm_limit - rpm_used),
+                "cooldown": in_cooldown,
+                "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
+            })
+
+        pool_usernames = {a["username"] for a in accounts}
+        for acc in cfg.get("accounts", []):
+            if acc["username"] not in pool_usernames:
+                accounts.append({
+                    "username": acc["username"],
+                    "switch": False,
+                    "auth": False,
+                    "rpm_limit": cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30),
+                    "rpm_used": 0,
+                    "rpm_available": 0,
+                    "cooldown": False,
+                    "cooldown_remaining": 0,
+                })
+
+        result.append({
+            "name": name,
+            "enabled": enabled,
+            "rate_limit": cfg.get("rate_limit", {}),
+            "clear_conversation": cfg.get("clear_conversation", {}),
+            "retry_on_429": cfg.get("retry_on_429", False),
+            "model_aliases": cfg.get("model_aliases", {}),
+            "model_whitelist": cfg.get("model_whitelist", []),
+            "accounts": accounts,
+        })
+
+    return result
+
+
+# ==================== Provider 配置 (供弹窗编辑用) ====================
+
+@router.get("/config/providers/{name}")
+async def get_provider_raw_config(name: str, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+    return _read_json(path)
+
+
+# ==================== Provider 操作 (热更新) ====================
+
+@router.put("/providers/{name}/enabled")
+async def toggle_provider(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+    cfg = _read_json(path)
+    cfg["enabled"] = enabled
+    _write_json(path, cfg)
+    # 热更新：禁用时清空池，启用时重新加载
+    pool = ModelClientPool.get_provider_pool(name)
+    if pool:
+        if not enabled:
+            pool.clients.clear()
+        else:
+            rpm = config.Config.get_provider_rpm_limit(name)
+            retry = config.Config.get_provider_retry_on_429(name)
+            aliases = config.Config.get_provider_model_aliases(name)
+            whitelist = config.Config.get_provider_model_whitelist(name)
+            cfg = config.Config.get_providers().get(name, {})
+            pool.add_accounts(cfg.get("accounts", []), rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+            pool.set_retry_on_429(retry)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/rate-limit")
+async def update_provider_rate_limit(name: str, rpm_per_account: int = 30, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+    cfg = _read_json(path)
+    cfg.setdefault("rate_limit", {})["requests_per_minute_per_account"] = rpm_per_account
+    _write_json(path, cfg)
+    _update_pool_rpm(name, rpm_per_account)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/retry-on-429")
+async def toggle_provider_retry(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    cfg = _read_json(path)
+    cfg["retry_on_429"] = enabled
+    _write_json(path, cfg)
+    _update_pool_retry(name, enabled)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/clear-conversation")
+async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int = 2, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    cfg = _read_json(path)
+    cfg["clear_conversation"] = {"enabled": enabled, "max_age_hours": max_age_hours}
+    _write_json(path, cfg)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/model-aliases")
+async def update_model_aliases(name: str, aliases: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    cfg = _read_json(path)
+    cfg["model_aliases"] = aliases
+    _write_json(path, cfg)
+    whitelist = cfg.get("model_whitelist", [])
+    _update_pool_extra(name, aliases, whitelist)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/model-whitelist")
+async def update_model_whitelist(name: str, whitelist: list[str], token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    cfg = _read_json(path)
+    cfg["model_whitelist"] = whitelist
+    _write_json(path, cfg)
+    aliases = cfg.get("model_aliases", {})
+    _update_pool_extra(name, aliases, whitelist)
+    return {"ok": True}
+
+
+# ==================== 账号操作 (热更新) ====================
+
+def _get_provider_path(name: str) -> Path:
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+    return path
+
+
+@router.put("/providers/{name}/accounts/add")
+async def add_account(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = _get_provider_path(name)
+    cfg = _read_json(path)
+    data.setdefault("switch", True)
+    cfg.setdefault("accounts", []).append(data)
+    _write_json(path, cfg)
+
+    rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+    aliases = cfg.get("model_aliases", {})
+    whitelist = cfg.get("model_whitelist", [])
+    _reload_account_into_pool(name, data, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+
+    return {"ok": True, "username": data.get("username")}
+
+
+@router.put("/providers/{name}/accounts/{username}")
+async def update_account(name: str, username: str, data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = _get_provider_path(name)
+    cfg = _read_json(path)
+    for i, acc in enumerate(cfg.get("accounts", [])):
+        if acc.get("username") == username:
+            cfg["accounts"][i] = data
+            _write_json(path, cfg)
+
+            rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+            aliases = cfg.get("model_aliases", {})
+            whitelist = cfg.get("model_whitelist", [])
+            _reload_account_into_pool(name, data, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+            return {"ok": True}
+    raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
+
+
+@router.delete("/providers/{name}/accounts/{username}")
+async def delete_account(name: str, username: str, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = _get_provider_path(name)
+    cfg = _read_json(path)
+    accounts = cfg.get("accounts", [])
+    cfg["accounts"] = [a for a in accounts if a.get("username") != username]
+    if len(cfg["accounts"]) == len(accounts):
+        raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
+    _write_json(path, cfg)
+    _remove_account_from_pool(name, username)
+    return {"ok": True}
+
+
+@router.put("/providers/{name}/accounts/{username}/switch")
+async def toggle_account_switch(name: str, username: str, switch: bool, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = _get_provider_path(name)
+    cfg = _read_json(path)
+    found = None
+    for acc in cfg.get("accounts", []):
+        if acc.get("username") == username:
+            acc["switch"] = switch
+            found = dict(acc)
+            break
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
+    _write_json(path, cfg)
+
+    rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+    aliases = cfg.get("model_aliases", {})
+    whitelist = cfg.get("model_whitelist", [])
+    if switch:
+        _reload_account_into_pool(name, found, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+    else:
+        _remove_account_from_pool(name, username)
+    return {"ok": True}
+
+
+@router.post("/providers/{name}/check-accounts")
+async def check_provider_accounts(name: str, authorization: Optional[str] = Header(None)):
+    """手动触发渠道所有账号状态检查"""
+    _require_admin(authorization)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    asyncio.create_task(pool.check_account())
+    return {"ok": True, "message": "账号状态检查已触发，请稍后刷新查看结果"}
+
+
+@router.post("/providers/{name}/accounts/{username}/init")
+async def init_account(name: str, username: str, authorization: Optional[str] = Header(None)):
+    """手动初始化/重新认证单个账号"""
+    _require_admin(authorization)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    for c in pool.clients:
+        if c.username == username:
+            now = time.time()
+            try:
+                ok = await c.provider.init_auth(True)
+                c.auth_ok = ok
+                c.auth_checked_at = now
+                c.auth_error = "" if ok else "初始化返回失败"
+                return {"ok": ok, "username": username}
+            except Exception as e:
+                c.auth_ok = False
+                c.auth_checked_at = now
+                c.auth_error = f"初始化异常: {e}"
+                raise HTTPException(status_code=500, detail=f"初始化失败: {e}")
+    raise HTTPException(status_code=404, detail=f"账号 '{username}' 未在运行池中")
+
+
+# ==================== 统计 ====================
+
+@router.get("/stats")
+async def get_stats(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    from main import _token_stats
+    now = time.time()
+    provider_list = []
+    for name in ModelClientPool.get_provider_names():
+        pool = ModelClientPool.get_provider_pool(name)
+        if pool:
+            total = len(pool.clients)
+            auth_count = sum(1 for c in pool.clients if c.provider.is_init())
+            cooldown_count = sum(1 for c in pool.clients if now < c._cooldown_until)
+            provider_list.append({
+                "name": name,
+                "total_accounts": total,
+                "auth_ok": auth_count,
+                "cooldown": cooldown_count,
+            })
+
+    return {
+        "providers": provider_list,
+        "models_count": len(ModelClientPool._models),
+        "token_stats": {k: dict(v) for k, v in _token_stats.items()},
+    }

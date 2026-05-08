@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from loguru import logger
 
 import config
+from admin import router as admin_router
 from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
@@ -70,6 +71,8 @@ app = FastAPI(
     description="OpenAI Compatible API",
     lifespan=lifespan
 )
+
+app.include_router(admin_router)
 
 
 async def validate_api_key(api_key: Optional[str]) -> bool:

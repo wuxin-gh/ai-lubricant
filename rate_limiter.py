@@ -64,6 +64,10 @@ class AccountClient:
         self._requests: list[float] = []
         self._lock = asyncio.Lock()
         self._cooldown_until: float = 0  # 冷却时间戳
+        # auth 状态缓存
+        self.auth_ok: bool | None = None       # True=认证通过, False=认证失败, None=未检查
+        self.auth_checked_at: float = 0        # 上次检查时间戳
+        self.auth_error: str = ""              # 最近一次检查的错误信息
 
     async def is_available(self, record_request: bool = True) -> bool:
         """检查是否可用"""
@@ -169,9 +173,15 @@ class ProviderPool:
             try:
                 # 每个账号初始化间隔随机化，避免突发限制
                 await c.provider.init_auth(True)
+                c.auth_ok = True
+                c.auth_checked_at = time.time()
+                c.auth_error = ""
                 if not self.event.is_set():
                     self.event.set()
-            except:
+            except Exception:
+                c.auth_ok = False
+                c.auth_checked_at = time.time()
+                c.auth_error = "初始化失败"
                 await NoticeUtil.send_title_notice(f"{c.provider.PROVIDER_NAME}渠道 {self.provider_name} 账号初始化失败", f"账号 {c.username} 初始化失败", 'wechat')
                 logger.error(f"{self.provider_name} 账号 {c.username} 初始化失败: {traceback.format_exc()}")
             await asyncio.sleep(c.provider.invitation_interval)
@@ -187,18 +197,27 @@ class ProviderPool:
                     await c.provider.clear_conversations(max_age_hours)
             except:
                 logger.error(f"{self.provider_name} 账号 {c.username} 清除历史消息失败: {traceback.format_exc()}")
-            await asyncio.sleep(random.uniform(2, 5))
+            await asyncio.sleep(c.provider.invitation_interval)
 
     async def check_account(self):
         is_not_auth_list = {}
         for c in self.clients:
             try:
-                # 每个账号初始化间隔随机化，避免突发限制
                 if c.provider.is_init():
                     is_auth = await c.provider.check_auth()
+                    c.auth_ok = is_auth
+                    c.auth_checked_at = time.time()
+                    c.auth_error = "" if is_auth else "认证已失效"
                     if is_auth is False:
                         is_not_auth_list.setdefault(c.provider.PROVIDER_NAME, []).append(c.provider.username)
-            except:
+                else:
+                    c.auth_ok = False
+                    c.auth_checked_at = time.time()
+                    c.auth_error = "未初始化"
+            except Exception:
+                c.auth_ok = False
+                c.auth_checked_at = time.time()
+                c.auth_error = traceback.format_exc()
                 logger.error(f"{self.provider_name} 账号 {c.username} 校验过期报错: {traceback.format_exc()}")
             await asyncio.sleep(random.uniform(2, 5))
         for provider_name, not_auth_user_list in is_not_auth_list.items():
@@ -373,6 +392,7 @@ class ModelClientPool:
     @classmethod
     async def clean_message(cls):
         providers_config = config.Config.get_providers()
+        clean_task = []
         for provider_name, provider_config in providers_config.items():
             if not provider_config.get("enabled", True):
                 continue
@@ -383,7 +403,8 @@ class ModelClientPool:
 
             pool = ModelClientPool.get_provider_pool(provider_name)
             max_age_hours = clear_config.get("max_age_hours", 2)
-            await pool.clean_message(max_age_hours)
+            clean_task.append(pool.clean_message(max_age_hours))
+        asyncio.gather(*clean_task)
 
     @classmethod
     async def _get_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
