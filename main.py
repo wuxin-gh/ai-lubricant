@@ -3,7 +3,7 @@ import asyncio
 import sys
 import time
 from contextlib import asynccontextmanager
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Header, Request
@@ -20,6 +20,29 @@ from rd import JdbcClient
 
 # Token 使用统计
 _token_stats: dict[str, dict] = defaultdict(lambda: {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "requests": 0})
+
+# 最近请求日志（环形缓冲区，大小从配置读取）
+_recent_logs: deque[dict] = deque()
+_MAX_LOG_ENTRIES = 200  # 可通过配置修改
+
+
+def _add_recent_log(api_key: str, model: str, endpoint: str, status: str, prompt_tokens: int = 0, completion_tokens: int = 0, duration_ms: int = 0, error: str = ""):
+    """添加一条请求日志，超过上限时剔除旧数据"""
+    global _MAX_LOG_ENTRIES
+    _recent_logs.append({
+        "time": time.time(),
+        "api_key": api_key,
+        "model": model,
+        "endpoint": endpoint,
+        "status": status,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "duration_ms": duration_ms,
+        "error": error,
+    })
+    while len(_recent_logs) > _MAX_LOG_ENTRIES:
+        _recent_logs.popleft()
 
 
 def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int):
@@ -85,6 +108,10 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
 
     if not config.Config.get_api_key_config(api_key):
         raise HTTPException(status_code=401, detail="无效的 API Key")
+
+    apikey = config.Config.get_api_key_config(api_key)
+    if apikey and apikey.get("disabled"):
+        raise HTTPException(status_code=403, detail="API Key 已被禁用")
 
     # 检查速率限制
     await RateLimiter.acquire(api_key)
@@ -205,6 +232,11 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             usage_info.get("prompt_tokens", 0),
             usage_info.get("completion_tokens", 0)
         )
+        _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
+                        usage_info.get("prompt_tokens", 0),
+                        usage_info.get("completion_tokens", 0))
+    elif api_key:
+        _add_recent_log(api_key, model, "/v1/chat/completions", "ok")
 
     return JSONResponse(result)
 
@@ -318,6 +350,11 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             usage_info.get("prompt_tokens", 0),
             usage_info.get("completion_tokens", 0)
         )
+        _add_recent_log(api_key, model, "/v1/messages", "ok",
+                        usage_info.get("prompt_tokens", 0),
+                        usage_info.get("completion_tokens", 0))
+    elif api_key:
+        _add_recent_log(api_key, model, "/v1/messages", "ok")
 
     anthropic_result = openai_to_anthropic_response(result, model)
     return JSONResponse(anthropic_result)

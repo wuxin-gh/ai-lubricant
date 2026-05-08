@@ -43,8 +43,12 @@
   "logging": {
     "level": "DEBUG"
   },
+  "log_retention": {
+    "max_entries": 200
+  },
   "admin": {
     "password_hash": "0dea8f1700b9d3e13d15421876d836e9d1c2043f9e6909d741d4c845fc315b2d",
     "password_salt": "dd7b772d10a947ece9c3d3bc223bfeaa"
-  }
+  },
+  "proxies": []
 }

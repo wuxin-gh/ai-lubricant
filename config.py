@@ -67,8 +67,8 @@ class Config:
     def get_api_key_rate_limit(cls, api_key: str) -> dict:
         key_config = cls.get_api_key_config(api_key)
         if key_config:
-            return key_config.get("rate_limit", {"rpm": 60, "rpd": 1000})
-        return {"rpm": 60, "rpd": 1000}
+            return key_config.get("rate_limit", {"requests_per_minute": 60, "requests_per_day": 1000})
+        return {"requests_per_minute": 60, "requests_per_day": 1000}
 
     # ==================== Providers ====================
     @classmethod
@@ -157,6 +157,11 @@ class Config:
     @classmethod
     def get_server_port(cls) -> int:
         return cls._load().get("server", {}).get("port", 8000)
+
+    # ==================== Log Retention ====================
+    @classmethod
+    def get_log_retention_max_entries(cls) -> int:
+        return cls._load().get("log_retention", {}).get("max_entries", 200)
 
     # ==================== Environment ====================
     @classmethod

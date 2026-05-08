@@ -288,6 +288,23 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
     return {"ok": True}
 
 
+@router.put("/config/main/log-retention")
+async def update_log_retention(max_entries: int = 200, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    if max_entries < 10 or max_entries > 10000:
+        raise HTTPException(status_code=400, detail="范围: 10-10000")
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("log_retention", {})["max_entries"] = max_entries
+    _write_json(CONFIG_FILE, cfg)
+    # 同步到运行时
+    from main import _recent_logs
+    import main as _main
+    _main._MAX_LOG_ENTRIES = max_entries
+    while len(_recent_logs) > max_entries:
+        _recent_logs.popleft()
+    return {"ok": True, "max_entries": max_entries}
+
+
 # ==================== API Keys ====================
 
 @router.get("/config/api-keys")
@@ -335,6 +352,32 @@ async def delete_api_key(index: int, token: str = Header(None, alias="Authorizat
     if index < 0 or index >= len(keys):
         raise HTTPException(status_code=404, detail="key 索引不存在")
     keys.pop(index)
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+# ==================== API Key 速率使用 ====================
+
+@router.get("/config/api-keys/usage")
+async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    from rate_limiter import RateLimiter
+    keys = _read_json(CONFIG_FILE).get("api_keys", {}).get("keys", [])
+    result = []
+    for k in keys:
+        usage = RateLimiter.get_usage(k.get("key", ""))
+        result.append({**k, "usage": usage})
+    return result
+
+
+@router.put("/config/api-keys/{index}/disable")
+async def disable_api_key(index: int, disabled: bool = True, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
+    if index < 0 or index >= len(keys):
+        raise HTTPException(status_code=404, detail="key 索引不存在")
+    keys[index]["disabled"] = disabled
     _write_json(CONFIG_FILE, cfg)
     return {"ok": True}
 
@@ -621,12 +664,46 @@ async def init_account(name: str, username: str, authorization: Optional[str] = 
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 未在运行池中")
 
 
+# ==================== 代理池管理 ====================
+
+@router.get("/config/proxies")
+async def get_proxies(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    return _read_json(CONFIG_FILE).get("proxies", [])
+
+
+@router.put("/config/proxies")
+async def update_proxies(data: list[dict], token: str = Header(None, alias="Authorization")):
+    """全量更新代理池 [{name, url}]"""
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    # 基本校验
+    for item in data:
+        if not item.get("name") or not item.get("url"):
+            raise HTTPException(status_code=400, detail="代理配置必须包含 name 和 url")
+    cfg["proxies"] = data
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "count": len(data)}
+
+
+# ==================== 最近请求日志 ====================
+
+@router.get("/recent-logs")
+async def get_recent_logs(limit: int = 50, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    from main import _recent_logs
+    logs = list(_recent_logs)[-limit:]
+    logs.reverse()
+    return [dict(l) for l in logs]
+
+
 # ==================== 统计 ====================
 
 @router.get("/stats")
 async def get_stats(token: str = Header(None, alias="Authorization")):
     _require_admin(token)
     from main import _token_stats
+    from rate_limiter import RateLimiter
     now = time.time()
     provider_list = []
     for name in ModelClientPool.get_provider_names():

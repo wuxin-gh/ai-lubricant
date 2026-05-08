@@ -25,8 +25,8 @@ class RateLimiter:
     async def check(cls, api_key: str) -> bool:
         """检查速率限制"""
         rate_config = config.Config.get_api_key_rate_limit(api_key)
-        rpm = rate_config.get("rpm", 60)
-        rpd = rate_config.get("rpd", 1000)
+        rpm = rate_config.get("requests_per_minute", 60)
+        rpd = rate_config.get("requests_per_day", 1000)
 
         async with cls._lock:
             now = time.time()
@@ -53,6 +53,17 @@ class RateLimiter:
         """获取许可，超过报 429"""
         if not await cls.check(api_key):
             raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    @classmethod
+    def get_usage(cls, api_key: str) -> dict:
+        """获取当前使用情况（不记录请求）"""
+        rate_config = config.Config.get_api_key_rate_limit(api_key)
+        rpm = rate_config.get("requests_per_minute", 60)
+        rpd = rate_config.get("requests_per_day", 1000)
+        now = time.time()
+        minute_used = len([t for t in cls._minute_requests.get(api_key, []) if now - t < 60])
+        day_used = len([t for t in cls._day_requests.get(api_key, []) if now - t < 86400])
+        return {"rpm_limit": rpm, "rpm_used": minute_used, "rpd_limit": rpd, "rpd_used": day_used}
 
 
 class AccountClient:
