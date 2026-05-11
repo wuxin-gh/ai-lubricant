@@ -464,7 +464,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
     cfg = _read_json(path)
     cfg["enabled"] = enabled
     _write_json(path, cfg)
-    # 热更新：禁用时清空池，启用时重新加载
+    # 热更新：禁用时清空池，启用时重新加载并初始化
     pool = ModelClientPool.get_provider_pool(name)
     if pool:
         if not enabled:
@@ -477,6 +477,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             cfg = config.Config.get_providers().get(name, {})
             pool.add_accounts(cfg.get("accounts", []), rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
             pool.set_retry_on_429(retry)
+            asyncio.create_task(pool.init_all())
     return {"ok": True}
 
 

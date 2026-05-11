@@ -16,7 +16,7 @@ API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实ke
 # BASE_URL = "https://yyds.215.im/v1"
 # BASE_URL = 'https://newapi.grep.dpdns.org/v1'
 # MODEL = "gpt-5.2"  # 根据实际可用模型调整
-MODEL = "claude-opus-4-7"  # 根据实际可用模型调整
+MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
 # IMAGE_MODEL = "gpt-image-2"
 
 def get_client():
@@ -65,7 +65,7 @@ def test_basic_completion():
 
     response = client.chat.completions.create(
         model=MODEL,
-        messages=[{"role": "user", "content": "你好，请用一句话介绍你自己"}],
+        messages=[{"role": "user", "content": "请介绍下自己"}],
         stream=False
     )
 

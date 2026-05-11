@@ -1,0 +1,26 @@
+{
+  "enabled": true,
+  "rate_limit": {
+    "requests_per_minute_per_account": 30
+  },
+  "model_aliases": {
+    "Best": "tabbit-auto",
+    "DeepSeek-V4-Pro": "deepseek-v4-pro",
+    "DeepSeek-V4-Flash": "deepseek-v4-flash",
+    "Kimi-K2.6": "kimi-k2.6",
+    "GLM-5.1": "glm-5.1",
+    "GLM-5V-Turbo": "glm-5v-turbo",
+    "DeepSeek-V3.2": "deepseek-v3.2",
+    "Kimi-K2.5": "kimi-k2.5",
+    "Qwen3.5-Plus": "qwen3.5-plus"
+  },
+  "accounts": [
+    {
+      "username": "user_a1b1bc1c1139",
+      "password": "",
+      "client_id": "2dd8eb4c1ed9c344d173",
+      "client_secret": "fa03b81f164397addeea1551265f2e1e21183ecc",
+      "refresh_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJuYW1lIjoidXNlcl9hMWIxYmMxYzExMzkiLCJpZCI6IjUyNDI3OTgxLTE3MDYtNGI3Mi1hZTJiLWM4ZGM2ZWJiMmIxOSIsInRva2VuVHlwZSI6InJlZnJlc2gtdG9rZW4iLCJ0YWciOiIiLCJzY29wZSI6InRhYiIsImF6cCI6IjJkZDhlYjRjMWVkOWMzNDRkMTczIiwiaXNzIjoiaHR0cHM6Ly93ZWIudGFiLWJyb3dzZXIuY29tIiwic3ViIjoiNTI0Mjc5ODEtMTcwNi00YjcyLWFlMmItYzhkYzZlYmIyYjE5IiwiYXVkIjpbIjJkZDhlYjRjMWVkOWMzNDRkMTczIl0sImV4cCI6MTc4MTA1MjY0OCwibmJmIjoxNzc4NDYwNjQ4LCJpYXQiOjE3Nzg0NjA2NDgsImp0aSI6ImFkbWluLzI0MzZjNzE5LTAxYTMtNGY0Zi05NjI5LTU5YmMwMjU2MzY1YSJ9.iLdqwAIvmox_GRbjMazAkXHEeOQJkm39W1i3hTpiTDeMCcKARwMUGrKwbAdthlMSPz5MrQDibD9MUNxa4t-1YUTG1I611cz3JD5YqMpHGnw79fUTT6f-BTf35xzFo8PvFBQ4GeTPffR9hxOejD_TL1AvkgjcVejESTYq8Z1eT79CRY04tFjZk3G1tZCrhYE7nx4I7qqp80YNegA16eizMZOa1m8osK4iJrKQ-ndONJ1f_yoqvStVBu5Ss5aiEZyfgRKMBd80dMe4Kc5rFftr0fBuNXVHqfd5B3WGxQ9D7TKYMKl7rYz8ievBw6Vr24-wl5uXMtlZbDUvsTyYPcgvGBdhSbx8J-SoM9azJYtSHq1XOdY4Rtb9c2u49e0A4nd6NNt54sodoe_EL1HttdmWupPd35kHK7QUWOlJ0XJSElXpvVpnnP2ewRqHrx15UE4NupEG38gpioHwKd9Afh0aNqm06ywyje9g7ezIoxOiRwyH7uwdPIJWpc4I27oNJcegheKWkoSxqGfJk0ytmDgQDwbiSGoZfF0zXTTe2PUUBlDCbfFMXkhha4TEL_jRu-5jgjy2F91DxDcLNJ5x2sCT4iIWqrIC0lzZ9eJYDbW9TtQKvscsQyYNpqZf47OOfEtiPxOYlvX5COAIOZ9MxDbiG5aplRi7n4zfwzhbZrYDtXg"
+    }
+  ]
+}
