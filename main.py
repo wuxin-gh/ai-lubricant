@@ -12,7 +12,7 @@ from loguru import logger
 
 import config
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from rd import JdbcClient
@@ -68,6 +68,7 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("zenmux", ZenmuxProvider)
     ModelClientPool.register_provider("puter", PuterProvider)
     ModelClientPool.register_provider("gemini", GeminiProvider)
+    ModelClientPool.register_provider("tabbit", TabbitProvider)
 
     # 添加账号
     for provider_name, provider_config in config.Config.get_providers().items():

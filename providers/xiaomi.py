@@ -251,6 +251,11 @@ class XiaomiProvider(BaseProvider):
         logger.info(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, model={model_id}, "
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}, "
                     f"query_len={len(combined_content)}")
+        # DEBUG: 打印完整请求内容（调试工具调用问题）
+        logger.info(f"[Xiaomi.DEBUG.REQUEST] conv_id={conversation_id}, msg_id={request_msg_id}, "
+                    f"combined_content_len={len(combined_content)}, "
+                    f"content_head={combined_content[:500]!r}, "
+                    f"content_tail={combined_content[-500:]!r}")
 
         max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
         data = {
@@ -278,6 +283,8 @@ class XiaomiProvider(BaseProvider):
             if chunk_count == 0:
                 yield {}
             chunk_count += 1
+            # DEBUG: 打印每个原始 SSE 消息（完整内容）
+            logger.info(f"[Xiaomi.DEBUG.RAW_SSE] conv_id={conversation_id}, chunk={chunk_count}, len={len(message)}, raw={message!r}")
             # 检测非 SSE 格式错误响应
             if message.strip().startswith("{"):
                 try:
@@ -296,7 +303,7 @@ class XiaomiProvider(BaseProvider):
                     continue
 
                 if "<tool" in content or "<function=" in content or "</function>" in content or "</tool_call>" in content:
-                    logger.info(f"[Xiaomi.tool_chunk] conv_id={conversation_id}, msg_id={request_msg_id}, preview={content[:220]!r}")
+                    logger.info(f"[Xiaomi.DEBUG.TOOL_CHUNK] conv_id={conversation_id}, msg_id={request_msg_id}, chunk={chunk_count}, len={len(content)}, content={content!r}")
 
                 # 思考内容以 \u0000 分隔；\u0000 后可能紧跟正式内容/工具调用，不能整体当作 thinking
                 if "\u0000" in content:
@@ -385,6 +392,7 @@ class XiaomiProvider(BaseProvider):
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data)
         ):
+
             # 检测非 SSE 格式错误响应
             if message.strip().startswith("{"):
                 try:
@@ -400,7 +408,12 @@ class XiaomiProvider(BaseProvider):
                 content = event_data.get("content", "")
                 if content:
                     if "\u0000" in content:
-                        full_thinking += content.replace("\u0000", "")
+                        thinking_part, normal_part = content.split("\u0000", 1)
+                        thinking_part = thinking_part.replace("</think>", "")
+                        if thinking_part:
+                            full_thinking += thinking_part
+                        if normal_part:
+                            full_content += normal_part
                     else:
                         full_content += content
 

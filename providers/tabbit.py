@@ -1,4 +1,5 @@
 """Tabbit AI 模型提供商"""
+import base64
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ class TabbitProvider(BaseProvider):
         self.client_secret = client_secret or "fa03b81f164397addeea1551265f2e1e21183ecc"
         self.refresh_token = refresh_token
         self.access_token: str | None = None
+        self._access_token_expires_at = 0
         self._session_id = str(uuid.uuid4())
         self._device_id = str(uuid.uuid4())
         self._user_id = ""
@@ -44,11 +46,12 @@ class TabbitProvider(BaseProvider):
         return 0.5
 
     def is_init(self) -> bool:
-        return self.access_token is not None
+        return self.access_token is not None and time.time() < self._access_token_expires_at
 
     async def init_auth(self, is_check: bool = False) -> bool:
-        if self.access_token is not None:
-            return True
+        if self.access_token and time.time() < self._access_token_expires_at:
+            if not is_check or await self.check_auth():
+                return True
         return await self._login()
 
     async def check_auth(self) -> bool:
@@ -87,6 +90,7 @@ class TabbitProvider(BaseProvider):
                     raise HTTPException(status_code=resp.status, detail=f"Tabbit 登录失败: {await resp.text()}")
                 result = await resp.json()
                 self.access_token = result.get("access_token")
+                self._access_token_expires_at = self._get_token_expires_at(self.access_token)
                 new_refresh = result.get("refresh_token")
                 if new_refresh:
                     self.refresh_token = new_refresh
@@ -95,6 +99,18 @@ class TabbitProvider(BaseProvider):
         if self.access_token:
             await self._fetch_user_info()
         return self.access_token is not None
+
+    def _get_token_expires_at(self, token: str | None) -> float:
+        if not token:
+            return 0
+        try:
+            payload = token.split('.')[1]
+            payload += '=' * (-len(payload) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode())
+            exp = int(data.get('exp', 0))
+            return max(0, exp - 300)
+        except Exception:
+            return time.time() + 10 * 60
 
     async def _fetch_user_info(self):
         """从 base-info 接口获取 user_id"""
@@ -147,6 +163,7 @@ class TabbitProvider(BaseProvider):
         return model_id
 
     async def fetch_model_list(self) -> list[dict]:
+        await self.init_auth(True)
         if not self.access_token:
             return []
 
@@ -251,8 +268,8 @@ class TabbitProvider(BaseProvider):
                 raise
 
     async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
-        if not self.access_token:
-            await self.init_auth()
+        if not self.access_token or time.time() >= self._access_token_expires_at:
+            await self.init_auth(True)
 
         real_model_id = self._resolve_model_id(model_id)
 

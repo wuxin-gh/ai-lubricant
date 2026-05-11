@@ -236,7 +236,7 @@ class EaiChatProvider(BaseProvider):
             ],
             "stream": True,
             "client_retry": True,
-            "web_search": kwargs.get('auto_search', True),
+            "web_search": kwargs.get('auto_search', False),
             "tenantId": self.tenant_id,
             "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),

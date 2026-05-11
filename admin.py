@@ -65,6 +65,25 @@ def _require_admin(authorization: Optional[str] = Header(None)):
     return token
 
 
+async def _init_pool_and_refresh_models(pool):
+    await pool.init_all()
+    await ModelClientPool.refresh_models()
+
+
+async def _refresh_models_after_account_init(provider, client):
+    now = time.time()
+    try:
+        await provider.init_auth(True)
+        client.auth_ok = True
+        client.auth_checked_at = now
+        client.auth_error = ""
+        await ModelClientPool.refresh_models()
+    except Exception as e:
+        client.auth_ok = False
+        client.auth_checked_at = now
+        client.auth_error = f"初始化失败: {e}"
+
+
 # ==================== 热更新辅助 ====================
 
 def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict):
@@ -92,19 +111,7 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     client = AccountClient(provider, rpm)
     pool.clients.append(client)
 
-    async def _init_account():
-        now = time.time()
-        try:
-            await provider.init_auth(True)
-            client.auth_ok = True
-            client.auth_checked_at = now
-            client.auth_error = ""
-        except Exception as e:
-            client.auth_ok = False
-            client.auth_checked_at = now
-            client.auth_error = f"初始化失败: {e}"
-
-    asyncio.create_task(_init_account())
+    asyncio.create_task(_refresh_models_after_account_init(provider, client))
 
 
 def _remove_account_from_pool(provider_name: str, username: str):
@@ -112,6 +119,7 @@ def _remove_account_from_pool(provider_name: str, username: str):
     pool = ModelClientPool.get_provider_pool(provider_name)
     if pool:
         pool.clients = [c for c in pool.clients if c.username != username]
+    asyncio.create_task(ModelClientPool.refresh_models())
 
 
 def _update_pool_rpm(provider_name: str, rpm: int):
@@ -469,6 +477,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
     if pool:
         if not enabled:
             pool.clients.clear()
+            await ModelClientPool.refresh_models()
         else:
             rpm = config.Config.get_provider_rpm_limit(name)
             retry = config.Config.get_provider_retry_on_429(name)
@@ -477,7 +486,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             cfg = config.Config.get_providers().get(name, {})
             pool.add_accounts(cfg.get("accounts", []), rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
             pool.set_retry_on_429(retry)
-            asyncio.create_task(pool.init_all())
+            asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
 
 
@@ -530,6 +539,7 @@ async def update_model_aliases(name: str, aliases: dict, token: str = Header(Non
     _write_json(path, cfg)
     whitelist = cfg.get("model_whitelist", [])
     _update_pool_extra(name, aliases, whitelist)
+    asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True}
 
 
@@ -544,6 +554,7 @@ async def update_model_whitelist(name: str, whitelist: list[str], token: str = H
     _write_json(path, cfg)
     aliases = cfg.get("model_aliases", {})
     _update_pool_extra(name, aliases, whitelist)
+    asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True}
 
 

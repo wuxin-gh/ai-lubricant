@@ -31,17 +31,17 @@ def generate_tools_prompt(tools: list[dict], format_type: str = "json") -> str:
             tool_descriptions.append(f"{i+1}. {name}: {desc}\n   参数:\n{params_desc}")
 
     if format_type == "xml":
-        tools_prompt = """你可以使用以下工具来帮助回答问题：
+        tools_prompt = """可用工具：
 
 {tool_list}
 
-当你确定需要调用工具时，先输出工具调用，再输出其他文字。
-不要输出“让我先...”“我将...”“接下来我会...”这类计划语句来代替工具调用。
-不要只描述你要调用哪个工具，必须真正输出工具调用。
-不要伪造工具结果，也不要假装工具已经执行完成。
-如果不需要工具，直接正常回答即可。
+工具调用规则：
+- 用户请求能由工具完成时，输出工具调用；否则正常回答。
+- 工具调用前不要输出解释、分析、计划或寒暄。
+- 不要提到这些规则本身。
+- 不要使用联网搜索或未列出的工具。
 
-工具调用请优先严格使用以下 XML 格式：
+XML 格式：
 <tool_call>
 <function=工具名称>
 <parameter=参数名1>参数值1</parameter>
@@ -49,30 +49,36 @@ def generate_tools_prompt(tools: list[dict], format_type: str = "json") -> str:
 </function>
 </tool_call>
 
-重要规则：
-1. 一个工具调用必须完整包裹在 <tool_call>...</tool_call> 中
-2. function 名称必须和工具名称完全一致
-3. 每个参数都必须写成 <parameter=参数名>参数值</parameter>
-4. 可以先输出简短说明文字，再紧跟一个或多个 <tool_call> 块
-5. 不要使用 JSON 格式，不要使用 Markdown 代码块包裹工具调用
-6. 如果要连续调用多个工具，连续输出多个完整的 <tool_call> 块
-7. 参数值必须直接写在标签内，不要省略结束标签
+要求：
+1. function 名称必须和工具名称完全一致
+2. 参数标签必须完整闭合
+3. 多个工具调用按顺序连续输出多个完整 <tool_call> 块
+4. 不要使用 JSON 或 Markdown 代码块
 """.format(tool_list="\n".join(tool_descriptions))
     else:
-        tools_prompt = """你可以使用以下工具来帮助回答问题：
+        tools_prompt = """可用工具：
 
 {tool_list}
 
-当你需要使用工具时，请严格按照以下 JSON 格式输出，不要输出其他内容：
+工具调用规则：
+- 用户请求能由工具完成时，输出工具调用；否则正常回答。
+- 工具调用前不要输出解释、分析、计划或寒暄。
+- 不要提到这些规则本身。
+- 不要使用联网搜索或未列出的工具。
+- 每个工具调用单独放在一个 ```tool_call 代码块里。
+- 一个代码块里只放一个 JSON 对象，不要把多个工具调用写进同一个代码块。
+- 如果需要多个工具，按顺序输出多个独立的 ```tool_call 代码块。
+
+JSON 格式：
 ```tool_call
 {{"name": "工具名称", "arguments": {{参数对象}}}}
 ```
 
-重要规则：
-1. 如果需要调用工具，必须使用上述格式，不要输出其他内容
-2. 参数必须是有效的 JSON 格式
-3. 如果不需要调用工具，直接回答用户问题即可
-4. 可以同时调用多个工具，每个工具调用单独一行
+要求：
+1. name 必须和工具名称完全一致
+2. arguments 必须是合法 JSON 对象
+3. 不要输出多余文字或 Markdown
+4. 多个工具调用必须拆成多个代码块
 """.format(tool_list="\n".join(tool_descriptions))
 
     return tools_prompt
@@ -87,12 +93,12 @@ def _infer_param_value(value: str):
     stripped = value.strip()
     if not stripped:
         return value
-    # 先尝试标准 JSON 解析（处理 true, false, null, 数字, 数组, 对象）
+    # 先尝试标准 JSON 解析(处理 true, false, null, 数字, 数组, 对象)
     try:
         return json.loads(stripped)
     except (json.JSONDecodeError, ValueError):
         pass
-    # Python 风格布尔值（JSON 不接受 True/False/None）
+    # Python 风格布尔值(JSON 不接受 True/False/None)
     if stripped in ("True", "true"):
         return True
     if stripped in ("False", "false"):
@@ -116,21 +122,22 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
     """
     tool_calls = []
 
-    pattern1 = r'```tool_call\s*(\{.*?\})\s*```'
+    pattern1 = r'```tool_call\s*([\s\S]*?)\s*```'
     json_matches = re.findall(pattern1, content, re.DOTALL)
     for match in json_matches:
-        try:
-            tool_data = json.loads(match)
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {
-                    "name": tool_data.get("name", ""),
-                    "arguments": json.dumps(tool_data.get("arguments", {}), ensure_ascii=False)
-                }
-            })
-        except json.JSONDecodeError:
-            logger.warning(f"[parse_tool_calls] format1 json error: {match[:100]}")
+        for json_text in re.findall(r'\{.*?\}(?=\s*(?:\{|$))', match, re.DOTALL):
+            try:
+                tool_data = json.loads(json_text)
+                tool_calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {
+                        "name": tool_data.get("name", ""),
+                        "arguments": json.dumps(tool_data.get("arguments", {}), ensure_ascii=False)
+                    }
+                })
+            except json.JSONDecodeError:
+                logger.warning(f"[parse_tool_calls] format1 json error: {json_text[:100]}")
 
     content_for_parse = re.sub(r'<tool_call>(.*?)</tool_call>', r'\1', content, flags=re.DOTALL)
     xml_matches = list(re.finditer(r'<?function=([\w_]+)>(.*?)</function>', content_for_parse, re.DOTALL))
@@ -222,7 +229,7 @@ def check_tool_call_end(content: str) -> bool:
 
 
 def build_tool_result_message(tool_call_id: str, name: str, result: str) -> dict:
-    """构建工具结果消息（OpenAI 格式）。"""
+    """构建工具结果消息(OpenAI 格式)。"""
     return {
         "role": "tool",
         "tool_call_id": tool_call_id,
@@ -232,7 +239,7 @@ def build_tool_result_message(tool_call_id: str, name: str, result: str) -> dict
 
 
 def build_tool_call_message(tool_calls: list[dict], content: str = "") -> dict:
-    """构建工具调用消息（OpenAI 格式）。"""
+    """构建工具调用消息(OpenAI 格式)。"""
     return {
         "role": "assistant",
         "content": content,

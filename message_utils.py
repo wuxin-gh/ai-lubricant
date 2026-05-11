@@ -12,6 +12,12 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
     if not messages:
         return tools_prompt
 
+    # 单条用户消息且无工具提示词时，直接返回原始内容，不加 [用户]: 前缀
+    if not tools_prompt and len(messages) == 1 and messages[0].get("role") == "user":
+        content = messages[0].get("content", "")
+        if content:
+            return content
+
     parts = []
 
     if tools_prompt:
