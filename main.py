@@ -12,10 +12,11 @@ from loguru import logger
 
 import config
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from rd import JdbcClient
+from db import PostgresClient
 
 
 # Token 使用统计
@@ -58,6 +59,8 @@ def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int)
 async def lifespan(_app: FastAPI):
     """应用生命周期"""
 
+    await PostgresClient.init()
+    await config.Config.initialize_store()
     await JdbcClient.ping()
 
     # 注册提供商
@@ -69,6 +72,10 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("puter", PuterProvider)
     ModelClientPool.register_provider("gemini", GeminiProvider)
     ModelClientPool.register_provider("tabbit", TabbitProvider)
+
+    for provider_name, provider_config in config.Config.get_providers().items():
+        if provider_config.get("type") == "custom" or provider_config.get("custom_channel") or (provider_config.get("protocol") and provider_config.get("base_url")):
+            ModelClientPool.register_provider(provider_name, CustomProvider)
 
     # 添加账号
     for provider_name, provider_config in config.Config.get_providers().items():
@@ -87,6 +94,7 @@ async def lifespan(_app: FastAPI):
 
     # 清理
     ModelClientPool.stop()
+    await PostgresClient.close()
     logger.info("服务关闭")
 
 
@@ -150,7 +158,7 @@ def _validate_chat_request(body: dict):
         if model_info:
             model_max_tokens = model_info.get("max_tokens")
             if model_max_tokens and requested_max_tokens > model_max_tokens:
-                logger.warning(f"max_tokens 超限: requested={requested_max_tokens}, model_max={model_max_tokens}")
+                logger.warning(f"max_tokens 超限: model={model}, requested={requested_max_tokens}, model_max={model_max_tokens}")
                 raise HTTPException(
                     status_code=400,
                     detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
@@ -159,13 +167,40 @@ def _validate_chat_request(body: dict):
     return model, messages
 
 
+async def _log_request(data: dict):
+    try:
+        await PostgresClient.insert_request_log(data)
+    except Exception as e:
+        logger.warning(f"写入请求日志失败: {e}")
+
+
+def _api_key_name(api_key: str | None) -> str:
+    if not api_key:
+        return ""
+    cfg = config.Config.get_api_key_config(api_key) or {}
+    return cfg.get("name") or cfg.get("remark") or api_key[:12]
+
+
+def _usage(result: dict) -> dict:
+    usage = result.get("usage") or {}
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": int(usage.get("total_tokens") or prompt + completion)}
+
+
 async def _collect_non_stream_result(stream_gen):
     """收集非流式结果，若为空则抛出 500"""
     result = None
+    retry_path = []
     async for r in stream_gen:
+        if isinstance(r, dict) and "_retry_path" in r:
+            retry_path = r.get("_retry_path") or []
+            continue
         result = r
     if not result:
         raise HTTPException(status_code=500, detail="模型无响应")
+    if retry_path and isinstance(result, dict):
+        result["_retry_path"] = retry_path
     return result
 
 
@@ -210,11 +245,48 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     stream = body.get("stream", False)
     kwargs = _build_openai_kwargs(body)
 
+    request_id = f"req_{int(time.time()*1000)}"
+    start_time = time.time()
     stream_gen = _chat_with_retry(model, messages, stream, **kwargs)
 
     if stream:
+        async def logging_stream():
+            first_token_ms = None
+            retry_path = []
+            status = "ok"
+            error = ""
+            try:
+                async for chunk in stream_gen:
+                    if first_token_ms is None and chunk:
+                        first_token_ms = int((time.time() - start_time) * 1000)
+                    if isinstance(chunk, dict) and "_retry_path" in chunk:
+                        retry_path = chunk.get("_retry_path") or []
+                        continue
+                    yield chunk
+            except Exception as e:
+                status = "error"
+                error = str(e)
+                raise
+            finally:
+                await _log_request({
+                    "request_id": request_id,
+                    "created_at": start_time,
+                    "api_key": api_key,
+                    "api_key_name": _api_key_name(api_key),
+                    "model": model,
+                    "endpoint": "/v1/chat/completions",
+                    "success": status == "ok",
+                    "status": status,
+                    "stream": True,
+                    "duration_ms": int((time.time() - start_time) * 1000),
+                    "first_token_ms": first_token_ms,
+                    "retry_path": retry_path,
+                    "request_body": body,
+                    "error": error,
+                })
+
         return StreamingResponse(
-            stream_gen,
+            logging_stream(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -223,7 +295,26 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             },
         )
 
-    result = await _collect_non_stream_result(stream_gen)
+    try:
+        result = await _collect_non_stream_result(stream_gen)
+    except Exception as e:
+        await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": _api_key_name(api_key),
+            "model": model,
+            "endpoint": "/v1/chat/completions",
+            "success": False,
+            "status": "error",
+            "stream": False,
+            "duration_ms": int((time.time() - start_time) * 1000),
+            "request_body": body,
+            "error": str(e),
+        })
+        raise
+
+    retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
 
     # 记录 token 用量统计
     if api_key and "usage" in result:
@@ -233,18 +324,41 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             usage_info.get("prompt_tokens", 0),
             usage_info.get("completion_tokens", 0)
         )
+        if retry_path:
+            await ModelClientPool.record_token_usage(model, retry_path[-1].get("provider"), retry_path[-1].get("account"), usage_info.get("total_tokens", 0) or usage_info.get("prompt_tokens", 0) + usage_info.get("completion_tokens", 0))
         _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
                         usage_info.get("prompt_tokens", 0),
                         usage_info.get("completion_tokens", 0))
     elif api_key:
         _add_recent_log(api_key, model, "/v1/chat/completions", "ok")
 
+    await _log_request({
+        "request_id": request_id,
+        "created_at": start_time,
+        "api_key": api_key,
+        "api_key_name": _api_key_name(api_key),
+        "provider_name": retry_path[-1].get("provider") if retry_path else None,
+        "account_username": retry_path[-1].get("account") if retry_path else None,
+        "model": model,
+        "endpoint": "/v1/chat/completions",
+        "success": True,
+        "status": "ok",
+        "stream": False,
+        "duration_ms": int((time.time() - start_time) * 1000),
+        **_usage(result),
+        "retry_path": retry_path,
+        "request_body": body,
+        "response_body": result,
+    })
+
     return JSONResponse(result)
 
 
 async def _chat_with_retry(model, messages, stream, **kwargs):
     """带 429 自动切换账号的 chat 请求"""
-    max_retries = 3
+    model_providers = ModelClientPool.get_model_providers(model)
+    retry_provider = model_providers[0] if model_providers else model
+    max_retries = max(1, config.Config.get_provider_retry_count(retry_provider))
     tried_accounts = []
     last_error = None
 
@@ -252,9 +366,11 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
     for retry_count in range(max_retries):
         try:
             client, provider_name = await ModelClientPool.get_client_with_provider(model, tried_accounts)
-            logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={getattr(client, 'username', None)}, retry={retry_count}/{max_retries}")
+            username = getattr(client, 'username', None)
+            logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, retry={retry_count}/{max_retries}")
             async for chunk in client.chat(model, messages, stream=stream, **kwargs):
                 yield chunk
+            yield {"_retry_path": [{"provider": p, "account": u} for p, u in tried_accounts + [(provider_name, username)]]}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except HTTPException as e:

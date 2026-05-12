@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -12,11 +13,16 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from config_store import FileConfigStore, PostgresConfigStore
+
 import config
+from providers import CustomProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
+from db import PostgresClient
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_DIR = Path(__file__).parent / "config"
+CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
 
@@ -25,14 +31,42 @@ _admin_sessions: dict[str, dict] = {}
 
 
 def _read_json(path: Path) -> dict:
+    if path == CONFIG_FILE:
+        return CONFIG_STORE.read_main()
+    if path.parent == CONFIG_DIR:
+        return CONFIG_STORE.read_provider(path.stem)
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
+async def _read_json_async(path: Path) -> dict:
+    if path == CONFIG_FILE and hasattr(CONFIG_STORE, "read_main_async"):
+        return await CONFIG_STORE.read_main_async()
+    if path.parent == CONFIG_DIR and hasattr(CONFIG_STORE, "read_provider_async"):
+        return await CONFIG_STORE.read_provider_async(path.stem)
+    return _read_json(path)
+
+
 def _write_json(path: Path, data: dict):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    if path == CONFIG_FILE:
+        CONFIG_STORE.write_main(data)
+    elif path.parent == CONFIG_DIR:
+        CONFIG_STORE.write_provider(path.stem, data)
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
     config.Config.reload()
+
+
+async def _write_json_async(path: Path, data: dict):
+    if path == CONFIG_FILE and hasattr(CONFIG_STORE, "write_main_async"):
+        await CONFIG_STORE.write_main_async(data)
+    elif path.parent == CONFIG_DIR and hasattr(CONFIG_STORE, "write_provider_async"):
+        await CONFIG_STORE.write_provider_async(path.stem, data)
+    else:
+        _write_json(path, data)
+        return
+    await config.Config.reload_async()
 
 
 def _hash_password(password: str, salt: str = "") -> tuple[str, str]:
@@ -84,6 +118,31 @@ async def _refresh_models_after_account_init(provider, client):
         client.auth_error = f"初始化失败: {e}"
 
 
+def _is_custom_provider_config(cfg: dict) -> bool:
+    return cfg.get("type") == "custom" or bool(cfg.get("custom_channel")) or bool(cfg.get("protocol") and cfg.get("base_url"))
+
+
+def _validate_provider_name(name: str):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{2,50}", name or ""):
+        raise HTTPException(status_code=400, detail="渠道名只能包含字母、数字、下划线、中划线，长度 2-50")
+
+
+async def _load_provider_runtime(name: str, cfg: dict):
+    if not ModelClientPool.get_provider_pool(name):
+        ModelClientPool.register_provider(name, CustomProvider)
+    pool = ModelClientPool.get_provider_pool(name)
+    pool.clients.clear()
+    if cfg.get("enabled", True):
+        rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
+        provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+        provider_extra["provider_name"] = name
+        pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
+        pool.set_retry_on_429(cfg.get("retry_on_429", False))
+        asyncio.create_task(_init_pool_and_refresh_models(pool))
+    else:
+        await ModelClientPool.refresh_models()
+
+
 # ==================== 热更新辅助 ====================
 
 def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict):
@@ -100,6 +159,7 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
         return
 
     extra_copy = dict(extra)
+    extra_copy.setdefault("provider_name", provider_name)
     extra_copy.update({k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")})
 
     provider = pool.client_class(
@@ -108,7 +168,13 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
         proxy=acc.get("proxy"),
         **extra_copy
     )
-    client = AccountClient(provider, rpm)
+    client = AccountClient(
+        provider,
+        rpm,
+        int(acc.get("priority", extra.get("account_priority", 0))),
+        int(acc.get("weight", extra.get("account_weight", 0))),
+        int(acc.get("tpm_limit", acc.get("tpm_per_account", extra.get("rate_limit", {}).get("tpm_per_account", 0))) or 0),
+    )
     pool.clients.append(client)
 
     asyncio.create_task(_refresh_models_after_account_init(provider, client))
@@ -416,8 +482,16 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
                 "auth_checked_at": client.auth_checked_at,
                 "auth_error": client.auth_error,
                 "rpm_limit": client.rpm_limit,
+                "tpm_limit": client.tpm_limit,
                 "rpm_used": rpm_used,
                 "rpm_available": max(0, client.rpm_limit - rpm_used),
+                "disabled": client.disabled,
+                "disable_reason": client.disable_reason,
+                "balance_disabled": client.balance_disabled,
+                "last_balance": client.last_balance,
+                "balance_checked_at": client.balance_checked_at,
+                "priority": client.priority,
+                "weight": client.weight,
                 "cooldown": in_cooldown,
                 "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
             })
@@ -429,9 +503,17 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
                     "username": acc["username"],
                     "switch": False,
                     "auth": False,
-                    "rpm_limit": cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30),
+                    "rpm_limit": cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0)),
+                    "tpm_limit": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
                     "rpm_used": 0,
                     "rpm_available": 0,
+                    "disabled": True,
+                    "disable_reason": "账号开关已关闭",
+                    "balance_disabled": False,
+                    "last_balance": None,
+                    "balance_checked_at": 0,
+                    "priority": acc.get("priority", cfg.get("account_priority", 0)),
+                    "weight": acc.get("weight", cfg.get("account_weight", 0)),
                     "cooldown": False,
                     "cooldown_remaining": 0,
                 })
@@ -441,9 +523,21 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
             "enabled": enabled,
             "rate_limit": cfg.get("rate_limit", {}),
             "clear_conversation": cfg.get("clear_conversation", {}),
-            "retry_on_429": cfg.get("retry_on_429", False),
+            "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
             "model_aliases": cfg.get("model_aliases", {}),
             "model_whitelist": cfg.get("model_whitelist", []),
+            "remark": cfg.get("remark", ""),
+            "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
+            "custom_channel": _is_custom_provider_config(cfg),
+            "protocol": cfg.get("protocol"),
+            "base_url": cfg.get("base_url"),
+            "model_source": cfg.get("model_source"),
+            "account_priority": cfg.get("account_priority", 0),
+            "account_weight": cfg.get("account_weight", 0),
+            "supports_stream": cfg.get("supports_stream", True),
+            "auto_update_models": cfg.get("auto_update_models", True),
+            "health_check": cfg.get("health_check", {}),
+            "balance": cfg.get("balance", {}),
             "accounts": accounts,
         })
 
@@ -452,13 +546,73 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
 
 # ==================== Provider 配置 (供弹窗编辑用) ====================
 
+async def _provider_config_exists(name: str) -> bool:
+    try:
+        await _read_json_async(CONFIG_DIR / f"{name}.json")
+        return True
+    except Exception:
+        return False
+
+
 @router.get("/config/providers/{name}")
 async def get_provider_raw_config(name: str, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
+    if not await _provider_config_exists(name):
         raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    return _read_json(path)
+    return await _read_json_async(CONFIG_DIR / f"{name}.json")
+
+
+@router.post("/custom-providers")
+async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    name = data.get("name", "").strip()
+    _validate_provider_name(name)
+    path = CONFIG_DIR / f"{name}.json"
+    if await _provider_config_exists(name) or ModelClientPool.get_provider_pool(name):
+        raise HTTPException(status_code=400, detail=f"渠道 '{name}' 已存在")
+
+    if not data.get("accounts"):
+        raise HTTPException(status_code=400, detail="自定义渠道必须至少添加一个账号")
+
+    cfg = {
+        "enabled": data.get("enabled", True),
+        "type": "custom",
+        "custom_channel": True,
+        "remark": data.get("remark", ""),
+        "protocol": data.get("protocol", "openai"),
+        "base_url": data.get("base_url", ""),
+        "chat_path": data.get("chat_path", ""),
+        "models_path": data.get("models_path", "/v1/models"),
+        "model_source": data.get("model_source", "api"),
+        "custom_models": data.get("custom_models", []),
+        "retry_count": data.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
+        "supports_stream": data.get("supports_stream", True),
+        "auto_update_models": data.get("auto_update_models", True),
+        "model_redirects": data.get("model_redirects", data.get("model_aliases", {})),
+        "model_aliases": data.get("model_aliases", {}),
+        "model_whitelist": data.get("model_whitelist", []),
+        "account_priority": data.get("account_priority", 0),
+        "account_weight": data.get("account_weight", 0),
+        "health_check": data.get("health_check", {"enabled": True, "interval_minutes": 30, "test_model": ""}),
+        "balance": data.get("balance", {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30}),
+        "advanced_headers": data.get("advanced_headers", {}),
+        "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
+        "accounts": data.get("accounts", []),
+    }
+    await _write_json_async(path, cfg)
+    await config.Config.reload_async()
+    await _load_provider_runtime(name, cfg)
+    return {"ok": True, "name": name}
+
+
+@router.get("/custom-providers")
+async def list_custom_providers(token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    return [
+        {"name": name, **cfg}
+        for name, cfg in config.Config.get_providers().items()
+        if _is_custom_provider_config(cfg)
+    ]
 
 
 # ==================== Provider 操作 (热更新) ====================
@@ -484,20 +638,23 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             aliases = config.Config.get_provider_model_aliases(name)
             whitelist = config.Config.get_provider_model_whitelist(name)
             cfg = config.Config.get_providers().get(name, {})
-            pool.add_accounts(cfg.get("accounts", []), rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
+            pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
             pool.set_retry_on_429(retry)
             asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
 
 
 @router.put("/providers/{name}/rate-limit")
-async def update_provider_rate_limit(name: str, rpm_per_account: int = 30, token: str = Header(None, alias="Authorization")):
+async def update_provider_rate_limit(name: str, rpm_per_account: int = 0, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
     cfg = _read_json(path)
-    cfg.setdefault("rate_limit", {})["requests_per_minute_per_account"] = rpm_per_account
+    cfg.setdefault("rate_limit", {})["rpm_per_account"] = rpm_per_account
+    cfg["rate_limit"].pop("requests_per_minute_per_account", None)
     _write_json(path, cfg)
     _update_pool_rpm(name, rpm_per_account)
     return {"ok": True}
@@ -514,6 +671,16 @@ async def toggle_provider_retry(name: str, enabled: bool, token: str = Header(No
     _write_json(path, cfg)
     _update_pool_retry(name, enabled)
     return {"ok": True}
+
+
+@router.put("/providers/{name}/retry-count")
+async def update_provider_retry_count(name: str, count: int = 3, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    cfg = await _read_json_async(path)
+    cfg["retry_count"] = max(1, count)
+    await _write_json_async(path, cfg)
+    return {"ok": True, "retry_count": cfg["retry_count"]}
 
 
 @router.put("/providers/{name}/clear-conversation")
@@ -558,6 +725,52 @@ async def update_model_whitelist(name: str, whitelist: list[str], token: str = H
     return {"ok": True}
 
 
+@router.post("/providers/{name}/refresh-models")
+async def refresh_provider_models(name: str, authorization: Optional[str] = Header(None)):
+    """手动刷新模型列表"""
+    _require_admin(authorization)
+    if not ModelClientPool.get_provider_pool(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    await ModelClientPool.refresh_models()
+    return {"ok": True, "models": ModelClientPool.get_models_response().get("data", [])}
+
+
+@router.post("/providers/{name}/health-check")
+async def health_check_provider(name: str, authorization: Optional[str] = Header(None)):
+    """手动检测渠道可用性"""
+    _require_admin(authorization)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    results = []
+    for c in pool.clients:
+        ok = await c.provider.check_auth()
+        c.auth_ok = ok
+        c.auth_checked_at = time.time()
+        c.auth_error = "" if ok else "检测失败"
+        results.append({"username": c.username, "ok": ok, "error": c.auth_error})
+    return {"ok": True, "accounts": results}
+
+
+@router.put("/providers/{name}/custom")
+async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    path = CONFIG_DIR / f"{name}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    cfg = _read_json(path)
+    for key in (
+        "remark", "protocol", "base_url", "chat_path", "models_path", "model_source",
+        "custom_models", "model_aliases", "model_whitelist", "account_priority",
+        "account_weight", "health_check", "balance", "advanced_headers", "rate_limit"
+    ):
+        if key in data:
+            cfg[key] = data[key]
+    _write_json(path, cfg)
+    await _load_provider_runtime(name, cfg)
+    return {"ok": True}
+
+
 # ==================== 账号操作 (热更新) ====================
 
 def _get_provider_path(name: str) -> Path:
@@ -576,10 +789,12 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     cfg.setdefault("accounts", []).append(data)
     _write_json(path, cfg)
 
-    rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+    rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
     aliases = cfg.get("model_aliases", {})
     whitelist = cfg.get("model_whitelist", [])
-    _reload_account_into_pool(name, data, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
+    _reload_account_into_pool(name, data, rpm, provider_extra)
 
     return {"ok": True, "username": data.get("username")}
 
@@ -594,10 +809,12 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
             cfg["accounts"][i] = data
             _write_json(path, cfg)
 
-            rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+            rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
             aliases = cfg.get("model_aliases", {})
             whitelist = cfg.get("model_whitelist", [])
-            _reload_account_into_pool(name, data, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
+            _reload_account_into_pool(name, data, rpm, provider_extra)
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
 
@@ -631,11 +848,13 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
     _write_json(path, cfg)
 
-    rpm = cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 30)
+    rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
     aliases = cfg.get("model_aliases", {})
     whitelist = cfg.get("model_whitelist", [])
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
     if switch:
-        _reload_account_into_pool(name, found, rpm, {"model_aliases": aliases, "model_whitelist": whitelist})
+        _reload_account_into_pool(name, found, rpm, provider_extra)
     else:
         _remove_account_from_pool(name, username)
     return {"ok": True}
@@ -650,6 +869,39 @@ async def check_provider_accounts(name: str, authorization: Optional[str] = Head
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     asyncio.create_task(pool.check_account())
     return {"ok": True, "message": "账号状态检查已触发，请稍后刷新查看结果"}
+
+
+@router.post("/providers/{name}/accounts/test")
+async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
+    model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
+    test_type = data.get("test_type", "health")
+    results = []
+    for c in pool.clients:
+        if c.username not in usernames:
+            continue
+        try:
+            if test_type == "balance" and hasattr(c.provider, "check_balance"):
+                ok, balance, error = await c.provider.check_balance()
+                results.append({"username": c.username, "ok": ok, "balance": balance, "error": error})
+            elif test_type == "health":
+                ok = await c.provider.check_auth()
+                results.append({"username": c.username, "ok": ok, "error": "" if ok else "检测失败"})
+            else:
+                chunks = []
+                stream = test_type == "stream"
+                async for chunk in c.provider.chat(model, [{"role": "user", "content": "hi"}], stream=stream, max_tokens=8):
+                    chunks.append(str(chunk)[:500])
+                    if len(chunks) >= 3:
+                        break
+                results.append({"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000]})
+        except Exception as e:
+            results.append({"username": c.username, "ok": False, "error": str(e)})
+    return {"ok": True, "results": results}
 
 
 @router.post("/providers/{name}/accounts/{username}/init")
@@ -707,6 +959,60 @@ async def get_recent_logs(limit: int = 50, token: str = Header(None, alias="Auth
     logs = list(_recent_logs)[-limit:]
     logs.reverse()
     return [dict(l) for l in logs]
+
+
+@router.get("/request-logs")
+async def query_request_logs(
+    provider_name: str = "",
+    account_username: str = "",
+    api_key_name: str = "",
+    model: str = "",
+    success: Optional[bool] = None,
+    stream: Optional[bool] = None,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+    limit: int = 100,
+    offset: int = 0,
+    token: str = Header(None, alias="Authorization"),
+):
+    _require_admin(token)
+    filters = {
+        "provider_name": provider_name,
+        "account_username": account_username,
+        "api_key_name": api_key_name,
+        "model": model,
+        "success": success,
+        "stream": stream,
+        "start_time": start_time,
+        "end_time": end_time,
+    }
+    return await PostgresClient.query_request_logs(filters, min(limit, 500), offset)
+
+
+@router.get("/request-logs/{log_id}")
+async def get_request_log_detail(log_id: int, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    row = await PostgresClient.get_request_log_detail(log_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="日志不存在")
+    return row
+
+
+@router.get("/dashboard-stats")
+async def get_dashboard_stats(
+    provider_name: str = "",
+    model: str = "",
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+    token: str = Header(None, alias="Authorization"),
+):
+    _require_admin(token)
+    return await PostgresClient.dashboard_stats({
+        "provider_name": provider_name,
+        "model": model,
+        "start_time": start_time,
+        "end_time": end_time,
+    })
 
 
 # ==================== 统计 ====================

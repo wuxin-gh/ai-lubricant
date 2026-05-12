@@ -69,10 +69,19 @@ class RateLimiter:
 class AccountClient:
     """单个账号客户端"""
 
-    def __init__(self, provider: BaseProvider, rpm_limit: int):
+    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0):
         self.provider = provider
         self.rpm_limit = rpm_limit
+        self.tpm_limit = tpm_limit
+        self.priority = priority
+        self.weight = max(1, weight)
+        self.disabled = False
+        self.disable_reason = ""
+        self.balance_disabled = False
+        self.last_balance: float | None = None
+        self.balance_checked_at: float = 0
         self._requests: list[float] = []
+        self._token_usages: list[tuple[float, int]] = []
         self._lock = asyncio.Lock()
         self._cooldown_until: float = 0  # 冷却时间戳
         # auth 状态缓存
@@ -85,18 +94,33 @@ class AccountClient:
         now = time.time()
 
         async with self._lock:
+            if self.disabled:
+                return False
+
             # 检查是否在冷却期
             if now < self._cooldown_until:
                 return False
 
             self._requests = [t for t in self._requests if now - t < 60]
+            self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
 
-            if len(self._requests) >= self.rpm_limit:
+            if self.rpm_limit > 0 and len(self._requests) >= self.rpm_limit:
+                return False
+
+            if self.tpm_limit > 0 and sum(n for _, n in self._token_usages) >= self.tpm_limit:
                 return False
 
             if record_request:
                 self._requests.append(now)
             return True
+
+    async def record_tokens(self, tokens: int):
+        if tokens <= 0:
+            return
+        async with self._lock:
+            now = time.time()
+            self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
+            self._token_usages.append((now, tokens))
 
     def set_cooldown(self, seconds: int = 60):
         """设置冷却时间（429 后暂时不可用）"""
@@ -122,6 +146,8 @@ class ProviderPool:
     def add_accounts(self, accounts: list[dict], rpm_limit: int, provider_extra: dict = None):
         """添加账号"""
         provider_extra = provider_extra or {}
+        rate_limit = provider_extra.get("rate_limit", {})
+        tpm_limit = int(rate_limit.get("tpm_per_account", 0) or 0)
         for acc in accounts:
             if acc.get('switch') is False:
                 continue
@@ -135,7 +161,13 @@ class ProviderPool:
                 proxy=acc.get("proxy"),
                 **extra
             )
-            self.clients.append(AccountClient(provider, rpm_limit))
+            self.clients.append(AccountClient(
+                provider,
+                rpm_limit,
+                int(acc.get("priority", provider_extra.get("account_priority", 0))),
+                int(acc.get("weight", provider_extra.get("account_weight", 0))),
+                int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
+            ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
     def set_retry_on_429(self, retry: bool):
@@ -214,6 +246,23 @@ class ProviderPool:
         is_not_auth_list = {}
         for c in self.clients:
             try:
+                if hasattr(c.provider, "check_balance"):
+                    balance_ok, balance, balance_error = await c.provider.check_balance()
+                    c.last_balance = balance
+                    c.balance_checked_at = time.time()
+                    if not balance_ok:
+                        c.disabled = True
+                        c.balance_disabled = True
+                        c.disable_reason = balance_error or "余额不足"
+                        c.auth_ok = False
+                        c.auth_checked_at = time.time()
+                        c.auth_error = c.disable_reason
+                        continue
+                    if c.balance_disabled:
+                        c.disabled = False
+                        c.balance_disabled = False
+                        c.disable_reason = ""
+
                 if c.provider.is_init():
                     is_auth = await c.provider.check_auth()
                     c.auth_ok = is_auth
@@ -244,6 +293,7 @@ class ModelClientPool:
     _models: list[dict] = {}
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
+    _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -264,10 +314,14 @@ class ModelClientPool:
             retry_on_429 = config.Config.get_provider_retry_on_429(provider_name)
             model_aliases = config.Config.get_provider_model_aliases(provider_name)
             model_whitelist = config.Config.get_provider_model_whitelist(provider_name)
-            pool.add_accounts(accounts, rpm, {
+            provider_config = config.Config.get_providers().get(provider_name, {})
+            provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra.update({
                 "model_aliases": model_aliases,
-                "model_whitelist": model_whitelist
+                "model_whitelist": model_whitelist,
+                "provider_name": provider_name
             })
+            pool.add_accounts(accounts, rpm, provider_extra)
             pool.set_retry_on_429(retry_on_429)
 
     @classmethod
@@ -417,6 +471,35 @@ class ModelClientPool:
             clean_task.append(pool.clean_message(max_age_hours))
         asyncio.gather(*clean_task)
 
+    async def _model_tpm_available(cls, model_id: str) -> bool:
+        providers = cls._model_providers.get(model_id, [])
+        limits = []
+        for provider_name in providers:
+            cfg = config.Config.get_providers().get(provider_name, {})
+            limit = int(cfg.get("rate_limit", {}).get("tpm_per_model", 0) or 0)
+            if limit > 0:
+                limits.append(limit)
+        if not limits:
+            return True
+        now = time.time()
+        cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
+        return sum(n for _, n in cls._model_token_usages[model_id]) < max(limits)
+
+    @classmethod
+    async def record_token_usage(cls, model_id: str, provider_name: str, username: str, tokens: int):
+        if tokens <= 0:
+            return
+        now = time.time()
+        cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
+        cls._model_token_usages[model_id].append((now, tokens))
+        pool = cls._provider_pools.get(provider_name)
+        if not pool:
+            return
+        for client in pool.clients:
+            if client.username == username:
+                await client.record_tokens(tokens)
+                return
+
     @classmethod
     async def _get_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
         """轮询获取模型的可用客户端及提供商名称"""
@@ -430,6 +513,8 @@ class ModelClientPool:
             )
 
         exclude_accounts = exclude_accounts or []
+        if not await cls._model_tpm_available(model_id):
+            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
         available_clients = []
 
         for provider_name in providers:
@@ -450,13 +535,13 @@ class ModelClientPool:
                 detail=f"模型 '{model_id}' 所有账号不可用"
             )
 
-        # 轮询选择
-        async with cls._rr_lock:
-            idx = cls._model_rr_index.get(model_id, 0)
-            idx = idx % len(available_clients)
-            cls._model_rr_index[model_id] = idx + 1
-
-        provider_name, account_client = available_clients[idx]
+        # 按账号优先级选择，同优先级按权重随机
+        best_priority = min(client.priority for _, client in available_clients)
+        weighted_clients = [item for item in available_clients if item[1].priority == best_priority]
+        provider_name, account_client = random.choice([
+            item for item in weighted_clients
+            for _ in range(item[1].weight)
+        ])
         if not await account_client.is_available():
             # 当前选中的已被占满，递归重试（排除已知不可用的）
             exclude_accounts.append((provider_name, account_client.username))

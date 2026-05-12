@@ -1,11 +1,13 @@
 """配置管理模块"""
-import json
 import os
 from pathlib import Path
 from typing import Optional
 
+from config_store import FileConfigStore, PostgresConfigStore
+
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_DIR = Path(__file__).parent / "config"
+CONFIG_STORE = PostgresConfigStore(FileConfigStore(CONFIG_FILE, CONFIG_DIR))
 
 
 class Config:
@@ -20,8 +22,7 @@ class Config:
         if cls._config is None:
             if not CONFIG_FILE.exists():
                 raise FileNotFoundError(f"配置文件不存在: {CONFIG_FILE}")
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                cls._config = json.load(f)
+            cls._config = CONFIG_STORE.read_main()
         return cls._config
 
     @classmethod
@@ -30,18 +31,47 @@ class Config:
         if cls._providers is not None:
             return cls._providers
 
-        cls._providers = {}
-        if not CONFIG_DIR.exists():
-            return cls._providers
-
-        for config_file in sorted(CONFIG_DIR.glob("*.json")):
-            provider_name = config_file.stem
-            try:
-                with open(config_file, "r", encoding="utf-8") as f:
-                    cls._providers[provider_name] = json.load(f)
-            except Exception:
-                pass
+        cls._providers = CONFIG_STORE.list_providers()
         return cls._providers
+
+    @classmethod
+    async def initialize_store(cls):
+        if hasattr(CONFIG_STORE, "init"):
+            await CONFIG_STORE.init()
+        cls.reload()
+
+    @classmethod
+    async def reload_async(cls) -> dict:
+        cls._config = None
+        cls._providers = None
+        return await cls._load_async()
+
+    @classmethod
+    async def _load_async(cls) -> dict:
+        if cls._config is None:
+            if hasattr(CONFIG_STORE, "read_main_async"):
+                cls._config = await CONFIG_STORE.read_main_async()
+            else:
+                cls._config = CONFIG_STORE.read_main()
+        return cls._config
+
+    @classmethod
+    async def _load_providers_async(cls) -> dict:
+        if cls._providers is not None:
+            return cls._providers
+        if hasattr(CONFIG_STORE, "list_providers_async"):
+            cls._providers = await CONFIG_STORE.list_providers_async()
+        else:
+            cls._providers = CONFIG_STORE.list_providers()
+        return cls._providers
+
+    @classmethod
+    async def get_providers_async(cls) -> dict:
+        return await cls._load_providers_async()
+
+    @classmethod
+    async def get_main_async(cls) -> dict:
+        return await cls._load_async()
 
     @classmethod
     def reload(cls) -> dict:
@@ -86,7 +116,8 @@ class Config:
     def get_provider_rpm_limit(cls, provider: str) -> int:
         provider_config = cls.get_providers().get(provider)
         if provider_config:
-            return provider_config.get("rate_limit", {}).get("rpm_per_account", 30)
+            rate_limit = provider_config.get("rate_limit", {})
+            return rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 30))
         return 30
 
     @classmethod
@@ -96,6 +127,13 @@ class Config:
         if provider_config:
             return provider_config.get("retry_on_429", False)
         return False
+
+    @classmethod
+    def get_provider_retry_count(cls, provider: str) -> int:
+        provider_config = cls.get_providers().get(provider) or {}
+        if provider_config.get("retry_count") is not None:
+            return int(provider_config.get("retry_count") or 0)
+        return int(cls._load().get("retry", {}).get("max_retries", 3) or 0)
 
     @classmethod
     def get_provider_model_aliases(cls, provider: str) -> dict:

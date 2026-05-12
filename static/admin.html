@@ -1,0 +1,1485 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Model API - 管理后台</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{
+  --bg:#0b0e14;--bg2:#131720;--bg3:#1a1f2b;--border:#252b36;
+  --text:#aab2c0;--text2:#697180;--textH:#e2e7f0;
+  --blue:#4d8cf7;--green:#26b752;--red:#e5484d;--yellow:#e8a828;
+  --radius:7px;--radiusL:10px;--font:system-ui,-apple-system,sans-serif;
+  --fontM:'JetBrains Mono','Cascadia Code',Consolas,monospace;
+}
+body{font-family:var(--font);background:var(--bg);color:var(--text);height:100vh;overflow:hidden}
+a{color:var(--blue);text-decoration:none}
+
+/* ====== 登录页 ====== */
+.login-wrap{display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg)}
+.login-box{width:380px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:36px 32px;box-shadow:0 8px 40px rgba(0,0,0,.5)}
+.login-box h1{font-size:20px;font-weight:700;color:var(--textH);margin-bottom:4px;text-align:center}
+.login-box .desc{font-size:13px;color:var(--text2);text-align:center;margin-bottom:28px}
+.login-box .inp{width:100%;padding:10px 14px;margin-bottom:14px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:14px;outline:none;transition:border .15s}
+.login-box .inp:focus{border-color:var(--blue)}
+.login-box .btn{width:100%;padding:10px;border:none;border-radius:var(--radius);background:var(--blue);color:#fff;font-size:15px;font-weight:600;cursor:pointer;transition:all .15s}
+.login-box .btn:hover{opacity:.9}
+.login-box .btn:disabled{opacity:.5;cursor:default}
+.login-box .err{font-size:13px;color:var(--red);text-align:center;margin-top:10px;min-height:20px}
+
+/* ====== 主布局 ====== */
+.layout{display:flex;height:100vh}
+.sidebar{width:210px;background:var(--bg2);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0}
+.sidebar .brand{padding:14px 16px;font-size:14px;font-weight:700;color:var(--textH);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px}
+.sidebar .brand .dot{width:8px;height:8px;border-radius:50%;background:var(--blue)}
+.sidebar .nav{flex:1;overflow-y:auto;padding:10px 0}
+.sidebar .nav-item{display:flex;align-items:center;gap:9px;padding:9px 16px;font-size:13px;color:var(--text);cursor:pointer;transition:all .12s;border-left:3px solid transparent}
+.sidebar .nav-item:hover{color:var(--textH);background:rgba(255,255,255,.03)}
+.sidebar .nav-item.active{color:var(--blue);background:rgba(77,140,247,.08);border-left-color:var(--blue);font-weight:500}
+.sidebar .nav-item svg{width:16px;height:16px;flex-shrink:0;opacity:.7}
+.sidebar .nav-item.active svg{opacity:1}
+.sidebar .sep{margin:8px 16px;border-top:1px solid var(--border)}
+.sidebar .footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text2)}
+.sidebar .footer span{cursor:pointer;transition:color .12s}
+.sidebar .footer span:hover{color:var(--textH)}
+
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0}
+.topbar{padding:11px 22px;background:var(--bg2);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+.topbar .left{display:flex;align-items:center;gap:12px}
+.topbar h1{font-size:16px;font-weight:600;color:var(--textH)}
+.topbar .sub{font-size:12px;color:var(--text2)}
+.content{flex:1;overflow-y:auto;padding:22px}
+.content-inner{max-width:1200px;margin:0 auto}
+
+/* ====== 卡片 ====== */
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);margin-bottom:18px;overflow:hidden}
+.card-header{padding:12px 18px;background:var(--bg3);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.card-header h3{font-size:14px;font-weight:600;color:var(--textH)}
+.card-header .meta{font-size:12px;color:var(--text2)}
+.card-body{padding:18px}
+
+/* ====== toggle ====== */
+.toggle{position:relative;display:inline-block;width:36px;height:20px;flex-shrink:0;cursor:pointer}
+.toggle input{display:none}
+.toggle .slider{position:absolute;inset:0;background:var(--border);border-radius:20px;transition:.2s}
+.toggle .slider::before{content:'';position:absolute;width:14px;height:14px;left:3px;top:3px;background:var(--text2);border-radius:50%;transition:.2s}
+.toggle input:checked+.slider{background:var(--blue)}
+.toggle input:checked+.slider::before{background:#fff;transform:translateX(16px)}
+.toggle.on input:checked+.slider{background:var(--green)}
+
+/* ====== 按钮 ====== */
+.btn{padding:7px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg3);color:var(--text);font-size:12.5px;cursor:pointer;transition:all .12s;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+.btn:hover{background:var(--border);color:var(--textH)}
+.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn.primary:hover{opacity:.88}
+.btn.danger{background:transparent;border-color:var(--red);color:var(--red)}
+.btn.danger:hover{background:var(--red);color:#fff}
+.btn.ghost{background:transparent;border:none;padding:5px 8px;color:var(--text2)}
+.btn.ghost:hover{color:var(--textH);background:rgba(255,255,255,.05)}
+.btn.sm{padding:4px 10px;font-size:11.5px}
+.btn:disabled{opacity:.35;cursor:default}
+
+/* ====== 标签 ====== */
+.tag{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:500}
+.tag.on{background:rgba(38,183,82,.15);color:var(--green)}
+.tag.off{background:rgba(105,113,128,.12);color:var(--text2)}
+.tag.warn{background:rgba(232,168,40,.15);color:var(--yellow)}
+.tag.err{background:rgba(229,72,77,.12);color:var(--red)}
+.tag .dot-sm{width:6px;height:6px;border-radius:50%}
+.tag .dot-sm.green{background:var(--green)}
+.tag .dot-sm.red{background:var(--red)}
+.tag .dot-sm.yellow{background:var(--yellow)}
+.tag .dot-sm.gray{background:var(--text2)}
+
+/* ====== 弹窗 ====== */
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;display:flex;align-items:center;justify-content:center;animation:fadeIn .15s}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);width:540px;max-height:88vh;overflow-y:auto;box-shadow:0 12px 44px rgba(0,0,0,.6);animation:scaleIn .15s}
+.modal-header{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:var(--bg2);z-index:2}
+.modal-header h3{font-size:15px;font-weight:600;color:var(--textH)}
+.modal-header .close{background:none;border:none;color:var(--text2);font-size:22px;cursor:pointer;padding:0 4px;line-height:1}
+.modal-header .close:hover{color:var(--textH)}
+.modal-body{padding:20px}
+.modal-footer{padding:14px 20px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;position:sticky;bottom:0;background:var(--bg2)}
+
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes scaleIn{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}
+
+/* ====== 表单 ====== */
+.form-group{margin-bottom:14px}
+.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:5px;font-weight:500}
+.form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s}
+.form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue)}
+.form-group textarea{resize:vertical;min-height:90px;font-family:var(--fontM);font-size:12px;line-height:1.5}
+.form-row{display:flex;gap:10px}
+.form-row .form-group{flex:1}
+.form-hint{font-size:11px;color:var(--text2);margin-top:3px}
+
+/* ====== Toast ====== */
+.toast{position:fixed;top:18px;right:18px;z-index:200;padding:10px 18px;border-radius:var(--radius);font-size:13px;font-weight:500;animation:slideIn .25s ease;box-shadow:0 4px 20px rgba(0,0,0,.5);border:1px solid}
+.toast.success{background:rgba(38,183,82,.1);border-color:rgba(38,183,82,.3);color:var(--green)}
+.toast.error{background:rgba(229,72,77,.1);border-color:rgba(229,72,77,.3);color:var(--red)}
+@keyframes slideIn{from{transform:translateX(120%);opacity:0}to{transform:translateX(0);opacity:1}}
+
+/* ====== 统计卡片 ====== */
+.stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.stat-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:18px;text-align:center}
+.stat-card .num{font-size:30px;font-weight:800;color:var(--textH);letter-spacing:-1px}
+.stat-card .label{font-size:12px;color:var(--text2);margin-top:6px}
+
+/* ====== 账号行 ====== */
+.accounts-toolbar{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.accounts-toolbar .search{flex:1;min-width:180px;padding:7px 12px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none}
+.accounts-toolbar .search:focus{border-color:var(--blue)}
+.accounts-toolbar .filter-btn{padding:6px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg3);color:var(--text);font-size:12px;cursor:pointer;transition:all .12s}
+.accounts-toolbar .filter-btn:hover{background:var(--border)}
+.accounts-toolbar .filter-btn.active{background:var(--blue);border-color:var(--blue);color:#fff}
+
+.account-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:13px 16px;margin-bottom:8px;display:flex;align-items:center;gap:14px;transition:all .15s}
+.account-card:hover{border-color:var(--text2)}
+.account-card .a-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.account-card .avatar{width:34px;height:34px;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fff;flex-shrink:0}
+.account-card .avatar.ok{background:rgba(38,183,82,.18);color:var(--green)}
+.account-card .avatar.warn{background:rgba(232,168,40,.18);color:var(--yellow)}
+.account-card .avatar.off{background:rgba(105,113,128,.15);color:var(--text2)}
+.account-card .avatar.err{background:rgba(229,72,77,.15);color:var(--red)}
+.account-card .a-info{min-width:0}
+.account-card .a-name{font-weight:600;font-size:13.5px;color:var(--textH)}
+.account-card .a-name.off{color:var(--text2);text-decoration:line-through}
+.account-card .a-meta{display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--text2);margin-top:3px;flex-wrap:wrap}
+.account-card .a-meta .bar{display:flex;align-items:center;gap:4px}
+.account-card .a-meta .bar-bg{width:50px;height:4px;background:var(--border);border-radius:2px;overflow:hidden}
+.account-card .a-meta .bar-fill{height:100%;border-radius:2px;transition:width .3s}
+.account-card .a-meta .bar-fill.low{background:var(--green)}
+.account-card .a-meta .bar-fill.mid{background:var(--yellow)}
+.account-card .a-meta .bar-fill.high{background:var(--red)}
+.account-card .a-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+
+/* kv row */
+.kv-row{display:flex;align-items:center;gap:12px;padding:9px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
+.kv-row:last-child{border-bottom:none}
+.kv-row .key{width:180px;color:var(--text);flex-shrink:0}
+.kv-row .val{color:var(--textH);flex:1}
+.kv-row input,.kv-row select{padding:5px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--textH);font-size:12px;outline:none;width:200px}
+.kv-row input:focus,.kv-row select:focus{border-color:var(--blue)}
+
+.section-title{font-size:12px;color:var(--text2);text-transform:uppercase;letter-spacing:.5px;margin:16px 0 8px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+
+.tag-row{display:flex;flex-wrap:wrap;gap:5px}
+.tag-row .tag-item{display:flex;align-items:center;gap:4px;padding:3px 9px;background:var(--bg3);border:1px solid var(--border);border-radius:4px;font-size:11px;color:var(--text);font-family:var(--fontM)}
+.tag-row .tag-item .remove{cursor:pointer;color:var(--text2);font-weight:bold;font-size:13px}
+.tag-row .tag-item .remove:hover{color:var(--red)}
+
+.empty{text-align:center;padding:40px;color:var(--text2);font-size:13px}
+
+/* 密码修改弹窗 */
+.pwd-modal .inp-row{display:flex;gap:10px;align-items:flex-end}
+</style>
+</head>
+<body>
+
+<!-- ====== 登录页 ====== -->
+<div id="loginPage" class="login-wrap">
+  <div class="login-box">
+    <h1>Model API</h1>
+    <div class="desc">配置管理后台</div>
+    <input class="inp" type="password" id="loginPwd" placeholder="请输入管理密码" onkeydown="if(event.key==='Enter')doLogin()">
+    <button class="btn" onclick="doLogin()">登录</button>
+    <div class="err" id="loginErr"></div>
+  </div>
+</div>
+
+<!-- ====== 主界面 ====== -->
+<div id="mainApp" class="layout" style="display:none">
+  <div class="sidebar">
+    <div class="brand"><span class="dot"></span>Model API Admin</div>
+    <div class="nav" id="sidebarNav">
+      <div class="nav-item active" data-page="dashboard" onclick="navTo('dashboard')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        仪表盘
+      </div>
+      <div class="nav-item" data-page="main-config" onclick="navTo('main-config')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        主配置
+      </div>
+      <div class="nav-item" data-page="api-keys" onclick="navTo('api-keys')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        API Keys
+      </div>
+      <div class="nav-item" data-page="proxy-pool" onclick="navTo('proxy-pool')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        代理池
+      </div>
+      <div class="nav-item" data-page="request-logs" onclick="navTo('request-logs')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h8M8 9h2"/></svg>
+        请求日志
+      </div>
+      <div class="nav-item" data-page="data-dashboard" onclick="navTo('data-dashboard')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="5"/><rect x="12" y="8" width="3" height="9"/><rect x="17" y="5" width="3" height="12"/></svg>
+        数据看板
+      </div>
+      <div class="sep"></div>
+    </div>
+    <div class="footer">
+      <span onclick="showChangePwd()">修改密码</span>
+      <span onclick="doLogout()">退出</span>
+    </div>
+  </div>
+
+  <div class="main">
+    <div class="topbar">
+      <div class="left"><h1 id="pageTitle">仪表盘</h1><span class="sub" id="pageSub"></span></div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <button class="btn ghost" onclick="navTo(S.page)" title="刷新当前页面">🔄 刷新</button>
+        <div id="topActions"></div>
+      </div>
+    </div>
+    <div class="content" id="content"></div>
+  </div>
+</div>
+
+<div id="modalContainer"></div>
+<div id="toastContainer"></div>
+
+<script>
+// ==================== 工具函数 ====================
+const $ = (s, p=document) => p.querySelector(s);
+const $$ = (s, p=document) => [...p.querySelectorAll(s)];
+const esc = v => String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const escAttr = esc;
+const jsonText = v => esc(JSON.stringify(v ?? {}, null, 2));
+
+// ==================== 全局状态 ====================
+const S = {token:'',providers:[],stats:null,page:'dashboard',filter:'all',search:''};
+
+// ==================== HTTP 客户端 ====================
+async function api(url, opts={}) {
+  opts.headers = opts.headers || {};
+  if (S.token) opts.headers['Authorization'] = 'Bearer ' + S.token;
+  const r = await fetch(url, opts);
+  if (r.status === 401 && S.token) { doLogout(); throw new Error('会话过期'); }
+  const text = await r.text();
+  if (!r.ok) throw new Error(text || r.statusText);
+  return text ? JSON.parse(text) : null;
+}
+
+// ==================== Toast ====================
+function toast(msg, type='success') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  document.getElementById('toastContainer').appendChild(el);
+  setTimeout(() => el.remove(), 2500);
+}
+
+// ==================== 弹窗 ====================
+function openModal(title, bodyHtml, onSave) {
+  const container = document.getElementById('modalContainer');
+  container.innerHTML = `
+    <div class="modal-overlay" onclick="if(event.target===this)closeModal()">
+      <div class="modal">
+        <div class="modal-header"><h3>${title}</h3><button class="close" onclick="closeModal()">&times;</button></div>
+        <div class="modal-body">${bodyHtml}</div>
+        <div class="modal-footer">
+          <button class="btn" onclick="closeModal()">取消</button>
+          <button class="btn primary" id="modalSaveBtn">保存</button>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('modalSaveBtn').onclick = async () => {
+    document.getElementById('modalSaveBtn').disabled = true;
+    try { await onSave(); closeModal(); } catch(e) { toast(e.message, 'error'); }
+    document.getElementById('modalSaveBtn').disabled = false;
+  };
+}
+function closeModal() { document.getElementById('modalContainer').innerHTML = ''; }
+
+// ==================== 开关 html ====================
+function toggleHtml(checked, id, cls='') {
+  return `<label class="toggle ${cls}" id="${id}"><input type="checkbox" ${checked?'checked':''}><span class="slider"></span></label>`;
+}
+
+// ==================== 登录 ====================
+async function doLogin() {
+  const pwd = document.getElementById('loginPwd').value;
+  const errEl = document.getElementById('loginErr');
+  const btn = document.querySelector('#loginPage .btn');
+  if (!pwd) { errEl.textContent = '请输入密码'; return; }
+  btn.disabled = true; errEl.textContent = '';
+  try {
+    const r = await fetch('/admin/login', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:pwd})
+    });
+    const data = await r.json();
+    if (!r.ok) { errEl.textContent = data.detail || '登录失败'; btn.disabled = false; return; }
+    S.token = data.token;
+    localStorage.setItem('adminToken', data.token);
+    document.getElementById('loginPage').style.display = 'none';
+    document.getElementById('mainApp').style.display = 'flex';
+    loadProviderNav();
+    navTo('dashboard');
+  } catch(e) { errEl.textContent = '网络错误: '+e.message; btn.disabled = false; }
+}
+
+async function doLogout() {
+  try { await api('/admin/logout', {method:'POST'}); } catch(e) {}
+  S.token = '';
+  localStorage.removeItem('adminToken');
+  document.getElementById('loginPage').style.display = 'flex';
+  document.getElementById('mainApp').style.display = 'none';
+}
+
+// ==================== 修改密码 ====================
+function showChangePwd() {
+  openModal('修改管理员密码', `
+    <div class="form-group"><label>旧密码</label><input type="password" id="cpOld" placeholder="输入当前密码"></div>
+    <div class="form-group"><label>新密码</label><input type="password" id="cpNew" placeholder="至少4位"></div>
+    <div class="form-group"><label>确认新密码</label><input type="password" id="cpNew2" placeholder="再次输入"></div>
+  `, async () => {
+    const old = document.getElementById('cpOld').value;
+    const n1 = document.getElementById('cpNew').value;
+    const n2 = document.getElementById('cpNew2').value;
+    if (!old) throw new Error('请输入旧密码');
+    if (n1.length < 4) throw new Error('新密码至少4位');
+    if (n1 !== n2) throw new Error('两次新密码不一致');
+    await api('/admin/change-password', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({old_password:old,new_password:n1})});
+    toast('密码修改成功', 'success');
+  });
+}
+
+// ==================== 导航 ====================
+function navTo(page) {
+  S.page = page; S.filter = 'all'; S.search = '';
+  $$('.nav-item').forEach(e => e.classList.remove('active'));
+  const navItem = document.querySelector(`.nav-item[data-page="${page}"]`);
+  if (navItem) navItem.classList.add('active');
+  const titles = {dashboard:['仪表盘','服务概览 & 渠道状态'],'main-config':['主配置','config.json'],'custom-channel-create':['创建自定义渠道','创建后会作为独立渠道出现在列表中'],'request-logs':['请求日志','请求、响应、重试与异常详情'],'data-dashboard':['数据看板','调用与消耗分布'],'api-keys':['API Keys','密钥管理'],'proxy-pool':['代理池','代理服务器管理']};
+  const [t,s] = titles[page]||[page,''];
+  document.getElementById('pageTitle').textContent = t;
+  document.getElementById('pageSub').textContent = s;
+  document.getElementById('topActions').innerHTML = '';
+  switch(page) {
+    case 'dashboard': renderDashboard(); break;
+    case 'main-config': renderMainConfig(); break;
+    case 'custom-channel-create': renderCustomCreatePage(); break;
+    case 'request-logs': renderRequestLogsPage(); break;
+    case 'data-dashboard': renderDataDashboardPage(); break;
+    case 'api-keys': renderApiKeys(); break;
+    case 'proxy-pool': renderProxyPoolPage(); break;
+    default: renderProviderDetail(page);
+  }
+}
+
+async function loadProviderNav() {
+  S.providers = await api('/admin/providers');
+  const nav = document.getElementById('sidebarNav');
+  // 移除旧的 provider 项
+  $$('.nav-provider', nav).forEach(e => e.remove());
+  S.providers.forEach(p => {
+    const el = document.createElement('div');
+    el.className = 'nav-item nav-provider';
+    el.dataset.page = p.name;
+    el.onclick = () => navTo(p.name);
+    const onOff = p.enabled ? `<span style="color:var(--green);font-size:10px">●</span>` : `<span style="color:var(--text2);font-size:10px">●</span>`;
+    el.innerHTML = `${onOff} ${p.name} <span style="margin-left:auto;font-size:10px;color:var(--text2)">${p.accounts.filter(a=>a.switch&&a.auth).length}/${p.accounts.length}</span>`;
+    nav.appendChild(el);
+  });
+}
+
+// ==================== 仪表盘 ====================
+async function renderDashboard() {
+  S.providers = await api('/admin/providers');
+  S.stats = await api('/admin/stats');
+  const mainCfg = await api('/admin/config/main');
+  const activeAccounts = S.providers.reduce((s,p) => s+p.accounts.filter(a=>a.switch&&a.auth).length,0);
+  const totalReq = Object.values(S.stats.token_stats).reduce((s,v)=>s+(v.requests||0),0);
+  const cooldownAccounts = S.providers.reduce((s,p)=>s+p.accounts.filter(a=>a.cooldown).length,0);
+  const disabledAccounts = S.providers.reduce((s,p)=>s+p.accounts.filter(a=>!a.switch).length,0);
+
+  const logs = await api('/admin/recent-logs?limit=20');
+  const logRows = logs.map(l => {
+    const timeStr = new Date(l.time*1000).toLocaleTimeString();
+    const statusTag = l.status==='ok' ? '<span class="tag on">OK</span>' : `<span class="tag err">${l.error||l.status}</span>`;
+    const shortKey = l.api_key ? l.api_key.slice(0,12)+'...' : '?';
+    return `<tr style="font-size:12px;border-bottom:1px solid var(--border)">
+      <td style="padding:5px 8px;color:var(--text2);white-space:nowrap">${timeStr}</td>
+      <td style="padding:5px 8px;font-family:var(--fontM);font-size:11px">${shortKey}</td>
+      <td style="padding:5px 8px;font-family:var(--fontM);font-size:11px;color:var(--blue)">${l.model||'?'}</td>
+      <td style="padding:5px 8px;font-size:11px">${l.endpoint||''}</td>
+      <td style="padding:5px 8px">${statusTag}</td>
+      <td style="padding:5px 8px;text-align:right;font-family:var(--fontM);font-size:11px">${l.prompt_tokens||0}</td>
+      <td style="padding:5px 8px;text-align:right;font-family:var(--fontM);font-size:11px">${l.completion_tokens||0}</td>
+    </tr>`;
+  }).join('');
+
+  let html = `
+    <div class="stat-grid">
+      <div class="stat-card"><div class="num" style="color:var(--blue)">${S.providers.length}</div><div class="label">活跃渠道</div></div>
+      <div class="stat-card"><div class="num" style="color:var(--green)">${activeAccounts}</div><div class="label">可用账号</div></div>
+      <div class="stat-card"><div class="num" style="color:#a371f7">${S.stats.models_count}</div><div class="label">模型总数</div></div>
+      <div class="stat-card"><div class="num" style="color:var(--yellow)">${totalReq.toLocaleString()}</div><div class="label">累计请求</div></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
+      <div class="stat-card"><div class="num" style="color:var(--yellow)">${cooldownAccounts}</div><div class="label">冷却中账号</div></div>
+      <div class="stat-card"><div class="num" style="color:var(--text2)">${disabledAccounts}</div><div class="label">已停用账号</div></div>
+    </div>`;
+
+  html += `<div style="display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.75fr);gap:14px;margin-top:18px;align-items:start">
+    <div class="card" style="margin-bottom:0"><div class="card-header"><h3>渠道列表</h3><button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button></div><div class="card-body">`;
+
+  for (const p of S.providers) {
+    const authOk = p.accounts.filter(a => a.switch && a.auth).length;
+    const total = p.accounts.filter(a => a.switch).length;
+    const cooldown = p.accounts.filter(a => a.cooldown).length;
+    const off = p.accounts.filter(a => !a.switch).length;
+
+    html += `<div class="account-card" style="cursor:pointer" onclick="navTo('${p.name}')">
+      <div class="a-left">
+        <div class="avatar ${p.enabled&&authOk>0?'ok':'off'}">${p.name[0].toUpperCase()}</div>
+        <div class="a-info">
+          <div class="a-name">${p.name} ${p.remark?`<span style="font-size:11px;color:var(--text2);font-weight:400">${esc(p.remark)}</span>`:''}</div>
+          <div class="a-meta">
+            <span>${p.enabled?'<span class="tag on">启用</span>':'<span class="tag off">禁用</span>'}</span>
+            <span>可用 ${authOk}/${total}</span>
+            ${cooldown>0?`<span style="color:var(--yellow)">冷却 ${cooldown}</span>`:''}
+            ${off>0?`<span style="color:var(--text2)">停用 ${off}</span>`:''}
+            <span style="color:var(--text2)">RPM: ${p.rate_limit?.requests_per_minute_per_account||p.rate_limit?.rpm_per_account||30}</span>
+          </div>
+        </div>
+      </div>
+      <span class="tag on" style="cursor:pointer">管理 →</span>
+    </div>`;
+  }
+  html += `</div></div>
+    <div class="card" style="margin-bottom:0"><div class="card-header"><h3>服务配置概览</h3></div><div class="card-body">
+      <div class="kv-row"><span class="key">端口</span><span class="val">${mainCfg.server?.port||8001}</span></div>
+      <div class="kv-row"><span class="key">日志级别</span><span class="val">${mainCfg.logging?.level||'DEBUG'}</span></div>
+      <div class="kv-row"><span class="key">API Key 验证</span><span class="val">${mainCfg.api_keys?.enabled?'<span class="tag on">● 启用</span>':'<span class="tag off">● 关闭</span>'}</span></div>
+      <div class="kv-row"><span class="key">模型刷新</span><span class="val">${mainCfg.model_refresh?.enabled!==false?`<span class="tag on">● 启用 ${mainCfg.model_refresh?.interval_minutes||30}min</span>`:'<span class="tag off">● 关闭</span>'}</span></div>
+      <div class="kv-row"><span class="key">消息清理</span><span class="val">${mainCfg.message_delete?.enabled!==false?`<span class="tag on">● 启用 ${mainCfg.message_delete?.interval_minutes||30}min</span>`:'<span class="tag off">● 关闭</span>'}</span></div>
+    </div></div>
+  </div>`;
+
+  // 最近请求日志
+  html += `<div class="card"><div class="card-header"><h3>最近请求日志</h3><span class="meta">最近 ${logs.length} 条</span></div><div class="card-body" style="padding:0;overflow-x:auto">
+    <table style="width:100%;border-collapse:collapse">
+      <thead><tr style="font-size:11px;color:var(--text2);text-align:left;background:var(--bg3)">
+        <th style="padding:7px 8px;font-weight:500">时间</th>
+        <th style="padding:7px 8px;font-weight:500">API Key</th>
+        <th style="padding:7px 8px;font-weight:500">模型</th>
+        <th style="padding:7px 8px;font-weight:500">端点</th>
+        <th style="padding:7px 8px;font-weight:500">状态</th>
+        <th style="padding:7px 8px;text-align:right;font-weight:500">输入Token</th>
+        <th style="padding:7px 8px;text-align:right;font-weight:500">输出Token</th>
+      </tr></thead>
+      <tbody>${logRows||'<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--text2)">暂无请求记录</td></tr>'}</tbody>
+    </table>
+  </div></div>`;
+
+  document.getElementById('content').innerHTML = html;
+}
+
+// ==================== 渠道详情 ====================
+async function renderProviderDetail(name) {
+  S.providers = await api('/admin/providers');
+  const p = S.providers.find(x => x.name === name);
+  if (!p) { document.getElementById('content').innerHTML = '<div class="empty">渠道不存在</div>'; return; }
+
+  document.getElementById('pageTitle').textContent = `渠道: ${name}`;
+  document.getElementById('pageSub').textContent = p.custom_channel ? `自定义渠道 · 共 ${p.accounts.length} 个账号` : `共 ${p.accounts.length} 个账号`;
+  document.getElementById('topActions').innerHTML = `
+    <button class="btn sm" onclick="checkAllAccounts('${name}')">🔍 检查账号状态</button>
+  `;
+
+  let html = '';
+  // 渠道配置区
+  html += `<div class="card"><div class="card-header"><h3>渠道配置</h3>
+    <div style="display:flex;align-items:center;gap:8px">
+      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
+      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
+    </div>
+  </div><div class="card-body">
+    <div class="kv-row">
+      <span class="key">渠道备注</span>
+      <span class="val">${esc(p.remark || '-')}</span>
+      ${p.custom_channel ? `<button class="btn sm" onclick="showCustomConfig('${name}')">编辑渠道配置</button>` : ''}
+      <button class="btn sm" onclick="refreshProviderModels('${name}')">刷新模型</button>
+      <button class="btn sm" onclick="healthCheckProvider('${name}')">检测渠道</button>
+    </div>
+    <div class="kv-row">
+      <span class="key">协议 / 地址</span>
+      <span class="val">${p.custom_channel ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
+    </div>
+    <div class="kv-row">
+      <span class="key">账号默认优先级 / 权重</span>
+      <span class="val">优先级 ${p.account_priority ?? 100}，权重 ${p.account_weight ?? 1}</span>
+    </div>
+    <div class="kv-row">
+      <span class="key">每账号 RPM 限制</span>
+      <input type="number" id="rpmVal" value="${p.rate_limit.requests_per_minute_per_account||30}" style="width:80px">
+      <button class="btn sm" onclick="updateRPM('${name}')">应用</button>
+    </div>
+    <div class="kv-row">
+      <span class="key">429 重试次数</span>
+      <input type="number" id="retryCountVal" value="${p.retry_count ?? 3}" style="width:80px">
+      <button class="btn sm" onclick="updateRetryCount('${name}')">应用</button>
+    </div>
+      ${p.custom_channel ? '' : `<div class="kv-row">
+        <span class="key">自动清理过期对话</span>
+        ${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}
+        <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:60px" placeholder="小时">
+        <button class="btn sm" onclick="updateClearConv('${name}')">应用</button>
+      </div>`}
+  </div></div>`;
+
+  // 白名单
+  html += `<div class="card"><div class="card-header"><h3>模型白名单</h3><span class="meta">${(p.model_whitelist||[]).length} 个</span></div><div class="card-body">
+    <div class="tag-row">${(p.model_whitelist||[]).map(m=>`<span class="tag-item">${m}<span class="remove" onclick="removeWhitelist('${name}','${m.replace(/'/g,"\\'")}')">&times;</span></span>`).join('')||'<span style="font-size:12px;color:var(--text2)">空（不限制模型）</span>'}</div>
+    <div style="display:flex;gap:6px;margin-top:10px">
+      <input placeholder="添加模型ID..." id="wlInput" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none" onkeydown="if(event.key==='Enter')addWhitelist('${name}')">
+      <button class="btn sm" onclick="addWhitelist('${name}')">添加</button>
+    </div>
+  </div></div>`;
+
+  // 别名
+  html += `<div class="card"><div class="card-header"><h3>模型别名</h3><span class="meta">${Object.keys(p.model_aliases||{}).length} 条</span></div><div class="card-body">
+    ${Object.entries(p.model_aliases||{}).map(([k,v])=>`<div class="kv-row"><span class="key" style="font-family:var(--fontM);color:var(--blue)">${k}</span><span style="color:var(--text2)">→</span><span class="val" style="font-family:var(--fontM)">${v}</span><button class="btn sm danger" onclick="removeAlias('${name}','${k}')">删除</button></div>`).join('')||'<div class="empty" style="padding:16px">暂无别名</div>'}
+    <div style="display:flex;gap:6px;margin-top:10px">
+      <input placeholder="原始模型名" id="aliasFrom" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none">
+      <input placeholder="映射到" id="aliasTo" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none">
+      <button class="btn sm" onclick="addAlias('${name}')">添加</button>
+    </div>
+  </div></div>`;
+
+  // 账号列表
+  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">测试账号</button></div></div><div class="card-body">
+    <div class="accounts-toolbar">
+      <input class="search" placeholder="搜索用户名..." oninput="filterAccounts('${name}')" id="accountSearch">
+      <button class="filter-btn ${S.filter==='all'?'active':''}" onclick="setFilter('${name}','all')">全部</button>
+      <button class="filter-btn ${S.filter==='abnormal'?'active':''}" onclick="setFilter('${name}','abnormal')">异常</button>
+      <button class="filter-btn ${S.filter==='unavailable'?'active':''}" onclick="setFilter('${name}','unavailable')">不可用</button>
+      <button class="filter-btn ${S.filter==='off'?'active':''}" onclick="setFilter('${name}','off')">已停用</button>
+      <button class="filter-btn ${S.filter==='cooldown'?'active':''}" onclick="setFilter('${name}','cooldown')">冷却中</button>
+    </div>
+    <div id="accountList"></div>
+  </div></div>`;
+
+  document.getElementById('content').innerHTML = html;
+
+  // 绑定渠道开关事件
+  setTimeout(() => {
+    const t = document.getElementById('provEnabledToggle');
+    if (t) t.querySelector('input').onchange = (e) => toggleProviderEnabled(name, e.target.checked);
+  }, 50);
+
+  renderAccountList(name);
+}
+
+// ==================== 账号列表渲染 ====================
+function renderAccountList(name) {
+  const p = S.providers.find(x => x.name === name);
+  if (!p) return;
+  const search = (document.getElementById('accountSearch')?.value || '').toLowerCase();
+
+  let accounts = p.accounts;
+  if (search) {
+    accounts = accounts.filter(a => a.username.toLowerCase().includes(search));
+  }
+  if (S.filter === 'abnormal') {
+    accounts = accounts.filter(a => a.switch && (!a.auth || a.cooldown));
+  } else if (S.filter === 'unavailable') {
+    accounts = accounts.filter(a => !a.switch || !a.auth || a.cooldown);
+  } else if (S.filter === 'off') {
+    accounts = accounts.filter(a => !a.switch);
+  } else if (S.filter === 'cooldown') {
+    accounts = accounts.filter(a => a.cooldown);
+  }
+
+  document.getElementById('accountCount').textContent = `${accounts.length} 个`;
+
+  if (accounts.length === 0) {
+    document.getElementById('accountList').innerHTML = `<div class="empty">无匹配账号</div>`;
+    return;
+  }
+
+  document.getElementById('accountList').innerHTML = accounts.map((a, i) => {
+    let avatarClass = 'off', emoji = '?';
+    if (a.switch && a.auth && !a.cooldown) { avatarClass = 'ok'; emoji = '✓'; }
+    else if (a.switch && !a.auth && !a.cooldown) { avatarClass = 'warn'; emoji = '…'; }
+    else if (a.switch && a.cooldown) { avatarClass = 'err'; emoji = '!'; }
+    else { avatarClass = 'off'; emoji = '—'; }
+
+    const rpmPct = a.rpm_limit > 0 ? (a.rpm_used / a.rpm_limit * 100) : 0;
+    const barClass = rpmPct > 70 ? 'high' : rpmPct > 40 ? 'mid' : 'low';
+
+    return `<div class="account-card">
+      <div class="a-left">
+        <div class="avatar ${avatarClass}">${emoji}</div>
+        <div class="a-info">
+          <div class="a-name ${a.switch?'':'off'}">${a.username}</div>
+          <div class="a-meta">
+            ${a.switch
+              ? (a.auth === true ? (a.cooldown ? '<span class="tag warn">冷却中</span>' : '<span class="tag on"><span class="dot-sm green"></span>正常</span>') : a.auth === false ? (a.auth_error ? `<span class="tag warn" title="${a.auth_error.replace(/"/g,'&quot;')}"><span class="dot-sm yellow"></span>${a.auth_error.slice(0,30)}</span>` : '<span class="tag warn"><span class="dot-sm yellow"></span>未认证</span>') : '<span class="tag" style="color:var(--text2)"><span class="dot-sm gray"></span>待检查</span>')
+              : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
+            ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
+            ${a.switch ? `<span class="bar"><span class="bar-bg"><span class="bar-fill ${barClass}" style="width:${Math.min(100,rpmPct)}%"></span></span>RPM ${a.rpm_used}/${a.rpm_limit}</span>` : ''}
+            <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
+            ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
+            ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
+            ${a.disable_reason ? `<span style="color:var(--red)" title="${escAttr(a.disable_reason)}">${esc(a.disable_reason).slice(0,30)}</span>` : ''}
+            ${a.cooldown ? `<span style="color:var(--yellow)">冷却 ${a.cooldown_remaining}s</span>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="a-actions">
+        ${toggleHtml(a.switch, 'sw_'+i, 'on')}
+        ${p.custom_channel ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
+        <button class="btn sm" onclick="editAccount('${name}','${a.username.replace(/'/g,"\\'")}')">编辑</button>
+        <button class="btn sm" onclick="showTestAccounts('${name}','${a.username.replace(/'/g,"\\'")}')">测试</button>
+        <button class="btn sm danger" onclick="deleteAccount('${name}','${a.username.replace(/'/g,"\\'")}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  // 绑定开关事件
+  p.accounts.forEach((a, i) => {
+    const sw = document.getElementById('sw_'+i);
+    if (sw) sw.querySelector('input').onchange = (e) => toggleAccountSwitch(name, a.username, e.target.checked);
+  });
+}
+
+function setFilter(name, filter) {
+  S.filter = filter;
+  document.getElementById('accountSearch').value = '';
+  $$('.filter-btn').forEach(b => b.classList.remove('active'));
+  document.querySelector(`.filter-btn[onclick*="'${filter}'"]`)?.classList.add('active');
+  renderAccountList(name);
+}
+
+function filterAccounts(name) {
+  renderAccountList(name);
+}
+
+// ==================== 渠道操作 ====================
+async function toggleProviderEnabled(name, enabled) {
+  await api(`/admin/providers/${name}/enabled?enabled=${enabled}`, {method:'PUT'});
+  toast(`渠道 ${name} 已${enabled?'启用':'禁用'}`, 'success');
+  loadProviderNav();
+  renderProviderDetail(name);
+}
+
+async function updateRPM(name) {
+  const v = parseInt(document.getElementById('rpmVal').value) || 30;
+  await api(`/admin/providers/${name}/rate-limit?rpm_per_account=${v}`, {method:'PUT'});
+  toast(`RPM 已更新为 ${v}`, 'success');
+  S.providers = await api('/admin/providers');
+  renderAccountList(name);
+}
+
+async function updateRetryCount(name) {
+  const v = parseInt(document.getElementById('retryCountVal').value);
+  await api(`/admin/providers/${name}/retry-count?count=${Number.isFinite(v) ? v : 3}`, {method:'PUT'});
+  toast(`429重试次数已更新为 ${Number.isFinite(v) ? v : 3}`, 'success');
+}
+
+async function updateClearConv(name) {
+  const enabled = document.getElementById('clearConvToggle').querySelector('input').checked;
+  const age = parseInt(document.getElementById('clearConvAge').value) || 2;
+  await api(`/admin/providers/${name}/clear-conversation?enabled=${enabled}&max_age_hours=${age}`, {method:'PUT'});
+  toast('对话清理配置已更新', 'success');
+}
+
+async function addWhitelist(name) {
+  const input = document.getElementById('wlInput');
+  const mid = input.value.trim();
+  if (!mid) return;
+  const p = S.providers.find(x=>x.name===name);
+  const wl = [...(p.model_whitelist||[]), mid];
+  await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(wl)});
+  toast(`已添加: ${mid}`, 'success');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function removeWhitelist(name, mid) {
+  const p = S.providers.find(x=>x.name===name);
+  const wl = (p.model_whitelist||[]).filter(m=>m!==mid);
+  await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(wl)});
+  toast(`已移除: ${mid}`, 'success');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function addAlias(name) {
+  const from = document.getElementById('aliasFrom').value.trim();
+  const to = document.getElementById('aliasTo').value.trim();
+  if (!from||!to) { toast('请填写完整', 'error'); return; }
+  const p = S.providers.find(x=>x.name===name);
+  const aliases = {...(p.model_aliases||{}), [from]: to};
+  await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
+  toast(`已添加: ${from} → ${to}`, 'success');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function removeAlias(name, key) {
+  const p = S.providers.find(x=>x.name===name);
+  const aliases = {...(p.model_aliases||{})};
+  delete aliases[key];
+  await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
+  toast(`已删除别名: ${key}`, 'success');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function healthCheckProvider(name) {
+  toast('正在检测渠道...', 'success');
+  const r = await api(`/admin/providers/${name}/health-check`, {method:'POST'});
+  const ok = (r.accounts || []).filter(a => a.ok).length;
+  toast(`检测完成：${ok}/${(r.accounts || []).length} 可用`, ok ? 'success' : 'error');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function refreshProviderModels(name) {
+  const r = await api(`/admin/providers/${name}/refresh-models`, {method:'POST'});
+  toast(`模型已刷新，共 ${r.models?.length || 0} 个`, 'success');
+  S.providers = await api('/admin/providers');
+  if (S.page === 'dashboard') renderDashboard();
+}
+
+async function renderCustomCreatePage() {
+  document.getElementById('topActions').innerHTML = '';
+  const cfg = {
+    protocol: 'openai',
+    model_source: 'api',
+    models_path: '/v1/models',
+    chat_path: '/v1/chat/completions',
+    custom_models: [],
+    model_aliases: {},
+    account_priority: 0,
+    account_weight: 0,
+    balance: {enabled:false,url:'',method:'GET',response_path:'balance',min_balance:0,check_interval_minutes:30},
+    health_check: {enabled:true,interval_minutes:30,test_model:'',test_prompt:'hi',max_tokens:1},
+    rate_limit: {rpm_per_account:0,tpm_per_account:0,tpm_per_model:0},
+    advanced_headers: {},
+  };
+  document.getElementById('content').innerHTML = `
+    <div class="card"><div class="card-header"><h3>创建自定义渠道</h3><span class="meta">创建后会作为独立渠道出现在左侧渠道列表</span></div><div class="card-body">
+      <div class="form-group"><label>渠道名 *</label><input id="ccName" placeholder="如 deepseek-official"><div class="form-hint">只能包含字母、数字、下划线、中划线，长度 2-50。</div></div>
+      <div class="form-group"><label>渠道备注</label><input id="ccRemark" placeholder="如：DeepSeek 官方渠道"></div>
+      <div class="form-row">
+        <div class="form-group"><label>协议</label><select id="ccProtocol"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic 兼容</option></select></div>
+        <div class="form-group"><label>协议设置</label><select id="ccStream"><option value="true">支持 stream</option><option value="false">不支持 stream</option></select></div>
+        <div class="form-group"><label>模型来源</label><select id="ccModelSource"><option value="api">从接口获取</option><option value="custom">手动填写</option></select></div>
+      </div>
+      <div class="form-group"><label>服务地址</label><input id="ccBaseUrl" placeholder="https://api.example.com"><div class="form-hint">填写上游 API 的基础地址。</div></div>
+      <div class="form-row">
+        <div class="form-group"><label>聊天接口路径</label><input id="ccChatPath" value="${cfg.chat_path}" placeholder="/v1/chat/completions 或 /v1/messages"></div>
+        <div class="form-group"><label>模型接口路径</label><input id="ccModelsPath" value="${cfg.models_path}"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>账号默认优先级</label><input type="number" id="ccPriority" value="0"><div class="form-hint">数字越小越优先。</div></div>
+        <div class="form-group"><label>账号默认权重</label><input type="number" id="ccWeight" value="0"></div>
+        <div class="form-group"><label>重试次数</label><input type="number" id="ccRetryCount" value="3"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>每账号 PRM</label><input type="number" id="ccRpm" value="0"><div class="form-hint">0 为不限制。</div></div>
+        <div class="form-group"><label>每账号 TPM</label><input type="number" id="ccAccountTpm" value="0"></div>
+        <div class="form-group"><label>每模型 TPM</label><input type="number" id="ccModelTpm" value="0"></div>
+      </div>
+      <div class="form-group"><label>手动模型列表 JSON</label><textarea id="ccModels" rows="5" placeholder='["model-a", {"id":"model-b","name":"模型B"}]'>${jsonText(cfg.custom_models)}</textarea></div>
+      <div class="form-group"><label>模型名重定向</label>
+        <div class="form-hint">每行一个映射：对外模型名=上游真实模型名。</div>
+        <textarea id="ccAliases" rows="4" placeholder="gpt-4o=upstream-model">${Object.entries(cfg.model_aliases).map(([k,v])=>`${k}=${v}`).join('\n')}</textarea>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>自动更新模型</label><select id="ccAutoUpdateModels"><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="form-group"><label>余额检测开关</label><select id="ccBalanceEnabled"><option value="false">关闭</option><option value="true">开启</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>余额接口</label><input id="ccBalanceUrl" placeholder="https://api.example.com/balance"></div>
+        <div class="form-group"><label>请求方法</label><select id="ccBalanceMethod"><option value="GET">GET</option><option value="POST">POST</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>余额字段路径</label><input id="ccBalancePath" value="balance" placeholder="data.balance"></div>
+        <div class="form-group"><label>最低余额</label><input type="number" id="ccBalanceMin" value="0"></div>
+        <div class="form-group"><label>检测间隔(分钟)</label><input type="number" id="ccBalanceInterval" value="30"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>自动测试开关</label><select id="ccHealthEnabled"><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="form-group"><label>测试模型</label><input id="ccHealthModel" placeholder="留空则使用第一个模型"></div>
+        <div class="form-group"><label>测试间隔(分钟)</label><input type="number" id="ccHealthInterval" value="30"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>测试提示词</label><input id="ccHealthPrompt" value="hi"></div>
+        <div class="form-group"><label>测试 max_tokens</label><input type="number" id="ccHealthMaxTokens" value="1"></div>
+      </div>
+      <div class="section-title">第一个账号</div>
+      <div class="form-row">
+        <div class="form-group"><label>用户名 / Key 名称 *</label><input id="ccAccountUser" placeholder="如 key-1"></div>
+        <div class="form-group"><label>API Key / 密码 *</label><input id="ccAccountPass" placeholder="sk-..."></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>账号优先级</label><input type="number" id="ccAccountPriority" value="0"></div>
+        <div class="form-group"><label>账号权重</label><input type="number" id="ccAccountWeight" value="0"></div>
+      </div>
+      <div class="form-group"><label>账号代理（可选）</label><input id="ccAccountProxy" placeholder="http://127.0.0.1:7890"></div>
+      <div class="form-group"><label>高级附加参数 JSON</label><textarea id="ccHeaders" rows="3">${jsonText(cfg.advanced_headers)}</textarea><div class="form-hint">一般不用填；只有上游要求额外请求参数时才使用。</div></div>
+      <div style="display:flex;gap:8px;margin-top:14px">
+        <button class="btn" onclick="navTo('dashboard')">取消</button>
+        <button class="btn primary" onclick="createCustomChannelFromPage()">创建渠道</button>
+      </div>
+    </div></div>`;
+}
+
+async function createCustomChannelFromPage() {
+  const data = readCustomChannelForm(true);
+  await api('/admin/custom-providers', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  toast('自定义渠道已创建', 'success');
+  S.providers = await api('/admin/providers');
+  await loadProviderNav();
+  navTo(data.name);
+}
+
+function parseIntField(id, fallback=0) {
+  const n = parseInt(document.getElementById(id)?.value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseAliasLines(id) {
+  const raw = document.getElementById(id).value.trim();
+  if (!raw) return {};
+  if (raw.startsWith('{')) return JSON.parse(raw);
+  const result = {};
+  raw.split('\n').map(x => x.trim()).filter(Boolean).forEach(line => {
+    const idx = line.indexOf('=');
+    if (idx <= 0) throw new Error('模型重定向格式应为：对外模型名=上游真实模型名');
+    result[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  });
+  return result;
+}
+
+function readCustomChannelForm(requireName=false) {
+  const parseJson = (id, fallback) => {
+    const raw = document.getElementById(id).value.trim();
+    if (!raw) return fallback;
+    try { return JSON.parse(raw); } catch(e) { throw new Error(`${id} JSON 格式错误: ${e.message}`); }
+  };
+  const data = {
+    remark: document.getElementById('ccRemark').value.trim(),
+    protocol: document.getElementById('ccProtocol').value,
+    model_source: document.getElementById('ccModelSource').value,
+    base_url: document.getElementById('ccBaseUrl').value.trim(),
+    chat_path: document.getElementById('ccChatPath').value.trim(),
+    models_path: document.getElementById('ccModelsPath').value.trim(),
+    supports_stream: document.getElementById('ccStream') ? document.getElementById('ccStream').value === 'true' : true,
+    auto_update_models: document.getElementById('ccAutoUpdateModels') ? document.getElementById('ccAutoUpdateModels').value === 'true' : true,
+    retry_count: parseIntField('ccRetryCount', 3),
+    account_priority: parseIntField('ccPriority', 0),
+    account_weight: parseIntField('ccWeight', 0),
+    custom_models: parseJson('ccModels', []),
+    model_aliases: parseAliasLines('ccAliases'),
+    model_redirects: parseAliasLines('ccAliases'),
+    balance: {
+      enabled: document.getElementById('ccBalanceEnabled') ? document.getElementById('ccBalanceEnabled').value === 'true' : false,
+      url: document.getElementById('ccBalanceUrl')?.value.trim() || '',
+      method: document.getElementById('ccBalanceMethod')?.value || 'GET',
+      response_path: document.getElementById('ccBalancePath')?.value.trim() || 'balance',
+      min_balance: parseIntField('ccBalanceMin', 0),
+      check_interval_minutes: parseIntField('ccBalanceInterval', 30),
+    },
+    health_check: {
+      enabled: document.getElementById('ccHealthEnabled') ? document.getElementById('ccHealthEnabled').value === 'true' : true,
+      interval_minutes: parseIntField('ccHealthInterval', 30),
+      test_model: document.getElementById('ccHealthModel')?.value.trim() || '',
+      test_prompt: document.getElementById('ccHealthPrompt')?.value || 'hi',
+      max_tokens: parseIntField('ccHealthMaxTokens', 1),
+    },
+    advanced_headers: parseJson('ccHeaders', {}),
+    rate_limit: {rpm_per_account: parseIntField('ccRpm', 0), tpm_per_account: parseIntField('ccAccountTpm', 0), tpm_per_model: parseIntField('ccModelTpm', 0)},
+  };
+  if (requireName) {
+    data.name = document.getElementById('ccName').value.trim();
+    if (!data.name) throw new Error('渠道名必填');
+    const username = document.getElementById('ccAccountUser')?.value.trim();
+    const password = document.getElementById('ccAccountPass')?.value;
+    if (!username || !password) throw new Error('必须添加第一个账号');
+    const account = {
+      username,
+      password,
+      switch: true,
+      priority: parseIntField('ccAccountPriority', 0),
+      weight: parseIntField('ccAccountWeight', 0),
+    };
+    const proxy = document.getElementById('ccAccountProxy')?.value.trim();
+    if (proxy) account.proxy = proxy;
+    data.accounts = [account];
+  }
+  return data;
+}
+
+async function showCustomConfig(name) {
+  const cfg = await api(`/admin/config/providers/${name}`);
+  openModal(`编辑自定义渠道 - ${name}`, `
+    <div class="form-group"><label>渠道备注</label><input id="ccRemark" value="${escAttr(cfg.remark || '')}" placeholder="如：DeepSeek 官方渠道"></div>
+    <div class="form-row">
+      <div class="form-group"><label>协议</label><select id="ccProtocol"><option value="openai" ${(cfg.protocol||'openai')==='openai'?'selected':''}>OpenAI 兼容</option><option value="anthropic" ${cfg.protocol==='anthropic'?'selected':''}>Anthropic 兼容</option></select></div>
+      <div class="form-group"><label>模型来源</label><select id="ccModelSource"><option value="api" ${(cfg.model_source||'api')==='api'?'selected':''}>从接口获取</option><option value="custom" ${cfg.model_source==='custom'?'selected':''}>手动填写</option></select></div>
+    </div>
+    <div class="form-group"><label>服务地址</label><input id="ccBaseUrl" value="${escAttr(cfg.base_url || '')}" placeholder="https://api.example.com"><div class="form-hint">填写上游 API 的基础地址，不需要填写鉴权请求头。</div></div>
+    <div class="form-row">
+      <div class="form-group"><label>聊天接口路径</label><input id="ccChatPath" value="${escAttr(cfg.chat_path || '')}" placeholder="/v1/chat/completions 或 /v1/messages"></div>
+      <div class="form-group"><label>模型接口路径</label><input id="ccModelsPath" value="${escAttr(cfg.models_path || '/v1/models')}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>账号默认优先级</label><input type="number" id="ccPriority" value="${cfg.account_priority ?? 100}"><div class="form-hint">数字越小越优先。</div></div>
+      <div class="form-group"><label>账号默认权重</label><input type="number" id="ccWeight" value="${cfg.account_weight ?? 1}"></div>
+      <div class="form-group"><label>每账号 RPM</label><input type="number" id="ccRpm" value="${cfg.rate_limit?.rpm_per_account || cfg.rate_limit?.requests_per_minute_per_account || 30}"></div>
+    </div>
+    <div class="form-group"><label>手动模型列表 JSON</label><textarea id="ccModels" rows="5" placeholder='["model-a", {"id":"model-b","name":"模型B"}]'>${jsonText(cfg.custom_models || [])}</textarea></div>
+    <div class="form-group"><label>模型名重定向 JSON</label><textarea id="ccAliases" rows="4" placeholder='{"对外模型名":"上游真实模型名"}'>${jsonText(cfg.model_aliases || {})}</textarea></div>
+    <div class="form-group"><label>余额配置 JSON</label><textarea id="ccBalance" rows="5">${jsonText(cfg.balance || {enabled:false})}</textarea><div class="form-hint">余额不足会禁用账号，不会禁用整个渠道。</div></div>
+    <div class="form-group"><label>自动检测配置 JSON</label><textarea id="ccHealth" rows="4">${jsonText(cfg.health_check || {enabled:true,interval_minutes:30,test_model:''})}</textarea></div>
+    <div class="form-group"><label>高级附加参数 JSON</label><textarea id="ccHeaders" rows="3" placeholder='{}'>${jsonText(cfg.advanced_headers || {})}</textarea><div class="form-hint">一般不用填；只有上游要求额外请求参数时才使用。</div></div>
+  `, async () => {
+    const data = readCustomChannelForm(false);
+    await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast('自定义渠道配置已保存', 'success');
+    S.providers = await api('/admin/providers');
+    loadProviderNav();
+    renderProviderDetail(name);
+  });
+}
+
+// ==================== 账号操作 ====================
+async function renderRequestLogsPage() {
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage()">刷新</button>';
+  const now = Math.floor(Date.now()/1000);
+  const start = document.getElementById('rlStart')?.value ? Math.floor(new Date(document.getElementById('rlStart').value).getTime()/1000) : now - 3600;
+  const end = document.getElementById('rlEnd')?.value ? Math.floor(new Date(document.getElementById('rlEnd').value).getTime()/1000) : now;
+  const provider = document.getElementById('rlProvider')?.value.trim() || '';
+  const model = document.getElementById('rlModel')?.value.trim() || '';
+  const success = document.getElementById('rlSuccess')?.value || '';
+  const qs = new URLSearchParams({limit:'100', start_time:String(start), end_time:String(end)});
+  if (provider) qs.set('provider_name', provider);
+  if (model) qs.set('model', model);
+  if (success) qs.set('success', success);
+  const rows = await api('/admin/request-logs?' + qs.toString());
+  const filterHtml = `<div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
+    <div class="form-row">
+      <div class="form-group"><label>开始时间</label><input type="datetime-local" id="rlStart"></div>
+      <div class="form-group"><label>结束时间</label><input type="datetime-local" id="rlEnd"></div>
+      <div class="form-group"><label>渠道</label><input id="rlProvider" value="${escAttr(provider)}"></div>
+      <div class="form-group"><label>模型</label><input id="rlModel" value="${escAttr(model)}"></div>
+      <div class="form-group"><label>状态</label><select id="rlSuccess"><option value="">全部</option><option value="true" ${success==='true'?'selected':''}>成功</option><option value="false" ${success==='false'?'selected':''}>失败</option></select></div>
+    </div><button class="btn primary" onclick="renderRequestLogsPage()">查询</button>
+  </div></div>`;
+  const tableRows = rows.map(r => `<tr style="font-size:12px;border-bottom:1px solid var(--border)">
+    <td style="padding:7px 8px">${new Date(r.time*1000).toLocaleString()}</td>
+    <td style="padding:7px 8px">${esc(r.provider_name||'-')}</td>
+    <td style="padding:7px 8px">${esc(r.account_username||'-')}</td>
+    <td style="padding:7px 8px">${esc(r.api_key_name||'-')}</td>
+    <td style="padding:7px 8px;font-family:var(--fontM);color:var(--blue)">${esc(r.model||'-')}</td>
+    <td style="padding:7px 8px">${r.success?'<span class="tag on">成功</span>':'<span class="tag err">失败</span>'}</td>
+    <td style="padding:7px 8px;text-align:right">${r.duration_ms||0}ms</td>
+    <td style="padding:7px 8px;text-align:right">${r.total_tokens||0}</td>
+    <td style="padding:7px 8px"><button class="btn sm" onclick="showRequestLogDetail(${r.id})">详情</button></td>
+  </tr>`).join('');
+  document.getElementById('content').innerHTML = filterHtml + `<div class="card"><div class="card-header"><h3>请求日志</h3><span class="meta">${rows.length} 条</span></div><div class="card-body" style="padding:0;overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr style="font-size:11px;color:var(--text2);text-align:left;background:var(--bg3)"><th style="padding:7px 8px">时间</th><th style="padding:7px 8px">渠道</th><th style="padding:7px 8px">账号</th><th style="padding:7px 8px">API Key</th><th style="padding:7px 8px">模型</th><th style="padding:7px 8px">状态</th><th style="padding:7px 8px;text-align:right">用时</th><th style="padding:7px 8px;text-align:right">Token</th><th style="padding:7px 8px">操作</th></tr></thead><tbody>${tableRows||'<tr><td colspan="9" class="empty">暂无日志</td></tr>'}</tbody></table></div></div>`;
+  document.getElementById('rlStart').value = new Date(start*1000).toISOString().slice(0,16);
+  document.getElementById('rlEnd').value = new Date(end*1000).toISOString().slice(0,16);
+}
+
+async function showRequestLogDetail(id) {
+  const r = await api(`/admin/request-logs/${id}`);
+  openModal(`请求详情 #${id}`, `<div class="kv-row"><span class="key">渠道/账号</span><span class="val">${esc(r.provider_name||'-')} / ${esc(r.account_username||'-')}</span></div><div class="kv-row"><span class="key">用时/首字</span><span class="val">${r.duration_ms||0}ms / ${r.first_token_ms||'-'}ms</span></div><div class="kv-row"><span class="key">是否流式</span><span class="val">${r.stream?'是':'否'}</span></div><div class="kv-row"><span class="key">Token</span><span class="val">输入 ${r.prompt_tokens||0}，输出 ${r.completion_tokens||0}，总计 ${r.total_tokens||0}</span></div><div class="form-group"><label>重试路径</label><textarea readonly>${JSON.stringify(r.retry_path||[], null, 2)}</textarea></div><div class="form-group"><label>请求内容</label><textarea readonly rows="8">${esc(JSON.stringify(r.request_body||{}, null, 2))}</textarea></div><div class="form-group"><label>返回内容</label><textarea readonly rows="8">${esc(JSON.stringify(r.response_body||{}, null, 2))}</textarea></div><div class="form-group"><label>异常</label><textarea readonly>${esc(r.error||'')}</textarea></div>`, async()=>{});
+  document.getElementById('modalSaveBtn').style.display = 'none';
+}
+
+async function renderDataDashboardPage() {
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderDataDashboardPage()">刷新</button>';
+  const now = Math.floor(Date.now()/1000);
+  const start = document.getElementById('ddStart')?.value ? Math.floor(new Date(document.getElementById('ddStart').value).getTime()/1000) : now - 3600;
+  const end = document.getElementById('ddEnd')?.value ? Math.floor(new Date(document.getElementById('ddEnd').value).getTime()/1000) : now;
+  const qs = new URLSearchParams({start_time:String(start), end_time:String(end)});
+  const data = await api('/admin/dashboard-stats?' + qs.toString());
+  const s = data.summary || {};
+  const providerRows = (data.by_provider||[]).map(x=>`<div class="kv-row"><span class="key">${esc(x.name)}</span><span class="val">调用 ${x.requests}，消耗 ${x.tokens} token</span></div>`).join('');
+  const modelRows = (data.by_model||[]).map(x=>`<div class="kv-row"><span class="key">${esc(x.name)}</span><span class="val">调用 ${x.requests}，消耗 ${x.tokens} token</span></div>`).join('');
+  document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>时间范围</h3></div><div class="card-body"><div class="form-row"><div class="form-group"><label>开始时间</label><input type="datetime-local" id="ddStart"></div><div class="form-group"><label>结束时间</label><input type="datetime-local" id="ddEnd"></div></div><button class="btn primary" onclick="renderDataDashboardPage()">查询</button></div></div><div class="stat-grid"><div class="stat-card"><div class="num">${s.requests||0}</div><div class="label">请求次数</div></div><div class="stat-card"><div class="num">${s.total_tokens||0}</div><div class="label">消耗 Token</div></div><div class="stat-card"><div class="num">${(s.avg_prm||0).toFixed(2)}</div><div class="label">平均 PRM</div></div><div class="stat-card"><div class="num">${(s.avg_tpm||0).toFixed(2)}</div><div class="label">平均 TPM</div></div></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px"><div class="card"><div class="card-header"><h3>调用次数/消耗分布 - 渠道</h3></div><div class="card-body">${providerRows||'<div class="empty">暂无数据</div>'}</div></div><div class="card"><div class="card-header"><h3>调用次数/消耗分布 - 模型</h3></div><div class="card-body">${modelRows||'<div class="empty">暂无数据</div>'}</div></div></div>`;
+  document.getElementById('ddStart').value = new Date(start*1000).toISOString().slice(0,16);
+  document.getElementById('ddEnd').value = new Date(end*1000).toISOString().slice(0,16);
+}
+
+async function showAddAccount(name) {
+  const proxies = await api('/admin/config/proxies');
+  const proxyOpts = proxies.map((p,i) => `<option value="${p.url.replace(/"/g,'&quot;')}">${p.name.replace(/</g,'&lt;')} — ${p.url.replace(/</g,'&lt;')}</option>`).join('');
+  openModal(`添加账号 - ${name}`, `
+    <div class="form-row">
+      <div class="form-group"><label>用户名 / Key 名称 *</label><input id="acUser" placeholder="如 key-1"></div>
+      <div class="form-group"><label>API Key / 密码</label><input id="acPass" placeholder="sk-... 或密码"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>优先级</label><input type="number" id="acPriority" value="100"><div class="form-hint">数字越小越优先</div></div>
+      <div class="form-group"><label>权重</label><input type="number" id="acWeight" value="1"></div>
+    </div>
+    <div class="form-group"><label>价格备注</label><input id="acPriceRemark" placeholder="如：输入 1 元/百万 token，输出 2 元/百万 token"></div>
+    <div class="form-group"><label>代理（可选）</label>
+      <select id="acProxy"><option value="">不使用代理</option>${proxyOpts}</select>
+      <input id="acProxyCustom" placeholder="或手动输入代理URL" style="margin-top:4px;font-size:12px;color:var(--text2)">
+      <div class="form-hint">可从代理池选择，也可手动输入</div>
+    </div>
+  `, async () => {
+    const data = {switch:true};
+    const user = document.getElementById('acUser').value.trim();
+    if (!user) throw new Error('用户名必填');
+    data.username = user;
+    const pass = document.getElementById('acPass').value;
+    if (pass) data.password = pass;
+    data.priority = parseInt(document.getElementById('acPriority').value) || 100;
+    data.weight = parseInt(document.getElementById('acWeight').value) || 1;
+    const priceRemark = document.getElementById('acPriceRemark').value.trim();
+    if (priceRemark) data.price_remark = priceRemark;
+    const proxy = document.getElementById('acProxyCustom').value.trim() || document.getElementById('acProxy').value;
+    if (proxy) data.proxy = proxy;
+    await api(`/admin/providers/${name}/accounts/add`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast(`账号 ${user} 已添加`, 'success');
+    S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+  });
+}
+
+async function editAccount(name, username) {
+  // 先获取完整 JSON 配置
+  const fullCfg = await api(`/admin/config/providers/${name}`);
+  const acc = (fullCfg.accounts||[]).find(a => a.username === username);
+  if (!acc) { toast('账号不存在', 'error'); return; }
+
+  const proxies = await api('/admin/config/proxies');
+  const proxyOpts = proxies.map((p,i) => `<option value="${p.url.replace(/"/g,'&quot;')}" ${acc.proxy===p.url?'selected':''}>${p.name.replace(/</g,'&lt;')} — ${p.url.replace(/</g,'&lt;')}</option>`).join('');
+
+  let fields = '';
+  Object.entries(acc).forEach(([k,v]) => {
+    if (k === 'switch') return;
+    if (k === 'proxy') {
+      fields += `<div class="form-group"><label>代理（可选）</label>
+        <select id="ef_proxy"><option value="">不使用代理</option>${proxyOpts}</select>
+        <input id="ef_proxy_custom" placeholder="或手动输入代理URL" value="${(v||'').replace(/"/g,'&quot;')}" style="margin-top:4px;font-size:12px;color:var(--text2)">
+        <div class="form-hint">可从代理池选择，也可手动输入</div></div>`;
+      return;
+    }
+    const isLong = typeof v === 'string' && v.length > 80;
+    if (isLong) {
+      fields += `<div class="form-group"><label>${k}</label><textarea id="ef_${k}" rows="3">${(v||'').replace(/</g,'&lt;')}</textarea></div>`;
+    } else {
+      fields += `<div class="form-group"><label>${k}</label><input id="ef_${k}" value="${(v||'').replace(/"/g,'&quot;')}"></div>`;
+    }
+  });
+
+  openModal(`编辑账号 - ${username}`, fields, async () => {
+    const data = {};
+    Object.keys(acc).forEach(k => {
+      if (k === 'switch') { data.switch = acc.switch; return; }
+      if (k === 'proxy') {
+        const el = document.getElementById('ef_proxy_custom');
+        const sel = document.getElementById('ef_proxy');
+        data.proxy = el.value.trim() || sel.value;
+        return;
+      }
+      const el = document.getElementById('ef_'+k);
+      if (el) data[k] = el.value;
+    });
+    // 写回完整配置
+    const newAccounts = (fullCfg.accounts||[]).map(a => a.username === username ? data : a);
+    fullCfg.accounts = newAccounts;
+    await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast(`账号 ${username} 已更新`, 'success');
+    S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+  });
+}
+
+async function showTestAccounts(name, username='') {
+  openModal(`测试账号 - ${name}`, `
+    <div class="form-group"><label>账号</label><input id="taUser" value="${escAttr(username)}" placeholder="留空则批量测试当前渠道所有账号"></div>
+    <div class="form-group"><label>模型</label><input id="taModel" placeholder="输入要测试的模型名"></div>
+    <div class="form-group"><label>测试类型</label><select id="taType"><option value="health">连通性</option><option value="chat">聊天</option><option value="stream">流式</option><option value="balance">余额</option></select></div>
+  `, async () => {
+    const body = {
+      username: document.getElementById('taUser').value.trim(),
+      model: document.getElementById('taModel').value.trim(),
+      test_type: document.getElementById('taType').value,
+    };
+    const r = await api(`/admin/providers/${name}/accounts/test`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    toast(`测试完成：${(r.results||[]).filter(x=>x.ok).length}/${(r.results||[]).length} 可用`, 'success');
+  });
+}
+
+async function toggleAccountSwitch(name, username, sw) {
+  await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}/switch?switch=${sw}`, {method:'PUT'});
+  toast(`账号 ${username} ${sw?'启用':'停用'}`, 'success');
+  S.providers = await api('/admin/providers'); loadProviderNav(); renderAccountList(name);
+}
+
+async function deleteAccount(name, username) {
+  if (!confirm(`确定删除账号 "${username}"？此操作不可恢复。`)) return;
+  await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}`, {method:'DELETE'});
+  toast(`账号 ${username} 已删除`, 'success');
+  S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+}
+
+async function initAccount(name, username) {
+  const btn = event.target.closest('button');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}/init`, {method:'POST'});
+    toast(`账号 ${username} ${r.ok?'初始化成功':'初始化失败'}`, r.ok?'success':'error');
+    S.providers = await api('/admin/providers');
+    renderAccountList(name);
+  } catch(e) {
+    toast(`初始化失败: ${e.message}`, 'error');
+  }
+  if (btn) btn.disabled = false;
+}
+
+async function checkAllAccounts(name) {
+  toast('正在检查账号状态...', 'success');
+  await api(`/admin/providers/${name}/check-accounts`, {method:'POST'});
+  // 等几秒让后台检查跑完
+  await new Promise(r => setTimeout(r, 3000));
+  S.providers = await api('/admin/providers');
+  renderAccountList(name);
+  toast('账号状态检查完成', 'success');
+}
+
+// ==================== 主配置 ====================
+async function renderMainConfig() {
+  const cfg = await api('/admin/config/main');
+
+  let html = `<div class="card"><div class="card-header"><h3>服务器 & 日志</h3></div><div class="card-body">
+    <div class="kv-row"><span class="key">Host</span><input id="svHost" value="${cfg.server?.host||'0.0.0.0'}"></div>
+    <div class="kv-row"><span class="key">Port</span><input type="number" id="svPort" value="${cfg.server?.port||8001}"></div>
+    <div class="kv-row"><span class="key">日志级别</span>
+      <select id="logLevel">
+        <option value="DEBUG" ${(cfg.logging?.level||'DEBUG')==='DEBUG'?'selected':''}>DEBUG</option>
+        <option value="INFO" ${cfg.logging?.level==='INFO'?'selected':''}>INFO</option>
+        <option value="WARNING" ${cfg.logging?.level==='WARNING'?'selected':''}>WARNING</option>
+        <option value="ERROR" ${cfg.logging?.level==='ERROR'?'selected':''}>ERROR</option>
+      </select>
+    </div>
+    <button class="btn primary" style="margin-top:10px" onclick="saveMainServer()">保存服务器 & 日志配置</button>
+  </div></div>`;
+
+  html += `<div class="card"><div class="card-header"><h3>定时任务</h3></div><div class="card-body">
+    <div class="kv-row"><span class="key">模型刷新</span>${toggleHtml(cfg.model_refresh?.enabled!==false,'mrToggle')} <input type="number" id="mrInterval" value="${cfg.model_refresh?.interval_minutes||30}" style="width:60px"> 分钟</div>
+    <div class="kv-row"><span class="key">消息清理</span>${toggleHtml(cfg.message_delete?.enabled!==false,'mdToggle')} <input type="number" id="mdInterval" value="${cfg.message_delete?.interval_minutes||30}" style="width:60px"> 分钟</div>
+    <div class="kv-row"><span class="key">请求日志保留</span><input type="number" id="lrEntries" value="${cfg.log_retention?.max_entries||200}" style="width:80px"> 条 (10-10000)</div>
+    <button class="btn primary" style="margin-top:10px" onclick="saveMainTimers()">保存定时任务配置</button>
+  </div></div>`;
+
+  html += '<div id="adminSettingsCard"></div>';
+
+  html += `<div class="card"><div class="card-header"><h3>直接编辑 JSON</h3><span class="meta">高级模式</span></div><div class="card-body">
+    <textarea id="rawJson" style="width:100%;height:380px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:14px;color:var(--textH);font-family:var(--fontM);font-size:12px;line-height:1.5;resize:vertical;outline:none">${JSON.stringify(cfg,null,2)}</textarea>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button class="btn" onclick="formatMainJson()">格式化</button>
+      <button class="btn primary" onclick="saveMainRaw()">保存全部配置</button>
+    </div>
+  </div></div>`;
+
+  document.getElementById('content').innerHTML = html;
+  renderAdminSettings();
+}
+
+async function renderProxyPoolPage() {
+  const proxies = await api('/admin/config/proxies');
+  document.getElementById('topActions').innerHTML = `<button class="btn primary sm" onclick="showAddProxy()">+ 添加代理</button>`;
+
+  let rows = '';
+  if (proxies.length === 0) {
+    rows = '<div class="empty">暂无代理配置</div>';
+  } else {
+    proxies.forEach((p, i) => {
+      rows += `<div class="account-card">
+        <div class="a-left">
+          <div class="avatar ok">🌐</div>
+          <div class="a-info">
+            <div class="a-name">${p.name.replace(/</g,'&lt;')}</div>
+            <div class="a-meta"><span style="font-family:var(--fontM);font-size:11px">${p.url.replace(/</g,'&lt;')}</span></div>
+          </div>
+        </div>
+        <div class="a-actions">
+          <button class="btn sm" onclick="editProxy(${i})">编辑</button>
+          <button class="btn sm danger" onclick="deleteProxy(${i})">删除</button>
+        </div>
+      </div>`;
+    });
+  }
+
+  document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>代理池</h3><span class="meta">${proxies.length} 个</span></div><div class="card-body">${rows}</div></div>`;
+}
+
+async function showAddProxy() {
+  openModal('添加代理', `
+    <div class="form-group"><label>名称 *</label><input id="pxName" placeholder="如: 本地代理1"></div>
+    <div class="form-group"><label>URL *</label><input id="pxUrl" placeholder="http://127.0.0.1:7890"></div>
+  `, async () => {
+    const name = document.getElementById('pxName').value.trim();
+    const url = document.getElementById('pxUrl').value.trim();
+    if (!name || !url) throw new Error('名称和URL不能为空');
+    const proxies = await api('/admin/config/proxies');
+    proxies.push({name, url});
+    await api('/admin/config/proxies', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(proxies)});
+    toast(`代理 ${name} 已添加`, 'success');
+    renderProxyPoolPage();
+  });
+}
+
+async function editProxy(idx) {
+  const proxies = await api('/admin/config/proxies');
+  const p = proxies[idx];
+  if (!p) { toast('代理不存在', 'error'); return; }
+  openModal('编辑代理', `
+    <div class="form-group"><label>名称</label><input id="pxName" value="${p.name.replace(/"/g,'&quot;')}"></div>
+    <div class="form-group"><label>URL</label><input id="pxUrl" value="${p.url.replace(/"/g,'&quot;')}"></div>
+  `, async () => {
+    const name = document.getElementById('pxName').value.trim();
+    const url = document.getElementById('pxUrl').value.trim();
+    if (!name || !url) throw new Error('名称和URL不能为空');
+    proxies[idx] = {name, url};
+    await api('/admin/config/proxies', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(proxies)});
+    toast('代理已更新', 'success');
+    renderProxyPoolPage();
+  });
+}
+
+async function deleteProxy(idx) {
+  if (!confirm('确定删除此代理？')) return;
+  const proxies = await api('/admin/config/proxies');
+  proxies.splice(idx, 1);
+  await api('/admin/config/proxies', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(proxies)});
+  toast('代理已删除', 'success');
+  renderProxyPoolPage();
+}
+
+async function renderAdminSettings() {
+  try {
+    const ac = await api('/admin/config/admin');
+    document.getElementById('adminSettingsCard').innerHTML = `
+      <div class="card"><div class="card-header"><h3>管理员设置</h3></div><div class="card-body">
+        <div class="kv-row">
+          <span class="key">登录有效期(小时)</span>
+          <input type="number" id="sessionDuration" value="${ac.session_duration_hours}" style="width:80px" min="1" max="720">
+          <button class="btn sm" onclick="saveSessionDuration()">保存</button>
+        </div>
+        <div class="kv-row">
+          <span class="key">修改密码</span>
+          <button class="btn" onclick="showChangePwd()">修改管理员密码</button>
+        </div>
+      </div></div>`;
+  } catch(e) {}
+}
+
+async function saveSessionDuration() {
+  const h = parseInt(document.getElementById('sessionDuration').value) || 24;
+  await api(`/admin/config/admin/session?duration_hours=${h}`, {method:'PUT'});
+  toast(`登录有效期已更新为 ${h} 小时`, 'success');
+}
+
+function formatMainJson() {
+  try {
+    const obj = JSON.parse(document.getElementById('rawJson').value);
+    document.getElementById('rawJson').value = JSON.stringify(obj, null, 2);
+    toast('格式化完成', 'success');
+  } catch(e) { toast('JSON 格式错误: '+e.message, 'error'); }
+}
+
+async function saveMainServer() {
+  await api(`/admin/config/main/server?host=${encodeURIComponent(document.getElementById('svHost').value)}&port=${document.getElementById('svPort').value}`, {method:'PUT'});
+  await api(`/admin/config/main/logging?level=${document.getElementById('logLevel').value}`, {method:'PUT'});
+  toast('服务器 & 日志配置已保存', 'success');
+}
+
+async function saveMainTimers() {
+  const mr = document.getElementById('mrToggle').querySelector('input').checked;
+  const md = document.getElementById('mdToggle').querySelector('input').checked;
+  const lr = parseInt(document.getElementById('lrEntries').value) || 200;
+  await api(`/admin/config/main/model-refresh?enabled=${mr}&interval_minutes=${document.getElementById('mrInterval').value}`, {method:'PUT'});
+  await api(`/admin/config/main/message-delete?enabled=${md}&interval_minutes=${document.getElementById('mdInterval').value}`, {method:'PUT'});
+  await api(`/admin/config/main/log-retention?max_entries=${lr}`, {method:'PUT'});
+  toast('定时任务配置已保存', 'success');
+}
+
+async function saveMainRaw() {
+  const raw = document.getElementById('rawJson').value;
+  let data;
+  try { data = JSON.parse(raw); } catch(e) { toast('JSON格式错误: '+e.message, 'error'); return; }
+  await api('/admin/config/main', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  toast('主配置已保存并生效', 'success');
+}
+
+// ==================== API Keys ====================
+async function renderApiKeys() {
+  const ak = await api('/admin/config/api-keys');
+  const keys = ak.keys || [];
+  const stats = await api('/admin/stats');
+  const tokenStats = stats.token_stats || {};
+  // 获取实时速率使用
+  const usageData = await api('/admin/config/api-keys/usage');
+  const usageMap = {};
+  usageData.forEach(u => { usageMap[u.key] = u.usage; });
+
+  document.getElementById('topActions').innerHTML = `
+    <button class="btn primary sm" onclick="showAddApiKey()">+ 添加 Key</button>
+  `;
+
+  let html = `<div class="card"><div class="card-header"><h3>API Key 验证</h3>
+    <div style="display:flex;align-items:center;gap:8px">
+      ${toggleHtml(ak.enabled, 'akToggle', 'on')}
+      <span style="font-size:12px">${ak.enabled?'已启用':'已关闭'}</span>
+    </div>
+  </div></div>`;
+
+  html += `<div class="card"><div class="card-header"><h3>密钥列表</h3><span class="meta">${keys.length} 个</span></div><div class="card-body">`;
+
+  keys.forEach((k, i) => {
+    const ts = tokenStats[k.key] || {};
+    const disabled = k.disabled === true;
+    const usage = usageMap[k.key] || {rpm_limit: k.rate_limit?.requests_per_minute || 6000, rpm_used: 0, rpd_limit: k.rate_limit?.requests_per_day || 10000000, rpd_used: 0};
+
+    const rpmPct = usage.rpm_limit > 0 ? (usage.rpm_used / usage.rpm_limit * 100) : 0;
+    const rpdPct = usage.rpd_limit > 0 ? (usage.rpd_used / usage.rpd_limit * 100) : 0;
+    const rpmBarClass = rpmPct > 70 ? 'high' : rpmPct > 40 ? 'mid' : 'low';
+    const rpdBarClass = rpdPct > 70 ? 'high' : rpdPct > 40 ? 'mid' : 'low';
+
+    const avatarClass = disabled ? 'off' : 'ok';
+    const avatarIcon = disabled ? '✕' : '🔑';
+
+    html += `<div class="account-card" style="${disabled?'opacity:.5':''}">
+      <div class="a-left">
+        <div class="avatar ${avatarClass}">${avatarIcon}</div>
+        <div class="a-info" style="flex:1">
+          <div class="a-name ${disabled?'off':''}">${k.name||'未命名'} ${disabled?'<span class="tag off">已禁用</span>':''}</div>
+          <div class="a-meta" style="flex-wrap:wrap;gap:4px 14px">
+            <span style="font-family:var(--fontM);font-size:11px;color:var(--text)">${k.key||''}</span>
+            <span>RPM: <span style="color:${rpmPct>90?'var(--red)':rpmPct>60?'var(--yellow)':'var(--green)'}">${usage.rpm_used}</span>/${usage.rpm_limit}
+              <span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${rpmBarClass}" style="width:${Math.min(100,rpmPct)}%"></span></span></span>
+            </span>
+            <span>RPD: <span style="color:${rpdPct>90?'var(--red)':rpdPct>60?'var(--yellow)':'var(--green)'}">${usage.rpd_used}</span>/${usage.rpd_limit}
+              <span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${rpdBarClass}" style="width:${Math.min(100,rpdPct)}%"></span></span></span>
+            </span>
+            <span>累计请求: <b style="color:var(--textH)">${(ts.requests||0).toLocaleString()}</b></span>
+            <span>Token 入:<b style="color:var(--green)">${((ts.prompt_tokens||0)/1000).toFixed(1)}k</b> 出:<b style="color:var(--blue)">${((ts.completion_tokens||0)/1000).toFixed(1)}k</b></span>
+          </div>
+        </div>
+      </div>
+      <div class="a-actions">
+        ${toggleHtml(!disabled, 'aksw_'+i, 'on')}
+        <button class="btn sm" onclick="editApiKey(${i})">编辑</button>
+        <button class="btn sm danger" onclick="deleteApiKey(${i})">删除</button>
+      </div>
+    </div>`;
+  });
+
+  if (keys.length === 0) html += '<div class="empty">暂无 API Key</div>';
+  html += `</div></div>`;
+
+  document.getElementById('content').innerHTML = html;
+
+  // 绑定开关
+  setTimeout(() => {
+    const t = document.getElementById('akToggle');
+    if (t) t.querySelector('input').onchange = (e) => toggleApiKeyEnabled(e.target.checked);
+    keys.forEach((k, i) => {
+      const sw = document.getElementById('aksw_'+i);
+      if (sw) sw.querySelector('input').onchange = (e) => toggleApiKeyDisabled(i, !e.target.checked);
+    });
+  }, 50);
+}
+
+async function toggleApiKeyEnabled(enabled) {
+  await api(`/admin/config/api-keys/enabled?enabled=${enabled}`, {method:'PUT'});
+  toast(`API Key 验证${enabled?'启用':'关闭'}`, 'success');
+}
+
+async function toggleApiKeyDisabled(idx, disabled) {
+  await api(`/admin/config/api-keys/${idx}/disable?disabled=${disabled}`, {method:'PUT'});
+  toast(`API Key ${disabled?'已禁用':'已启用'}`, 'success');
+}
+
+async function showAddApiKey() {
+  openModal('添加 API Key', `
+    <div class="form-group"><label>名称</label><input id="akName" placeholder="标识（可选）"></div>
+    <div class="form-group"><label>Key *</label><input id="akKey" placeholder="sk-..."></div>
+    <div class="form-row">
+      <div class="form-group"><label>RPM (每分钟)</label><input type="number" id="akRpm" value="6000"></div>
+      <div class="form-group"><label>RPD (每天)</label><input type="number" id="akRpd" value="10000000"></div>
+    </div>
+  `, async () => {
+    const key = document.getElementById('akKey').value.trim();
+    if (!key) throw new Error('Key 不能为空');
+    const data = {key,name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
+    await api('/admin/config/api-keys/add', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast('API Key 已添加', 'success');
+    renderApiKeys();
+  });
+}
+
+async function editApiKey(idx) {
+  const ak = await api('/admin/config/api-keys');
+  const k = (ak.keys||[])[idx];
+  if (!k) { toast('Key 不存在', 'error'); return; }
+
+  openModal('编辑 API Key', `
+    <div class="form-group"><label>名称</label><input id="akName" value="${k.name||''}"></div>
+    <div class="form-group"><label>Key</label><input id="akKey" value="${k.key||''}"></div>
+    <div class="form-row">
+      <div class="form-group"><label>RPM</label><input type="number" id="akRpm" value="${k.rate_limit?.requests_per_minute||6000}"></div>
+      <div class="form-group"><label>RPD</label><input type="number" id="akRpd" value="${k.rate_limit?.requests_per_day||10000000}"></div>
+    </div>
+  `, async () => {
+    const data = {key:document.getElementById('akKey').value,name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
+    await api(`/admin/config/api-keys/${idx}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast('API Key 已更新', 'success');
+    renderApiKeys();
+  });
+}
+
+async function deleteApiKey(idx) {
+  if (!confirm('确定删除此 API Key？')) return;
+  await api(`/admin/config/api-keys/${idx}`, {method:'DELETE'});
+  toast('API Key 已删除', 'success');
+  renderApiKeys();
+}
+
+// ==================== 定时刷新 ====================
+setInterval(async () => {
+  if (!S.token) return;
+  if (S.page === 'dashboard') { S.providers = await api('/admin/providers'); renderDashboard(); }
+  else if (S.providers.some(p => p.name === S.page)) { S.providers = await api('/admin/providers'); renderAccountList(S.page); }
+}, 20000);
+
+// 首次加载：检查是否已登录
+(async () => {
+  // 检查 URL 是否有 token
+  const savedToken = localStorage.getItem('adminToken');
+  if (savedToken) {
+    S.token = savedToken;
+    try {
+      const r = await api('/admin/check-auth');
+      if (r.ok) {
+        document.getElementById('loginPage').style.display = 'none';
+        document.getElementById('mainApp').style.display = 'flex';
+        loadProviderNav();
+        navTo('dashboard');
+        return;
+      }
+    } catch(e) {}
+    S.token = '';
+    localStorage.removeItem('adminToken');
+  }
+  document.getElementById('loginPage').style.display = 'flex';
+  document.getElementById('mainApp').style.display = 'none';
+})();
+</script>
+</body>
+</html>

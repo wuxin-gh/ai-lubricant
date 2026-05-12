@@ -1,4 +1,11 @@
 {
+  "postgres": {
+    "host": "nas.21497624.xyz",
+    "port": 15432,
+    "user": "docmost",
+    "password": "123456",
+    "database": "model-api"
+  },
   "api_keys": {
     "enabled": true,
     "keys": [

@@ -1020,9 +1020,30 @@
     },
     "glm-5": {
         "id": "glm-5",
-        "name": "鏅鸿氨 GLM-5",
+        "name": "智普 GLM-5",
         "owned_by": "eaichat",
         "created": 1777451012,
+        "object": "model",
+        "auto_thinking": true,
+        "capabilities": {},
+        "max_tokens": 128000,
+        "max_context_tokens": 200000,
+        "input_modalities": [
+            "text"
+        ],
+        "output_modalities": [
+            "text"
+        ],
+        "function_calling": true,
+        "auto_search": false,
+        "multimodal": [
+            "text"
+        ]
+    }, "glm-5.1": {
+        "id": "glm-5.1",
+        "name": "智普 GLM-5.1",
+        "owned_by": "eaichat",
+        "created": 1789451012,
         "object": "model",
         "auto_thinking": true,
         "capabilities": {},
@@ -1042,7 +1063,7 @@
     },
     "qwen3-32b": {
         "id": "qwen3-32b",
-        "name": "閫氫箟鍗冮棶 Qwen3-32B",
+        "name": "千问 Qwen3-32B",
         "owned_by": "eaichat",
         "created": 1777451012,
         "object": "model",
