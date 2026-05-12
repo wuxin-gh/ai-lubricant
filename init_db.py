@@ -11,6 +11,18 @@ from db import get_db_config
 async def main():
     sql_file = Path(__file__).resolve().parent / "sql" / "init.sql"
     sql = sql_file.read_text(encoding="utf-8")
+    # Connect to default 'postgres' DB to create 'model-api' database first
+    config = get_db_config()
+    config['database'] = "postgres"
+    conn = await asyncpg.connect(**config)
+    try:
+        await conn.execute("CREATE DATABASE \"model-api\" ENCODING 'UTF8'")
+    except asyncpg.exceptions.DuplicateDatabaseError:
+        logger.info("Database 'model-api' already exists")
+    finally:
+        await conn.close()
+
+    # Now connect to the newly created 'model-api' database
     conn = await asyncpg.connect(**get_db_config())
     try:
         await conn.execute(sql)

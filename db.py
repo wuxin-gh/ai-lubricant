@@ -30,7 +30,7 @@ def get_db_config() -> dict:
         "port": int(os.getenv("POSTGRES_PORT", file_cfg.get("port", DEFAULT_DB_CONFIG["port"]))),
         "user": os.getenv("POSTGRES_USER", file_cfg.get("user", DEFAULT_DB_CONFIG["user"])),
         "password": os.getenv("POSTGRES_PASSWORD", file_cfg.get("password", DEFAULT_DB_CONFIG["password"])),
-        "database": os.getenv("POSTGRES_DATABASE", os.getenv("POSTGRES_DB", file_cfg.get("database", DEFAULT_DB_CONFIG["database"]))),
+        "database": os.getenv("POSTGRES_DATABASE", os.getenv("POSTGRES_DB", file_cfg.get("database", "postgres"))),
     }
 
 
@@ -90,6 +90,32 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    id SERIAL PRIMARY KEY,
+                    key TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    rate_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    disabled BOOLEAN NOT NULL DEFAULT false,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS operation_logs (
+                    id BIGSERIAL PRIMARY KEY,
+                    operator TEXT,
+                    action TEXT NOT NULL,
+                    target_type TEXT,
+                    target_name TEXT,
+                    old_data JSONB,
+                    new_data JSONB,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_created_at ON operation_logs(created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_target ON operation_logs(target_type, target_name)")
 
     @classmethod
     def _dumps(cls, data: Any) -> str:
@@ -255,3 +281,61 @@ class PostgresClient:
             "by_provider": [dict(r) for r in by_provider],
             "by_model": [dict(r) for r in by_model],
         }
+
+    # ==================== API Keys ====================
+    @classmethod
+    async def list_api_keys(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, key, name, rate_limit, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def get_api_key_by_key(cls, key: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, disabled FROM api_keys WHERE key=$1", key)
+        return dict(row) if row else None
+
+    @classmethod
+    async def add_api_key(cls, data: dict) -> dict:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "INSERT INTO api_keys(key, name, rate_limit) VALUES($1, $2, $3::jsonb) RETURNING id, key, name, rate_limit, disabled",
+                data["key"], data.get("name", ""), cls._dumps(data.get("rate_limit", {})),
+            )
+        return dict(row)
+
+    @classmethod
+    async def update_api_key(cls, key_id: int, data: dict) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE api_keys SET name=$1, rate_limit=$2::jsonb WHERE id=$3 RETURNING id, key, name, rate_limit, disabled",
+                data.get("name", ""), cls._dumps(data.get("rate_limit", {})), key_id,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def delete_api_key(cls, key_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM api_keys WHERE id=$1", key_id)
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def toggle_api_key_disabled(cls, key_id: int, disabled: bool) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, disabled",
+                disabled, key_id,
+            )
+        return dict(row) if row else None
+
+    # ==================== Operation Logs ====================
+    @classmethod
+    async def insert_operation_log(cls, operator: str, action: str, target_type: str = None, target_name: str = None, old_data: dict = None, new_data: dict = None):
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO operation_logs(operator, action, target_type, target_name, old_data, new_data) VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb)",
+                operator, action, target_type, target_name,
+                cls._dumps(old_data or {}), cls._dumps(new_data or {}),
+            )

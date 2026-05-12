@@ -1,10 +1,18 @@
 {
   "postgres": {
-    "host": "nas.21497624.xyz",
+    "host": "10.31.2.56",
     "port": 15432,
     "user": "docmost",
     "password": "123456",
     "database": "model-api"
+  },
+  "redis": {
+    "prefix_key": "marsview",
+    "host": "10.31.2.56",
+    "port": 6479,
+    "db": 8,
+    "decode_responses": true,
+    "max_connections": 500
   },
   "api_keys": {
     "enabled": true,

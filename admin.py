@@ -58,6 +58,14 @@ def _write_json(path: Path, data: dict):
     config.Config.reload()
 
 
+async def _log_operation(token: str, action: str, target_type: str = None, target_name: str = None, old_data: dict = None, new_data: dict = None):
+    try:
+        operator = (token or "")[:16]
+        await PostgresClient.insert_operation_log(operator, action, target_type, target_name, old_data, new_data)
+    except Exception:
+        pass
+
+
 async def _write_json_async(path: Path, data: dict):
     if path == CONFIG_FILE and hasattr(CONFIG_STORE, "write_main_async"):
         await CONFIG_STORE.write_main_async(data)
@@ -134,10 +142,9 @@ async def _load_provider_runtime(name: str, cfg: dict):
     pool.clients.clear()
     if cfg.get("enabled", True):
         rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
-        provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+        provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
         provider_extra["provider_name"] = name
         pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
-        pool.set_retry_on_429(cfg.get("retry_on_429", False))
         asyncio.create_task(_init_pool_and_refresh_models(pool))
     else:
         await ModelClientPool.refresh_models()
@@ -171,8 +178,8 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     client = AccountClient(
         provider,
         rpm,
-        int(acc.get("priority", extra.get("account_priority", 0))),
-        int(acc.get("weight", extra.get("account_weight", 0))),
+        int(extra.get("account_priority", 0)),
+        int(extra.get("account_weight", 0)),
         int(acc.get("tpm_limit", acc.get("tpm_per_account", extra.get("rate_limit", {}).get("tpm_per_account", 0))) or 0),
     )
     pool.clients.append(client)
@@ -194,13 +201,6 @@ def _update_pool_rpm(provider_name: str, rpm: int):
     if pool:
         for c in pool.clients:
             c.rpm_limit = rpm
-
-
-def _update_pool_retry(provider_name: str, retry: bool):
-    """热更新 pool 的 429 重试开关"""
-    pool = ModelClientPool.get_provider_pool(provider_name)
-    if pool:
-        pool.retry_on_429 = retry
 
 
 def _update_pool_extra(provider_name: str, model_aliases: dict, model_whitelist: list):
@@ -362,6 +362,15 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
     return {"ok": True}
 
 
+@router.put("/config/main/postgres")
+async def update_postgres_config(host: str = "", port: int = 5432, user: str = "", password: str = "", database: str = "", token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg["postgres"] = {"host": host, "port": port, "user": user, "password": password, "database": database}
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
 @router.put("/config/main/log-retention")
 async def update_log_retention(max_entries: int = 200, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
@@ -384,7 +393,10 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
 @router.get("/config/api-keys")
 async def get_api_keys(token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    return _read_json(CONFIG_FILE).get("api_keys", {})
+    keys = await PostgresClient.list_api_keys()
+    for k in keys:
+        k["rate_limit"] = json.loads(k["rate_limit"]) if isinstance(k["rate_limit"], str) else (k["rate_limit"] or {})
+    return {"enabled": config.Config.api_keys_enabled(), "keys": keys}
 
 
 @router.put("/config/api-keys/enabled")
@@ -399,34 +411,30 @@ async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Author
 @router.put("/config/api-keys/add")
 async def add_api_key(data: dict, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
-    keys.append(data)
-    _write_json(CONFIG_FILE, cfg)
-    return {"ok": True}
+    row = await PostgresClient.add_api_key(data)
+    await config.Config.refresh_api_keys_cache()
+    row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
+    return {"ok": True, "key": row}
 
 
-@router.put("/config/api-keys/{index}")
-async def update_api_key(index: int, data: dict, token: str = Header(None, alias="Authorization")):
+@router.put("/config/api-keys/{key_id}")
+async def update_api_key(key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
-    if index < 0 or index >= len(keys):
-        raise HTTPException(status_code=404, detail="key 索引不存在")
-    keys[index] = data
-    _write_json(CONFIG_FILE, cfg)
-    return {"ok": True}
+    row = await PostgresClient.update_api_key(key_id, data)
+    if not row:
+        raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
+    row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
+    return {"ok": True, "key": row}
 
 
-@router.delete("/config/api-keys/{index}")
-async def delete_api_key(index: int, token: str = Header(None, alias="Authorization")):
+@router.delete("/config/api-keys/{key_id}")
+async def delete_api_key(key_id: int, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
-    if index < 0 or index >= len(keys):
-        raise HTTPException(status_code=404, detail="key 索引不存在")
-    keys.pop(index)
-    _write_json(CONFIG_FILE, cfg)
+    ok = await PostgresClient.delete_api_key(key_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
     return {"ok": True}
 
 
@@ -436,23 +444,22 @@ async def delete_api_key(index: int, token: str = Header(None, alias="Authorizat
 async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
     _require_admin(token)
     from rate_limiter import RateLimiter
-    keys = _read_json(CONFIG_FILE).get("api_keys", {}).get("keys", [])
+    keys = await PostgresClient.list_api_keys()
     result = []
     for k in keys:
         usage = RateLimiter.get_usage(k.get("key", ""))
+        k["rate_limit"] = json.loads(k["rate_limit"]) if isinstance(k["rate_limit"], str) else (k["rate_limit"] or {})
         result.append({**k, "usage": usage})
     return result
 
 
-@router.put("/config/api-keys/{index}/disable")
-async def disable_api_key(index: int, disabled: bool = True, token: str = Header(None, alias="Authorization")):
+@router.put("/config/api-keys/{key_id}/disable")
+async def disable_api_key(key_id: int, disabled: bool = True, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    keys = cfg.setdefault("api_keys", {}).setdefault("keys", [])
-    if index < 0 or index >= len(keys):
-        raise HTTPException(status_code=404, detail="key 索引不存在")
-    keys[index]["disabled"] = disabled
-    _write_json(CONFIG_FILE, cfg)
+    row = await PostgresClient.toggle_api_key_disabled(key_id, disabled)
+    if not row:
+        raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
     return {"ok": True}
 
 
@@ -518,6 +525,13 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
                     "cooldown_remaining": 0,
                 })
 
+        # 收集该渠道支持的模型
+        models = []
+        for m in ModelClientPool._models:
+            providers = ModelClientPool._model_providers.get(m.get("id"), [])
+            if name in providers:
+                models.append(m)
+
         result.append({
             "name": name,
             "enabled": enabled,
@@ -539,6 +553,7 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
             "health_check": cfg.get("health_check", {}),
             "balance": cfg.get("balance", {}),
             "accounts": accounts,
+            "models": models,
         })
 
     return result
@@ -602,6 +617,7 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
     await _write_json_async(path, cfg)
     await config.Config.reload_async()
     await _load_provider_runtime(name, cfg)
+    await _log_operation(token, "create_provider", "provider", name, None, cfg)
     return {"ok": True, "name": name}
 
 
@@ -634,14 +650,12 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             await ModelClientPool.refresh_models()
         else:
             rpm = config.Config.get_provider_rpm_limit(name)
-            retry = config.Config.get_provider_retry_on_429(name)
             aliases = config.Config.get_provider_model_aliases(name)
             whitelist = config.Config.get_provider_model_whitelist(name)
             cfg = config.Config.get_providers().get(name, {})
-            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
             pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
-            pool.set_retry_on_429(retry)
             asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
 
@@ -657,19 +671,6 @@ async def update_provider_rate_limit(name: str, rpm_per_account: int = 0, token:
     cfg["rate_limit"].pop("requests_per_minute_per_account", None)
     _write_json(path, cfg)
     _update_pool_rpm(name, rpm_per_account)
-    return {"ok": True}
-
-
-@router.put("/providers/{name}/retry-on-429")
-async def toggle_provider_retry(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404)
-    cfg = _read_json(path)
-    cfg["retry_on_429"] = enabled
-    _write_json(path, cfg)
-    _update_pool_retry(name, enabled)
     return {"ok": True}
 
 
@@ -752,6 +753,42 @@ async def health_check_provider(name: str, authorization: Optional[str] = Header
     return {"ok": True, "accounts": results}
 
 
+@router.post("/fetch-models")
+async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Authorization")):
+    """从上游 API 获取模型列表"""
+    _require_admin(token)
+    base_url = (data.get("base_url") or "").rstrip("/")
+    models_path = data.get("models_path", "/v1/models")
+    api_key = data.get("api_key", "")
+    if not base_url:
+        raise HTTPException(status_code=400, detail="base_url 必填")
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            async with session.get(base_url + models_path, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                if response.status != 200:
+                    text = await response.text()
+                    raise HTTPException(status_code=502, detail=f"上游返回 HTTP {response.status}: {text[:200]}")
+                result = await response.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"请求失败: {e}")
+    raw_models = result.get("data") if isinstance(result, dict) else result
+    models = []
+    for item in (raw_models or []):
+        if isinstance(item, str):
+            models.append({"id": item, "name": item})
+        elif isinstance(item, dict):
+            mid = item.get("id") or item.get("name") or item.get("model")
+            if mid:
+                models.append({"id": mid, "name": item.get("name", mid)})
+    return {"ok": True, "models": models}
+
+
 @router.put("/providers/{name}/custom")
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     _require_admin(token)
@@ -792,10 +829,10 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
     aliases = cfg.get("model_aliases", {})
     whitelist = cfg.get("model_whitelist", [])
-    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
     provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
     _reload_account_into_pool(name, data, rpm, provider_extra)
-
+    await _log_operation(token, "add_account", "account", data.get("username"), None, {"provider": name, "account": data})
     return {"ok": True, "username": data.get("username")}
 
 
@@ -812,7 +849,7 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
             rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
             aliases = cfg.get("model_aliases", {})
             whitelist = cfg.get("model_whitelist", [])
-            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
             _reload_account_into_pool(name, data, rpm, provider_extra)
             return {"ok": True}
@@ -830,6 +867,7 @@ async def delete_account(name: str, username: str, token: str = Header(None, ali
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
     _write_json(path, cfg)
     _remove_account_from_pool(name, username)
+    await _log_operation(token, "delete_account", "account", username, {"provider": name, "account": accounts}, None)
     return {"ok": True}
 
 
@@ -851,7 +889,7 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
     rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
     aliases = cfg.get("model_aliases", {})
     whitelist = cfg.get("model_whitelist", [])
-    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
     provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
     if switch:
         _reload_account_into_pool(name, found, rpm, provider_extra)

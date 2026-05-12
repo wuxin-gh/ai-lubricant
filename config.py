@@ -15,6 +15,7 @@ class Config:
 
     _config: dict = None
     _providers: dict = None
+    _api_keys_cache: list[dict] = None
 
     @classmethod
     def _load(cls) -> dict:
@@ -39,6 +40,16 @@ class Config:
         if hasattr(CONFIG_STORE, "init"):
             await CONFIG_STORE.init()
         cls.reload()
+        await cls.refresh_api_keys_cache()
+
+    @classmethod
+    async def refresh_api_keys_cache(cls):
+        try:
+            from db import PostgresClient
+            keys = await PostgresClient.list_api_keys()
+            cls._api_keys_cache = keys
+        except Exception:
+            cls._api_keys_cache = []
 
     @classmethod
     async def reload_async(cls) -> dict:
@@ -87,6 +98,10 @@ class Config:
 
     @classmethod
     def get_api_key_config(cls, api_key: str) -> Optional[dict]:
+        if cls._api_keys_cache is not None:
+            for k in cls._api_keys_cache:
+                if k.get("key") == api_key and not k.get("disabled"):
+                    return k
         keys = cls._load().get("api_keys", {}).get("keys", [])
         for k in keys:
             if k.get("key") == api_key:
@@ -119,14 +134,6 @@ class Config:
             rate_limit = provider_config.get("rate_limit", {})
             return rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 30))
         return 30
-
-    @classmethod
-    def get_provider_retry_on_429(cls, provider: str) -> bool:
-        """获取提供商 429 重试配置"""
-        provider_config = cls.get_providers().get(provider)
-        if provider_config:
-            return provider_config.get("retry_on_429", False)
-        return False
 
     @classmethod
     def get_provider_retry_count(cls, provider: str) -> int:
@@ -208,13 +215,14 @@ class Config:
 
     @classmethod
     def get_redis_config(cls) -> dict:
+        config = cls._load().get("redis", {})
         return {
-            "prefix_key": "marsview",
-            "host": os.getenv("REDIS_HOST", "10.31.2.56" if not cls.is_debug() else "nas.21497624.xyz"),
-            "port": int(os.getenv("REDIS_PORT", 6479)),
-            "db": int(os.getenv("REDIS_DB", 8)),
-            "decode_responses": True,
-            "max_connections": 500,
+            "prefix_key": config.get("prefix_key", "marsview"),
+            "host": config.get("host") or os.getenv("REDIS_HOST", "10.31.2.56" if not cls.is_debug() else "nas.21497624.xyz"),
+            "port": config.get("port") if config.get("port") is not None else int(os.getenv("REDIS_PORT", 6479)),
+            "db": config.get("db") if config.get("db") is not None else int(os.getenv("REDIS_DB", 8)),
+            "decode_responses": config.get("decode_responses", True),
+            "max_connections": config.get("max_connections", 500),
         }
 
 

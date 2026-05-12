@@ -141,8 +141,6 @@ class ProviderPool:
         self._current_index = 0
         self._lock = asyncio.Lock()
         self.event = asyncio.Event()
-        self.retry_on_429 = False  # 429 重试开关
-
     def add_accounts(self, accounts: list[dict], rpm_limit: int, provider_extra: dict = None):
         """添加账号"""
         provider_extra = provider_extra or {}
@@ -164,15 +162,11 @@ class ProviderPool:
             self.clients.append(AccountClient(
                 provider,
                 rpm_limit,
-                int(acc.get("priority", provider_extra.get("account_priority", 0))),
-                int(acc.get("weight", provider_extra.get("account_weight", 0))),
+                int(provider_extra.get("account_priority", 0)),
+                int(provider_extra.get("account_weight", 0)),
                 int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
             ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
-
-    def set_retry_on_429(self, retry: bool):
-        """设置 429 重试开关"""
-        self.retry_on_429 = retry
 
     async def get_available_client(self, exclude_accounts: list[str] = None) -> BaseProvider | None:
         """轮询获取可用客户端，可排除指定账号"""
@@ -311,18 +305,16 @@ class ModelClientPool:
         pool = cls._provider_pools.get(provider_name)
         if pool:
             rpm = config.Config.get_provider_rpm_limit(provider_name)
-            retry_on_429 = config.Config.get_provider_retry_on_429(provider_name)
             model_aliases = config.Config.get_provider_model_aliases(provider_name)
             model_whitelist = config.Config.get_provider_model_whitelist(provider_name)
             provider_config = config.Config.get_providers().get(provider_name, {})
-            provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit", "retry_on_429")}
+            provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({
                 "model_aliases": model_aliases,
                 "model_whitelist": model_whitelist,
                 "provider_name": provider_name
             })
             pool.add_accounts(accounts, rpm, provider_extra)
-            pool.set_retry_on_429(retry_on_429)
 
     @classmethod
     def register_model(cls, model_id: str, providers: list[str]):
@@ -471,6 +463,7 @@ class ModelClientPool:
             clean_task.append(pool.clean_message(max_age_hours))
         asyncio.gather(*clean_task)
 
+    @classmethod
     async def _model_tpm_available(cls, model_id: str) -> bool:
         providers = cls._model_providers.get(model_id, [])
         limits = []
