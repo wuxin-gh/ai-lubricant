@@ -1060,6 +1060,27 @@
         "multimodal": [
             "text"
         ]
+    }, "kimi-k2.6": {
+        "id": "kimi-k2.6",
+        "name": "MoonshotAI: Kimi K2.6",
+        "owned_by": "moonshotAI",
+        "created": 1789451012,
+        "object": "model",
+        "auto_thinking": true,
+        "capabilities": {},
+        "max_tokens": 32768,
+        "max_context_tokens": 32768,
+        "input_modalities": [
+            "text"
+        ],
+        "output_modalities": [
+            "text"
+        ],
+        "function_calling": true,
+        "auto_search": false,
+        "multimodal": [
+            "text"
+        ]
     },
     "qwen3-32b": {
         "id": "qwen3-32b",

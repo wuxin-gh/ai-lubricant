@@ -34,19 +34,25 @@ def load_model_metadata_config() -> dict:
     return config
 
 
-def get_model_metadata(model_id: str) -> dict:
+def get_model_metadata(model_id: str) -> tuple[dict, bool]:
     config = load_model_metadata_config()
     metadata = dict(FALLBACK_DEFAULT_MODEL_METADATA)
     metadata.update(config.get("default", {}))
+    is_default_model = False
+    if model_id not in config.get("models", {}):
+        is_default_model = True
     metadata.update(config.get("models", {}).get(model_id, {}))
-    return metadata
+    return metadata, is_default_model
 
 
 def apply_model_metadata(provider: str, model: dict) -> dict:
-    metadata = get_model_metadata(model["id"])
+    metadata, is_default_model = get_model_metadata(model["id"])
     for key, value in metadata.items():
         if model.get(key) is None:
             model[key] = value
+
+    if is_default_model and model['max_tokens'] == 4086:
+        logger.warning(f"模型：{model['id']} 使用默认模型，请进行配置")
 
     if "multimodal" not in model and "input_modalities" in model:
         model["multimodal"] = model["input_modalities"]
