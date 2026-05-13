@@ -416,6 +416,8 @@ async def convert_stream_to_anthropic(
     yield make_anthropic_sse_event("ping", {"type": "ping"})
 
     async for chunk_str in openai_stream:
+        if isinstance(chunk_str, dict) and "_retry_path" in chunk_str:
+            continue
         if not chunk_str or not chunk_str.strip():
             continue
 
