@@ -1,5 +1,6 @@
 """主应用"""
 import asyncio
+import json
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -185,7 +186,30 @@ def _usage(result: dict) -> dict:
     usage = result.get("usage") or {}
     prompt = int(usage.get("prompt_tokens") or 0)
     completion = int(usage.get("completion_tokens") or 0)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": int(usage.get("total_tokens") or prompt + completion)}
+    cached = int(usage.get("cached_tokens") or usage.get("prompt_tokens_details", {}).get("cached_tokens") or 0)
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": int(usage.get("total_tokens") or prompt + completion), "cached_tokens": cached}
+
+
+def _usage_from_stream_chunk(chunk) -> dict | None:
+    if isinstance(chunk, dict):
+        return chunk.get("usage")
+    if not isinstance(chunk, str):
+        return None
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        usage = data.get("usage")
+        if usage:
+            return usage
+    return None
 
 
 async def _collect_non_stream_result(stream_gen):
@@ -255,6 +279,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             retry_path = []
             status = "ok"
             error = ""
+            usage_info = None
             try:
                 async for chunk in stream_gen:
                     if first_token_ms is None and chunk:
@@ -262,13 +287,16 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     if isinstance(chunk, dict) and "_retry_path" in chunk:
                         retry_path = chunk.get("_retry_path") or []
                         continue
+                    usage = _usage_from_stream_chunk(chunk)
+                    if usage:
+                        usage_info = usage
                     yield chunk
             except Exception as e:
                 status = "error"
                 error = str(e)
                 raise
             finally:
-                await _log_request({
+                log_data = {
                     "request_id": request_id,
                     "created_at": start_time,
                     "api_key": api_key,
@@ -283,7 +311,10 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     "retry_path": retry_path,
                     "request_body": body,
                     "error": error,
-                })
+                }
+                if usage_info:
+                    log_data.update(_usage({"usage": usage_info}))
+                await _log_request(log_data)
 
         return StreamingResponse(
             logging_stream(),
@@ -383,6 +414,12 @@ async def _chat_with_retry(model, messages, stream, **kwargs):
                     if pool and username:
                         pool.mark_account_429(username)
                     logger.info(f"[429重试._chat_with_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
+                continue
+            elif e.status_code == 404 and provider_name == 'modelscope':
+                if client is not None:
+                    username = getattr(client, 'username', None)
+                    tried_accounts.append((provider_name, username))
+                    logger.info(f"[404重试._chat_with_retry] 账号 {username} 遇到 404，切换账号重试 (retry={retry_count + 1}/{max_retries})")
                 continue
             raise
 

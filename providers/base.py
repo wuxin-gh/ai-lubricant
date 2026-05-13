@@ -380,6 +380,7 @@ class BaseProvider(ABC):
         method: str,
         url: str,
         headers: dict,
+        on_headers=None,
         **kwargs
     ) -> AsyncGenerator[str, None]:
         """发送 SSE 流式请求"""
@@ -394,6 +395,8 @@ class BaseProvider(ABC):
                 proxy=self.proxy,
                 **kwargs
             ) as response:
+                if on_headers:
+                    on_headers(response.headers)
                 if response.status != 200:
                     message = await response.text()
                     header_text = json.dumps(headers, ensure_ascii=False, indent=4)

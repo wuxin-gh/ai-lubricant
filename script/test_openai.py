@@ -17,8 +17,8 @@ API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实ke
 # BASE_URL = 'https://newapi.grep.dpdns.org/v1'
 # MODEL = "gpt-5.2"  # 根据实际可用模型调整
 MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
-MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
-# MODEL = "glm-5.1"  # 根据实际可用模型调整
+# MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
+MODEL = "glm-5"  # 根据实际可用模型调整
 # MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
 # IMAGE_MODEL = "gpt-image-2"
 

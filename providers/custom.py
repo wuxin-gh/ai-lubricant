@@ -189,7 +189,16 @@ class CustomProvider(BaseProvider):
 
         data = self._build_openai_payload(model_id, messages, True, **kwargs)
         started = False
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data):
+
+        def _on_headers(headers):
+            if self.PROVIDER_NAME == 'modelscope':
+                from rate_limiter import ModelClientPool
+                ModelClientPool.update_account_quota_from_headers(
+                    self.PROVIDER_NAME, self.username, dict(headers), model_id
+                )
+                logger.debug(f"[ModelScope] 流式响应已同步配额: account_remaining={dict(headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(headers).get('modelscope-ratelimit-model-requests-remaining')}")
+
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers):
             if not started:
                 started = True
                 yield {}
@@ -207,6 +216,12 @@ class CustomProvider(BaseProvider):
                 text = await response.text()
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
+                if self.PROVIDER_NAME == 'modelscope':
+                    from rate_limiter import ModelClientPool
+                    ModelClientPool.update_account_quota_from_headers(
+                        self.PROVIDER_NAME, self.username, dict(response.headers), model_id
+                    )
+                    logger.debug(f"[ModelScope] 非流式响应已同步配额: account_remaining={dict(response.headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(response.headers).get('modelscope-ratelimit-model-requests-remaining')}")
                 return json.loads(text)
 
     async def _anthropic_stream_chat(self, model_id: str, messages: list[dict], **kwargs):

@@ -10,9 +10,11 @@ from openai import OpenAI
 
 
 # 配置
-BASE_URL = "https://zenmux.ai/api/v1"
-API_KEY = "sk-ai-v1-93b619fd154f82d3b39a959b2fb2c5fa355b8ba3d3b8099b6043033fc609c66a"  # 本地代理不需要真实key
-MODEL = "inclusionai/ling-2.6-1t"  # 根据实际可用模型调整
+# Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
+# Anthropic 兼容：https://api.kimi.com/coding/
+BASE_URL = "https://emtf.aipm9527.online/v1"
+API_KEY = "sk-7KAWl77Avoemwmv8ZldRQumNBKs5NtcdkmAdqtFZwt6e4tYw"  # 本地代理不需要真实key
+MODEL = "GLM-5.1"  # 根据实际可用模型调整
 
 
 def get_client():

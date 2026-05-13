@@ -127,7 +127,7 @@ async def _refresh_models_after_account_init(provider, client):
 
 
 def _is_custom_provider_config(cfg: dict) -> bool:
-    return cfg.get("type") == "custom" or bool(cfg.get("custom_channel")) or bool(cfg.get("protocol") and cfg.get("base_url"))
+    return cfg.get("type") == "custom" or bool(cfg.get("custom_channel"))
 
 
 def _validate_provider_name(name: str):
@@ -388,6 +388,26 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
     return {"ok": True, "max_entries": max_entries}
 
 
+@router.put("/config/main/redis")
+async def update_redis_config(data: dict, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg["redis"] = data
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+
+@router.put("/config/main/retry")
+async def update_retry_config(max_retries: int = 3, token: str = Header(None, alias="Authorization")):
+    _require_admin(token)
+    if max_retries < 0 or max_retries > 10:
+        raise HTTPException(status_code=400, detail="范围: 0-10")
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("retry", {})["max_retries"] = max_retries
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "max_retries": max_retries}
+
+
 # ==================== API Keys ====================
 
 @router.get("/config/api-keys")
@@ -501,6 +521,9 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
                 "weight": client.weight,
                 "cooldown": in_cooldown,
                 "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
+                "daily_requests_remaining": client.daily_requests_remaining,
+                "daily_requests_limit": client.daily_requests_limit,
+                "model_daily_remaining": client.model_daily_remaining,
             })
 
         pool_usernames = {a["username"] for a in accounts}
@@ -538,7 +561,7 @@ async def list_providers_with_status(token: str = Header(None, alias="Authorizat
             "rate_limit": cfg.get("rate_limit", {}),
             "clear_conversation": cfg.get("clear_conversation", {}),
             "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
-            "model_aliases": cfg.get("model_aliases", {}),
+            "model_aliases": cfg.get("model_aliases") or cfg.get("model_redirects") or {},
             "model_whitelist": cfg.get("model_whitelist", []),
             "remark": cfg.get("remark", ""),
             "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
@@ -657,20 +680,6 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
             pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
             asyncio.create_task(_init_pool_and_refresh_models(pool))
-    return {"ok": True}
-
-
-@router.put("/providers/{name}/rate-limit")
-async def update_provider_rate_limit(name: str, rpm_per_account: int = 0, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    cfg = _read_json(path)
-    cfg.setdefault("rate_limit", {})["rpm_per_account"] = rpm_per_account
-    cfg["rate_limit"].pop("requests_per_minute_per_account", None)
-    _write_json(path, cfg)
-    _update_pool_rpm(name, rpm_per_account)
     return {"ok": True}
 
 
@@ -1039,6 +1048,8 @@ async def get_request_log_detail(log_id: int, token: str = Header(None, alias="A
 @router.get("/dashboard-stats")
 async def get_dashboard_stats(
     provider_name: str = "",
+    account_username: str = "",
+    api_key_name: str = "",
     model: str = "",
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
@@ -1047,6 +1058,8 @@ async def get_dashboard_stats(
     _require_admin(token)
     return await PostgresClient.dashboard_stats({
         "provider_name": provider_name,
+        "account_username": account_username,
+        "api_key_name": api_key_name,
         "model": model,
         "start_time": start_time,
         "end_time": end_time,

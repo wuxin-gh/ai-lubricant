@@ -86,11 +86,12 @@ class PostgresConfigStore:
     async def _migrate_from_files_if_empty(self):
         if await PostgresClient.get_config("main") is None:
             await PostgresClient.set_config("main", self.fallback.read_main())
-        existing = await PostgresClient.list_provider_configs()
-        if existing:
-            return
-        for name, cfg in self.fallback.list_providers().items():
-            await PostgresClient.set_config(f"provider:{name}", cfg)
+        existing = await PostgresClient.list_provider_configs() or {}
+        file_providers = self.fallback.list_providers()
+        # 增量迁移：将文件系统中存在但 Postgres 中没有的 provider 同步过去
+        for name, cfg in file_providers.items():
+            if name not in existing:
+                await PostgresClient.set_config(f"provider:{name}", cfg)
 
     def _run(self, coro):
         try:
@@ -147,8 +148,13 @@ class PostgresConfigStore:
         if PostgresClient.pool is None:
             self._providers_cache = self.fallback.list_providers()
             return self._providers_cache
-        data = self._run(PostgresClient.list_provider_configs())
-        self._providers_cache = data or self.fallback.list_providers()
+        data = self._run(PostgresClient.list_provider_configs()) or {}
+        # 合并文件系统中的 provider（增量添加）
+        file_providers = self.fallback.list_providers()
+        for name, cfg in file_providers.items():
+            if name not in data:
+                data[name] = cfg
+        self._providers_cache = data
         return self._providers_cache
 
     async def read_main_async(self) -> dict:

@@ -80,6 +80,7 @@ class PostgresClient:
                     prompt_tokens INTEGER NOT NULL DEFAULT 0,
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
                     total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
                     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
                     request_body JSONB,
                     response_body JSONB,
@@ -87,6 +88,7 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
@@ -169,23 +171,23 @@ class PostgresClient:
                 INSERT INTO request_logs(
                     request_id, created_at, api_key, api_key_name, provider_name, account_username,
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                    prompt_tokens, completion_tokens, total_tokens, retry_path, request_body, response_body, error
+                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path, request_body, response_body, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18::jsonb,$19::jsonb,$20
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb,$20::jsonb,$21
                 )
                 """,
                 data.get("request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"), int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
-                int(data.get("total_tokens") or 0), cls._dumps(data.get("retry_path") or []),
+                int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), cls._dumps(data.get("retry_path") or []),
                 cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 data.get("error"),
             )
 
     @classmethod
-    async def query_request_logs(cls, filters: dict, limit: int = 100, offset: int = 0) -> list[dict]:
+    async def query_request_logs(cls, filters: dict, limit: int = 100, offset: int = 0) -> dict:
         where = []
         args = []
         def add(cond, val):
@@ -210,13 +212,15 @@ class PostgresClient:
             add("created_at <= to_timestamp(${})", filters["end_time"])
 
         where_sql = " WHERE " + " AND ".join(where) if where else ""
+        count_args = args.copy()
         args.extend([limit, offset])
         async with cls.pool.acquire() as conn:
+            total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
                 SELECT id, request_id, extract(epoch from created_at) AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                       prompt_tokens, completion_tokens, total_tokens, retry_path, error
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path, error
                 FROM request_logs
                 {where_sql}
                 ORDER BY created_at DESC
@@ -224,7 +228,7 @@ class PostgresClient:
                 """,
                 *args,
             )
-        return [dict(r) for r in rows]
+        return {"total": total, "rows": [dict(r) for r in rows]}
 
     @classmethod
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
@@ -245,6 +249,10 @@ class PostgresClient:
             add("created_at <= to_timestamp(${})", filters["end_time"])
         if filters.get("provider_name"):
             add("provider_name=${}", filters["provider_name"])
+        if filters.get("account_username"):
+            add("account_username=${}", filters["account_username"])
+        if filters.get("api_key_name"):
+            add("api_key_name=${}", filters["api_key_name"])
         if filters.get("model"):
             add("model=${}", filters["model"])
         where_sql = " WHERE " + " AND ".join(where) if where else ""
@@ -252,6 +260,7 @@ class PostgresClient:
             summary = await conn.fetchrow(f"""
                 SELECT count(*) AS requests,
                        coalesce(sum(total_tokens),0) AS total_tokens,
+                       coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(avg(duration_ms),0) AS avg_duration_ms,
                        coalesce(sum(prompt_tokens),0) AS prompt_tokens,
                        coalesce(sum(completion_tokens),0) AS completion_tokens
@@ -274,6 +283,7 @@ class PostgresClient:
                 "total_tokens": total_tokens,
                 "prompt_tokens": int(summary["prompt_tokens"] or 0),
                 "completion_tokens": int(summary["completion_tokens"] or 0),
+                "cached_tokens": int(summary["cached_tokens"] or 0),
                 "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
                 "avg_prm": requests / span_minutes,
                 "avg_tpm": total_tokens / span_minutes,
