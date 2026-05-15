@@ -36,6 +36,7 @@ class BaseProvider(ABC):
         self.proxy = proxy
         self._request_count = 0
         self._last_request_time = 0.0
+        self.quotas = None  # QuotaTracker, 由子类按需装配
         self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
 
     # ==================== 认证相关 ====================
