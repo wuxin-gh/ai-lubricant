@@ -17,16 +17,7 @@ class CountQuota(QuotaTracker):
         if model_id and self.model_remaining.get(model_id, self.per_model_limit) <= 0: return False
         return True
     async def record(self, model_id=None, tokens=0) -> None:
-        self.daily_remaining = max(0, self.daily_remaining - 1)
+        self.daily_remaining -= 1
         if model_id:
             if model_id not in self.model_remaining: self.model_remaining[model_id] = self.per_model_limit
-            self.model_remaining[model_id] = max(0, self.model_remaining[model_id] - 1)
-    def update_from_headers(self, headers: dict) -> None:
-        r = headers.get("x-ratelimit-remaining") or headers.get("X-RateLimit-Remaining")
-        l = headers.get("x-ratelimit-limit") or headers.get("X-RateLimit-Limit")
-        if r is not None:
-            try: self.daily_remaining = int(r)
-            except: pass
-        if l is not None:
-            try: self.daily_limit = int(l)
-            except: pass
+            self.model_remaining[model_id] -= 1
