@@ -20,3 +20,18 @@ class ModelScopeProvider(CustomProvider):
             daily_limit=int(kwargs.get("tpm_limit", 2000)),
             per_model_limit=500,
         )
+
+    def update_quota_from_headers(self, headers: dict) -> None:
+        """从上游响应头同步真实剩余次数"""
+        remaining = headers.get("x-ratelimit-remaining") or headers.get("X-RateLimit-Remaining")
+        limit = headers.get("x-ratelimit-limit") or headers.get("X-RateLimit-Limit")
+        if remaining is not None:
+            try:
+                self.count_quota.daily_remaining = int(remaining)
+            except:
+                pass
+        if limit is not None:
+            try:
+                self.count_quota.daily_limit = int(limit)
+            except:
+                pass
