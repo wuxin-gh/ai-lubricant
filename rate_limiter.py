@@ -723,6 +723,9 @@ class ModelClientPool:
         for client in pool.clients:
             if client.username == username:
                 client.update_quota_from_headers(headers, model_id)
+                # 同时同步到 provider 的 CountQuota
+                if hasattr(client.provider, 'update_quota_from_headers'):
+                    client.provider.update_quota_from_headers(headers)
                 return
 
     @classmethod
