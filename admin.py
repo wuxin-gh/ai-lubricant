@@ -1022,11 +1022,21 @@ async def get_account_daily_usage(username: str, token: str = Header(None, alias
     usage = ModelClientPool.get_account_daily_usage(username)
     daily_remaining = 2000
     daily_limit = 2000
+    # 优先从 Provider.quotas 获取（ModelScope 的 CountQuota）
     for pool in ModelClientPool._provider_pools.values():
-        for c in pool.clients:
-            if c.username == username:
-                daily_remaining = c.daily_requests_remaining
-                daily_limit = c.daily_requests_limit
+        for client in pool.clients:
+            if client.username == username:
+                if client.provider and client.provider.quotas:
+                    # 查找 CountQuota 类型的 tracker
+                    for t in client.provider.quotas.trackers:
+                        from providers.quota import CountQuota
+                        if isinstance(t, CountQuota):
+                            daily_remaining = t.daily_remaining
+                            daily_limit = t.daily_limit
+                            break
+                else:
+                    daily_remaining = client.daily_requests_remaining
+                    daily_limit = client.daily_requests_limit
                 break
     return {"ok": True, "usage": usage, "daily_remaining": daily_remaining, "daily_limit": daily_limit}
 

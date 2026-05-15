@@ -131,11 +131,7 @@ class AccountClient:
         self.auth_ok: bool | None = None       # True=认证通过, False=认证失败, None=未检查
         self.auth_checked_at: float = 0        # 上次检查时间戳
         self.auth_error: str = ""              # 最近一次检查的错误信息
-        # ModelScope 风格配额状态（从响应头同步）
-        # 默认每日限额 2000，首次请求前使用默认值，请求后根据响应头更新
-        self.daily_requests_limit: int = 2000
-        self.daily_requests_remaining: int = 2000
-        self.model_daily_remaining: dict[str, int] = {}
+
 
     async def is_available(self, record_request: bool = True) -> bool:
         """检查是否可用"""
@@ -158,13 +154,7 @@ class AccountClient:
             if self.tpm_limit > 0 and sum(n for _, n in self._token_usages) >= self.tpm_limit:
                 return False
 
-            if self.daily_requests_remaining <= 0:
-                logger.debug(f"[Quota] 账号 {self.username} 达到 ModelScope 每日请求限额")
-                return False
-
             if record_request:
-                # 每次成功请求后减少默认剩余额度（直到响应头更新真实值）
-                self.daily_requests_remaining -= 1
                 self._requests.append(now)
             return True
 
@@ -179,40 +169,6 @@ class AccountClient:
     def set_cooldown(self, seconds: int = 60):
         """设置冷却时间（429 后暂时不可用）"""
         self._cooldown_until = time.time() + seconds
-
-    def is_model_available(self, model_id: str) -> bool:
-        """检查指定模型是否还有每日剩余额度"""
-        remaining = self.model_daily_remaining.get(model_id, 500)  # 默认模型每日限额 500
-        if remaining <= 0:
-            logger.debug(f"[Quota] 账号 {self.username} 模型 {model_id} 达到 ModelScope 每日限额")
-            return False
-        return True
-
-    def update_quota_from_headers(self, headers: dict, model_id: str | None = None):
-        """从 ModelScope 风格响应头更新每日配额（大小写不敏感）"""
-        headers_lower = {k.lower(): v for k, v in headers.items()}
-
-        remaining = headers_lower.get('modelscope-ratelimit-requests-remaining')
-        if remaining is not None:
-            try:
-                self.daily_requests_remaining = int(remaining)
-            except (ValueError, TypeError):
-                pass
-
-        limit = headers_lower.get('modelscope-ratelimit-requests-limit')
-        if limit is not None:
-            try:
-                self.daily_requests_limit = int(limit)
-            except (ValueError, TypeError):
-                pass
-
-        if model_id:
-            model_remaining = headers_lower.get('modelscope-ratelimit-model-requests-remaining')
-            if model_remaining is not None:
-                try:
-                    self.model_daily_remaining[model_id] = int(model_remaining)
-                except (ValueError, TypeError):
-                    pass
 
     @property
     def username(self) -> str:
@@ -646,7 +602,7 @@ class ModelClientPool:
                 if (provider_name, account_client.username) in exclude_accounts:
                     continue
 
-                if await account_client.is_available(record_request=False) and account_client.is_model_available(model_id):
+                if await account_client.is_available(record_request=False):
                     available_clients.append((provider_name, account_client))
 
         if not available_clients:
@@ -662,15 +618,10 @@ class ModelClientPool:
             item for item in weighted_clients
             for _ in range(item[1].weight)
         ])
-        if not await account_client.is_available() or not account_client.is_model_available(model_id):
+        if not await account_client.is_available():
             # 当前选中的已被占满，递归重试（排除已知不可用的）
             exclude_accounts.append((provider_name, account_client.username))
             return await cls._get_available_client_with_provider(model_id, exclude_accounts)
-        
-        # 减少模型每日剩余额度（默认500，响应头会更新真实值）
-        if model_id not in account_client.model_daily_remaining:
-            account_client.model_daily_remaining[model_id] = 500
-        account_client.model_daily_remaining[model_id] -= 1
 
         # 记录账号每日模型使用次数
         from datetime import datetime

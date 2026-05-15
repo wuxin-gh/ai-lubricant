@@ -12,6 +12,7 @@ from loguru import logger
 from message_utils import generate_completion_id
 from model_metadata import apply_model_metadata
 from providers.base import BaseProvider
+from providers.quota import CompositeQuota, BalanceQuota, TPMRPMQuota
 
 
 class CustomProvider(BaseProvider):
@@ -41,6 +42,14 @@ class CustomProvider(BaseProvider):
         self.api_key = kwargs.get("api_key") or kwargs.get("key") or password
         self._last_balance = None
         self._balance_checked_at = 0
+
+        self.quotas = CompositeQuota()
+        if self.balance_config and self.balance_config.get("enabled"):
+            self.quotas.add(BalanceQuota(self.balance_config))
+        rpm = int(kwargs.get("rpm_per_account", 0))
+        tpm = int(kwargs.get("tpm_limit", 0))
+        if rpm > 0 or tpm > 0:
+            self.quotas.add(TPMRPMQuota(rpm=rpm, tpm=tpm))
 
     def is_init(self) -> bool:
         return bool(self.api_key and self.base_url)
@@ -126,6 +135,9 @@ class CustomProvider(BaseProvider):
                     return True, balance, ""
         except Exception as e:
             return False, None, f"余额查询异常: {e}"
+
+    def update_quota_from_headers(self, headers: dict) -> None:
+        self.quotas.update_from_headers(headers)
 
     async def _fetch_models_from_api(self) -> list[dict]:
         if not self.base_url:
