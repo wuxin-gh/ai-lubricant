@@ -994,10 +994,12 @@ async function showAccountDailyUsage(username, modelQuota, event) {
     const r = await api(`/admin/accounts/${encodeURIComponent(username)}/daily-usage`);
     const usage = r.usage || [];
     const quotaEntries = Object.entries(modelQuota || {});
+    const dailyLimit = r.daily_limit || 2000;
+    const dailyRemaining = r.daily_remaining || dailyLimit;
     let html = '';
 
     const defaultLimit = 500;
-    const totalLimit = 2000;
+    const totalLimit = dailyLimit;
 
     // Build model stats from quota data (model_daily_remaining passed from caller)
     // modelQuota format: {model_id: remaining_count}
@@ -1027,7 +1029,7 @@ async function showAccountDailyUsage(username, modelQuota, event) {
     });
 
     const statsList = Object.values(modelStats);
-    const totalUsed = statsList.reduce((sum, s) => sum + s.used, 0);
+    const totalUsed = dailyLimit - dailyRemaining;
 
     if (statsList.length === 0) {
       html = '<div style="padding:20px;text-align:center;color:var(--text2)">今日暂无使用记录</div>';

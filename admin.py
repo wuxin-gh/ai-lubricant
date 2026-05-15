@@ -1020,7 +1020,15 @@ async def get_account_daily_usage(username: str, token: str = Header(None, alias
     """获取指定账号今日在各渠道的使用次数"""
     await _require_admin(token)
     usage = ModelClientPool.get_account_daily_usage(username)
-    return {"ok": True, "usage": usage}
+    daily_remaining = 2000
+    daily_limit = 2000
+    for pool in ModelClientPool._provider_pools.values():
+        for c in pool.clients:
+            if c.username == username:
+                daily_remaining = c.daily_requests_remaining
+                daily_limit = c.daily_requests_limit
+                break
+    return {"ok": True, "usage": usage, "daily_remaining": daily_remaining, "daily_limit": daily_limit}
 
 
 @router.post("/providers/{name}/accounts/{username}/init")
