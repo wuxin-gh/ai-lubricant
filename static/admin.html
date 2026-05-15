@@ -140,7 +140,7 @@ a{color:var(--blue);text-decoration:none}
 .chart-pie .legend-color{width:10px;height:10px;border-radius:2px}
 /* ====== 弹窗 ====== */
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;display:flex;align-items:center;justify-content:center;animation:fadeIn .15s}
-.modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);width:540px;max-height:88vh;overflow-y:auto;box-shadow:0 12px 44px rgba(0,0,0,.6);animation:scaleIn .15s}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);width:800px;max-height:88vh;overflow-y:auto;box-shadow:0 12px 44px rgba(0,0,0,.6);animation:scaleIn .15s}
 .modal-header{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:var(--bg2);z-index:2}
 .modal-header h3{font-size:15px;font-weight:600;color:var(--textH)}
 .modal-header .close{background:none;border:none;color:var(--text2);font-size:22px;cursor:pointer;padding:0 4px;line-height:1}
@@ -203,6 +203,9 @@ a{color:var(--blue);text-decoration:none}
 
 /* kv row */
 .kv-row{display:flex;align-items:center;gap:12px;padding:9px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
+.kv-col{display:flex;flex-direction:column;gap:6px;padding:12px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
+.kv-col .key{font-weight:600;color:var(--blue);margin-bottom:2px}
+.kv-col .val{color:var(--textH)}
 .kv-row:last-child{border-bottom:none}
 .kv-row .key{width:180px;color:var(--text);flex-shrink:0}
 .kv-row .val{color:var(--textH);flex:1}
@@ -229,9 +232,11 @@ a{color:var(--blue);text-decoration:none}
   <div class="login-box">
     <h1>Model API</h1>
     <div class="desc">配置管理后台</div>
+    <form onsubmit="event.preventDefault();doLogin();">
     <input class="inp" type="password" id="loginPwd" placeholder="请输入管理密码" onkeydown="if(event.key==='Enter')doLogin()">
     <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text2);margin-bottom:14px;cursor:pointer"><input type="checkbox" id="loginRemember" style="accent-color:var(--blue)"> 记住我</label>
     <button class="btn" onclick="doLogin()">登录</button>
+    </form>
     <div class="err" id="loginErr"></div>
   </div>
 </div>
@@ -320,7 +325,7 @@ async function api(url, opts={}) {
   opts.headers = opts.headers || {};
   if (S.token) opts.headers['Authorization'] = 'Bearer ' + S.token;
   const r = await fetch(url, opts);
-  if (r.status === 401 && S.token) { doLogout(); throw new Error('会话过期'); }
+  if (r.status === 401 && S.token) { clearLoginState(); throw new Error('会话过期'); }
   const text = await r.text();
   if (!r.ok) throw new Error(text || r.statusText);
   return text ? JSON.parse(text) : null;
@@ -338,6 +343,7 @@ function toast(msg, type='success') {
 // ==================== 弹窗 ====================
 function openModal(title, bodyHtml, onSave) {
   const container = document.getElementById('modalContainer');
+  const saveBtn = onSave ? '<button class="btn primary" id="modalSaveBtn">保存</button>' : '';
   container.innerHTML = `
     <div class="modal-overlay" onclick="if(event.target===this)closeModal()">
       <div class="modal">
@@ -345,14 +351,15 @@ function openModal(title, bodyHtml, onSave) {
         <div class="modal-body">${bodyHtml}</div>
         <div class="modal-footer">
           <button class="btn" onclick="closeModal()">取消</button>
-          <button class="btn primary" id="modalSaveBtn">保存</button>
+          ${saveBtn}
         </div>
       </div>
     </div>`;
-  document.getElementById('modalSaveBtn').onclick = async () => {
-    document.getElementById('modalSaveBtn').disabled = true;
+  const btn = document.getElementById('modalSaveBtn');
+  if (btn) btn.onclick = async () => {
+    btn.disabled = true;
     try { await onSave(); closeModal(); } catch(e) { toast(e.message, 'error'); }
-    document.getElementById('modalSaveBtn').disabled = false;
+    btn.disabled = false;
   };
 }
 function closeModal() { document.getElementById('modalContainer').innerHTML = ''; }
@@ -363,6 +370,26 @@ function toggleHtml(checked, id, cls='') {
 }
 
 // ==================== 登录 ====================
+function getStoredToken() {
+  return localStorage.getItem('adminToken') || sessionStorage.getItem('adminToken') || '';
+}
+
+function clearLoginState() {
+  S.token = '';
+  localStorage.removeItem('adminToken');
+  localStorage.removeItem('adminRemember');
+  sessionStorage.removeItem('adminToken');
+  document.getElementById('loginPage').style.display = 'flex';
+  document.getElementById('mainApp').style.display = 'none';
+}
+
+async function enterApp(page='dashboard') {
+  document.getElementById('loginPage').style.display = 'none';
+  document.getElementById('mainApp').style.display = 'flex';
+  await loadProviderNav();
+  navTo(page);
+}
+
 async function doLogin() {
   const pwd = document.getElementById('loginPwd').value;
   const remember = document.getElementById('loginRemember').checked;
@@ -380,23 +407,22 @@ async function doLogin() {
     if (remember) {
       localStorage.setItem('adminToken', data.token);
       localStorage.setItem('adminRemember', '1');
+      sessionStorage.removeItem('adminToken');
     } else {
       localStorage.removeItem('adminToken');
       localStorage.removeItem('adminRemember');
+      sessionStorage.setItem('adminToken', data.token);
     }
-    document.getElementById('loginPage').style.display = 'none';
-    document.getElementById('mainApp').style.display = 'flex';
-    loadProviderNav();
-    navTo('dashboard');
+    await enterApp('dashboard');
   } catch(e) { errEl.textContent = '网络错误: '+e.message; btn.disabled = false; }
 }
 
 async function doLogout() {
-  try { await api('/admin/logout', {method:'POST'}); } catch(e) {}
-  S.token = '';
-  localStorage.removeItem('adminToken');
-  document.getElementById('loginPage').style.display = 'flex';
-  document.getElementById('mainApp').style.display = 'none';
+  const token = S.token;
+  try {
+    if (token) await fetch('/admin/logout', {method:'POST',headers:{'Authorization':'Bearer '+token}});
+  } catch(e) {}
+  clearLoginState();
 }
 
 // ==================== 修改密码 ====================
@@ -514,7 +540,7 @@ async function renderDashboard() {
             <span>可用 ${authOk}/${total}</span>
             ${cooldown>0?`<span style="color:var(--yellow)">冷却 ${cooldown}</span>`:''}
             ${off>0?`<span style="color:var(--text2)">停用 ${off}</span>`:''}
-            <span style="color:var(--text2)">RPM: ${p.rate_limit?.requests_per_minute_per_account||p.rate_limit?.rpm_per_account||30}</span>
+            <div class="tag-row" style="margin-top:4px">${(p.models||[]).slice(0,6).map(m=>`<span class="tag-item" title="${escAttr(m.id||m)}">${esc(m.id||m)}</span>`).join('') || '<span style="color:var(--text2)">暂无模型</span>'}</div>
           </div>
         </div>
       </div>
@@ -551,6 +577,281 @@ async function renderDashboard() {
 }
 
 // ==================== 渠道详情 ====================
+// 渠道类型判断
+function getChannelViewType(p) {
+  if (p.type === 'modelscope') return 'modelscope';
+  if (p.custom_channel) return 'custom';
+  return 'builtin';
+}
+
+function renderChannelLayout(name, p, viewType, ctx) {
+  return `<div style="display:flex;flex-direction:row;gap:14px;margin-bottom:14px;align-items:start">
+    <div style="flex:1">${renderChannelConfig(name, p, viewType, ctx)}</div>
+    <div style="flex:1">${renderModelConfig(name, p, viewType, ctx)}</div>
+  </div>`;
+}
+
+function renderChannelConfig(name, p, viewType, ctx) {
+  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
+  
+  switch (viewType) {
+    case 'builtin':
+      return buildBuiltinChannelConfig(name, p, ctx);
+    case 'modelscope':
+      return buildModelscopeChannelConfig(name, p, ctx);
+    case 'custom':
+      return buildCustomChannelConfig(name, p, ctx);
+    default:
+      return '<div class="card"><div class="card-body">未知渠道类型</div></div>';
+  }
+}
+
+function buildBuiltinChannelConfig(name, p, ctx) {
+  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
+  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
+    <div style="display:flex;align-items:center;gap:8px">
+      <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
+      <button class="btn sm" onclick="navTo('test-model')">模型测试</button>
+      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
+      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
+    </div>
+  </div><div class="card-body">
+    <div class="kv-col">
+      <span class="key">渠道备注</span>
+      <span class="val">${esc(p.remark || '-')}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">账号状态</span>
+      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">账号默认优先级 / 权重</span>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+        <span style="font-size:12px;color:var(--text2)">优先级</span>
+        <input type="number" id="prioVal" value="${p.account_priority ?? 0}" style="width:80px">
+        <span style="font-size:12px;color:var(--text2)">权重</span>
+        <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:80px">
+      </div>
+    </div>
+    <div class="kv-col">
+      <span class="key">自动清理过期对话</span>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+        ${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}
+        <span style="font-size:12px;color:var(--text2)">超过</span>
+        <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:60px" placeholder="小时">
+        <span style="font-size:12px;color:var(--text2)">小时</span>
+      </div>
+    </div>
+  </div></div>`;
+}
+
+function buildModelscopeChannelConfig(name, p, ctx) {
+  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
+  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
+    <div style="display:flex;align-items:center;gap:8px">
+      <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
+      <button class="btn sm" onclick="navTo('test-model')">模型测试</button>
+      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
+      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
+    </div>
+  </div><div class="card-body">
+    <div class="kv-col">
+      <span class="key">渠道备注</span>
+      <span class="val">${esc(p.remark || '-')}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">协议 / 地址</span>
+      <span class="val">${p.protocol ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">账号状态</span>
+      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">每日请求限额 (TPM)</span>
+      <span class="val" style="font-family:var(--fontM);font-weight:600;color:var(--blue)">2000</span>
+      <div style="font-size:11px;color:var(--text2);margin-top:2px">每账号每日 TPM 硬编码限制</div>
+    </div>
+  </div></div>`;
+}
+
+function buildCustomChannelConfig(name, p, ctx) {
+  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
+  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
+    <div style="display:flex;align-items:center;gap:8px">
+      <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
+      <button class="btn sm" onclick="navTo('test-model')">模型测试</button>
+      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
+      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
+    </div>
+  </div><div class="card-body">
+    <div class="kv-col">
+      <span class="key">渠道备注</span>
+      <span class="val">${esc(p.remark || '-')}</span>
+      <div style="display:flex;gap:6px;margin-top:4px">
+        <button class="btn sm" onclick="showCustomConfig('${name}')">编辑渠道配置</button>
+        <button class="btn sm" onclick="refreshProviderModels('${name}')">刷新模型</button>
+        <button class="btn sm" onclick="healthCheckProvider('${name}')">检测渠道</button>
+      </div>
+    </div>
+    <div class="kv-col">
+      <span class="key">协议 / 地址</span>
+      <span class="val">${p.protocol ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">账号状态</span>
+      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
+    </div>
+  </div></div>`;
+}
+
+function renderModelConfig(name, p, viewType, ctx) {
+  const modelList = p.models || [];
+  const aliases = p.model_aliases || {};
+  const whitelist = p.model_whitelist || [];
+  
+  const allModels = new Map();
+  modelList.forEach(m => {
+    const id = typeof m === 'object' ? (m.id || m.name) : m;
+    allModels.set(id, { id, aliasTo: aliases[id] || '', inWhitelist: whitelist.includes(id), source: 'model' });
+  });
+  Object.entries(aliases).forEach(([k, v]) => {
+    if (!allModels.has(k)) {
+      allModels.set(k, { id: k, aliasTo: v, inWhitelist: whitelist.includes(k), source: 'alias' });
+    } else {
+      allModels.get(k).aliasTo = v;
+    }
+  });
+  whitelist.forEach(id => {
+    if (!allModels.has(id)) {
+      allModels.set(id, { id, aliasTo: aliases[id] || '', inWhitelist: true, source: 'whitelist' });
+    }
+  });
+  
+  const modelRows = Array.from(allModels.values());
+  const isReadonly = viewType === 'builtin';
+  const showOpBtns = viewType !== 'builtin';
+  const showFetchBtn = viewType === 'modelscope';
+  
+  return `<div class="card"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px">
+    ${isReadonly ? '' : '<button class="btn sm" onclick="addModelRow(\''+name+'\')">+ 增加</button>'}
+    ${showFetchBtn ? `<button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>` : ''}
+  </div></div><div class="card-body">
+    <div style="max-height:100%;overflow-y:auto;overflow-x:auto">
+      <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr style="border-bottom:1px solid var(--border)">
+          <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">模型名</th>
+          <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">原模型名</th>
+          ${showOpBtns ? '<th style="text-align:left;padding:8px;color:var(--textH);font-weight:600;width:100px">操作</th>' : ''}
+        </tr></thead>
+        <tbody>
+          ${modelRows.map((m, idx) => `<tr style="border-bottom:1px solid rgba(255,255,255,.03)" data-model-id="${escAttr(m.id)}" data-source="${m.source}">
+            <td style="padding:8px"><input class="model-input-id" value="${esc(m.id)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+            <td style="padding:8px"><input class="model-input-alias" value="${esc(m.aliasTo)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
+            ${showOpBtns ? `<td style="padding:8px">
+              <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
+              <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
+            </td>` : ''}
+          </tr>`).join('')}
+          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="${showOpBtns?'3':'2'}" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
+        </tbody>
+      </table>
+    </div>
+    ${viewType !== 'builtin' ? `<div style="margin-top:10px;font-size:11px;color:var(--text2)">提示：模型名填写对外暴露的模型ID；原模型名填写上游实际模型ID（别名映射）。保存时同时更新白名单与别名。</div>` : ''}
+  </div></div>`;
+}
+
+async function saveChannelConfig(name) {
+  const p = S.providers.find(x => x.name === name);
+  if (!p) { toast('渠道不存在', 'error'); return; }
+  const viewType = getChannelViewType(p);
+  toast('正在保存...', 'success');
+  await doSaveChannelConfig(name, viewType);
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+}
+
+async function doSaveChannelConfig(name, viewType) {
+  try {
+    if (viewType === 'builtin') {
+      const prio = parseInt(document.getElementById('prioVal')?.value) || 0;
+      const weight = parseInt(document.getElementById('weightVal')?.value) || 0;
+      await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_priority:prio,account_weight:weight})});
+
+      const clearToggle = document.getElementById('clearConvToggle');
+      if (clearToggle) {
+        const enabled = clearToggle.querySelector('input')?.checked || false;
+        const age = parseInt(document.getElementById('clearConvAge')?.value) || 2;
+        await api(`/admin/providers/${name}/clear-conversation?enabled=${enabled}&max_age_hours=${age}`, {method:'PUT'});
+      }
+
+      const aliases = collectModelAliases(name);
+      await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
+
+      const whitelist = collectModelWhitelist(name);
+      if (whitelist.length > 0) {
+        await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(whitelist)});
+      }
+    } else {
+      const tbody = document.querySelector(`#modelTable-${name} tbody`);
+      const models = [];
+      const aliases = {};
+      const whitelist = [];
+      const seen = new Set();
+      if (tbody) {
+        tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
+          const idInput = tr.querySelector('.model-input-id');
+          const aliasInput = tr.querySelector('.model-input-alias');
+          const id = idInput?.value.trim();
+          const alias = aliasInput?.value.trim();
+          if (!id || seen.has(id)) return;
+          seen.add(id);
+          models.push({ id, name: id });
+          whitelist.push(id);
+          if (alias) aliases[alias] = id;
+        });
+      }
+      const cfg = await api(`/admin/config/providers/${name}`);
+      cfg.custom_models = models;
+      cfg.model_aliases = aliases;
+      cfg.model_whitelist = whitelist;
+      await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+    }
+    toast('配置已保存', 'success');
+  } catch(e) {
+    toast(`保存失败: ${e.message}`, 'error');
+    throw e;
+  }
+}
+
+function collectModelAliases(name) {
+  const aliases = {};
+  const tbody = document.querySelector(`#modelTable-${name} tbody`);
+  if (tbody) {
+    tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
+      const idInput = tr.querySelector('.model-input-id');
+      const aliasInput = tr.querySelector('.model-input-alias');
+      const id = idInput?.value.trim();
+      const alias = aliasInput?.value.trim();
+      if (id && alias) aliases[alias] = id;
+    });
+  }
+  return aliases;
+}
+
+function collectModelWhitelist(name) {
+  const whitelist = [];
+  const tbody = document.querySelector(`#modelTable-${name} tbody`);
+  if (tbody) {
+    tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
+      const idInput = tr.querySelector('.model-input-id');
+      const id = idInput?.value.trim();
+      if (id) whitelist.push(id);
+    });
+  }
+  return whitelist;
+}
+
 async function renderProviderDetail(name) {
   S.providers = await api('/admin/providers');
   const p = S.providers.find(x => x.name === name);
@@ -567,82 +868,13 @@ async function renderProviderDetail(name) {
   const enabledAccounts = (p.accounts||[]).filter(a=>a.switch!==false).length;
   const initFailed = enabledAccounts > 0 && okAccounts === 0;
   const statusBadge = initFailed ? '<span class="status-badge err">初始化失败</span>' : (p.enabled ? '<span class="status-badge ok">运行中</span>' : '<span class="status-badge warn">已禁用</span>');
-  const modelTags = (p.models || p.model_whitelist || []).slice(0,30).map(m=>`<span class="model-tag">${esc(typeof m === 'object' ? (m.id || m.name || JSON.stringify(m)) : m)}</span>`).join('') || '<span style="font-size:12px;color:var(--text2)">暂无模型</span>';
-  // 渠道配置 + 模型管理 并列布局
-  html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px">`;
-
-  // 渠道配置区
-  html += `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
-    <div style="display:flex;align-items:center;gap:8px">
-      <button class="btn sm" onclick="navTo('test-model')">模型测试</button>
-      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
-      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
-    </div>
-  </div><div class="card-body">
-    <div class="kv-row">
-      <span class="key">渠道备注</span>
-      <span class="val">${esc(p.remark || '-')}</span>
-      ${p.custom_channel ? `<button class="btn sm" onclick="showCustomConfig('${name}')">编辑渠道配置</button>` : ''}
-      <button class="btn sm" onclick="refreshProviderModels('${name}')">刷新模型</button>
-      <button class="btn sm" onclick="healthCheckProvider('${name}')">检测渠道</button>
-    </div>
-    <div class="kv-row">
-      <span class="key">协议 / 地址</span>
-      <span class="val">${p.custom_channel ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
-    </div>
-    <div class="kv-row">
-      <span class="key">账号状态</span>
-      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
-    </div>
-    <div class="kv-row">
-      <span class="key">账号默认优先级</span>
-      <input type="number" id="prioVal" value="${p.account_priority ?? 0}" style="width:80px">
-      <span class="key" style="margin-left:12px">权重</span>
-      <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:80px">
-      <button class="btn sm" onclick="updatePriorityWeight('${name}')">应用</button>
-    </div>
-    ${name === 'modelscope' || p.custom_channel ? '' : `<div class="kv-row">
-      <span class="key">自动清理过期对话</span>
-      ${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}
-      <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:60px" placeholder="小时">
-      <button class="btn sm" onclick="updateClearConv('${name}')">应用</button>
-    </div>`}
-  </div></div>`;
-
-  // 模型管理卡片（合并：白名单 + 别名 + 模型列表）
-  const modelList = p.models || [];
-  html += `<div class="card"><div class="card-header"><h3>模型管理</h3><span class="meta">白名单 ${(p.model_whitelist||[]).length} 个 · 别名 ${Object.keys(p.model_aliases||{}).length} 条 · 模型 ${modelList.length} 个</span></div><div class="card-body" style="max-height:500px;overflow-y:auto">
-    <div style="margin-bottom:14px">
-      <div style="font-size:12px;font-weight:600;color:var(--textH);margin-bottom:6px">模型白名单</div>
-      <div class="tag-row">${(p.model_whitelist||[]).map(m=>`<span class="tag-item">${m}<span class="remove" onclick="removeWhitelist('${name}','${m.replace(/'/g,"\\'")}')">&times;</span></span>`).join('')||'<span style="font-size:12px;color:var(--text2)">空（不限制模型）</span>'}</div>
-      <div style="display:flex;gap:6px;margin-top:8px">
-        <input placeholder="添加模型ID..." id="wlInput" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none" onkeydown="if(event.key==='Enter')addWhitelist('${name}')">
-        <button class="btn sm" onclick="addWhitelist('${name}')">添加</button>
-      </div>
-    </div>
-    <div style="margin-bottom:14px">
-      <div style="font-size:12px;font-weight:600;color:var(--textH);margin-bottom:6px">模型别名</div>
-      <div style="max-height:120px;overflow-y:auto">
-        ${Object.entries(p.model_aliases||{}).map(([k,v])=>`<div class="kv-row" style="margin-bottom:4px"><span class="key" style="font-family:var(--fontM);color:var(--blue)">${k}</span><span style="color:var(--text2)">→</span><span class="val" style="font-family:var(--fontM)">${v}</span><button class="btn sm danger" onclick="removeAlias('${name}','${k}')">删除</button></div>`).join('')||'<div style="font-size:12px;color:var(--text2);padding:8px 0">暂无别名</div>'}
-      </div>
-      <div style="display:flex;gap:6px;margin-top:8px">
-        <input placeholder="原始模型名" id="aliasFrom" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none">
-        <input placeholder="映射到" id="aliasTo" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none">
-        <button class="btn sm" onclick="addAlias('${name}')">添加</button>
-      </div>
-    </div>
-    <div>
-      <div style="font-size:12px;font-weight:600;color:var(--textH);margin-bottom:6px">模型列表</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow-y:auto">
-        ${modelList.map(m => `<span class="tag-item" title="${esc(m.id)}">${esc(m.id)}</span>`).join('') || '<span style="font-size:12px;color:var(--text2)">暂无模型</span>'}
-      </div>
-    </div>
-  </div></div>`;
-
-  html += `</div>`;
+  const viewType = getChannelViewType(p);
+  
+  // 渠道配置 + 模型管理 并排布局
+  html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge});
 
   // 账号列表
-  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button></div></div><div class="card-body">
+  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button></div></div><div class="card-body">
     <div class="accounts-toolbar">
       <input class="search" placeholder="搜索用户名..." oninput="filterAccounts('${name}')" id="accountSearch">
       <button class="filter-btn ${S.filter==='all'?'active':''}" onclick="setFilter('${name}','all')">全部</button>
@@ -701,6 +933,8 @@ function renderAccountList(name) {
 
     const rpmPct = a.rpm_limit > 0 ? (a.rpm_used / a.rpm_limit * 100) : 0;
     const barClass = rpmPct > 70 ? 'high' : rpmPct > 40 ? 'mid' : 'low';
+    const tpmPct = a.tpm_limit > 0 ? (a.tpm_used / a.tpm_limit * 100) : 0;
+    const tpmBarClass = tpmPct > 70 ? 'high' : tpmPct > 40 ? 'mid' : 'low';
 
     return `<div class="account-card">
       <div class="a-left">
@@ -712,10 +946,10 @@ function renderAccountList(name) {
               ? (a.auth === true ? (a.cooldown ? '<span class="tag warn">冷却中</span>' : '<span class="tag on"><span class="dot-sm green"></span>正常</span>') : a.auth === false ? (a.auth_error ? `<span class="tag warn" title="${a.auth_error.replace(/"/g,'&quot;')}"><span class="dot-sm yellow"></span>${a.auth_error.slice(0,30)}</span>` : '<span class="tag warn"><span class="dot-sm yellow"></span>未认证</span>') : '<span class="tag" style="color:var(--text2)"><span class="dot-sm gray"></span>待检查</span>')
               : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
-            ${a.switch ? `<span class="bar"><span class="bar-bg"><span class="bar-fill ${barClass}" style="width:${Math.min(100,rpmPct)}%"></span></span>RPM ${a.rpm_used}/${a.rpm_limit}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
-            ${a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue)">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
-            ${a.model_daily_remaining && typeof a.model_daily_remaining === 'object' && Object.keys(a.model_daily_remaining).length > 0 ? `<span style="color:var(--green);font-size:11px">模型配额 ${Object.entries(a.model_daily_remaining).map(([k,v])=>`${k}:${v}`).join(', ')}</span>` : ''}
+            ${a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
+            ${a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
+            ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
             ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
             ${a.disable_reason ? `<span style="color:var(--red)" title="${escAttr(a.disable_reason)}">${esc(a.disable_reason).slice(0,30)}</span>` : ''}
@@ -725,7 +959,7 @@ function renderAccountList(name) {
       </div>
       <div class="a-actions">
         ${toggleHtml(a.switch, 'sw_'+i, 'on')}
-        ${p.custom_channel || name === 'modelscope' ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
+        ${p.custom_channel || p.type === 'modelscope' ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
         <button class="btn sm" onclick="editAccount('${name}','${a.username.replace(/'/g,"\\'")}')">编辑</button>
         <button class="btn sm" onclick="showTestAccounts('${name}','${a.username.replace(/'/g,"\\'")}')">测试</button>
         <button class="btn sm danger" onclick="deleteAccount('${name}','${a.username.replace(/'/g,"\\'")}')">删除</button>
@@ -752,6 +986,88 @@ function filterAccounts(name) {
   renderAccountList(name);
 }
 
+async function showAccountDailyUsage(username, modelQuota, event) {
+  event.stopPropagation();
+  try {
+    const r = await api(`/admin/accounts/${encodeURIComponent(username)}/daily-usage`);
+    const usage = r.usage || [];
+    const quotaEntries = Object.entries(modelQuota || {});
+    let html = '';
+
+    const defaultLimit = 500;
+    const totalLimit = 2000;
+
+    // Build model stats from quota data (model_daily_remaining passed from caller)
+    // modelQuota format: {model_id: remaining_count}
+    const modelStats = {};
+
+    quotaEntries.forEach(([model, remaining]) => {
+      const rem = parseInt(remaining) || 0;
+      modelStats[model] = {
+        model: model,
+        used: defaultLimit - rem,
+        limit: defaultLimit
+      };
+    });
+
+    // Update with actual usage if available
+    usage.forEach(u => {
+      const model = u.model || u.provider || 'unknown';
+      if (modelStats[model]) {
+        modelStats[model].used = u.count || 0;
+      } else {
+        modelStats[model] = {
+          model: model,
+          used: u.count || 0,
+          limit: defaultLimit
+        };
+      }
+    });
+
+    const statsList = Object.values(modelStats);
+    const totalUsed = statsList.reduce((sum, s) => sum + s.used, 0);
+
+    if (statsList.length === 0) {
+      html = '<div style="padding:20px;text-align:center;color:var(--text2)">今日暂无使用记录</div>';
+    } else {
+      html += `<div style="margin-bottom:16px">
+        <div style="font-size:13px;font-weight:600;color:var(--textH);margin-bottom:8px">模型使用统计</div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          ${statsList.map(s => {
+            const pct = s.limit > 0 ? Math.min((s.used / s.limit) * 100, 100) : 0;
+            const barColor = pct > 80 ? 'var(--red)' : pct > 50 ? 'var(--yellow)' : 'var(--green)';
+            return `<div style="display:flex;align-items:center;gap:10px">
+              <div style="flex:1">
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                  <span style="font-size:12px;color:var(--textH)">${esc(s.model)}</span>
+                  <span style="font-size:12px;font-family:var(--fontM);color:var(--text2)">${s.used}/${s.limit}</span>
+                </div>
+                <div style="height:6px;background:var(--bg);border-radius:3px;overflow:hidden">
+                  <div style="height:100%;width:${pct}%;background:${barColor};border-radius:3px;transition:width 0.3s"></div>
+                </div>
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+
+      html += `<div style="padding:12px;background:var(--bg);border-radius:var(--radius);margin-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:13px;font-weight:600;color:var(--textH)">总计</span>
+          <span style="font-size:13px;font-family:var(--fontM);color:var(--blue)">${totalUsed}/${totalLimit}</span>
+        </div>
+        <div style="height:6px;background:var(--bg3);border-radius:3px;overflow:hidden;margin-top:8px">
+          <div style="height:100%;width:${Math.min((totalUsed/totalLimit)*100, 100)}%;background:var(--blue);border-radius:3px"></div>
+        </div>
+      </div>`;
+    }
+
+    openModal(`账号使用统计 - ${esc(username)}`, html, null);
+  } catch(e) {
+    toast('获取使用统计失败: ' + e.message, 'error');
+  }
+}
+
 // ==================== 渠道操作 ====================
 async function toggleProviderEnabled(name, enabled) {
   await api(`/admin/providers/${name}/enabled?enabled=${enabled}`, {method:'PUT'});
@@ -760,12 +1076,20 @@ async function toggleProviderEnabled(name, enabled) {
   renderProviderDetail(name);
 }
 
-async function updateRPM(name) {
-  const v = parseInt(document.getElementById('rpmVal').value) || 30;
-  await api(`/admin/providers/${name}/rate-limit?rpm_per_account=${v}`, {method:'PUT'});
-  toast(`RPM 已更新为 ${v}`, 'success');
+async function updateRateLimits(name) {
+  const rpm = parseInt(document.getElementById('rpmVal')?.value) || 0;
+  const tpm = parseInt(document.getElementById('tpmVal')?.value) || 0;
+  const tpmModel = parseInt(document.getElementById('tpmModelVal')?.value) || 0;
+  const cfg = await api(`/admin/config/providers/${name}`);
+  cfg.rate_limit = {
+    rpm_per_account: rpm,
+    tpm_per_account: tpm,
+    tpm_per_model: tpmModel
+  };
+  await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+  toast(`速率限制已更新: RPM=${rpm} TPM=${tpm} 每模型TPM=${tpmModel}`, 'success');
   S.providers = await api('/admin/providers');
-  renderAccountList(name);
+  renderProviderDetail(name);
 }
 
 async function updatePriorityWeight(name) {
@@ -1279,7 +1603,8 @@ async function showAddAccount(name) {
 }
 
 async function editAccount(name, username) {
-  // 先获取完整 JSON 配置
+  const p = S.providers.find(x => x.name === name);
+  const isModelScope = p && p.type === 'modelscope';
   const fullCfg = await api(`/admin/config/providers/${name}`);
   const acc = (fullCfg.accounts||[]).find(a => a.username === username);
   if (!acc) { toast('账号不存在', 'error'); return; }
@@ -1291,18 +1616,20 @@ async function editAccount(name, username) {
   Object.entries(acc).forEach(([k,v]) => {
     if (k === 'switch') return;
     if (k === 'priority' || k === 'weight') return;
+    if (isModelScope && k === 'password') return;
     if (k === 'proxy') {
       fields += `<div class="form-group"><label>代理（可选）</label>
         <select id="ef_proxy"><option value="">不使用代理</option>${proxyOpts}</select>
-        <input id="ef_proxy_custom" placeholder="或手动输入代理URL" value="${(v||'').replace(/"/g,'&quot;')}" style="margin-top:4px;font-size:12px;color:var(--text2)">
+        <input id="ef_proxy_custom" placeholder="或手动输入代理URL" value="${String(v||'').replace(/"/g,'&quot;')}" style="margin-top:4px;font-size:12px;color:var(--text2)">
         <div class="form-hint">可从代理池选择，也可手动输入</div></div>`;
       return;
     }
-    const isLong = typeof v === 'string' && v.length > 80;
+    const sv = String(v ?? '');
+    const isLong = sv.length > 80;
     if (isLong) {
-      fields += `<div class="form-group"><label>${k}</label><textarea id="ef_${k}" rows="3">${(v||'').replace(/</g,'&lt;')}</textarea></div>`;
+      fields += `<div class="form-group"><label>${k}</label><textarea id="ef_${k}" rows="3">${sv.replace(/</g,'&lt;')}</textarea></div>`;
     } else {
-      fields += `<div class="form-group"><label>${k}</label><input id="ef_${k}" value="${(v||'').replace(/"/g,'&quot;')}"></div>`;
+      fields += `<div class="form-group"><label>${k}</label><input id="ef_${k}" value="${sv.replace(/"/g,'&quot;')}"></div>`;
     }
   });
 
@@ -1311,6 +1638,7 @@ async function editAccount(name, username) {
     Object.keys(acc).forEach(k => {
       if (k === 'switch') { data.switch = acc.switch; return; }
       if (k === 'priority' || k === 'weight') return;
+      if (isModelScope && k === 'password') { data.password = acc.password; return; }
       if (k === 'proxy') {
         const el = document.getElementById('ef_proxy_custom');
         const sel = document.getElementById('ef_proxy');
@@ -1320,29 +1648,361 @@ async function editAccount(name, username) {
       const el = document.getElementById('ef_'+k);
       if (el) data[k] = el.value;
     });
-    // 写回完整配置
-    const newAccounts = (fullCfg.accounts||[]).map(a => a.username === username ? data : a);
-    fullCfg.accounts = newAccounts;
     await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast(`账号 ${username} 已更新`, 'success');
     S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
   });
 }
 
-async function showTestAccounts(name, username='') {
-  openModal(`测试账号 - ${name}`, `
-    <div class="form-group"><label>账号</label><input id="taUser" value="${escAttr(username)}" placeholder="留空则批量测试当前渠道所有账号"></div>
-    <div class="form-group"><label>模型</label><input id="taModel" placeholder="输入要测试的模型名"></div>
-    <div class="form-group"><label>测试类型</label><select id="taType"><option value="health">连通性</option><option value="chat">聊天</option><option value="stream">流式</option><option value="balance">余额</option></select></div>
-  `, async () => {
-    const body = {
-      username: document.getElementById('taUser').value.trim(),
-      model: document.getElementById('taModel').value.trim(),
-      test_type: document.getElementById('taType').value,
-    };
-    const r = await api(`/admin/providers/${name}/accounts/test`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    toast(`测试完成：${(r.results||[]).filter(x=>x.ok).length}/${(r.results||[]).length} 可用`, 'success');
+async function showTestAccounts(name, preselectedUsername='') {
+  const p = S.providers.find(x => x.name === name);
+  if (!p) return;
+  
+  const accounts = p.accounts || [];
+  const accountOpts = accounts.map(a => `<option value="${escAttr(a.username)}" ${a.username === preselectedUsername ? 'selected' : ''}>${esc(a.username)}</option>`).join('');
+  const models = p.models || [];
+  
+  const bodyHtml = `
+    <div style="display:flex;gap:12px;margin-bottom:16px">
+      <div class="form-group" style="flex:1;margin-bottom:0">
+        <label>选择账号</label>
+        <select id="taAccount">
+          ${accountOpts}
+        </select>
+      </div>
+      <div class="form-group" style="flex:1;margin-bottom:0">
+        <label>测试类型</label>
+        <select id="taType">
+          <option value="chat">聊天</option>
+          <option value="stream">流式</option>
+          <option value="health">连通性</option>
+        </select>
+      </div>
+    </div>
+    <div style="border:1px solid var(--border);border-radius:var(--radius);overflow:hidden">
+      <table style="width:100%;border-collapse:collapse">
+        <thead>
+          <tr style="background:var(--bg);font-size:12px;color:var(--text2)">
+            <th style="padding:8px 12px;text-align:left;width:40px"><input type="checkbox" id="taCheckAll" onclick="toggleCheckAllModels()"></th>
+            <th style="padding:8px 12px;text-align:left">模型名</th>
+            <th style="padding:8px 12px;text-align:left;width:250px">测试结果</th>
+            <th style="padding:8px 12px;text-align:right;width:60px">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${models.length > 0 ? models.map((m, i) => `
+            <tr style="border-top:1px solid var(--border);font-size:13px" data-model="${escAttr(m.id || m)}" data-idx="${i}">
+              <td style="padding:8px 12px"><input type="checkbox" class="ta-model-check" value="${escAttr(m.id || m)}" data-idx="${i}"></td>
+              <td style="padding:8px 12px">${esc(m.id || m)}</td>
+              <td style="padding:8px 12px" class="ta-result-cell" data-idx="${i}"><span style="color:var(--text2)">-</span></td>
+              <td style="padding:8px 12px;text-align:right"><button class="btn sm" onclick="testSingleModel('${name}', '${escAttr(m.id || m)}', ${i})">测试</button></td>
+            </tr>
+          `).join('') : '<tr><td colspan="4" style="padding:20px;text-align:center;color:var(--text2)">暂无模型</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  `;
+  
+  openModal(`模型测试 - ${name}`, bodyHtml, async () => {
+    const checked = [...document.querySelectorAll('.ta-model-check:checked')].map(cb => cb.value);
+    if (checked.length === 0) { toast('请至少选择一个模型', 'error'); return; }
+    await runBatchTest(name, checked);
   });
+  
+  // 修改底部按钮
+  setTimeout(() => {
+    const footer = document.querySelector('.modal-footer');
+    if (footer) {
+      footer.innerHTML = `
+        <button class="btn" onclick="closeModal()">取消测试</button>
+        <button class="btn" onclick="testCheckedModels('${name}')">测试勾选的模型</button>
+        <button class="btn primary" onclick="batchTestAll('${name}')">批量测试</button>
+      `;
+    }
+  }, 50);
+}
+
+function toggleCheckAllModels() {
+  const all = document.getElementById('taCheckAll').checked;
+  document.querySelectorAll('.ta-model-check').forEach(cb => cb.checked = all);
+}
+
+async function testSingleModel(name, model, idx) {
+  const account = document.getElementById('taAccount')?.value || '';
+  const type = document.getElementById('taType')?.value || 'chat';
+  await runTestAndShowResult(name, model, account, type, idx);
+}
+
+let _testAbortController = null;
+
+async function testCheckedModels(name) {
+  const checked = [...document.querySelectorAll('.ta-model-check:checked')];
+  if (checked.length === 0) { toast('请至少选择一个模型', 'error'); return; }
+  await runBatchTestConcurrent(name, checked.map(cb => ({ model: cb.value, idx: parseInt(cb.dataset.idx) })));
+}
+
+async function batchTestAll(name) {
+  const cbs = [...document.querySelectorAll('.ta-model-check')];
+  if (cbs.length === 0) { toast('没有可测试的模型', 'error'); return; }
+  await runBatchTestConcurrent(name, cbs.map(cb => ({ model: cb.value, idx: parseInt(cb.dataset.idx) })));
+}
+
+async function runBatchTest(name, checkedModels) {
+  const items = [];
+  for (const model of checkedModels) {
+    const cb = document.querySelector(`.ta-model-check[value="${CSS.escape(model)}"]`);
+    items.push({ model, idx: cb ? parseInt(cb.dataset.idx) : null });
+  }
+  await runBatchTestConcurrent(name, items);
+}
+
+async function runBatchTestConcurrent(name, items) {
+  if (_testAbortController) _testAbortController.abort();
+  _testAbortController = new AbortController();
+  const signal = _testAbortController.signal;
+
+  // 更新按钮为停止
+  const footer = document.querySelector('.modal-footer');
+  if (footer) {
+    const oldPrimary = footer.querySelector('.btn.primary');
+    if (oldPrimary) {
+      oldPrimary.textContent = '停止测试';
+      oldPrimary.onclick = () => { if (_testAbortController) _testAbortController.abort(); };
+      oldPrimary.classList.add('danger');
+      oldPrimary.classList.remove('primary');
+    }
+  }
+
+  const account = document.getElementById('taAccount')?.value || '';
+  const type = document.getElementById('taType')?.value || 'chat';
+  const CONCURRENCY = 5;
+
+  async function runOne(item) {
+    if (signal.aborted) return;
+    await runTestAndShowResult(name, item.model, account, type, item.idx, signal);
+  }
+
+  const queue = [...items];
+  const workers = Array.from({ length: CONCURRENCY }, async () => {
+    while (queue.length > 0 && !signal.aborted) {
+      const item = queue.shift();
+      await runOne(item);
+    }
+  });
+  await Promise.all(workers);
+
+  // 恢复按钮
+  if (footer) {
+    const btn = footer.querySelector('.btn.danger');
+    if (btn) {
+      btn.textContent = '批量测试';
+      btn.onclick = () => batchTestAll(name);
+      btn.classList.add('primary');
+      btn.classList.remove('danger');
+    }
+  }
+  _testAbortController = null;
+}
+
+async function runTestAndShowResult(name, model, username, testType, idx, signal) {
+  if (signal?.aborted) return;
+  const cell = idx !== null ? document.querySelector(`.ta-result-cell[data-idx="${idx}"]`) : null;
+  if (cell) {
+    cell.innerHTML = `<span style="color:var(--text2)">正在测试...</span>`;
+  }
+
+  try {
+    const body = { username, model, test_type: testType };
+    const r = await api(`/admin/providers/${name}/accounts/test`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if (signal?.aborted) return;
+    const result = (r.results || [])[0];
+    if (cell) {
+      if (result && result.ok) {
+        const preview = result.preview ? `<br><span style="color:var(--text2);font-size:11px;word-break:break-all">${esc(result.preview)}</span>` : '';
+        cell.innerHTML = `<span style="color:var(--green)">✓ 可用</span>${preview}`;
+      } else {
+        const statusCode = result && result.status_code ? `[${result.status_code}] ` : '';
+        const error = result && result.error ? result.error : '未知错误';
+        cell.innerHTML = `<span style="color:var(--red)">✗ 失败</span><br><span style="color:var(--text2);font-size:11px;word-break:break-all">${esc(statusCode + error)}</span>`;
+      }
+    }
+  } catch(e) {
+    if (signal?.aborted) return;
+    if (cell) {
+      cell.innerHTML = `<span style="color:var(--red)">✗ 失败</span><br><span style="font-size:11px;word-break:break-all">${esc(e.message)}</span>`;
+    }
+  }
+}
+
+async function addCustomModel(name) {
+  const input = document.getElementById('addModelInput');
+  const modelId = input?.value.trim();
+  if (!modelId) { toast('请输入模型ID', 'error'); return; }
+  
+  try {
+    const cfg = await api(`/admin/config/providers/${name}`);
+    const models = cfg.custom_models || [];
+    if (models.some(m => (m.id || m) === modelId)) { toast('模型已存在', 'error'); return; }
+    
+    models.push({ id: modelId, name: modelId });
+    cfg.custom_models = models;
+    
+    await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+    toast(`模型 ${modelId} 已添加`, 'success');
+    S.providers = await api('/admin/providers');
+    renderProviderDetail(name);
+  } catch(e) {
+    toast(`添加失败: ${e.message}`, 'error');
+  }
+}
+
+async function fetchModelListFromAPI(name) {
+  try {
+    toast('正在获取模型列表...', 'success');
+    const r = await api(`/admin/providers/${name}/refresh-models`, {method:'POST'});
+    
+    // 等待刷新完成
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    S.providers = await api('/admin/providers');
+    const p = S.providers.find(x => x.name === name);
+    
+    if (!p || !p.models || p.models.length === 0) {
+      toast('未获取到模型列表', 'error');
+      return;
+    }
+    
+    // 弹框选择模型
+    const modelOpts = p.models.map((m, i) => `
+      <div style="display:flex;align-items:center;gap:8px;padding:8px;border-bottom:1px solid var(--border)">
+        <input type="checkbox" id="fetchModel_${i}" value="${escAttr(m.id || m)}" style="accent-color:var(--blue)">
+        <label for="fetchModel_${i}" style="flex:1;font-size:13px;color:var(--textH);cursor:pointer">${esc(m.id || m)}</label>
+        <input placeholder="别名（可选）" id="fetchAlias_${i}" style="width:200px;padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--textH);font-size:12px;outline:none">
+      </div>
+    `).join('');
+    
+    openModal(`选择要添加的模型 - ${name}`, `
+      <div style="max-height:400px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius)">
+        ${modelOpts}
+      </div>
+    `, async () => {
+      const selected = [];
+      p.models.forEach((m, i) => {
+        const cb = document.getElementById(`fetchModel_${i}`);
+        if (cb && cb.checked) {
+          const aliasInput = document.getElementById(`fetchAlias_${i}`);
+          selected.push({ id: m.id || m, alias: aliasInput?.value.trim() || '' });
+        }
+      });
+      
+      if (selected.length === 0) { toast('请至少选择一个模型', 'error'); return; }
+      
+      const cfg = await api(`/admin/config/providers/${name}`);
+      const models = cfg.custom_models || [];
+      const aliases = cfg.model_aliases || {};
+      
+      for (const item of selected) {
+        if (!models.some(m => (m.id || m) === item.id)) {
+          models.push({ id: item.id, name: item.id });
+        }
+        if (item.alias) {
+          aliases[item.alias] = item.id;
+        }
+      }
+      
+      cfg.custom_models = models;
+      cfg.model_aliases = aliases;
+      
+      await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+      toast(`已添加 ${selected.length} 个模型`, 'success');
+      S.providers = await api('/admin/providers');
+      renderProviderDetail(name);
+    });
+  } catch(e) {
+    toast(`获取失败: ${e.message}`, 'error');
+  }
+}
+
+// ====== 模型表格操作 ======
+function addModelRow(name) {
+  const tbody = document.querySelector(`#modelTable-${name} tbody`);
+  if (!tbody) return;
+  const emptyRow = tbody.querySelector('.empty-row');
+  if (emptyRow) emptyRow.remove();
+  const tr = document.createElement('tr');
+  tr.style.cssText = 'border-bottom:1px solid rgba(255,255,255,.03)';
+  tr.innerHTML = `
+    <td style="padding:8px"><input class="model-input-id" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+    <td style="padding:8px"><input class="model-input-alias" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
+    <td style="padding:8px">
+      <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
+      <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
+    </td>
+  `;
+  tbody.appendChild(tr);
+}
+
+function copyModelRow(btn) {
+  const tr = btn.closest('tr');
+  if (!tr) return;
+  const idInput = tr.querySelector('.model-input-id');
+  const aliasInput = tr.querySelector('.model-input-alias');
+  const tbody = tr.parentElement;
+  const newTr = document.createElement('tr');
+  newTr.style.cssText = 'border-bottom:1px solid rgba(255,255,255,.03)';
+  newTr.innerHTML = `
+    <td style="padding:8px"><input class="model-input-id" value="${idInput ? idInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+    <td style="padding:8px"><input class="model-input-alias" value="${aliasInput ? aliasInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
+    <td style="padding:8px">
+      <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
+      <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
+    </td>
+  `;
+  tr.after(newTr);
+}
+
+async function saveModelTable(name) {
+  try {
+    const tbody = document.querySelector(`#modelTable-${name} tbody`);
+    if (!tbody) return;
+    const rows = tbody.querySelectorAll('tr:not(.empty-row)');
+    const models = [];
+    const aliases = {};
+    const whitelist = [];
+    const seen = new Set();
+    
+    rows.forEach(tr => {
+      const idInput = tr.querySelector('.model-input-id');
+      const aliasInput = tr.querySelector('.model-input-alias');
+      const id = idInput?.value.trim();
+      const alias = aliasInput?.value.trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      models.push({ id, name: id });
+      whitelist.push(id);
+      if (alias) {
+        aliases[alias] = id;
+      }
+    });
+    
+    const cfg = await api(`/admin/config/providers/${name}`);
+    cfg.custom_models = models;
+    cfg.model_aliases = aliases;
+    cfg.model_whitelist = whitelist;
+    
+    await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+    toast(`已保存 ${models.length} 个模型`, 'success');
+    S.providers = await api('/admin/providers');
+    renderProviderDetail(name);
+  } catch(e) {
+    toast(`保存失败: ${e.message}`, 'error');
+  }
+}
+
+async function refreshAccountList(name) {
+  toast('正在刷新账号列表...', 'success');
+  S.providers = await api('/admin/providers');
+  renderProviderDetail(name);
+  toast('账号列表已刷新', 'success');
 }
 
 async function toggleAccountSwitch(name, username, sw) {
@@ -2149,6 +2809,21 @@ async function runTestModel() {
     } else resultEl.textContent = JSON.stringify(data, null, 2);
   } catch(e) { resultEl.textContent = '测试失败: ' + e.message; }
 }
+
+// ==================== 初始化 ====================
+(async () => {
+  const savedToken = getStoredToken();
+  if (savedToken) {
+    S.token = savedToken;
+    try {
+      const r = await fetch('/admin/check-auth', {headers:{'Authorization':'Bearer '+savedToken}});
+      if (!r.ok) throw new Error('会话过期');
+      await enterApp('dashboard');
+    } catch(e) {
+      clearLoginState();
+    }
+  }
+})();
 
 </script>
 </body>
