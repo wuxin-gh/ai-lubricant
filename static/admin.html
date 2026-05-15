@@ -579,15 +579,17 @@ async function renderDashboard() {
 // ==================== 渠道详情 ====================
 // 渠道类型判断
 function getChannelViewType(p) {
-  if (p.type === 'modelscope') return 'modelscope';
+  if (p.type === 'modelscope' || p.name === 'jiekou') return 'modelscope';
   if (p.custom_channel) return 'custom';
   return 'builtin';
 }
 
 function renderChannelLayout(name, p, viewType, ctx) {
-  return `<div style="display:flex;flex-direction:row;gap:0;margin:0 20px 14px 20px;justify-content:center;align-items:stretch">
-    <div style="flex:1;display:flex">${renderChannelConfig(name, p, viewType, ctx)}</div>
-    <div style="flex:1;display:flex">${renderModelConfig(name, p, viewType, ctx)}</div>
+  return `<div style="display:flex;justify-content:center;margin-bottom:14px">
+    <div style="display:flex;flex-direction:row;gap:0;max-width:1200px;width:100%;align-items:stretch">
+      <div style="flex:1;display:flex">${renderChannelConfig(name, p, viewType, ctx)}</div>
+      <div style="flex:1;display:flex">${renderModelConfig(name, p, viewType, ctx)}</div>
+    </div>
   </div>`;
 }
 
