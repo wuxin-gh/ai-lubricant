@@ -741,6 +741,7 @@ function renderModelConfig(name, p, viewType, ctx) {
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
         <thead><tr style="border-bottom:1px solid var(--border)">
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">模型名</th>
+          <th style="width:24px"></th>
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">原模型名</th>
           ${showOpBtns ? '<th style="text-align:left;padding:8px;color:var(--textH);font-weight:600;width:100px">操作</th>' : ''}
         </tr></thead>
@@ -754,7 +755,7 @@ function renderModelConfig(name, p, viewType, ctx) {
               <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
             </td>` : ''}
           </tr>`).join('')}
-          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="${showOpBtns?'4':'3'}" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
+          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="4" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
         </tbody>
       </table>
     </div>
@@ -949,8 +950,8 @@ function renderAccountList(name) {
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
             ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
-            ${a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
-            ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
+            ${p.type !== 'modelscope' && a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
+            ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);font-weight:bold;cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
             ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
             ${a.disable_reason ? `<span style="color:var(--red)" title="${escAttr(a.disable_reason)}">${esc(a.disable_reason).slice(0,30)}</span>` : ''}
