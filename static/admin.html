@@ -585,7 +585,7 @@ function getChannelViewType(p) {
 }
 
 function renderChannelLayout(name, p, viewType, ctx) {
-  return `<div style="display:flex;flex-direction:row;gap:14px;margin-bottom:14px;align-items:stretch">
+  return `<div style="display:flex;flex-direction:row;gap:0;margin:0 20px 14px 20px;justify-content:center;align-items:stretch">
     <div style="flex:1;display:flex">${renderChannelConfig(name, p, viewType, ctx)}</div>
     <div style="flex:1;display:flex">${renderModelConfig(name, p, viewType, ctx)}</div>
   </div>`;
@@ -746,14 +746,15 @@ function renderModelConfig(name, p, viewType, ctx) {
         </tr></thead>
         <tbody>
           ${modelRows.map((m, idx) => `<tr style="border-bottom:1px solid rgba(255,255,255,.03)" data-model-id="${escAttr(m.id)}" data-source="${m.source}">
-            <td style="padding:8px"><input class="model-input-id" value="${esc(m.id)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
-            <td style="padding:8px"><input class="model-input-alias" value="${esc(m.aliasTo)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
+            <td style="padding:8px;width:38%"><input class="model-input-id" value="${esc(m.id)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+            <td style="padding:4px 0;width:24px;text-align:center;font-size:14px;color:var(--blue)">→</td>
+            <td style="padding:8px;width:38%"><input class="model-input-alias" value="${esc(m.aliasTo)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
             ${showOpBtns ? `<td style="padding:8px">
               <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
               <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
             </td>` : ''}
           </tr>`).join('')}
-          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="${showOpBtns?'3':'2'}" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
+          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="${showOpBtns?'4':'3'}" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
         </tbody>
       </table>
     </div>
@@ -947,7 +948,7 @@ function renderAccountList(name) {
               : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
-            ${a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
+            ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
             ${a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
             ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
@@ -1368,8 +1369,8 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
   window._rlPageSize = pageSize;
   document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage()">刷新</button>';
   const now = Math.floor(Date.now()/1000);
-  const start = document.getElementById('rlStart')?.value ? Math.floor(new Date(document.getElementById('rlStart').value).getTime()/1000) : now - 3600;
-  const end = document.getElementById('rlEnd')?.value ? Math.floor(new Date(document.getElementById('rlEnd').value).getTime()/1000) : now;
+  const start = document.getElementById('rlStart')?.value ? Math.floor(new Date(document.getElementById('rlStart').value).getTime()/1000) : now - 86400;
+  const end = document.getElementById('rlEnd')?.value ? Math.floor(new Date(document.getElementById('rlEnd').value).getTime()/1000) : now + 7200;
   const provider = document.getElementById('rlProvider')?.value.trim() || '';
   const model = document.getElementById('rlModel')?.value.trim() || '';
   const success = document.getElementById('rlSuccess')?.value || '';
