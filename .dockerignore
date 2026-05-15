@@ -12,5 +12,5 @@ build
 .gitignore
 .idea
 .vscode
-1.py
 README.md
+script/

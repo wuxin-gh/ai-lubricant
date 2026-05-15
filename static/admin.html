@@ -585,9 +585,9 @@ function getChannelViewType(p) {
 }
 
 function renderChannelLayout(name, p, viewType, ctx) {
-  return `<div style="display:flex;flex-direction:row;gap:14px;margin-bottom:14px;align-items:start">
-    <div style="flex:1">${renderChannelConfig(name, p, viewType, ctx)}</div>
-    <div style="flex:1">${renderModelConfig(name, p, viewType, ctx)}</div>
+  return `<div style="display:flex;flex-direction:row;gap:14px;margin-bottom:14px;align-items:stretch">
+    <div style="flex:1;display:flex">${renderChannelConfig(name, p, viewType, ctx)}</div>
+    <div style="flex:1;display:flex">${renderModelConfig(name, p, viewType, ctx)}</div>
   </div>`;
 }
 
@@ -731,13 +731,13 @@ function renderModelConfig(name, p, viewType, ctx) {
   const modelRows = Array.from(allModels.values());
   const isReadonly = viewType === 'builtin';
   const showOpBtns = viewType !== 'builtin';
-  const showFetchBtn = viewType === 'modelscope';
-  
-  return `<div class="card"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px">
+  const showFetchBtn = true;
+  return `<div class="card" style="height:100%;display:flex;flex-direction:column;width:100%"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
     ${isReadonly ? '' : '<button class="btn sm" onclick="addModelRow(\''+name+'\')">+ 增加</button>'}
-    ${showFetchBtn ? `<button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>` : ''}
-  </div></div><div class="card-body">
-    <div style="max-height:100%;overflow-y:auto;overflow-x:auto">
+    <button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>
+    <button class="btn primary sm" onclick="saveModelTable('${name}')">单独保存</button>
+  </div></div><div class="card-body" style="display:flex;flex-direction:column;flex:1;min-height:0">
+    <div style="max-height:300px;overflow-y:auto;overflow-x:auto;flex:1;min-height:0">
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
         <thead><tr style="border-bottom:1px solid var(--border)">
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">模型名</th>
@@ -1962,6 +1962,27 @@ function copyModelRow(btn) {
 
 async function saveModelTable(name) {
   try {
+    const p = S.providers.find(x => x.name === name);
+    const viewType = p ? getChannelViewType(p) : 'custom';
+    if (viewType === 'builtin') {
+      const aliases = collectModelAliases(name);
+      await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
+
+      const whitelist = collectModelWhitelist(name);
+      if (whitelist.length > 0) {
+        await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(whitelist)});
+      }
+
+      toast(`已保存 ${whitelist.length} 个模型`, 'success');
+      S.providers = await api('/admin/providers');
+      const updated = S.providers.find(x => x.name === name);
+      if (updated) {
+        const modelCard = document.querySelector(`#modelTable-${name}`)?.closest('.card');
+        if (modelCard) modelCard.outerHTML = renderModelConfig(name, updated, getChannelViewType(updated), {});
+      }
+      return;
+    }
+
     const tbody = document.querySelector(`#modelTable-${name} tbody`);
     if (!tbody) return;
     const rows = tbody.querySelectorAll('tr:not(.empty-row)');

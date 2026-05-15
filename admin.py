@@ -16,9 +16,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from config_store import FileConfigStore, PostgresConfigStore
 
 import config
-from providers import CustomProvider
+from providers import CustomProvider, ModelScopeProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from db import PostgresClient
+from rd import JdbcClient
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_DIR = Path(__file__).parent / "config"
@@ -26,8 +27,50 @@ CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
 
-# admin 登录 session: token -> {"expires_at": float}
-_admin_sessions: dict[str, dict] = {}
+# admin 登录 session 使用 Redis 缓存，key: admin:session:{token}
+ADMIN_SESSION_PREFIX = "admin:session"
+ADMIN_SESSION_TTL = 86400 * 7  # 7 天
+_admin_sessions_mem: dict[str, dict] = {}
+
+
+def _get_redis():
+    return JdbcClient.redis
+
+
+async def _set_admin_session(token: str, expires_at: float):
+    """保存 admin session 到 Redis"""
+    _admin_sessions_mem[token] = {"expires_at": expires_at}
+    redis = _get_redis()
+    if redis is not None:
+        key = f"{ADMIN_SESSION_PREFIX}:{token}"
+        # 使用 RedisJdbc.set，确保走 get_key() 前缀逻辑；setex 未被 RedisJdbc 包装。
+        await redis.set(key, str(int(expires_at)), ex=ADMIN_SESSION_TTL)
+
+
+async def _get_admin_session(token: str) -> dict | None:
+    """从 Redis 读取 admin session"""
+    redis = _get_redis()
+    if redis is not None:
+        key = f"{ADMIN_SESSION_PREFIX}:{token}"
+        val = await redis.get(key)
+        if val:
+            expires_at = int(val.decode() if isinstance(val, bytes) else val)
+            if time.time() < expires_at:
+                return {"expires_at": expires_at}
+    session = _admin_sessions_mem.get(token)
+    if session and time.time() < session["expires_at"]:
+        return session
+    _admin_sessions_mem.pop(token, None)
+    return None
+
+
+async def _del_admin_session(token: str):
+    """从 Redis 删除 admin session"""
+    _admin_sessions_mem.pop(token, None)
+    redis = _get_redis()
+    if redis is not None:
+        key = f"{ADMIN_SESSION_PREFIX}:{token}"
+        await redis.delete(key)
 
 
 def _read_json(path: Path) -> dict:
@@ -95,14 +138,14 @@ def _save_admin_config(admin_cfg: dict):
     _write_json(CONFIG_FILE, cfg)
 
 
-def _require_admin(authorization: Optional[str] = Header(None)):
-    """admin 接口鉴权依赖"""
+async def _require_admin(authorization: Optional[str] = Header(None)):
+    """admin 接口鉴权依赖（异步，支持 Redis）"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="需要登录")
     token = authorization[7:]
-    session = _admin_sessions.get(token)
+    session = await _get_admin_session(token)
     if not session or time.time() > session["expires_at"]:
-        _admin_sessions.pop(token, None)
+        await _del_admin_session(token)
         raise HTTPException(status_code=401, detail="会话已过期，请重新登录")
     return token
 
@@ -137,7 +180,8 @@ def _validate_provider_name(name: str):
 
 async def _load_provider_runtime(name: str, cfg: dict):
     if not ModelClientPool.get_provider_pool(name):
-        ModelClientPool.register_provider(name, CustomProvider)
+        provider_class = _get_provider_class(name)
+        ModelClientPool.register_provider(name, provider_class)
     pool = ModelClientPool.get_provider_pool(name)
     pool.clients.clear()
     if cfg.get("enabled", True):
@@ -148,6 +192,14 @@ async def _load_provider_runtime(name: str, cfg: dict):
         asyncio.create_task(_init_pool_and_refresh_models(pool))
     else:
         await ModelClientPool.refresh_models()
+
+
+def _get_provider_class(name: str):
+    """根据渠道名称获取对应的 Provider 类"""
+    mapping = {
+        "modelscope": ModelScopeProvider,
+    }
+    return mapping.get(name, CustomProvider)
 
 
 # ==================== 热更新辅助 ====================
@@ -233,14 +285,14 @@ async def admin_login(data: dict):
 
     token = secrets.token_hex(32)
     duration = admin_cfg.get("session_duration_hours", 24) * 3600
-    _admin_sessions[token] = {"expires_at": time.time() + duration}
+    await _set_admin_session(token, time.time() + duration)
     return {"token": token, "expires_in": int(duration)}
 
 
 @router.post("/change-password")
 async def change_admin_password(data: dict, authorization: Optional[str] = Header(None)):
     """修改管理员密码"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     old_pw = data.get("old_password", "")
     new_pw = data.get("new_password", "")
     if not new_pw or len(new_pw) < 4:
@@ -261,7 +313,7 @@ async def change_admin_password(data: dict, authorization: Optional[str] = Heade
 @router.get("/config/admin")
 async def get_admin_config(authorization: Optional[str] = Header(None)):
     """获取管理员配置（不含密码哈希）"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     cfg = _get_admin_config()
     return {
         "session_duration_hours": cfg.get("session_duration_hours", 24),
@@ -271,7 +323,7 @@ async def get_admin_config(authorization: Optional[str] = Header(None)):
 @router.put("/config/admin/session")
 async def update_admin_session(duration_hours: int = 24, authorization: Optional[str] = Header(None)):
     """修改 session 有效时长"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     if duration_hours < 1 or duration_hours > 720:
         raise HTTPException(status_code=400, detail="时长范围: 1-720 小时")
     admin_cfg = _get_admin_config()
@@ -284,7 +336,7 @@ async def update_admin_session(duration_hours: int = 24, authorization: Optional
 async def admin_logout(authorization: Optional[str] = Header(None)):
     """退出登录"""
     if authorization and authorization.startswith("Bearer "):
-        _admin_sessions.pop(authorization[7:], None)
+        await _del_admin_session(authorization[7:])
     return {"ok": True}
 
 
@@ -292,7 +344,7 @@ async def admin_logout(authorization: Optional[str] = Header(None)):
 async def check_auth(token: str = Header(None, alias="Authorization")):
     """检查登录状态"""
     try:
-        _require_admin(token)
+        await _require_admin(token)
         return {"ok": True}
     except HTTPException:
         return JSONResponse({"ok": False}, status_code=401)
@@ -309,13 +361,13 @@ async def admin_page():
 
 @router.get("/config/main")
 async def get_main_config(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     return _read_json(CONFIG_FILE)
 
 
 @router.put("/config/main")
 async def update_main_config(data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     try:
         _write_json(CONFIG_FILE, data)
         return {"ok": True}
@@ -325,7 +377,7 @@ async def update_main_config(data: dict, token: str = Header(None, alias="Author
 
 @router.put("/config/main/server")
 async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("server", {})["host"] = host
     cfg["server"]["port"] = port
@@ -335,7 +387,7 @@ async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: s
 
 @router.put("/config/main/logging")
 async def update_logging_config(level: str = "DEBUG", token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("logging", {})["level"] = level.upper()
     _write_json(CONFIG_FILE, cfg)
@@ -344,7 +396,7 @@ async def update_logging_config(level: str = "DEBUG", token: str = Header(None, 
 
 @router.put("/config/main/model-refresh")
 async def update_model_refresh(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("model_refresh", {})["enabled"] = enabled
     cfg["model_refresh"]["interval_minutes"] = interval_minutes
@@ -354,7 +406,7 @@ async def update_model_refresh(enabled: bool, interval_minutes: int = 30, token:
 
 @router.put("/config/main/message-delete")
 async def update_message_delete(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("message_delete", {})["enabled"] = enabled
     cfg["message_delete"]["interval_minutes"] = interval_minutes
@@ -364,7 +416,7 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
 
 @router.put("/config/main/postgres")
 async def update_postgres_config(host: str = "", port: int = 5432, user: str = "", password: str = "", database: str = "", token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg["postgres"] = {"host": host, "port": port, "user": user, "password": password, "database": database}
     _write_json(CONFIG_FILE, cfg)
@@ -373,7 +425,7 @@ async def update_postgres_config(host: str = "", port: int = 5432, user: str = "
 
 @router.put("/config/main/log-retention")
 async def update_log_retention(max_entries: int = 200, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     if max_entries < 10 or max_entries > 10000:
         raise HTTPException(status_code=400, detail="范围: 10-10000")
     cfg = _read_json(CONFIG_FILE)
@@ -390,7 +442,7 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
 
 @router.put("/config/main/redis")
 async def update_redis_config(data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg["redis"] = data
     _write_json(CONFIG_FILE, cfg)
@@ -399,7 +451,7 @@ async def update_redis_config(data: dict, token: str = Header(None, alias="Autho
 
 @router.put("/config/main/retry")
 async def update_retry_config(max_retries: int = 3, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     if max_retries < 0 or max_retries > 10:
         raise HTTPException(status_code=400, detail="范围: 0-10")
     cfg = _read_json(CONFIG_FILE)
@@ -412,7 +464,7 @@ async def update_retry_config(max_retries: int = 3, token: str = Header(None, al
 
 @router.get("/config/api-keys")
 async def get_api_keys(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     keys = await PostgresClient.list_api_keys()
     for k in keys:
         k["rate_limit"] = json.loads(k["rate_limit"]) if isinstance(k["rate_limit"], str) else (k["rate_limit"] or {})
@@ -421,7 +473,7 @@ async def get_api_keys(token: str = Header(None, alias="Authorization")):
 
 @router.put("/config/api-keys/enabled")
 async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("api_keys", {})["enabled"] = enabled
     _write_json(CONFIG_FILE, cfg)
@@ -430,7 +482,7 @@ async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Author
 
 @router.put("/config/api-keys/add")
 async def add_api_key(data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     row = await PostgresClient.add_api_key(data)
     await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
@@ -439,7 +491,7 @@ async def add_api_key(data: dict, token: str = Header(None, alias="Authorization
 
 @router.put("/config/api-keys/{key_id}")
 async def update_api_key(key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     row = await PostgresClient.update_api_key(key_id, data)
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
@@ -450,7 +502,7 @@ async def update_api_key(key_id: int, data: dict, token: str = Header(None, alia
 
 @router.delete("/config/api-keys/{key_id}")
 async def delete_api_key(key_id: int, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     ok = await PostgresClient.delete_api_key(key_id)
     if not ok:
         raise HTTPException(status_code=404, detail="key 不存在")
@@ -462,7 +514,7 @@ async def delete_api_key(key_id: int, token: str = Header(None, alias="Authoriza
 
 @router.get("/config/api-keys/usage")
 async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     from rate_limiter import RateLimiter
     keys = await PostgresClient.list_api_keys()
     result = []
@@ -475,7 +527,7 @@ async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
 
 @router.put("/config/api-keys/{key_id}/disable")
 async def disable_api_key(key_id: int, disabled: bool = True, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     row = await PostgresClient.toggle_api_key_disabled(key_id, disabled)
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
@@ -487,7 +539,7 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
 
 @router.get("/providers")
 async def list_providers_with_status(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     result = []
     provider_configs = config.Config.get_providers()
 
@@ -594,7 +646,7 @@ async def _provider_config_exists(name: str) -> bool:
 
 @router.get("/config/providers/{name}")
 async def get_provider_raw_config(name: str, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     if not await _provider_config_exists(name):
         raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
     return await _read_json_async(CONFIG_DIR / f"{name}.json")
@@ -602,7 +654,7 @@ async def get_provider_raw_config(name: str, token: str = Header(None, alias="Au
 
 @router.post("/custom-providers")
 async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     name = data.get("name", "").strip()
     _validate_provider_name(name)
     path = CONFIG_DIR / f"{name}.json"
@@ -646,7 +698,7 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
 
 @router.get("/custom-providers")
 async def list_custom_providers(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     return [
         {"name": name, **cfg}
         for name, cfg in config.Config.get_providers().items()
@@ -658,7 +710,7 @@ async def list_custom_providers(token: str = Header(None, alias="Authorization")
 
 @router.put("/providers/{name}/enabled")
 async def toggle_provider(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
@@ -685,7 +737,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
 
 @router.put("/providers/{name}/retry-count")
 async def update_provider_retry_count(name: str, count: int = 3, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     cfg = await _read_json_async(path)
     cfg["retry_count"] = max(1, count)
@@ -695,7 +747,7 @@ async def update_provider_retry_count(name: str, count: int = 3, token: str = He
 
 @router.put("/providers/{name}/clear-conversation")
 async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int = 2, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404)
@@ -707,7 +759,7 @@ async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int
 
 @router.put("/providers/{name}/model-aliases")
 async def update_model_aliases(name: str, aliases: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404)
@@ -722,7 +774,7 @@ async def update_model_aliases(name: str, aliases: dict, token: str = Header(Non
 
 @router.put("/providers/{name}/model-whitelist")
 async def update_model_whitelist(name: str, whitelist: list[str], token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404)
@@ -738,7 +790,7 @@ async def update_model_whitelist(name: str, whitelist: list[str], token: str = H
 @router.post("/providers/{name}/refresh-models")
 async def refresh_provider_models(name: str, authorization: Optional[str] = Header(None)):
     """手动刷新模型列表"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     if not ModelClientPool.get_provider_pool(name):
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     await ModelClientPool.refresh_models()
@@ -748,7 +800,7 @@ async def refresh_provider_models(name: str, authorization: Optional[str] = Head
 @router.post("/providers/{name}/health-check")
 async def health_check_provider(name: str, authorization: Optional[str] = Header(None)):
     """手动检测渠道可用性"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -765,7 +817,7 @@ async def health_check_provider(name: str, authorization: Optional[str] = Header
 @router.post("/fetch-models")
 async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Authorization")):
     """从上游 API 获取模型列表"""
-    _require_admin(token)
+    await _require_admin(token)
     base_url = (data.get("base_url") or "").rstrip("/")
     models_path = data.get("models_path", "/v1/models")
     api_key = data.get("api_key", "")
@@ -800,7 +852,7 @@ async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Aut
 
 @router.put("/providers/{name}/custom")
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = CONFIG_DIR / f"{name}.json"
     if not path.exists():
         raise HTTPException(status_code=404)
@@ -828,7 +880,7 @@ def _get_provider_path(name: str) -> Path:
 
 @router.put("/providers/{name}/accounts/add")
 async def add_account(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = _get_provider_path(name)
     cfg = _read_json(path)
     data.setdefault("switch", True)
@@ -847,7 +899,7 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
 
 @router.put("/providers/{name}/accounts/{username}")
 async def update_account(name: str, username: str, data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = _get_provider_path(name)
     cfg = _read_json(path)
     for i, acc in enumerate(cfg.get("accounts", [])):
@@ -860,6 +912,9 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
             whitelist = cfg.get("model_whitelist", [])
             provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
+            # 如果用户名变了，先移除旧账号
+            if data.get("username") != username:
+                _remove_account_from_pool(name, username)
             _reload_account_into_pool(name, data, rpm, provider_extra)
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
@@ -867,7 +922,7 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
 
 @router.delete("/providers/{name}/accounts/{username}")
 async def delete_account(name: str, username: str, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = _get_provider_path(name)
     cfg = _read_json(path)
     accounts = cfg.get("accounts", [])
@@ -882,7 +937,7 @@ async def delete_account(name: str, username: str, token: str = Header(None, ali
 
 @router.put("/providers/{name}/accounts/{username}/switch")
 async def toggle_account_switch(name: str, username: str, switch: bool, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     path = _get_provider_path(name)
     cfg = _read_json(path)
     found = None
@@ -910,7 +965,7 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
 @router.post("/providers/{name}/check-accounts")
 async def check_provider_accounts(name: str, authorization: Optional[str] = Header(None)):
     """手动触发渠道所有账号状态检查"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -920,7 +975,7 @@ async def check_provider_accounts(name: str, authorization: Optional[str] = Head
 
 @router.post("/providers/{name}/accounts/test")
 async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -947,14 +1002,31 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                         break
                 results.append({"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000]})
         except Exception as e:
-            results.append({"username": c.username, "ok": False, "error": str(e)})
+            error_info = {"username": c.username, "ok": False}
+            if hasattr(e, 'status_code'):
+                error_info["status_code"] = e.status_code
+                error_info["error"] = getattr(e, 'detail', str(e)) or str(e)
+            elif hasattr(e, 'status'):
+                error_info["status_code"] = e.status
+                error_info["error"] = getattr(e, 'message', str(e)) or str(e)
+            else:
+                error_info["error"] = str(e)
+            results.append(error_info)
     return {"ok": True, "results": results}
+
+
+@router.get("/accounts/{username}/daily-usage")
+async def get_account_daily_usage(username: str, token: str = Header(None, alias="Authorization")):
+    """获取指定账号今日在各渠道的使用次数"""
+    await _require_admin(token)
+    usage = ModelClientPool.get_account_daily_usage(username)
+    return {"ok": True, "usage": usage}
 
 
 @router.post("/providers/{name}/accounts/{username}/init")
 async def init_account(name: str, username: str, authorization: Optional[str] = Header(None)):
     """手动初始化/重新认证单个账号"""
-    _require_admin(authorization)
+    await _require_admin(authorization)
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -979,14 +1051,14 @@ async def init_account(name: str, username: str, authorization: Optional[str] = 
 
 @router.get("/config/proxies")
 async def get_proxies(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     return _read_json(CONFIG_FILE).get("proxies", [])
 
 
 @router.put("/config/proxies")
 async def update_proxies(data: list[dict], token: str = Header(None, alias="Authorization")):
     """全量更新代理池 [{name, url}]"""
-    _require_admin(token)
+    await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
     # 基本校验
     for item in data:
@@ -1001,7 +1073,7 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
 
 @router.get("/recent-logs")
 async def get_recent_logs(limit: int = 50, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     from main import _recent_logs
     logs = list(_recent_logs)[-limit:]
     logs.reverse()
@@ -1022,7 +1094,7 @@ async def query_request_logs(
     offset: int = 0,
     token: str = Header(None, alias="Authorization"),
 ):
-    _require_admin(token)
+    await _require_admin(token)
     filters = {
         "provider_name": provider_name,
         "account_username": account_username,
@@ -1038,7 +1110,7 @@ async def query_request_logs(
 
 @router.get("/request-logs/{log_id}")
 async def get_request_log_detail(log_id: int, token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     row = await PostgresClient.get_request_log_detail(log_id)
     if not row:
         raise HTTPException(status_code=404, detail="日志不存在")
@@ -1055,7 +1127,7 @@ async def get_dashboard_stats(
     end_time: Optional[float] = None,
     token: str = Header(None, alias="Authorization"),
 ):
-    _require_admin(token)
+    await _require_admin(token)
     return await PostgresClient.dashboard_stats({
         "provider_name": provider_name,
         "account_username": account_username,
@@ -1070,7 +1142,7 @@ async def get_dashboard_stats(
 
 @router.get("/stats")
 async def get_stats(token: str = Header(None, alias="Authorization")):
-    _require_admin(token)
+    await _require_admin(token)
     from main import _token_stats
     from rate_limiter import RateLimiter
     now = time.time()

@@ -22,6 +22,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
 
     if tools_prompt:
         parts.append(f"[系统]: {tools_prompt}")
+        parts.append("[系统]: 你必须始终以 JSON 格式回复，不要包含额外解释文字。")
 
     for msg in messages:
         role = msg.get("role", "user")

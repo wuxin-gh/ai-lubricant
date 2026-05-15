@@ -37,6 +37,8 @@ class PuterProvider(BaseProvider):
         return self.token is not None
 
     async def init_auth(self, is_check: bool = False) -> bool:
+        if is_check:
+            return await self.check_auth()
         return self.token is not None
 
     async def check_auth(self) -> bool:

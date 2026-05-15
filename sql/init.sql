@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS app_config (
 CREATE TABLE IF NOT EXISTS request_logs (
     id BIGSERIAL PRIMARY KEY,
     request_id TEXT NOT NULL,
+    parent_request_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     api_key TEXT,
     api_key_name TEXT,

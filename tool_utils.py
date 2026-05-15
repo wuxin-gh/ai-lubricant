@@ -79,6 +79,8 @@ JSON 格式：
 2. arguments 必须是合法 JSON 对象
 3. 不要输出多余文字或 Markdown
 4. 多个工具调用必须拆成多个代码块
+你必须以纯 JSON 格式回复所有工具调用，不要用 Markdown 代码块包裹。
+不要添加任何解释文字，只输出工具调用 JSON 对象。
 """.format(tool_list="\n".join(tool_descriptions))
 
     return tools_prompt

@@ -83,6 +83,8 @@ class EaiChatProvider(BaseProvider):
             await self.login()
         if self.tenant_id is None:
             self.tenant_id = await self.get_tenant_info()
+        if is_check:
+            return await self.check_auth()
         return True
 
     def is_init(self):

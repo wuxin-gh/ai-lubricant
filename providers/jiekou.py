@@ -38,24 +38,33 @@ class JiekouProvider(BaseProvider):
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证"""
-        return self.token is not None
+        if not self.token:
+            return False
+        if is_check:
+            return await self.check_auth()
+        return True
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
+        try:
+            headers = {
+                'user-agent': user_agent,
+                'Authorization': f'Bearer {self.token}',
+                'Referer': 'https://jiekou.ai/',
+            }
 
-        headers = {
-            'user-agent': user_agent,
-            'Authorization': f'Bearer {self.token}',
-            'Referer': 'https://jiekou.ai/',
-        }
+            url = f"{self.API_URL}/v1/user/info"
 
-        url = f"{self.API_URL}/v1/user/info"
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, proxy=self.proxy) as response:
-                resp = json.loads(await response.text())
-                if resp.get('code') is not None:
-                    raise TypeError('账号过期')
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, proxy=self.proxy) as response:
+                    resp = json.loads(await response.text())
+                    if resp.get('code') is not None:
+                        logger.warning(f"Jiekou auth check failed: {resp}")
+                        return False
+                    return True
+        except Exception as e:
+            logger.error(f"Jiekou auth check error: {e}")
+            return False
 
     async def clear_conversations(self, max_age_hours: int = 2) -> int:
         """清除过期对话 - jiekou 不支持"""

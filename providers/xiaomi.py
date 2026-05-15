@@ -67,32 +67,12 @@ class XiaomiProvider(BaseProvider):
         return self.cookies is not None
 
     # ==================== 认证相关 ====================
-    async def init_auth(self, is_check_auth=False) -> bool:
-        """初始化 cookies"""
-        # logger.debug(f"[Xiaomi.init_auth] {self.username} cookies found, {is_check_auth}, {self.cookies}")
-        if self.cookies is not None:
-
-            if (is_check_auth and await self.check_auth() is False) or (is_check_auth is False):
-                return True
-        logger.debug(f"[Xiaomi.init_auth] {self.username} cookies found, {is_check_auth}, {self.cookies}")
-
-        # await JdbcClient.ping()
-        cached_cookies = await JdbcClient.redis.get(self._cookie_key)
-
-        if cached_cookies is None:
-            # 通过自动化工具获取 cookies
-            self.cookies = await AutoTool.get_aistudio_cookies(self.username, self.password)
-        else:
-            self.cookies = cached_cookies
-
-        await JdbcClient.redis.set(self._cookie_key, self.cookies)
-
-        # 解析 cookie 获取 token
-        cookie = SimpleCookie()
-        cookie.load(self.cookies)
-        cookie_dict = {k: v.value for k, v in cookie.items()}
-        self.xiaomichatbot_ph = cookie_dict['xiaomichatbot_ph'].replace('"', '')
-
+    async def init_auth(self, is_check: bool = False) -> bool:
+        """初始化认证"""
+        if not self.is_init():
+            return False
+        if is_check:
+            return await self.check_auth()
         return True
 
     async def check_auth(self) -> bool:

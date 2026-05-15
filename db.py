@@ -65,6 +65,7 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS request_logs (
                     id BIGSERIAL PRIMARY KEY,
                     request_id TEXT NOT NULL,
+                    parent_request_id TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     api_key TEXT,
                     api_key_name TEXT,
@@ -89,6 +90,7 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_request_id TEXT")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
@@ -169,14 +171,14 @@ class PostgresClient:
             await conn.execute(
                 """
                 INSERT INTO request_logs(
-                    request_id, created_at, api_key, api_key_name, provider_name, account_username,
+                    request_id, parent_request_id, created_at, api_key, api_key_name, provider_name, account_username,
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
                     prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path, request_body, response_body, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb,$20::jsonb,$21
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22
                 )
                 """,
-                data.get("request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
+                data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"), int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
@@ -349,3 +351,34 @@ class PostgresClient:
                 operator, action, target_type, target_name,
                 cls._dumps(old_data or {}), cls._dumps(new_data or {}),
             )
+
+    # ==================== Data Cleanup ====================
+    @classmethod
+    async def clean_response_bodies(cls, keep_hours: int = 24):
+        """将超过 keep_hours 小时的 response_body 置为 NULL（保留元数据）"""
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE request_logs SET response_body = NULL WHERE created_at < now() - make_interval(hours => $1) AND response_body IS NOT NULL",
+                keep_hours,
+            )
+            logger.info(f"清理 response_body: {result}")
+
+    @classmethod
+    async def delete_old_logs(cls, keep_days: int = 7):
+        """删除超过 keep_days 天且没有 error 的整行记录"""
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM request_logs WHERE created_at < now() - make_interval(days => $1) AND error IS NULL",
+                keep_days,
+            )
+            logger.info(f"删除旧日志: {result}")
+
+    @classmethod
+    async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int = 7):
+        """组合清理：置空旧 response_body + 删除旧无错记录"""
+        await cls.clean_response_bodies(keep_hours)
+        await cls.delete_old_logs(keep_days)

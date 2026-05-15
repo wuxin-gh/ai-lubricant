@@ -226,6 +226,16 @@ class Config:
         }
 
 
+    # ==================== Data Retention ====================
+    @classmethod
+    def keep_response_hours(cls) -> int:
+        return cls._load().get("data_retention", {}).get("keep_response_hours", 24)
+
+    @classmethod
+    def keep_log_days(cls) -> int:
+        return cls._load().get("data_retention", {}).get("keep_log_days", 7)
+
+
 # 兼容旧代码
 is_debug = Config.is_debug()
 redis = Config.get_redis_config()

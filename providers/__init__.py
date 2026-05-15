@@ -9,5 +9,6 @@ from providers.puter import PuterProvider
 from providers.gemini import GeminiProvider
 from providers.tabbit import TabbitProvider
 from providers.custom import CustomProvider
+from providers.modelscope import ModelScopeProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "ModelScopeProvider"]

@@ -14,56 +14,8 @@
     "decode_responses": true,
     "max_connections": 500
   },
-  "api_keys": {
-    "enabled": true,
-    "keys": [
-      {
-        "key": "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9",
-        "name": "default",
-        "rate_limit": {
-          "requests_per_minute": 6000,
-          "requests_per_day": 10000000
-        }
-      },
-      {
-        "key": "ak_live_51Mv9hK2nS3rQ4pW6tY8xZ0fB1",
-        "name": "default",
-        "rate_limit": {
-          "requests_per_minute": 6000,
-          "requests_per_day": 10000000
-        }
-      },
-      {
-        "key": "sk-4b1b74435874f8ca5a4a5046a684547c",
-        "name": "default",
-        "rate_limit": {
-          "requests_per_minute": 6000,
-          "requests_per_day": 10000000
-        }
-      }
-    ]
-  },
-  "model_refresh": {
-    "enabled": true,
-    "interval_minutes": 30
-  },
-  "message_delete": {
-    "enabled": true,
-    "interval_minutes": 30
-  },
   "server": {
     "host": "0.0.0.0",
     "port": 8001
-  },
-  "logging": {
-    "level": "DEBUG"
-  },
-  "log_retention": {
-    "max_entries": 200
-  },
-  "admin": {
-    "password_hash": "0dea8f1700b9d3e13d15421876d836e9d1c2043f9e6909d741d4c845fc315b2d",
-    "password_salt": "dd7b772d10a947ece9c3d3bc223bfeaa"
-  },
-  "proxies": []
+  }
 }

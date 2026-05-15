@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from typing import Optional
@@ -13,7 +14,7 @@ from loguru import logger
 
 import config
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider
 from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
 from rd import JdbcClient
@@ -64,7 +65,7 @@ async def lifespan(_app: FastAPI):
     await config.Config.initialize_store()
     await JdbcClient.ping()
 
-    # 注册提供商
+    # 注册内置提供商
     ModelClientPool.register_provider("qwen", QwenProvider)
     ModelClientPool.register_provider("xiaomi", XiaomiProvider)
     ModelClientPool.register_provider("eaichat", EaiChatProvider)
@@ -73,9 +74,14 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("puter", PuterProvider)
     ModelClientPool.register_provider("gemini", GeminiProvider)
     ModelClientPool.register_provider("tabbit", TabbitProvider)
+    ModelClientPool.register_provider("modelscope", ModelScopeProvider)
 
+    # 注册自定义渠道（排除已内置的）
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope"}
     for provider_name, provider_config in config.Config.get_providers().items():
-        if provider_config.get("type") == "custom" or provider_config.get("custom_channel") or (provider_config.get("protocol") and provider_config.get("base_url")):
+        if provider_name in BUILTIN_PROVIDERS:
+            continue
+        if provider_config.get("type") == "custom" or provider_config.get("custom_channel"):
             ModelClientPool.register_provider(provider_name, CustomProvider)
 
     # 添加账号
@@ -269,7 +275,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     stream = body.get("stream", False)
     kwargs = _build_openai_kwargs(body)
 
-    request_id = f"req_{int(time.time()*1000)}"
+    request_id = f"req_{uuid.uuid4().hex[:12]}_{int(time.time()*1000)}"
+    kwargs["request_id"] = request_id
     start_time = time.time()
     stream_gen = _chat_with_retry(model, messages, stream, **kwargs)
 
@@ -298,6 +305,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             finally:
                 log_data = {
                     "request_id": request_id,
+                    "parent_request_id": kwargs.get("parent_request_id"),
                     "created_at": start_time,
                     "api_key": api_key,
                     "api_key_name": _api_key_name(api_key),
@@ -331,6 +339,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     except Exception as e:
         await _log_request({
             "request_id": request_id,
+            "parent_request_id": kwargs.get("parent_request_id"),
             "created_at": start_time,
             "api_key": api_key,
             "api_key_name": _api_key_name(api_key),
@@ -365,6 +374,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     await _log_request({
         "request_id": request_id,
+        "parent_request_id": kwargs.get("parent_request_id"),
         "created_at": start_time,
         "api_key": api_key,
         "api_key_name": _api_key_name(api_key),

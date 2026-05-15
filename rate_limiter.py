@@ -66,6 +66,49 @@ class RateLimiter:
         return {"rpm_limit": rpm, "rpm_used": minute_used, "rpd_limit": rpd, "rpd_used": day_used}
 
 
+class RedisRateTracker:
+    """Redis-backed RPM/TPM tracking - survives restarts"""
+
+    @staticmethod
+    def _redis():
+        from rd import JdbcClient
+        return JdbcClient.redis
+
+    @classmethod
+    async def check_and_record_rpm(cls, api_key: str, rpm_limit: int) -> bool:
+        redis = cls._redis()
+        if redis is None: return True
+        key = f"model-api:ratelimit:rpm:{api_key}"
+        now = time.time()
+        try:
+            await redis.zremrangebyscore(key, 0, now - 60)
+            count = await redis.zcard(key) or 0
+            if count >= rpm_limit: return False
+            await redis.zadd(key, {str(now): now})
+            await redis.expire(key, 120)
+        except Exception:
+            pass
+        return True
+
+    @classmethod
+    async def check_and_record_tpm(cls, account_key: str, tpm_limit: int, tokens: int) -> bool:
+        if tpm_limit <= 0: return True
+        redis = cls._redis()
+        if redis is None: return True
+        key = f"model-api:ratelimit:tpm:{account_key}"
+        now = time.time()
+        try:
+            await redis.zremrangebyscore(key, 0, now - 60)
+            members = await redis.zrange(key, 0, -1, withscores=True)
+            current = sum(s for _, s in (members or [])) if members else 0
+            if current + tokens > tpm_limit: return False
+            await redis.zadd(key, {f"{now}:{tokens}": tokens})
+            await redis.expire(key, 120)
+        except Exception:
+            pass
+        return True
+
+
 class AccountClient:
     """单个账号客户端"""
 
@@ -338,6 +381,10 @@ class ModelClientPool:
     _refresh_task: Optional[asyncio.Task] = None
     _delete_task: Optional[asyncio.Task] = None
     _check_task: Optional[asyncio.Task] = None
+    _clean_response_task: Optional[asyncio.Task] = None
+    _last_response_clean_date: Optional[str] = None
+    # 账号每日模型使用次数: {(provider, username, model_id, date_str): count}
+    _daily_account_usage: dict[tuple[str, str, str, str], int] = {}
 
     @classmethod
     def register_provider(cls, provider_name: str, client_class: type[BaseProvider]):
@@ -385,6 +432,8 @@ class ModelClientPool:
         if config.Config.message_delete_enabled():
             cls._delete_task = asyncio.create_task(cls.delete_message_loop())
 
+        cls._clean_response_task = asyncio.create_task(cls.clean_response_loop())
+
         cls._check_task = asyncio.create_task(cls.check_account_loop())
 
     @classmethod
@@ -428,6 +477,36 @@ class ModelClientPool:
                 logger.error(f"刷新失败: {e}")
 
     @classmethod
+    async def clean_response_data(cls):
+        """执行 response_body 数据清理"""
+        from db import PostgresClient
+        keep_hours = config.Config.keep_response_hours()
+        keep_days = config.Config.keep_log_days()
+        logger.info(f"清理响应数据: keep_response_hours={keep_hours}, keep_log_days={keep_days}")
+        try:
+            await PostgresClient.cleanup_request_logs(keep_hours, keep_days)
+        except Exception as e:
+            logger.error(f"响应数据清理失败: {e}")
+
+    @classmethod
+    async def clean_response_loop(cls):
+        """定时清理过期的 response_body 数据（每日 2:00 AM）"""
+        logger.info("响应数据定时清理启动，每日 2:00 执行")
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                from datetime import datetime
+                today = datetime.now().strftime("%Y-%m-%d")
+                if datetime.now().hour == 2 and cls._last_response_clean_date != today:
+                    cls._last_response_clean_date = today
+                    logger.info("执行定时 response_body 清理...")
+                    await cls.clean_response_data()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"定时清理失败: {e}")
+
+    @classmethod
     def stop(cls):
         """停止定时刷新"""
         if cls._refresh_task:
@@ -436,6 +515,9 @@ class ModelClientPool:
         if cls._delete_task:
             cls._delete_task.cancel()
             cls._delete_task = None
+        if cls._clean_response_task:
+            cls._clean_response_task.cancel()
+            cls._clean_response_task = None
         if cls._check_task:
             cls._check_task.cancel()
             cls._check_task = None
@@ -589,7 +671,13 @@ class ModelClientPool:
         if model_id not in account_client.model_daily_remaining:
             account_client.model_daily_remaining[model_id] = 500
         account_client.model_daily_remaining[model_id] -= 1
-        
+
+        # 记录账号每日模型使用次数
+        from datetime import datetime
+        date_str = datetime.now().strftime('%Y-%m-%d')
+        key = (provider_name, account_client.username, model_id, date_str)
+        cls._daily_account_usage[key] = cls._daily_account_usage.get(key, 0) + 1
+
         return account_client.provider, provider_name
 
     @classmethod
@@ -636,3 +724,26 @@ class ModelClientPool:
             if client.username == username:
                 client.update_quota_from_headers(headers, model_id)
                 return
+
+    @classmethod
+    def get_account_daily_usage(cls, username: str) -> list[dict]:
+        """获取指定账号今日每个模型的使用次数"""
+        from datetime import datetime
+        date_str = datetime.now().strftime('%Y-%m-%d')
+        by_model: dict[str, int] = {}
+        for (_provider, user, model_id, d), count in cls._daily_account_usage.items():
+            if user == username and d == date_str:
+                by_model[model_id] = by_model.get(model_id, 0) + count
+        return [{"model": model, "count": count} for model, count in sorted(by_model.items())]
+
+    @classmethod
+    def reset_account_daily_usage(cls, username: str | None = None):
+        """重置账号每日使用统计（不传则重置全部）"""
+        from datetime import datetime
+        date_str = datetime.now().strftime('%Y-%m-%d')
+        if username is None:
+            cls._daily_account_usage.clear()
+        else:
+            keys_to_remove = [k for k in cls._daily_account_usage if k[1] == username and k[3] == date_str]
+            for k in keys_to_remove:
+                del cls._daily_account_usage[k]

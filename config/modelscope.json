@@ -1,0 +1,51 @@
+{
+  "enabled": true,
+  "type": "modelscope",
+  "remark": "摸搭社区",
+  "protocol": "openai",
+  "base_url": "https://api-inference.modelscope.cn/v1",
+  "chat_path": "/chat/completions",
+  "models_path": "/models",
+  "model_source": "custom",
+  "custom_models": [
+    {"id": "glm-5.1", "name": "GLM-5.1"},
+    {"id": "glm-4.7-flash", "name": "GLM-4.7-Flash"},
+    {"id": "glm-5", "name": "GLM-5"},
+    {"id": "MiniMax-M2.7", "name": "MiniMax-M2.7"},
+    {"id": "MiniMax-M2.5", "name": "MiniMax-M2.5"},
+    {"id": "kimi-k2.5", "name": "Kimi-K2.5"},
+    {"id": "mimo-v2-flash", "name": "MiMo-V2-Flash"},
+    {"id": "deepseek-v4-flash", "name": "DeepSeek-V4-Flash"},
+    {"id": "deepseek-v3.2", "name": "DeepSeek-V3.2"},
+    {"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro"},
+    {"id": "ling-2.6-1t", "name": "Ling-2.6-1T"},
+    {"id": "ling-2.6-flash", "name": "Ling-2.6-Flash"}
+  ],
+  "model_redirects": {
+    "glm-5.1": "ZhipuAI/GLM-5.1",
+    "glm-4.7-flash": "ZhipuAI/GLM-4.7-Flash",
+    "glm-5": "ZhipuAI/GLM-5",
+    "MiniMax-M2.7": "MiniMax/MiniMax-M2.7",
+    "MiniMax-M2.5": "MiniMax/MiniMax-M2.5",
+    "kimi-k2.5": "moonshotai/Kimi-K2.5",
+    "mimo-v2-flash": "XiaomiMiMo/MiMo-V2-Flash",
+    "deepseek-v4-flash": "deepseek-ai/DeepSeek-V4-Flash",
+    "deepseek-v3.2": "deepseek-ai/DeepSeek-V3.2",
+    "deepseek-v4-pro": "deepseek-ai/DeepSeek-V4-Pro",
+    "ling-2.6-1t": "inclusionAI/Ling-2.6-1T",
+    "ling-2.6-flash": "inclusionAI/Ling-2.6-flash"
+  },
+  "rate_limit": {
+    "rpm_per_account": 120,
+    "tpm_per_model": 500
+  },
+  "supports_stream": true,
+  "accounts": [
+    {
+      "username": "modelscope-default",
+      "password": "your-api-key-here",
+      "api_key": "your-api-key-here",
+      "tpm_limit": 2000
+    }
+  ]
+}

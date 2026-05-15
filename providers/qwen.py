@@ -184,6 +184,9 @@ class QwenProvider(BaseProvider):
             "incremental_output": True,
         }
 
+        if tools:
+            data["response_format"] = {"type": "json_object"}
+
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()
         params = {'chat_id': chat_id}
@@ -245,6 +248,9 @@ class QwenProvider(BaseProvider):
             "temperature": temperature,
             "incremental_output": True,
         }
+
+        if tools:
+            data["response_format"] = {"type": "json_object"}
 
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()

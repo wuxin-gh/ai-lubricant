@@ -104,6 +104,8 @@ class ZenmuxProvider(BaseProvider):
         return bool(self.token or self.cookie)
 
     async def init_auth(self, is_check: bool = False):
+        if is_check:
+            return await self.check_auth()
         if await self.check_auth():
             raise TypeError('初始化失败')
 
