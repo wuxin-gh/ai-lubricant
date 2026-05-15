@@ -729,8 +729,8 @@ function renderModelConfig(name, p, viewType, ctx) {
   });
   
   const modelRows = Array.from(allModels.values());
-  const isReadonly = viewType === 'builtin';
-  const showOpBtns = viewType !== 'builtin';
+  const isReadonly = false;
+  const showOpBtns = true;
   const showFetchBtn = true;
   return `<div class="card" style="height:100%;display:flex;flex-direction:column;width:100%"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
     ${isReadonly ? '' : '<button class="btn sm" onclick="addModelRow(\''+name+'\')">+ 增加</button>'}
