@@ -156,10 +156,16 @@ class QwenProvider(BaseProvider):
             "output_schema": "phase",
             "research_mode": kwargs.get('research_mode', "normal"),
             "auto_thinking": kwargs.get('auto_thinking', False),
-            "thinking_mode": kwargs.get('thinking_mode', "Disabled"),
+            "thinking_mode": kwargs.get('thinking_mode', "Fast"),
             "thinking_format": kwargs.get('thinking_format', "summary"),
             "auto_search": kwargs.get('auto_search', False)
         }
+
+        if feature_config["thinking_mode"] not in ("Fast", "Thinking", "Auto"):
+            logger.warning(f"Unknown thinking_mode '{feature_config['thinking_mode']}', defaulting to 'Fast'")
+            feature_config["thinking_mode"] = "Fast"
+
+        logger.info(f"[QwenProvider] feature_config sent: {json.dumps(feature_config, ensure_ascii=False)}")
 
         # 创建对话
         chat_id = await self._create_chat(model_id)
@@ -224,10 +230,16 @@ class QwenProvider(BaseProvider):
             "output_schema": "phase",
             "research_mode": kwargs.get('research_mode', "normal"),
             "auto_thinking": kwargs.get('auto_thinking', False),
-            "thinking_mode": kwargs.get('thinking_mode', "Disabled"),
+            "thinking_mode": kwargs.get('thinking_mode', "Fast"),
             "thinking_format": kwargs.get('thinking_format', "summary"),
             "auto_search": kwargs.get('auto_search', False)
         }
+
+        if feature_config["thinking_mode"] not in ("Fast", "Thinking", "Auto"):
+            logger.warning(f"Unknown thinking_mode '{feature_config['thinking_mode']}', defaulting to 'Fast'")
+            feature_config["thinking_mode"] = "Fast"
+
+        logger.info(f"[QwenProvider] feature_config sent: {json.dumps(feature_config, ensure_ascii=False)}")
 
         chat_id = await self._create_chat(model_id)
         tools_prompt = self.build_tools_prompt(tools) if tools else ""

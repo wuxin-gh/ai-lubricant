@@ -16,7 +16,7 @@ import config
 from admin import router as admin_router
 from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider
 from rate_limiter import RateLimiter, ModelClientPool
-from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic
+from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode
 from rd import JdbcClient
 from db import PostgresClient
 
@@ -243,13 +243,30 @@ async def list_models():
 
 def _build_openai_kwargs(body: dict) -> dict:
     """从请求体构建统一的 OpenAI kwargs"""
+    reasoning_effort = body.get("reasoning_effort")
+    if reasoning_effort is not None and str(reasoning_effort).strip() != "":
+        mapped = map_reasoning_effort_to_qwen(reasoning_effort)
+        thinking_enabled = mapped["thinking_enabled"]
+        thinking_mode = mapped["thinking_mode"]
+        auto_thinking = mapped["auto_thinking"]
+    else:
+        legacy_mode = body.get("thinking_mode")
+        if legacy_mode is not None:
+            thinking_mode = normalize_legacy_thinking_mode(legacy_mode)
+            thinking_enabled = body.get("thinking_enabled", thinking_mode != "Fast")
+            auto_thinking = body.get("auto_thinking", derive_auto_thinking_from_mode(thinking_mode))
+        else:
+            thinking_mode = "Fast"
+            thinking_enabled = False
+            auto_thinking = False
+
     kwargs = {
         "temperature": body.get("temperature", 0.7),
         "max_tokens": body.get("max_tokens"),
         "tools": body.get("tools"),
-        "thinking_enabled": body.get("thinking_enabled", False),
-        "auto_thinking": body.get("auto_thinking", False),
-        "thinking_mode": body.get("thinking_mode", "Disabled"),
+        "thinking_enabled": thinking_enabled,
+        "auto_thinking": auto_thinking,
+        "thinking_mode": thinking_mode,
         "thinking_format": body.get("thinking_format", "summary"),
         "auto_search": body.get("auto_search", False),
         "research_mode": body.get("research_mode", "normal"),
@@ -471,7 +488,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     logger.info(f"[API.anthropic_messages] <<转换后请求>> model={model}, stream={stream}, "
                 f"actual_msg_count={actual_msg_count} (客户端={client_msg_count}), "
                 f"actual_tools_count={actual_tools_count}, "
-                f"thinking_enabled={full_kwargs.get('thinking_enabled')}, max_tokens={full_kwargs.get('max_tokens')}")
+                f"thinking_enabled={full_kwargs.get('thinking_enabled')}, thinking_mode={full_kwargs.get('thinking_mode')}, max_tokens={full_kwargs.get('max_tokens')}")
 
     openai_stream = _chat_with_retry(model, openai_messages, stream, **full_kwargs)
 

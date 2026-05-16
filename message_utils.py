@@ -2,7 +2,7 @@
 import json
 import time
 import uuid
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator, Optional
 
 from loguru import logger
 
@@ -284,7 +284,8 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     thinking = body.get("thinking")
     if thinking:
         kwargs["thinking_enabled"] = thinking.get("type") == "enabled"
-        kwargs["thinking_mode"] = "Enabled" if thinking.get("type") == "enabled" else "Disabled"
+        kwargs["thinking_mode"] = "Thinking" if thinking.get("type") == "enabled" else "Fast"
+        kwargs["auto_thinking"] = False
         # thinking 必须带 budget_tokens
         budget = thinking.get("budget_tokens")
         if budget:
@@ -299,9 +300,95 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
         input_summary_json = input_summary_json[:500] + "...[truncated]"
     logger.debug(f"anthropic_to_openai_messages - tools_count={len(kwargs.get('tools') or [])}, "
                  f"thinking_enabled={kwargs.get('thinking_enabled')}, "
+                 f"thinking_mode={kwargs.get('thinking_mode')}, "
                  f"messages_count={len(messages)}, assistant_reasoning_count={assistant_reasoning_count}, "
                  f"input_summaries={input_summary_json}")
     return messages, kwargs
+
+
+# ──────────────────────────────────────────────
+# Qwen thinking 辅助函数
+# ──────────────────────────────────────────────
+
+QWEN_THINKING_MODES = ("Fast", "Thinking", "Auto")
+"""Qwen 支持的 thinking_mode 枚举值。
+
+参考开源项目:
+- https://github.com/songquanpeng/one-api/blob/main/relay/adaptor/qwen/main.go
+"""
+
+
+def map_reasoning_effort_to_qwen(effort: Optional[str]) -> dict:
+    """Map OpenAI reasoning_effort to Qwen upstream kwargs.
+    
+    Mapping table (exact per spec):
+        None / missing / "" -> {"thinking_enabled": False, "thinking_mode": "Fast", "auto_thinking": False}
+        "low"               -> {"thinking_enabled": True, "thinking_mode": "Auto", "auto_thinking": True}
+        "medium"            -> {"thinking_enabled": True, "thinking_mode": "Thinking", "auto_thinking": False}
+        "high"              -> {"thinking_enabled": True, "thinking_mode": "Thinking", "auto_thinking": False}
+        "auto"              -> {"thinking_enabled": True, "thinking_mode": "Auto", "auto_thinking": True}
+        unknown string      -> {"thinking_enabled": False, "thinking_mode": "Fast", "auto_thinking": False}
+    """
+    if not effort:
+        return {"thinking_enabled": False, "thinking_mode": "Fast", "auto_thinking": False}
+    
+    normalized = effort.lower()
+    if normalized == "low":
+        return {"thinking_enabled": True, "thinking_mode": "Auto", "auto_thinking": True}
+    elif normalized in ("medium", "high"):
+        return {"thinking_enabled": True, "thinking_mode": "Thinking", "auto_thinking": False}
+    elif normalized == "auto":
+        return {"thinking_enabled": True, "thinking_mode": "Auto", "auto_thinking": True}
+    else:
+        return {"thinking_enabled": False, "thinking_mode": "Fast", "auto_thinking": False}
+
+
+def normalize_legacy_thinking_mode(value: str) -> str:
+    """将旧版 thinking_mode 值规范化为 Qwen 标准值。
+
+    映射表:
+        "Disabled" / "disabled" -> "Fast"
+        "Enabled" / "enabled"   -> "Thinking"
+        "Fast" | "Thinking" | "Auto" -> 保持原值
+        其他值                  -> "Fast"（安全兜底）
+
+    参考开源项目:
+    - https://github.com/songquanpeng/one-api/blob/main/relay/adaptor/qwen/main.go
+
+    Args:
+        value: 旧版 thinking_mode 值（不区分大小写）。
+
+    Returns:
+        规范化的 Qwen thinking_mode 值。
+    """
+    if not value:
+        return "Fast"
+
+    lower = value.lower()
+    normalization = {
+        "disabled": "Fast",
+        "enabled": "Thinking",
+        "fast": "Fast",
+        "thinking": "Thinking",
+        "auto": "Auto",
+    }
+    return normalization.get(lower, "Fast")
+
+
+def derive_auto_thinking_from_mode(mode: str) -> bool:
+    """根据 thinking_mode 推断是否启用 auto_thinking。
+
+    仅当 mode 为 "Auto"（不区分大小写）时返回 True。
+
+    Args:
+        mode: Qwen thinking_mode 值。
+
+    Returns:
+        是否启用 auto_thinking。
+    """
+    if not mode:
+        return False
+    return mode.lower() == "auto"
 
 
 def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:

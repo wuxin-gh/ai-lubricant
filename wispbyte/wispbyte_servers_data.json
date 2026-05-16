@@ -1,0 +1,9 @@
+[
+  {
+    "title": "gg",
+    "id": "#6cbd5918",
+    "statusText": "Running",
+    "statusData": "\"running\"",
+    "manageHref": "window.location.href = './servers/6cbd5918/console'"
+  }
+]
