@@ -6,14 +6,13 @@ import os
 import re
 import secrets
 import time
+import uuid
 from pathlib import Path
 from functools import wraps
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
-
-from config_store import FileConfigStore, PostgresConfigStore
 
 import config
 from providers import CustomProvider, ModelScopeProvider
@@ -22,7 +21,6 @@ from db import PostgresClient
 from rd import JdbcClient
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
-CONFIG_DIR = Path(__file__).parent / "config"
 CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
@@ -76,8 +74,6 @@ async def _del_admin_session(token: str):
 def _read_json(path: Path) -> dict:
     if path == CONFIG_FILE:
         return CONFIG_STORE.read_main()
-    if path.parent == CONFIG_DIR:
-        return CONFIG_STORE.read_provider(path.stem)
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -85,16 +81,12 @@ def _read_json(path: Path) -> dict:
 async def _read_json_async(path: Path) -> dict:
     if path == CONFIG_FILE and hasattr(CONFIG_STORE, "read_main_async"):
         return await CONFIG_STORE.read_main_async()
-    if path.parent == CONFIG_DIR and hasattr(CONFIG_STORE, "read_provider_async"):
-        return await CONFIG_STORE.read_provider_async(path.stem)
     return _read_json(path)
 
 
 def _write_json(path: Path, data: dict):
     if path == CONFIG_FILE:
         CONFIG_STORE.write_main(data)
-    elif path.parent == CONFIG_DIR:
-        CONFIG_STORE.write_provider(path.stem, data)
     else:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -112,12 +104,47 @@ async def _log_operation(token: str, action: str, target_type: str = None, targe
 async def _write_json_async(path: Path, data: dict):
     if path == CONFIG_FILE and hasattr(CONFIG_STORE, "write_main_async"):
         await CONFIG_STORE.write_main_async(data)
-    elif path.parent == CONFIG_DIR and hasattr(CONFIG_STORE, "write_provider_async"):
-        await CONFIG_STORE.write_provider_async(path.stem, data)
     else:
         _write_json(path, data)
         return
     await config.Config.reload_async()
+
+
+async def _read_provider_config(name: str) -> dict:
+    try:
+        return await CONFIG_STORE.read_provider_async(name)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+
+
+async def _write_provider_config(name: str, data: dict):
+    await CONFIG_STORE.write_provider_async(name, data)
+    await config.Config.reload_async()
+
+
+def _provider_extra(name: str, cfg: dict) -> dict:
+    aliases = cfg.get("model_aliases", {})
+    whitelist = cfg.get("model_whitelist", [])
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
+    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
+    return provider_extra
+
+
+def _provider_rpm(cfg: dict) -> int:
+    rate_limit = cfg.get("rate_limit", {})
+    return rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0))
+
+
+def _provider_config_exists_sync(name: str) -> bool:
+    return name in config.Config.get_providers()
+
+
+async def _provider_config_exists(name: str) -> bool:
+    try:
+        await _read_provider_config(name)
+        return True
+    except HTTPException:
+        return False
 
 
 def _hash_password(password: str, salt: str = "") -> tuple[str, str]:
@@ -187,6 +214,7 @@ async def _load_provider_runtime(name: str, cfg: dict):
     if cfg.get("enabled", True):
         rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
         provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
+        provider_extra["rate_limit"] = cfg.get("rate_limit", {})
         provider_extra["provider_name"] = name
         pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
         asyncio.create_task(_init_pool_and_refresh_models(pool))
@@ -230,9 +258,10 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     client = AccountClient(
         provider,
         rpm,
-        int(extra.get("account_priority", 0)),
-        int(extra.get("account_weight", 0)),
+        int(acc.get("priority", extra.get("account_priority", 0)) or 0),
+        int(acc.get("weight", extra.get("account_weight", 1)) or 1),
         int(acc.get("tpm_limit", acc.get("tpm_per_account", extra.get("rate_limit", {}).get("tpm_per_account", 0))) or 0),
+        int(acc.get("concurrent_limit", acc.get("concurrent_per_account", extra.get("rate_limit", {}).get("concurrent_per_account", 0))) or 0),
     )
     pool.clients.append(client)
 
@@ -519,7 +548,7 @@ async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
     keys = await PostgresClient.list_api_keys()
     result = []
     for k in keys:
-        usage = RateLimiter.get_usage(k.get("key", ""))
+        usage = await RateLimiter.get_usage(k.get("key", ""))
         k["rate_limit"] = json.loads(k["rate_limit"]) if isinstance(k["rate_limit"], str) else (k["rate_limit"] or {})
         result.append({**k, "usage": usage})
     return result
@@ -535,113 +564,365 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
     return {"ok": True}
 
 
-# ==================== Provider 列表 + 状态 ====================
+# ==================== 模型路由 / 模型组 ====================
+
+
+def _routing_models_metadata() -> list[dict]:
+    return ModelClientPool.get_models_response().get("data", [])
+
+
+def _real_model_ids() -> set[str]:
+    return {
+        m.get("id") for m in _routing_models_metadata()
+        if m.get("id") and m.get("type") != "model_group" and m.get("owned_by") != "model-group"
+    }
+
+
+def _api_key_label(k: dict) -> str:
+    name = (k.get("name") or "").strip()
+    if name:
+        return name
+    key = k.get("key") or ""
+    return f"{key[:8]}...{key[-4:]}" if len(key) > 12 else key
+
+
+def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
+    valid_ids = {str(k.get("id")) for k in api_keys if k.get("id") is not None}
+    valid_names = {(k.get("name") or "").strip() for k in api_keys if (k.get("name") or "").strip()}
+    names_by_id = {str(k.get("id")): (k.get("name") or "").strip() for k in api_keys if k.get("id") is not None}
+
+    use_all = bool(item.get("use_all_api_keys", True))
+    ids = [str(x).strip() for x in item.get("api_key_ids", []) if str(x).strip()]
+    names = [str(x).strip() for x in item.get("api_key_names", []) if str(x).strip()]
+    legacy_name = str(item.get("api_key_name") or "").strip()
+    if legacy_name:
+        names.append(legacy_name)
+
+    resolved_names = []
+    for key_id in ids:
+        if key_id not in valid_ids:
+            raise HTTPException(status_code=400, detail=f"API Key id '{key_id}' 不存在")
+        if names_by_id.get(key_id):
+            resolved_names.append(names_by_id[key_id])
+    for name in names:
+        if name not in valid_names:
+            raise HTTPException(status_code=400, detail=f"API Key '{name}' 不存在")
+        resolved_names.append(name)
+
+    return {
+        "use_all_api_keys": use_all,
+        "api_key_ids": sorted(set(ids), key=ids.index),
+        "api_key_names": sorted(set(resolved_names), key=resolved_names.index),
+    }
+
+
+async def _validate_model_routing(routes: list[dict], groups: dict):
+    if not isinstance(routes, list):
+        raise HTTPException(status_code=400, detail="model_routes.routes 必须是数组")
+    if not isinstance(groups, dict):
+        raise HTTPException(status_code=400, detail="model_groups.groups 必须是对象")
+
+    provider_configs = config.Config.get_providers()
+    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
+    group_names = set(groups.keys())
+    real_models = _real_model_ids()
+    api_keys = await PostgresClient.list_api_keys()
+
+    for group_name, group in groups.items():
+        if not group_name or not isinstance(group_name, str):
+            raise HTTPException(status_code=400, detail="模型组名称必填")
+        if group_name in real_models:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 与真实模型冲突")
+        if not isinstance(group, dict):
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 配置必须是对象")
+        members = group.get("models", [])
+        if not isinstance(members, list) or not [m for m in members if isinstance(m, str) and m.strip()]:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 至少需要一个模型")
+        nested = [m for m in members if m in group_names]
+        if nested:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 不能引用其他模型组: {', '.join(nested)}")
+        _normalize_key_scope(group, api_keys)
+
+    for route in routes:
+        if not isinstance(route, dict):
+            raise HTTPException(status_code=400, detail="线路配置必须是对象")
+        model = (route.get("model") or "").strip()
+        if not model:
+            raise HTTPException(status_code=400, detail="线路 model 必填")
+        _normalize_key_scope(route, api_keys)
+        entries = route.get("entries")
+        if entries is None:
+            provider = (route.get("provider") or "").strip()
+            account = (route.get("account") or route.get("username") or "").strip()
+            entries = [{"provider": provider, "account": account}] if provider or account else []
+        if not isinstance(entries, list) or not entries:
+            raise HTTPException(status_code=400, detail=f"线路 '{model}' 至少需要一个渠道顺序项")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise HTTPException(status_code=400, detail=f"线路 '{model}' 的渠道顺序项必须是对象")
+            provider = (entry.get("provider") or "").strip()
+            account = (entry.get("account") or entry.get("username") or "").strip()
+            if not provider:
+                raise HTTPException(status_code=400, detail=f"线路 '{model}' 的渠道必填")
+            if provider not in provider_names:
+                raise HTTPException(status_code=400, detail=f"线路 '{model}' 指定的渠道 '{provider}' 不存在")
+            if account:
+                accounts = provider_configs.get(provider, {}).get("accounts", [])
+                if not any(acc.get("username") == account for acc in accounts):
+                    raise HTTPException(status_code=400, detail=f"线路 '{model}' 指定的账号 '{account}' 不属于渠道 '{provider}'")
+
+
+@router.get("/model-routing")
+async def get_model_routing(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    provider_configs = config.Config.get_providers()
+    providers = []
+    for name in _provider_names():
+        pcfg = provider_configs.get(name, {})
+        providers.append({
+            "name": name,
+            "enabled": pcfg.get("enabled", True),
+            "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
+            "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
+        })
+    api_keys = await PostgresClient.list_api_keys()
+    return {
+        "model_routes": {"routes": cfg.get("model_routes", {}).get("routes", [])},
+        "model_groups": {"groups": cfg.get("model_groups", {}).get("groups", {})},
+        "providers": providers,
+        "models": _routing_models_metadata(),
+        "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
+    }
+
+
+@router.put("/model-routing")
+async def update_model_routing(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    routes = data.get("model_routes", {}).get("routes", data.get("routes", []))
+    groups = data.get("model_groups", {}).get("groups", data.get("groups", {}))
+    await _validate_model_routing(routes, groups)
+    api_keys = await PostgresClient.list_api_keys()
+
+    normalized_routes = []
+    for route in routes:
+        scope = _normalize_key_scope(route, api_keys)
+        raw_entries = route.get("entries")
+        if raw_entries is None:
+            raw_entries = [{
+                "provider": (route.get("provider") or "").strip(),
+                "account": (route.get("account") or route.get("username") or "").strip(),
+            }]
+        entries = []
+        for entry in raw_entries:
+            provider = (entry.get("provider") or "").strip()
+            if not provider:
+                continue
+            entries.append({
+                "provider": provider,
+                "account": (entry.get("account") or entry.get("username") or "").strip(),
+            })
+        normalized_routes.append({
+            "id": route.get("id") or uuid.uuid4().hex[:12],
+            "enabled": route.get("enabled", True),
+            "model": (route.get("model") or "").strip(),
+            "entries": entries,
+            **scope,
+        })
+
+    normalized_groups = {}
+    for name, group in groups.items():
+        scope = _normalize_key_scope(group, api_keys)
+        normalized_groups[name.strip()] = {
+            "enabled": group.get("enabled", True),
+            "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
+            **scope,
+        }
+
+    cfg = await _read_json_async(CONFIG_FILE)
+    old_data = {
+        "model_routes": cfg.get("model_routes", {}),
+        "model_groups": cfg.get("model_groups", {}),
+    }
+    cfg["model_routes"] = {"routes": normalized_routes}
+    cfg["model_groups"] = {"groups": normalized_groups}
+    await _write_json_async(CONFIG_FILE, cfg)
+    asyncio.create_task(ModelClientPool.refresh_models())
+    await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, {"model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]})
+    return {"ok": True, "model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]}
+
+
+# ==================== Provider 查询接口 ====================
+
+
+def _provider_names() -> list[str]:
+    names = set(config.Config.get_providers().keys())
+    names.update(ModelClientPool.get_provider_names())
+    return sorted(names)
+
+
+def _provider_models(name: str) -> list[dict]:
+    models = []
+    for m in ModelClientPool._models:
+        providers = ModelClientPool._model_providers.get(m.get("id"), [])
+        if name in providers:
+            models.append(m)
+    return models
+
+
+def _provider_base_response(name: str, cfg: dict) -> dict:
+    return {
+        "name": name,
+        "enabled": cfg.get("enabled", True),
+        "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
+        "clear_conversation": cfg.get("clear_conversation", {}),
+        "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
+        "model_aliases": cfg.get("model_aliases") or cfg.get("model_redirects") or {},
+        "model_whitelist": cfg.get("model_whitelist", []),
+        "remark": cfg.get("remark", ""),
+        "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
+        "custom_channel": _is_custom_provider_config(cfg),
+        "protocol": cfg.get("protocol"),
+        "base_url": cfg.get("base_url"),
+        "chat_path": cfg.get("chat_path"),
+        "models_path": cfg.get("models_path"),
+        "model_source": cfg.get("model_source"),
+        "custom_models": cfg.get("custom_models", []),
+        "model_redirects": cfg.get("model_redirects", {}),
+        "account_priority": cfg.get("account_priority", 0),
+        "account_weight": cfg.get("account_weight", 0),
+        "supports_stream": cfg.get("supports_stream", True),
+        "auto_update_models": cfg.get("auto_update_models", True),
+        "health_check": cfg.get("health_check", {}),
+        "balance": cfg.get("balance", {}),
+        "advanced_headers": cfg.get("advanced_headers", {}),
+        "models": _provider_models(name),
+    }
+
+
+async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
+    pool = ModelClientPool.get_provider_pool(name)
+    accounts = []
+
+    for client in (pool.clients if pool else []):
+        now = time.time()
+        rpm_used = len([t for t in client._requests if now - t < 60])
+        tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
+        in_cooldown = now < client._cooldown_until
+
+        quota_snapshot = {}
+        get_quota_snapshot = getattr(client.provider, "get_quota_snapshot", None)
+        if get_quota_snapshot:
+            quota_snapshot = await get_quota_snapshot()
+
+        account_info = {
+            "username": client.username,
+            "switch": True,
+            "auth": client.auth_ok,
+            "auth_checked_at": client.auth_checked_at,
+            "auth_error": client.auth_error,
+            "rpm_limit": client.rpm_limit,
+            "tpm_limit": client.tpm_limit,
+            "concurrent_limit": client.concurrent_limit,
+            "concurrent_used": client.concurrent_used,
+            "rpm_used": rpm_used,
+            "rpm_available": max(0, client.rpm_limit - rpm_used),
+            "tpm_used": tpm_used,
+            "tpm_available": max(0, client.tpm_limit - tpm_used) if client.tpm_limit > 0 else 0,
+            "disabled": client.disabled,
+            "disable_reason": client.disable_reason,
+            "balance_disabled": client.balance_disabled,
+            "last_balance": client.last_balance,
+            "balance_checked_at": client.balance_checked_at,
+            "priority": client.priority,
+            "weight": client.weight,
+            "cooldown": in_cooldown,
+            "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
+            "daily_requests_remaining": quota_snapshot.get("daily_requests_remaining"),
+            "daily_requests_limit": quota_snapshot.get("daily_requests_limit"),
+            "model_daily_remaining": quota_snapshot.get("model_daily_remaining", {}),
+            "quota_source": quota_snapshot.get("quota_source"),
+            "quota_updated_at": quota_snapshot.get("quota_updated_at", 0),
+            "quota_redis_available": quota_snapshot.get("quota_redis_available"),
+        }
+
+        provider = client.provider
+        if hasattr(provider, 'access_token') and hasattr(provider, '_access_token_expires_at'):
+            account_info["access_token"] = provider.access_token
+            account_info["token_expires_at"] = provider._access_token_expires_at
+        if hasattr(provider, 'cookies') and provider.cookies:
+            account_info["cookies"] = provider.cookies
+
+        accounts.append(account_info)
+
+    pool_usernames = {a["username"] for a in accounts}
+    for acc in cfg.get("accounts", []):
+        if acc["username"] not in pool_usernames:
+            accounts.append({
+                "username": acc["username"],
+                "switch": False,
+                "auth": False,
+                "rpm_limit": cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0)),
+                "tpm_limit": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
+                "concurrent_limit": acc.get("concurrent_limit", acc.get("concurrent_per_account", cfg.get("rate_limit", {}).get("concurrent_per_account", 0))),
+                "concurrent_used": 0,
+                "rpm_used": 0,
+                "rpm_available": 0,
+                "tpm_used": 0,
+                "tpm_available": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
+                "disabled": True,
+                "disable_reason": "账号开关已关闭",
+                "balance_disabled": False,
+                "last_balance": None,
+                "balance_checked_at": 0,
+                "priority": acc.get("priority", cfg.get("account_priority", 0)),
+                "weight": acc.get("weight", cfg.get("account_weight", 0)),
+                "cooldown": False,
+                "cooldown_remaining": 0,
+            })
+    return accounts
+
 
 @router.get("/providers")
-async def list_providers_with_status(token: str = Header(None, alias="Authorization")):
+async def list_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    result = []
     provider_configs = config.Config.get_providers()
-
-    for name in sorted(ModelClientPool.get_provider_names()):
-        pool = ModelClientPool.get_provider_pool(name)
+    result = []
+    for name in _provider_names():
         cfg = provider_configs.get(name, {})
-        enabled = cfg.get("enabled", True)
-        accounts = []
-
-        for client in (pool.clients if pool else []):
-            now = time.time()
-            rpm_used = len([t for t in client._requests if now - t < 60])
-            in_cooldown = now < client._cooldown_until
-
-            accounts.append({
-                "username": client.username,
-                "switch": True,
-                "auth": client.auth_ok,
-                "auth_checked_at": client.auth_checked_at,
-                "auth_error": client.auth_error,
-                "rpm_limit": client.rpm_limit,
-                "tpm_limit": client.tpm_limit,
-                "rpm_used": rpm_used,
-                "rpm_available": max(0, client.rpm_limit - rpm_used),
-                "disabled": client.disabled,
-                "disable_reason": client.disable_reason,
-                "balance_disabled": client.balance_disabled,
-                "last_balance": client.last_balance,
-                "balance_checked_at": client.balance_checked_at,
-                "priority": client.priority,
-                "weight": client.weight,
-                "cooldown": in_cooldown,
-                "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
-                "daily_requests_remaining": client.daily_requests_remaining,
-                "daily_requests_limit": client.daily_requests_limit,
-                "model_daily_remaining": client.model_daily_remaining,
-            })
-
-        pool_usernames = {a["username"] for a in accounts}
-        for acc in cfg.get("accounts", []):
-            if acc["username"] not in pool_usernames:
-                accounts.append({
-                    "username": acc["username"],
-                    "switch": False,
-                    "auth": False,
-                    "rpm_limit": cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0)),
-                    "tpm_limit": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
-                    "rpm_used": 0,
-                    "rpm_available": 0,
-                    "disabled": True,
-                    "disable_reason": "账号开关已关闭",
-                    "balance_disabled": False,
-                    "last_balance": None,
-                    "balance_checked_at": 0,
-                    "priority": acc.get("priority", cfg.get("account_priority", 0)),
-                    "weight": acc.get("weight", cfg.get("account_weight", 0)),
-                    "cooldown": False,
-                    "cooldown_remaining": 0,
-                })
-
-        # 收集该渠道支持的模型
-        models = []
-        for m in ModelClientPool._models:
-            providers = ModelClientPool._model_providers.get(m.get("id"), [])
-            if name in providers:
-                models.append(m)
-
+        accounts = await _provider_accounts_response(name, cfg)
+        enabled_accounts = [a for a in accounts if a.get("switch") is not False]
         result.append({
             "name": name,
-            "enabled": enabled,
-            "rate_limit": cfg.get("rate_limit", {}),
-            "clear_conversation": cfg.get("clear_conversation", {}),
-            "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
-            "model_aliases": cfg.get("model_aliases") or cfg.get("model_redirects") or {},
-            "model_whitelist": cfg.get("model_whitelist", []),
+            "enabled": cfg.get("enabled", True),
             "remark": cfg.get("remark", ""),
             "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
             "custom_channel": _is_custom_provider_config(cfg),
-            "protocol": cfg.get("protocol"),
-            "base_url": cfg.get("base_url"),
-            "model_source": cfg.get("model_source"),
-            "account_priority": cfg.get("account_priority", 0),
-            "account_weight": cfg.get("account_weight", 0),
-            "supports_stream": cfg.get("supports_stream", True),
-            "auto_update_models": cfg.get("auto_update_models", True),
-            "health_check": cfg.get("health_check", {}),
-            "balance": cfg.get("balance", {}),
-            "accounts": accounts,
-            "models": models,
+            "account_count": len(accounts),
+            "enabled_account_count": len(enabled_accounts),
+            "auth_account_count": len([a for a in enabled_accounts if a.get("auth")]),
+            "cooldown_account_count": len([a for a in accounts if a.get("cooldown")]),
+            "disabled_account_count": len([a for a in accounts if a.get("switch") is False]),
+            "models": _provider_models(name),
         })
-
     return result
 
 
-# ==================== Provider 配置 (供弹窗编辑用) ====================
+@router.get("/providers/{name}/base")
+async def get_provider_base_config(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    return _provider_base_response(name, cfg)
 
-async def _provider_config_exists(name: str) -> bool:
-    try:
-        await _read_json_async(CONFIG_DIR / f"{name}.json")
-        return True
-    except Exception:
-        return False
+
+@router.get("/providers/{name}/accounts")
+async def get_provider_accounts(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    return await _provider_accounts_response(name, cfg)
+
+
+# ==================== Provider 配置 (供弹窗编辑用) ====================
 
 
 @router.get("/config/providers/{name}")
@@ -649,7 +930,7 @@ async def get_provider_raw_config(name: str, token: str = Header(None, alias="Au
     await _require_admin(token)
     if not await _provider_config_exists(name):
         raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    return await _read_json_async(CONFIG_DIR / f"{name}.json")
+    return await _read_provider_config(name)
 
 
 @router.post("/custom-providers")
@@ -657,7 +938,6 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
     await _require_admin(token)
     name = data.get("name", "").strip()
     _validate_provider_name(name)
-    path = CONFIG_DIR / f"{name}.json"
     if await _provider_config_exists(name) or ModelClientPool.get_provider_pool(name):
         raise HTTPException(status_code=400, detail=f"渠道 '{name}' 已存在")
 
@@ -689,8 +969,7 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
         "accounts": data.get("accounts", []),
     }
-    await _write_json_async(path, cfg)
-    await config.Config.reload_async()
+    await _write_provider_config(name, cfg)
     await _load_provider_runtime(name, cfg)
     await _log_operation(token, "create_provider", "provider", name, None, cfg)
     return {"ok": True, "name": name}
@@ -711,12 +990,10 @@ async def list_custom_providers(token: str = Header(None, alias="Authorization")
 @router.put("/providers/{name}/enabled")
 async def toggle_provider(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
+    old_cfg = dict(cfg)
     cfg["enabled"] = enabled
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     # 热更新：禁用时清空池，启用时重新加载并初始化
     pool = ModelClientPool.get_provider_pool(name)
     if pool:
@@ -724,13 +1001,8 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             pool.clients.clear()
             await ModelClientPool.refresh_models()
         else:
-            rpm = config.Config.get_provider_rpm_limit(name)
-            aliases = config.Config.get_provider_model_aliases(name)
-            whitelist = config.Config.get_provider_model_whitelist(name)
-            cfg = config.Config.get_providers().get(name, {})
-            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
-            provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
-            pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
+            cfg = await _read_provider_config(name)
+            pool.add_accounts(cfg.get("accounts", []), _provider_rpm(cfg), _provider_extra(name, cfg))
             asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
 
@@ -738,34 +1010,27 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
 @router.put("/providers/{name}/retry-count")
 async def update_provider_retry_count(name: str, count: int = 3, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    cfg = await _read_json_async(path)
+    cfg = await _read_provider_config(name)
     cfg["retry_count"] = max(1, count)
-    await _write_json_async(path, cfg)
+    await _write_provider_config(name, cfg)
     return {"ok": True, "retry_count": cfg["retry_count"]}
 
 
 @router.put("/providers/{name}/clear-conversation")
 async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int = 2, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     cfg["clear_conversation"] = {"enabled": enabled, "max_age_hours": max_age_hours}
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     return {"ok": True}
 
 
 @router.put("/providers/{name}/model-aliases")
 async def update_model_aliases(name: str, aliases: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     cfg["model_aliases"] = aliases
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     whitelist = cfg.get("model_whitelist", [])
     _update_pool_extra(name, aliases, whitelist)
     asyncio.create_task(ModelClientPool.refresh_models())
@@ -775,12 +1040,9 @@ async def update_model_aliases(name: str, aliases: dict, token: str = Header(Non
 @router.put("/providers/{name}/model-whitelist")
 async def update_model_whitelist(name: str, whitelist: list[str], token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     cfg["model_whitelist"] = whitelist
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     aliases = cfg.get("model_aliases", {})
     _update_pool_extra(name, aliases, whitelist)
     asyncio.create_task(ModelClientPool.refresh_models())
@@ -853,46 +1115,32 @@ async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Aut
 @router.put("/providers/{name}/custom")
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     for key in (
         "remark", "protocol", "base_url", "chat_path", "models_path", "model_source",
-        "custom_models", "model_aliases", "model_whitelist", "account_priority",
-        "account_weight", "health_check", "balance", "advanced_headers", "rate_limit"
+        "custom_models", "model_aliases", "model_redirects", "model_whitelist", "account_priority",
+        "account_weight", "supports_stream", "auto_update_models", "retry_count",
+        "health_check", "balance", "advanced_headers", "rate_limit"
     ):
         if key in data:
             cfg[key] = data[key]
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     await _load_provider_runtime(name, cfg)
     return {"ok": True}
 
 
 # ==================== 账号操作 (热更新) ====================
 
-def _get_provider_path(name: str) -> Path:
-    path = CONFIG_DIR / f"{name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    return path
-
 
 @router.put("/providers/{name}/accounts/add")
 async def add_account(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = _get_provider_path(name)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     data.setdefault("switch", True)
     cfg.setdefault("accounts", []).append(data)
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
 
-    rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
-    aliases = cfg.get("model_aliases", {})
-    whitelist = cfg.get("model_whitelist", [])
-    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
-    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
-    _reload_account_into_pool(name, data, rpm, provider_extra)
+    _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
     await _log_operation(token, "add_account", "account", data.get("username"), None, {"provider": name, "account": data})
     return {"ok": True, "username": data.get("username")}
 
@@ -900,22 +1148,15 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
 @router.put("/providers/{name}/accounts/{username}")
 async def update_account(name: str, username: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = _get_provider_path(name)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     for i, acc in enumerate(cfg.get("accounts", [])):
         if acc.get("username") == username:
             cfg["accounts"][i] = data
-            _write_json(path, cfg)
+            await _write_provider_config(name, cfg)
 
-            rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
-            aliases = cfg.get("model_aliases", {})
-            whitelist = cfg.get("model_whitelist", [])
-            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
-            provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
-            # 如果用户名变了，先移除旧账号
             if data.get("username") != username:
                 _remove_account_from_pool(name, username)
-            _reload_account_into_pool(name, data, rpm, provider_extra)
+            _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
 
@@ -923,13 +1164,12 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
 @router.delete("/providers/{name}/accounts/{username}")
 async def delete_account(name: str, username: str, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = _get_provider_path(name)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     accounts = cfg.get("accounts", [])
     cfg["accounts"] = [a for a in accounts if a.get("username") != username]
     if len(cfg["accounts"]) == len(accounts):
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
     _remove_account_from_pool(name, username)
     await _log_operation(token, "delete_account", "account", username, {"provider": name, "account": accounts}, None)
     return {"ok": True}
@@ -938,8 +1178,7 @@ async def delete_account(name: str, username: str, token: str = Header(None, ali
 @router.put("/providers/{name}/accounts/{username}/switch")
 async def toggle_account_switch(name: str, username: str, switch: bool, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    path = _get_provider_path(name)
-    cfg = _read_json(path)
+    cfg = await _read_provider_config(name)
     found = None
     for acc in cfg.get("accounts", []):
         if acc.get("username") == username:
@@ -948,15 +1187,10 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
             break
     if found is None:
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-    _write_json(path, cfg)
+    await _write_provider_config(name, cfg)
 
-    rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
-    aliases = cfg.get("model_aliases", {})
-    whitelist = cfg.get("model_whitelist", [])
-    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
-    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name})
     if switch:
-        _reload_account_into_pool(name, found, rpm, provider_extra)
+        _reload_account_into_pool(name, found, _provider_rpm(cfg), _provider_extra(name, cfg))
     else:
         _remove_account_from_pool(name, username)
     return {"ok": True}
@@ -986,21 +1220,53 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     for c in pool.clients:
         if c.username not in usernames:
             continue
+        start_time = time.time()
+        test_messages = [{"role": "user", "content": "hi"}]
+        stream = test_type == "stream"
+        test_request_body = {
+            "model": model,
+            "messages": test_messages,
+            "stream": stream,
+            "max_tokens": 8,
+        }
+        log_data = {
+            "request_id": uuid.uuid4().hex,
+            "api_key_name": "admin-test",
+            "provider_name": name,
+            "account_username": c.username,
+            "model": model,
+            "endpoint": f"/admin/providers/{name}/accounts/test",
+            "success": False,
+            "status": "error",
+            "stream": stream,
+            "request_body": test_request_body,
+        }
         try:
             if test_type == "balance" and hasattr(c.provider, "check_balance"):
                 ok, balance, error = await c.provider.check_balance()
-                results.append({"username": c.username, "ok": ok, "balance": balance, "error": error})
+                result = {"username": c.username, "ok": ok, "balance": balance, "error": error, "duration_ms": int((time.time() - start_time) * 1000)}
+                results.append(result)
+                log_data.update({"success": ok, "status": "ok" if ok else "error", "response_body": result, "error": error or None})
             elif test_type == "health":
                 ok = await c.provider.check_auth()
-                results.append({"username": c.username, "ok": ok, "error": "" if ok else "检测失败"})
+                result = {"username": c.username, "ok": ok, "error": "" if ok else "检测失败", "duration_ms": int((time.time() - start_time) * 1000)}
+                results.append(result)
+                log_data.update({"success": ok, "status": "ok" if ok else "error", "response_body": result, "error": result["error"] or None})
             else:
                 chunks = []
-                stream = test_type == "stream"
-                async for chunk in c.provider.chat(model, [{"role": "user", "content": "hi"}], stream=stream, max_tokens=8):
-                    chunks.append(str(chunk)[:500])
-                    if len(chunks) >= 3:
-                        break
-                results.append({"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000]})
+                response_body = {"stream": stream, "events": []} if stream else None
+                async for chunk in c.provider.chat(model, test_messages, stream=stream, max_tokens=8):
+                    if stream:
+                        response_body["events"].append(chunk)
+                        chunks.append(str(chunk)[:500])
+                        if len(chunks) >= 3:
+                            break
+                    else:
+                        response_body = chunk
+                        chunks.append(str(chunk)[:500])
+                result = {"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000], "duration_ms": int((time.time() - start_time) * 1000)}
+                results.append(result)
+                log_data.update({"success": True, "status": "ok", "response_body": response_body})
         except Exception as e:
             error_info = {"username": c.username, "ok": False}
             if hasattr(e, 'status_code'):
@@ -1011,7 +1277,12 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 error_info["error"] = getattr(e, 'message', str(e)) or str(e)
             else:
                 error_info["error"] = str(e)
+            error_info["duration_ms"] = int((time.time() - start_time) * 1000)
             results.append(error_info)
+            log_data.update({"response_body": error_info, "error": error_info.get("error")})
+        finally:
+            log_data["duration_ms"] = int((time.time() - start_time) * 1000)
+            await PostgresClient.insert_request_log(log_data)
     return {"ok": True, "results": results}
 
 
@@ -1019,14 +1290,17 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
 async def get_account_daily_usage(username: str, token: str = Header(None, alias="Authorization")):
     """获取指定账号今日在各渠道的使用次数"""
     await _require_admin(token)
-    usage = ModelClientPool.get_account_daily_usage(username)
-    daily_remaining = 2000
-    daily_limit = 2000
+    usage = await PostgresClient.account_daily_usage(username)
+    daily_remaining = None
+    daily_limit = None
     for pool in ModelClientPool._provider_pools.values():
         for c in pool.clients:
             if c.username == username:
-                daily_remaining = c.daily_requests_remaining
-                daily_limit = c.daily_requests_limit
+                get_quota_snapshot = getattr(c.provider, "get_quota_snapshot", None)
+                if get_quota_snapshot:
+                    quota_snapshot = await get_quota_snapshot()
+                    daily_remaining = quota_snapshot.get("daily_requests_remaining")
+                    daily_limit = quota_snapshot.get("daily_requests_limit")
                 break
     return {"ok": True, "usage": usage, "daily_remaining": daily_remaining, "daily_limit": daily_limit}
 
@@ -1082,10 +1356,8 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
 @router.get("/recent-logs")
 async def get_recent_logs(limit: int = 50, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    from main import _recent_logs
-    logs = list(_recent_logs)[-limit:]
-    logs.reverse()
-    return [dict(l) for l in logs]
+    logs = await PostgresClient.recent_logs(min(limit, 500))
+    return logs
 
 
 @router.get("/request-logs")
@@ -1130,19 +1402,26 @@ async def get_dashboard_stats(
     provider_name: str = "",
     account_username: str = "",
     api_key_name: str = "",
+    provider: str = "",
+    account: str = "",
+    api_key: str = "",
     model: str = "",
+    grain: str = "hour",
+    start: Optional[float] = None,
+    end: Optional[float] = None,
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
     token: str = Header(None, alias="Authorization"),
 ):
     await _require_admin(token)
     return await PostgresClient.dashboard_stats({
-        "provider_name": provider_name,
-        "account_username": account_username,
-        "api_key_name": api_key_name,
+        "provider_name": provider_name or provider,
+        "account_username": account_username or account,
+        "api_key_name": api_key_name or api_key,
         "model": model,
-        "start_time": start_time,
-        "end_time": end_time,
+        "grain": grain,
+        "start_time": start_time if start_time is not None else start,
+        "end_time": end_time if end_time is not None else end,
     })
 
 
@@ -1151,8 +1430,6 @@ async def get_dashboard_stats(
 @router.get("/stats")
 async def get_stats(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    from main import _token_stats
-    from rate_limiter import RateLimiter
     now = time.time()
     provider_list = []
     for name in ModelClientPool.get_provider_names():
@@ -1171,5 +1448,5 @@ async def get_stats(token: str = Header(None, alias="Authorization")):
     return {
         "providers": provider_list,
         "models_count": len(ModelClientPool._models),
-        "token_stats": {k: dict(v) for k, v in _token_stats.items()},
+        "token_stats": await PostgresClient.token_stats(),
     }

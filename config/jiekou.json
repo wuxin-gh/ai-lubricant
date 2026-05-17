@@ -1,7 +1,8 @@
 {
   "enabled": true,
   "rate_limit": {
-    "requests_per_minute_per_account": 30
+    "requests_per_minute_per_account": 30,
+    "concurrent_per_account": 0
   },
   "accounts": [
     {
@@ -9,72 +10,86 @@
       "password": "wuxin@123",
       "proxy": null,
       "token": "O3Os6o2EP0kfFdbMBor3JHvUba1YwpZxYKnPAYIBgnGLwtVSo8SyaXtAV5_DeGqzfzzJqulRb-JpZPkMp6X23g=="
-    }, {
+    },
+    {
       "username": "wx@comic.xin",
       "password": "wuxin@123",
       "proxy": null,
       "token": "fUCOL34CkjQoC7pw4h1UtB76-Yc3iW-ppKau0PPP4D8bTijJog0AhZQy4hbWGo2XYqC2EIq_DQcVmPHmii-OFA=="
-    }, {
+    },
+    {
       "username": "810344058@qq.com",
       "password": "wuxin@123",
       "proxy": null,
       "token": "TIAws4teUNFMdEPZ5YnHst4fD5B9FjgLvEEqcTQdZI5uK-pXJFR7LfH8vsMHNpr8vHa4Phb1uwan485v-JGdWg=="
-    }, {
+    },
+    {
       "username": "759574229@qq.com",
       "password": "wuxin@123",
       "proxy": null,
       "token": "D7k9z-XFxL-XhmiTmXoP75zXSSsMcEKG7LY7OzOX27dRyVJWK1gFPgc8wm_X93ekL7Cde7i_HcxBSohKszcwMQ=="
-    }, {
+    },
+    {
       "username": "xiongrun@qq.com",
       "password": "wuxin@123",
       "proxy": null,
       "token": "Prf2DYmJneH5soh1Metv1s0cfSy3bchfpCK5r628Ap4Q-YHZyqe8SjDvCObNpgCN1VWUhpBUNZ2iXzxIJBEeHA=="
-    }, {
+    },
+    {
       "username": "wuxin_19@yeah.net",
       "password": "wuxin@123",
       "proxy": null,
       "token": "wP7IyU_11GiYbFBkH4zEUh3fRyDxvxkvuZs9-7St-EdQodN7Xw6GEQ0qjCaeOtqwHyVOpe0dNLr_CqEPpE84sQ=="
-    }, {
+    },
+    {
       "username": "cc@yeah.net",
       "password": "wuxin@123",
       "proxy": null,
       "token": "ZFnEm8aYiiHnl04k4IAEqWtay17o39FG9ZF-IkPXoHRTLcaKHzTIz8DBwbqLQU0PIepen6WdpTriR-onciodug=="
-    }, {
+    },
+    {
       "username": "wj@yeah.net",
       "password": "wuxin@123",
       "proxy": null,
       "token": "G_JpoO8LLudhIklIpZMOp5eheXyosdgXeIiDMd8nW9iQg34dm2nYsXgFWSt4hh-CfaSqY3QvijsY934_ZbjFYQ=="
-    }, {
+    },
+    {
       "username": "ljyqqcom_0505@qq.com",
       "password": "wuxin@123",
       "proxy": null,
       "token": "EKRPK-SPj0yvcwJMA5E-GH-ZXWDqrvzJgV5B8bFGCuEdi83hS6n3EwVP6nayRHYaFxmk7P3_KCnzfBI1Gbn6BA=="
-    }, {
+    },
+    {
       "username": "3667161134@qq.com",
       "password": "wuxin@123",
       "proxy": null,
       "token": "jRuhSHPPT9iAbsAL7fNOrHZjfaboXboW0bsuGhqUjXROuh1wZsVUuiJeVGVeid6ECpZMEx4r_R9Lj-5zmDN7oA=="
-    }, {
+    },
+    {
       "username": "ljy@comic.xin",
       "password": "wuxin@123",
       "proxy": null,
       "token": "zFgc7Wv-M_qWQaxxSRzmcBYYKhawQgV-YRNds-hCZ52CAszfM5nzKd99p2Km4x0vB_Jykos8h6Dnxyba3PUeew=="
-    }, {
+    },
+    {
       "username": "lzz@comic.xin",
       "password": "wuxin@123",
       "proxy": null,
       "token": "0hkFHYGyXMe0J1XLioqSDDaAmvLAg4YlHwFuBCye6mu3LoRDJc5cFy9cSA-FYq5LWh5zHEIYlBvF73LZhI8E5g=="
-    }, {
+    },
+    {
       "username": "lq@comic.xin",
       "password": "wuxin@123",
       "proxy": null,
       "token": "ePtIb8ElqMofFNHL5fCSYdXU26uCGS01j_rBjmTOA1O-BiJbr53bu26vjBFM-j1Hz89D-HOQQgR3_dukZdIPkQ=="
-    }, {
+    },
+    {
       "username": "dyq@comic.xin",
       "password": "wuxin@123",
       "proxy": null,
       "token": "5I_flJfutTCWU41mmZs3SDnkUKBDn_abKm2JGrb1fzKZD310OQEAHjaC6u_-5qpJTIsTz4vf7UX5WbsyJPCJyQ=="
-    }, {
+    },
+    {
       "username": "lyf@comic.xin",
       "password": "wuxin@123",
       "proxy": null,

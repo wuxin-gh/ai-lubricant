@@ -70,6 +70,27 @@ class RedisJdbc(Redis):
     async def hset(self, key, *args, **kwargs):
         return await super().hset(self.get_key(key), *args, **kwargs)
 
+    async def hincrby(self, key, field, amount=1):
+        return await super().hincrby(self.get_key(key), field, amount)
+
+    async def expire(self, key, seconds):
+        return await super().expire(self.get_key(key), seconds)
+
+    async def zadd(self, key, *args, **kwargs):
+        return await super().zadd(self.get_key(key), *args, **kwargs)
+
+    async def zcard(self, key):
+        return await super().zcard(self.get_key(key))
+
+    async def zrange(self, key, *args, **kwargs):
+        return await super().zrange(self.get_key(key), *args, **kwargs)
+
+    async def zremrangebyscore(self, key, *args, **kwargs):
+        return await super().zremrangebyscore(self.get_key(key), *args, **kwargs)
+
+    async def zcount(self, key, *args, **kwargs):
+        return await super().zcount(self.get_key(key), *args, **kwargs)
+
 
 class JdbcClient(object):
 

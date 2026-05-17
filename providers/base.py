@@ -1,5 +1,6 @@
 """模型提供商基类"""
 import asyncio
+import inspect
 import json
 import random
 import time
@@ -34,10 +35,24 @@ class BaseProvider(ABC):
         self.username = username
         self.password = password
         self.proxy = proxy
-        self._request_count = 0
-        self._last_request_time = 0.0
-        self.quotas = None  # QuotaTracker, 由子类按需装配
         self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
+
+    async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
+        return True
+
+    async def record_message(self, model_id: str, messages: list[dict] | None = None) -> None:
+        pass
+
+    async def update_quota_from_headers(self, headers: dict, model_id: str | None = None) -> None:
+        pass
+
+    async def record_response_headers(self, headers, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("response_headers_callback")
+        if not callback:
+            return
+        result = callback(dict(headers or {}))
+        if inspect.isawaitable(result):
+            await result
 
     # ==================== 认证相关 ====================
     @abstractmethod
@@ -386,6 +401,16 @@ class BaseProvider(ABC):
     ) -> AsyncGenerator[str, None]:
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
+        response_headers_callback = kwargs.pop('response_headers_callback', None)
+        original_on_headers = on_headers
+        if response_headers_callback:
+            async def _record_headers(headers):
+                await self.record_response_headers(headers, {"response_headers_callback": response_headers_callback})
+                if original_on_headers:
+                    result = original_on_headers(headers)
+                    if inspect.isawaitable(result):
+                        await result
+            on_headers = _record_headers
         buffer = b''
 
         async with aiohttp.ClientSession() as session:
@@ -397,7 +422,9 @@ class BaseProvider(ABC):
                 **kwargs
             ) as response:
                 if on_headers:
-                    on_headers(response.headers)
+                    result = on_headers(response.headers)
+                    if inspect.isawaitable(result):
+                        await result
                 if response.status != 200:
                     message = await response.text()
                     header_text = json.dumps(headers, ensure_ascii=False, indent=4)
@@ -435,17 +462,26 @@ class BaseProvider(ABC):
                 # Qwen 格式
                 if "data" in event and isinstance(event["data"], dict):
                     d = event["data"]
-                    thinking += d.get("thinking", "") or d.get("reasoning_content", "")
-                    content += d.get("text", "")
+                    thinking += d.get("thinking", "") or d.get("reasoning", "") or d.get("reasoning_content", "")
+                    content += d.get("text", "") or d.get("content", "")
                     if d.get("tool_calls"):
                         tool_calls.extend(d["tool_calls"])
+
+                thinking += event.get("reasoning_content", "") or event.get("reasoning", "") or event.get("thinking", "")
 
                 # OpenAI 格式
                 if "choices" in event:
                     for choice in event["choices"]:
                         delta = choice.get("delta", {})
+                        message = choice.get("message", {})
                         content += delta.get("content", "")
-                        thinking += delta.get("reasoning_content", "")
+                        thinking += (
+                            delta.get("reasoning_content", "")
+                            or delta.get("reasoning", "")
+                            or delta.get("thinking", "")
+                            or message.get("reasoning_content", "")
+                            or message.get("thinking", "")
+                        )
                         if delta.get("tool_calls"):
                             tool_calls.extend(delta["tool_calls"])
         except json.JSONDecodeError:

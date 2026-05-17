@@ -1,9 +1,7 @@
 """ModelScope 模型提供商"""
-import json
 
 from providers.custom import CustomProvider
 from providers.quota import CountQuota
-from loguru import logger
 
 
 class ModelScopeProvider(CustomProvider):
@@ -15,23 +13,28 @@ class ModelScopeProvider(CustomProvider):
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.PROVIDER_NAME = "modelscope"
-        # ModelScope 专属：每日额度追踪（通过上游 X-RateLimit-* header 更新）
-        self.count_quota = CountQuota(
+        self.quotas = CountQuota(
+            provider_name=self.PROVIDER_NAME,
+            username=username,
             daily_limit=int(kwargs.get("tpm_limit", 2000)),
             per_model_limit=500,
+            redis_getter=self._redis,
         )
+        self.count_quota = self.quotas
 
-    def update_quota_from_headers(self, headers: dict) -> None:
-        """从上游响应头同步真实剩余次数"""
-        remaining = headers.get("x-ratelimit-remaining") or headers.get("X-RateLimit-Remaining")
-        limit = headers.get("x-ratelimit-limit") or headers.get("X-RateLimit-Limit")
-        if remaining is not None:
-            try:
-                self.count_quota.daily_remaining = int(remaining)
-            except:
-                pass
-        if limit is not None:
-            try:
-                self.count_quota.daily_limit = int(limit)
-            except:
-                pass
+    @staticmethod
+    def _redis():
+        from rd import JdbcClient
+        return JdbcClient.redis
+
+    async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
+        return await self.quotas.check(model_id=model_id)
+
+    async def record_message(self, model_id: str, messages: list[dict] | None = None) -> None:
+        await self.quotas.record(model_id=model_id)
+
+    async def update_quota_from_headers(self, headers: dict, model_id: str | None = None) -> None:
+        await self.quotas.update_from_headers(headers, model_id)
+
+    async def get_quota_snapshot(self) -> dict:
+        return await self.quotas.snapshot()

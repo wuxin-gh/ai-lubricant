@@ -138,6 +138,28 @@ class QwenProvider(BaseProvider):
                 'function_calling': True,
             }) for m in resp['data']]
 
+    def _build_feature_config(self, kwargs: dict) -> dict:
+        thinking_mode = kwargs.get('thinking_mode', "Fast")
+        if thinking_mode not in ("Fast", "Thinking", "Auto"):
+            logger.warning(f"Unknown thinking_mode '{thinking_mode}', defaulting to 'Fast'")
+            thinking_mode = "Fast"
+
+        feature_config = {
+            "thinking_enabled": kwargs.get('thinking_enabled', thinking_mode != "Fast"),
+            "output_schema": "phase",
+            "research_mode": kwargs.get('research_mode', "normal"),
+            "auto_thinking": kwargs.get('auto_thinking', thinking_mode == "Auto"),
+            "thinking_mode": thinking_mode,
+            "auto_search": kwargs.get('auto_search', False)
+        }
+
+        if feature_config["thinking_enabled"]:
+            feature_config["thinking_format"] = kwargs.get('thinking_format', "summary")
+            if kwargs.get('thinking_budget') is not None:
+                feature_config["thinking_budget"] = kwargs['thinking_budget']
+
+        return feature_config
+
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
         self,
@@ -150,20 +172,7 @@ class QwenProvider(BaseProvider):
         tools = kwargs.get('tools')
         temperature = kwargs.get('temperature', 0.7)
 
-        # Qwen 特有参数
-        feature_config = {
-            "thinking_enabled": kwargs.get('thinking_enabled', False),
-            "output_schema": "phase",
-            "research_mode": kwargs.get('research_mode', "normal"),
-            "auto_thinking": kwargs.get('auto_thinking', False),
-            "thinking_mode": kwargs.get('thinking_mode', "Fast"),
-            "thinking_format": kwargs.get('thinking_format', "summary"),
-            "auto_search": kwargs.get('auto_search', False)
-        }
-
-        if feature_config["thinking_mode"] not in ("Fast", "Thinking", "Auto"):
-            logger.warning(f"Unknown thinking_mode '{feature_config['thinking_mode']}', defaulting to 'Fast'")
-            feature_config["thinking_mode"] = "Fast"
+        feature_config = self._build_feature_config(kwargs)
 
         logger.info(f"[QwenProvider] feature_config sent: {json.dumps(feature_config, ensure_ascii=False)}")
 
@@ -198,20 +207,24 @@ class QwenProvider(BaseProvider):
         params = {'chat_id': chat_id}
 
         chunk_count = 0
-        async for message in self.send_sse_request(
-            "POST", url, headers,
-            params=params, data=json.dumps(data)
-        ):
-            if chunk_count == 0:
-                yield {}
-            chunk_count += 1
-            content, thinking, tool_calls = self.parse_sse_data(message)
-            if content or thinking or tool_calls:
-                yield {
-                    "content": content,
-                    "thinking": thinking,
-                    "tool_calls": tool_calls
-                }
+        try:
+            async for message in self.send_sse_request(
+                "POST", url, headers,
+                params=params, data=json.dumps(data),
+                response_headers_callback=kwargs.get("response_headers_callback")
+            ):
+                if chunk_count == 0:
+                    yield {}
+                chunk_count += 1
+                content, thinking, tool_calls = self.parse_sse_data(message)
+                if content or thinking or tool_calls:
+                    yield {
+                        "content": content,
+                        "thinking": thinking,
+                        "tool_calls": tool_calls
+                    }
+        finally:
+            asyncio.create_task(self._delete_chat(chat_id))
 
     async def _do_non_stream_chat(
         self,
@@ -225,19 +238,7 @@ class QwenProvider(BaseProvider):
         tools = kwargs.get('tools')
         temperature = kwargs.get('temperature', 0.7)
 
-        feature_config = {
-            "thinking_enabled": kwargs.get('thinking_enabled', False),
-            "output_schema": "phase",
-            "research_mode": kwargs.get('research_mode', "normal"),
-            "auto_thinking": kwargs.get('auto_thinking', False),
-            "thinking_mode": kwargs.get('thinking_mode', "Fast"),
-            "thinking_format": kwargs.get('thinking_format', "summary"),
-            "auto_search": kwargs.get('auto_search', False)
-        }
-
-        if feature_config["thinking_mode"] not in ("Fast", "Thinking", "Auto"):
-            logger.warning(f"Unknown thinking_mode '{feature_config['thinking_mode']}', defaulting to 'Fast'")
-            feature_config["thinking_mode"] = "Fast"
+        feature_config = self._build_feature_config(kwargs)
 
         logger.info(f"[QwenProvider] feature_config sent: {json.dumps(feature_config, ensure_ascii=False)}")
 
@@ -272,14 +273,18 @@ class QwenProvider(BaseProvider):
         full_thinking = ""
         full_tool_calls = []
 
-        async for message in self.send_sse_request(
-            "POST", url, headers,
-            params=params, data=json.dumps(data)
-        ):
-            content, thinking, tool_calls = self.parse_sse_data(message)
-            full_content += content
-            full_thinking += thinking
-            full_tool_calls.extend(tool_calls)
+        try:
+            async for message in self.send_sse_request(
+                "POST", url, headers,
+                params=params, data=json.dumps(data),
+                response_headers_callback=kwargs.get("response_headers_callback")
+            ):
+                content, thinking, tool_calls = self.parse_sse_data(message)
+                full_content += content
+                full_thinking += thinking
+                full_tool_calls.extend(tool_calls)
+        finally:
+            asyncio.create_task(self._delete_chat(chat_id))
 
         # 解析工具调用
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
@@ -330,6 +335,17 @@ class QwenProvider(BaseProvider):
         }
         resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
         return resp['data']['id']
+
+    async def _delete_chat(self, chat_id: str):
+        """异步删除单个对话"""
+        try:
+            resp = await self.send_request("DELETE", f"/api/v2/chats/{chat_id}")
+            if resp and resp.get('success'):
+                logger.debug(f"[Qwen] 删除对话成功: {chat_id}")
+            else:
+                logger.warning(f"[Qwen] 删除对话失败: {chat_id}, resp={resp}")
+        except Exception as e:
+            logger.warning(f"[Qwen] 删除对话异常: {chat_id}, error={e}")
 
 
 # 兼容旧导入

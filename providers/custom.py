@@ -190,15 +190,15 @@ class CustomProvider(BaseProvider):
         data = self._build_openai_payload(model_id, messages, True, **kwargs)
         started = False
 
-        def _on_headers(headers):
+        async def _on_headers(headers):
             if self.PROVIDER_NAME == 'modelscope':
                 from rate_limiter import ModelClientPool
-                ModelClientPool.update_account_quota_from_headers(
+                await ModelClientPool.update_account_quota_from_headers(
                     self.PROVIDER_NAME, self.username, dict(headers), model_id
                 )
                 logger.debug(f"[ModelScope] 流式响应已同步配额: account_remaining={dict(headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(headers).get('modelscope-ratelimit-model-requests-remaining')}")
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback")):
             if not started:
                 started = True
                 yield {}
@@ -213,12 +213,13 @@ class CustomProvider(BaseProvider):
         data = self._build_openai_payload(model_id, messages, False, **kwargs)
         async with aiohttp.ClientSession() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
                 if self.PROVIDER_NAME == 'modelscope':
                     from rate_limiter import ModelClientPool
-                    ModelClientPool.update_account_quota_from_headers(
+                    await ModelClientPool.update_account_quota_from_headers(
                         self.PROVIDER_NAME, self.username, dict(response.headers), model_id
                     )
                     logger.debug(f"[ModelScope] 非流式响应已同步配额: account_remaining={dict(response.headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(response.headers).get('modelscope-ratelimit-model-requests-remaining')}")
@@ -227,7 +228,7 @@ class CustomProvider(BaseProvider):
     async def _anthropic_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
         data = self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, True, **kwargs))
         started = False
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, response_headers_callback=kwargs.get("response_headers_callback")):
             if not started:
                 started = True
                 yield {}
@@ -235,23 +236,28 @@ class CustomProvider(BaseProvider):
             if event_type == "content_block_delta":
                 delta = payload.get("delta", {})
                 text = delta.get("text", "")
-                if text:
-                    yield {"content": text, "thinking": "", "tool_calls": []}
+                thinking = delta.get("thinking", "") or delta.get("thinking_delta", "")
+                if text or thinking:
+                    yield {"content": text, "thinking": thinking, "tool_calls": []}
 
     async def _anthropic_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         data = self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, False, **kwargs))
         async with aiohttp.ClientSession() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
                 resp = json.loads(text)
 
         content_parts = []
+        thinking_parts = []
         tool_calls = []
         for block in resp.get("content", []):
             if block.get("type") == "text":
                 content_parts.append(block.get("text", ""))
+            elif block.get("type") == "thinking":
+                thinking_parts.append(block.get("thinking", ""))
             elif block.get("type") == "tool_use":
                 tool_calls.append({
                     "id": block.get("id", f"call_{uuid.uuid4().hex[:24]}"),
@@ -266,6 +272,7 @@ class CustomProvider(BaseProvider):
             generate_completion_id(),
             model_id,
             "".join(content_parts),
+            thinking="".join(thinking_parts),
             tool_calls=tool_calls or None,
         )
 
@@ -275,7 +282,11 @@ class CustomProvider(BaseProvider):
             "messages": messages,
             "stream": stream,
         }
-        for key in ("temperature", "max_tokens", "tools", "tool_choice", "top_p", "frequency_penalty", "presence_penalty", "stream"):
+        for key in (
+            "temperature", "max_tokens", "tools", "tool_choice", "top_p", "frequency_penalty",
+            "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
+            "auto_thinking", "thinking_format", "thinking_budget", "auto_search", "research_mode"
+        ):
             val = kwargs.get(key)
             if val is not None:
                 payload[key] = val
@@ -290,7 +301,13 @@ class CustomProvider(BaseProvider):
             if role == "system":
                 system_parts.append(content)
             elif role in ("user", "assistant"):
-                messages.append({"role": role, "content": content})
+                if role == "assistant" and msg.get("reasoning_content"):
+                    blocks = [{"type": "thinking", "thinking": msg.get("reasoning_content", ""), "signature": ""}]
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                    messages.append({"role": role, "content": blocks})
+                else:
+                    messages.append({"role": role, "content": content})
             elif role == "tool":
                 messages.append({"role": "user", "content": str(content)})
 
@@ -306,6 +323,9 @@ class CustomProvider(BaseProvider):
             data["temperature"] = payload["temperature"]
         if payload.get("tools"):
             data["tools"] = [self._openai_tool_to_anthropic(t) for t in payload["tools"] if t.get("type") == "function"]
+        if payload.get("thinking_enabled"):
+            thinking = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
+            data["thinking"] = thinking
         return data
 
     @staticmethod

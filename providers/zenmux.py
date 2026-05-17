@@ -339,6 +339,7 @@ class ZenmuxProvider(BaseProvider):
 
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
                     resp_text = await response.text() or ''
                     logger.error(f"[Zenmux._do_stream_chat] HTTP请求失败 username={self.username}, url={url}, status={response.status}, "
@@ -466,6 +467,7 @@ class ZenmuxProvider(BaseProvider):
 
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
                 if response.status != 200:
                     logger.error(f"{url =}, {payload = }\n{headers = }")

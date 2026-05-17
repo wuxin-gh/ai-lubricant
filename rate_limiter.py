@@ -28,6 +28,10 @@ class RateLimiter:
         rpm = rate_config.get("requests_per_minute", 60)
         rpd = rate_config.get("requests_per_day", 1000)
 
+        redis = RedisRateTracker._redis()
+        if redis is not None:
+            return await RedisRateTracker.check_and_record_rpm(f"api-key:{api_key}", rpm) and await RedisRateTracker.check_and_record_rpm(f"api-key-day:{api_key}", rpd, 86400)
+
         async with cls._lock:
             now = time.time()
 
@@ -55,14 +59,18 @@ class RateLimiter:
             raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     @classmethod
-    def get_usage(cls, api_key: str) -> dict:
+    async def get_usage(cls, api_key: str) -> dict:
         """获取当前使用情况（不记录请求）"""
         rate_config = config.Config.get_api_key_rate_limit(api_key)
         rpm = rate_config.get("requests_per_minute", 60)
         rpd = rate_config.get("requests_per_day", 1000)
         now = time.time()
-        minute_used = len([t for t in cls._minute_requests.get(api_key, []) if now - t < 60])
-        day_used = len([t for t in cls._day_requests.get(api_key, []) if now - t < 86400])
+        minute_used = await RedisRateTracker.get_rpm_usage(f"api-key:{api_key}")
+        day_used = await RedisRateTracker.get_rpm_usage(f"api-key-day:{api_key}", 86400)
+        if minute_used is None:
+            minute_used = len([t for t in cls._minute_requests.get(api_key, []) if now - t < 60])
+        if day_used is None:
+            day_used = len([t for t in cls._day_requests.get(api_key, []) if now - t < 86400])
         return {"rpm_limit": rpm, "rpm_used": minute_used, "rpd_limit": rpd, "rpd_used": day_used}
 
 
@@ -74,48 +82,118 @@ class RedisRateTracker:
         from rd import JdbcClient
         return JdbcClient.redis
 
+    @staticmethod
+    def _member_token(member) -> int:
+        if isinstance(member, bytes):
+            member = member.decode("utf-8")
+        parts = str(member).split(":")
+        if len(parts) < 2:
+            return 0
+        try:
+            return int(parts[1])
+        except ValueError:
+            return 0
+
     @classmethod
-    async def check_and_record_rpm(cls, api_key: str, rpm_limit: int) -> bool:
+    async def check_rpm(cls, key: str, rpm_limit: int, window_seconds: int = 60) -> bool:
+        if rpm_limit <= 0:
+            return True
         redis = cls._redis()
-        if redis is None: return True
-        key = f"model-api:ratelimit:rpm:{api_key}"
+        if redis is None:
+            return True
+        redis_key = f"ratelimit:rpm:{key}"
         now = time.time()
         try:
-            await redis.zremrangebyscore(key, 0, now - 60)
-            count = await redis.zcard(key) or 0
-            if count >= rpm_limit: return False
-            await redis.zadd(key, {str(now): now})
-            await redis.expire(key, 120)
+            await redis.zremrangebyscore(redis_key, 0, now - window_seconds)
+            count = await redis.zcard(redis_key) or 0
+            return count < rpm_limit
+        except Exception:
+            return True
+
+    @classmethod
+    async def record_rpm(cls, key: str, window_seconds: int = 60) -> None:
+        redis = cls._redis()
+        if redis is None:
+            return
+        redis_key = f"ratelimit:rpm:{key}"
+        now = time.time()
+        try:
+            await redis.zremrangebyscore(redis_key, 0, now - window_seconds)
+            await redis.zadd(redis_key, {f"{now}:{random.random()}": now})
+            await redis.expire(redis_key, window_seconds + 60)
         except Exception:
             pass
+
+    @classmethod
+    async def check_and_record_rpm(cls, key: str, rpm_limit: int, window_seconds: int = 60) -> bool:
+        if not await cls.check_rpm(key, rpm_limit, window_seconds):
+            return False
+        await cls.record_rpm(key, window_seconds)
         return True
 
     @classmethod
-    async def check_and_record_tpm(cls, account_key: str, tpm_limit: int, tokens: int) -> bool:
-        if tpm_limit <= 0: return True
+    async def get_rpm_usage(cls, key: str, window_seconds: int = 60) -> int | None:
         redis = cls._redis()
-        if redis is None: return True
-        key = f"model-api:ratelimit:tpm:{account_key}"
+        if redis is None:
+            return None
+        redis_key = f"ratelimit:rpm:{key}"
         now = time.time()
         try:
-            await redis.zremrangebyscore(key, 0, now - 60)
-            members = await redis.zrange(key, 0, -1, withscores=True)
-            current = sum(s for _, s in (members or [])) if members else 0
-            if current + tokens > tpm_limit: return False
-            await redis.zadd(key, {f"{now}:{tokens}": tokens})
-            await redis.expire(key, 120)
+            await redis.zremrangebyscore(redis_key, 0, now - window_seconds)
+            return int(await redis.zcard(redis_key) or 0)
+        except Exception:
+            return None
+
+    @classmethod
+    async def check_tpm(cls, key: str, tpm_limit: int) -> bool:
+        if tpm_limit <= 0:
+            return True
+        redis = cls._redis()
+        if redis is None:
+            return True
+        redis_key = f"ratelimit:tpm:{key}"
+        now = time.time()
+        try:
+            await redis.zremrangebyscore(redis_key, 0, now - 60)
+            members = await redis.zrange(redis_key, 0, -1, withscores=True)
+            current = sum(cls._member_token(member) for member, _ in (members or []))
+            return current < tpm_limit
+        except Exception:
+            return True
+
+    @classmethod
+    async def record_tpm(cls, key: str, tokens: int):
+        if tokens <= 0:
+            return
+        redis = cls._redis()
+        if redis is None:
+            return
+        redis_key = f"ratelimit:tpm:{key}"
+        now = time.time()
+        try:
+            await redis.zremrangebyscore(redis_key, 0, now - 60)
+            await redis.zadd(redis_key, {f"{now}:{tokens}:{random.random()}": now})
+            await redis.expire(redis_key, 120)
         except Exception:
             pass
+
+    @classmethod
+    async def check_and_record_tpm(cls, account_key: str, tpm_limit: int, tokens: int) -> bool:
+        if not await cls.check_tpm(account_key, tpm_limit):
+            return False
+        await cls.record_tpm(account_key, tokens)
         return True
 
 
 class AccountClient:
     """单个账号客户端"""
 
-    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0):
+    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0):
         self.provider = provider
         self.rpm_limit = rpm_limit
         self.tpm_limit = tpm_limit
+        self.concurrent_limit = concurrent_limit
+        self._in_flight = 0
         self.priority = priority
         self.weight = max(1, weight)
         self.disabled = False
@@ -131,46 +209,85 @@ class AccountClient:
         self.auth_ok: bool | None = None       # True=认证通过, False=认证失败, None=未检查
         self.auth_checked_at: float = 0        # 上次检查时间戳
         self.auth_error: str = ""              # 最近一次检查的错误信息
-        # ModelScope 风格配额状态（从响应头同步）
-        # 默认每日限额 2000，首次请求前使用默认值，请求后根据响应头更新
-        self.daily_requests_limit: int = 2000
-        self.daily_requests_remaining: int = 2000
-        self.model_daily_remaining: dict[str, int] = {}
+        self.last_route_info: dict = {}
 
-    async def is_available(self, record_request: bool = True) -> bool:
-        """检查是否可用"""
+    async def _generic_available_locked(self, now: float) -> bool:
+        if self.disabled:
+            return False
+
+        if now < self._cooldown_until:
+            return False
+
+        self._requests = [t for t in self._requests if now - t < 60]
+        self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
+
+        if self.rpm_limit > 0:
+            redis_allowed = await RedisRateTracker.check_rpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", self.rpm_limit)
+            if not redis_allowed:
+                return False
+            if RedisRateTracker._redis() is None and len(self._requests) >= self.rpm_limit:
+                return False
+
+        if self.tpm_limit > 0:
+            redis_allowed = await RedisRateTracker.check_tpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", self.tpm_limit)
+            if not redis_allowed:
+                return False
+            if RedisRateTracker._redis() is None and sum(n for _, n in self._token_usages) >= self.tpm_limit:
+                return False
+
+        if self.concurrent_limit > 0 and self._in_flight >= self.concurrent_limit:
+            return False
+
+        return True
+
+    async def can_accept(self, model_id: str, messages: list[dict] | None = None) -> bool:
+        """检查账号是否可接收新请求，不记录请求"""
         now = time.time()
-
         async with self._lock:
-            if self.disabled:
+            if not await self._generic_available_locked(now):
                 return False
+            return await self.provider.check_message(model_id, messages)
 
-            # 检查是否在冷却期
-            if now < self._cooldown_until:
+    async def reserve(self, model_id: str, messages: list[dict] | None = None) -> bool:
+        """预占账号请求名额"""
+        now = time.time()
+        async with self._lock:
+            if not await self._generic_available_locked(now):
                 return False
-
-            self._requests = [t for t in self._requests if now - t < 60]
-            self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
-
-            if self.rpm_limit > 0 and len(self._requests) >= self.rpm_limit:
+            if not await self.provider.check_message(model_id, messages):
                 return False
-
-            if self.tpm_limit > 0 and sum(n for _, n in self._token_usages) >= self.tpm_limit:
-                return False
-
-            if self.daily_requests_remaining <= 0:
-                logger.debug(f"[Quota] 账号 {self.username} 达到 ModelScope 每日请求限额")
-                return False
-
-            if record_request:
-                # 每次成功请求后减少默认剩余额度（直到响应头更新真实值）
-                self.daily_requests_remaining -= 1
-                self._requests.append(now)
+            await self.provider.record_message(model_id, messages)
+            await RedisRateTracker.record_rpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}")
+            self._requests.append(now)
+            self._in_flight += 1
             return True
+
+    async def release(self):
+        """释放账号并发占用"""
+        async with self._lock:
+            if self._in_flight > 0:
+                self._in_flight -= 1
+
+    async def is_available(
+        self,
+        record_request: bool = True,
+        model_id: str | None = None,
+        messages: list[dict] | None = None,
+    ) -> bool:
+        """检查是否可用"""
+        if model_id is None:
+            now = time.time()
+            async with self._lock:
+                return await self._generic_available_locked(now)
+        if record_request:
+            return await self.reserve(model_id, messages)
+        return await self.can_accept(model_id, messages)
 
     async def record_tokens(self, tokens: int):
         if tokens <= 0:
             return
+        if self.tpm_limit > 0:
+            await RedisRateTracker.record_tpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", tokens)
         async with self._lock:
             now = time.time()
             self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
@@ -181,38 +298,29 @@ class AccountClient:
         self._cooldown_until = time.time() + seconds
 
     def is_model_available(self, model_id: str) -> bool:
-        """检查指定模型是否还有每日剩余额度"""
-        remaining = self.model_daily_remaining.get(model_id, 500)  # 默认模型每日限额 500
-        if remaining <= 0:
-            logger.debug(f"[Quota] 账号 {self.username} 模型 {model_id} 达到 ModelScope 每日限额")
-            return False
+        """兼容旧调用，真实配额由 provider.check_message 判断"""
         return True
 
-    def update_quota_from_headers(self, headers: dict, model_id: str | None = None):
-        """从 ModelScope 风格响应头更新每日配额（大小写不敏感）"""
-        headers_lower = {k.lower(): v for k, v in headers.items()}
+    @property
+    def daily_requests_limit(self) -> int | None:
+        quota = getattr(self.provider, "quotas", None)
+        return getattr(quota, "daily_limit", None) if quota else None
 
-        remaining = headers_lower.get('modelscope-ratelimit-requests-remaining')
-        if remaining is not None:
-            try:
-                self.daily_requests_remaining = int(remaining)
-            except (ValueError, TypeError):
-                pass
+    @property
+    def daily_requests_remaining(self) -> int | None:
+        quota = getattr(self.provider, "quotas", None)
+        return getattr(quota, "daily_remaining", None) if quota else None
 
-        limit = headers_lower.get('modelscope-ratelimit-requests-limit')
-        if limit is not None:
-            try:
-                self.daily_requests_limit = int(limit)
-            except (ValueError, TypeError):
-                pass
+    @property
+    def model_daily_remaining(self) -> dict[str, int]:
+        quota = getattr(self.provider, "quotas", None)
+        if quota and hasattr(quota, "model_remaining"):
+            return quota.model_remaining
+        return {}
 
-        if model_id:
-            model_remaining = headers_lower.get('modelscope-ratelimit-model-requests-remaining')
-            if model_remaining is not None:
-                try:
-                    self.model_daily_remaining[model_id] = int(model_remaining)
-                except (ValueError, TypeError):
-                    pass
+    @property
+    def concurrent_used(self) -> int:
+        return self._in_flight
 
     @property
     def username(self) -> str:
@@ -234,6 +342,7 @@ class ProviderPool:
         provider_extra = provider_extra or {}
         rate_limit = provider_extra.get("rate_limit", {})
         tpm_limit = int(rate_limit.get("tpm_per_account", 0) or 0)
+        concurrent_limit = int(rate_limit.get("concurrent_per_account", 0) or 0)
         for acc in accounts:
             if acc.get('switch') is False:
                 continue
@@ -250,9 +359,10 @@ class ProviderPool:
             self.clients.append(AccountClient(
                 provider,
                 rpm_limit,
-                int(provider_extra.get("account_priority", 0)),
-                int(provider_extra.get("account_weight", 0)),
+                int(acc.get("priority", provider_extra.get("account_priority", 0)) or 0),
+                int(acc.get("weight", provider_extra.get("account_weight", 1)) or 1),
                 int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
+                int(acc.get("concurrent_limit", acc.get("concurrent_per_account", concurrent_limit)) or 0),
             ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
@@ -376,6 +486,7 @@ class ModelClientPool:
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
+    _channel_scores: dict[str, dict] = {}
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -383,8 +494,6 @@ class ModelClientPool:
     _check_task: Optional[asyncio.Task] = None
     _clean_response_task: Optional[asyncio.Task] = None
     _last_response_clean_date: Optional[str] = None
-    # 账号每日模型使用次数: {(provider, username, model_id, date_str): count}
-    _daily_account_usage: dict[tuple[str, str, str, str], int] = {}
 
     @classmethod
     def register_provider(cls, provider_name: str, client_class: type[BaseProvider]):
@@ -570,6 +679,21 @@ class ModelClientPool:
                     _model_providers.setdefault(model_id, []).append(provider_name)
             except:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
+
+        for group_name, group in config.Config.get_enabled_model_groups().items():
+            if group_name in _model_providers:
+                continue
+            members = config.Config.get_model_group_models(group_name)
+            if not members:
+                continue
+            model_list.append({
+                "id": group_name,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "model-group",
+                "type": "model_group",
+                "models": members,
+            })
         cls._models = model_list
         cls._model_providers = _model_providers
 
@@ -601,15 +725,22 @@ class ModelClientPool:
                 limits.append(limit)
         if not limits:
             return True
+        limit = max(limits)
+        redis_allowed = await RedisRateTracker.check_tpm(f"model:{model_id}", limit)
+        if not redis_allowed:
+            return False
         now = time.time()
         cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
-        return sum(n for _, n in cls._model_token_usages[model_id]) < max(limits)
+        if RedisRateTracker._redis() is None:
+            return sum(n for _, n in cls._model_token_usages[model_id]) < limit
+        return True
 
     @classmethod
     async def record_token_usage(cls, model_id: str, provider_name: str, username: str, tokens: int):
         if tokens <= 0:
             return
         now = time.time()
+        await RedisRateTracker.record_tpm(f"model:{model_id}", tokens)
         cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
         cls._model_token_usages[model_id].append((now, tokens))
         pool = cls._provider_pools.get(provider_name)
@@ -621,75 +752,268 @@ class ModelClientPool:
                 return
 
     @classmethod
-    async def _get_available_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
-        """轮询获取模型的可用客户端及提供商名称"""
-        providers = cls._model_providers.get(model_id)
+    def _score_enabled(cls, provider_name: str) -> bool:
+        provider_config = config.Config.get_providers().get(provider_name, {})
+        return provider_config.get("type") == "custom" or provider_config.get("custom_channel") is True
 
-        if not providers:
-            logger.debug(cls._model_providers)
-            raise HTTPException(
-                status_code=400,
-                detail=f"模型 `{model_id}` 不存在"
-            )
+    @classmethod
+    def get_channel_score(cls, provider_name: str) -> float:
+        return float(cls._channel_scores.get(provider_name, {}).get("score", 1.0))
 
+    @classmethod
+    def record_channel_ttft(cls, provider_name: str, username: str | None, model_id: str, ttft_ms: int) -> None:
+        if ttft_ms <= 0 or not cls._score_enabled(provider_name):
+            return
+        current = cls._channel_scores.get(provider_name, {})
+        old_ewma = current.get("ttft_ewma_ms")
+        ewma = float(ttft_ms) if old_ewma is None else float(old_ewma) * 0.8 + float(ttft_ms) * 0.2
+        score = min(10.0, max(0.1, 1000 / max(ewma, 50)))
+        cls._channel_scores[provider_name] = {
+            "provider": provider_name,
+            "last_account": username,
+            "last_model": model_id,
+            "ttft_ewma_ms": ewma,
+            "score": score,
+            "updated_at": time.time(),
+        }
+
+    @classmethod
+    def record_channel_failure(cls, provider_name: str | None, username: str | None, reason: str = "") -> None:
+        if not provider_name or not cls._score_enabled(provider_name):
+            return
+        current = cls._channel_scores.get(provider_name, {})
+        score = max(0.1, float(current.get("score", 1.0)) * 0.9)
+        cls._channel_scores[provider_name] = {
+            **current,
+            "provider": provider_name,
+            "last_account": username,
+            "score": score,
+            "last_failure": reason,
+            "updated_at": time.time(),
+        }
+
+    @classmethod
+    def _quota_factor(cls, account_client: AccountClient, model_id: str) -> float:
+        factors = []
+        daily_remaining = account_client.daily_requests_remaining
+        daily_limit = account_client.daily_requests_limit
+        if daily_remaining is not None:
+            if daily_remaining <= 0:
+                return 0.0
+            if daily_limit and daily_limit > 0:
+                factors.append(0.5 + min(1.0, daily_remaining / daily_limit))
+            else:
+                factors.append(1.0 + min(1.0, daily_remaining / 1000))
+
+        model_remaining = account_client.model_daily_remaining.get(model_id)
+        if model_remaining is not None:
+            if model_remaining <= 0:
+                return 0.0
+            factors.append(1.0 + min(1.0, model_remaining / 1000))
+
+        return sum(factors) / len(factors) if factors else 1.0
+
+    @classmethod
+    def _headroom_factor(cls, account_client: AccountClient) -> float:
+        now = time.time()
+        factors = []
+        if account_client.rpm_limit > 0:
+            used = len([t for t in account_client._requests if now - t < 60])
+            remaining = account_client.rpm_limit - used
+            if remaining <= 0:
+                return 0.0
+            factors.append(0.5 + min(1.0, remaining / account_client.rpm_limit))
+        if account_client.tpm_limit > 0:
+            used = sum(n for t, n in account_client._token_usages if now - t < 60)
+            remaining = account_client.tpm_limit - used
+            if remaining <= 0:
+                return 0.0
+            factors.append(0.5 + min(1.0, remaining / account_client.tpm_limit))
+        if account_client.concurrent_limit > 0:
+            remaining = account_client.concurrent_limit - account_client.concurrent_used
+            if remaining <= 0:
+                return 0.0
+            factors.append(0.5 + min(1.0, remaining / account_client.concurrent_limit))
+        return sum(factors) / len(factors) if factors else 1.0
+
+    @classmethod
+    def _candidate_weight(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
+        channel_score = cls.get_channel_score(provider_name)
+        priority_factor = 1 / (1 + max(0, account_client.priority))
+        quota_factor = cls._quota_factor(account_client, model_id)
+        headroom_factor = cls._headroom_factor(account_client)
+        score = account_client.weight * priority_factor * channel_score * quota_factor * headroom_factor
+        return {
+            "score": score,
+            "channel_score": channel_score,
+            "priority_factor": priority_factor,
+            "quota_factor": quota_factor,
+            "headroom_factor": headroom_factor,
+            "weight": account_client.weight,
+        }
+
+    @classmethod
+    def _weighted_pick(cls, candidates: list[dict]) -> dict:
+        total = sum(max(0.0, c["route_info"]["score"]) for c in candidates)
+        if total <= 0:
+            return random.choice(candidates)
+        target = random.uniform(0, total)
+        cursor = 0.0
+        for candidate in candidates:
+            cursor += max(0.0, candidate["route_info"]["score"])
+            if cursor >= target:
+                return candidate
+        return candidates[-1]
+
+    @classmethod
+    def _candidate_models(cls, model_id: str, route: dict | None = None) -> list[str]:
+        if config.Config.is_model_group(model_id):
+            return config.Config.get_model_group_models(model_id)
+        return [model_id]
+
+    @classmethod
+    def _route_entries(cls, route: dict | None) -> list[dict]:
+        if not route:
+            return []
+        entries = route.get("entries")
+        if isinstance(entries, list) and entries:
+            return [
+                {"provider": (entry.get("provider") or "").strip(), "account": (entry.get("account") or entry.get("username") or "").strip()}
+                for entry in entries if isinstance(entry, dict) and (entry.get("provider") or "").strip()
+            ]
+        provider = (route.get("provider") or "").strip()
+        if not provider:
+            return []
+        return [{"provider": provider, "account": (route.get("account") or route.get("username") or "").strip()}]
+
+    @classmethod
+    async def _get_available_client_with_provider(
+        cls,
+        model_id: str,
+        exclude_accounts: list[tuple[str, str]] = None,
+        messages: list[dict] | None = None,
+        route: dict | None = None,
+    ) -> tuple[BaseProvider, str, AccountClient]:
+        """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
-        if not await cls._model_tpm_available(model_id):
-            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
-        available_clients = []
+        candidate_models = cls._candidate_models(model_id, route)
+        route_entries = cls._route_entries(route)
+        route_type = "route" if route else ("model_group" if config.Config.is_model_group(model_id) else "smart")
 
-        for provider_name in providers:
-            pool = cls._provider_pools.get(provider_name)
-            if not pool:
-                continue
+        if not candidate_models:
+            raise HTTPException(status_code=400, detail=f"模型 `{model_id}` 不存在或模型组为空")
 
-            for account_client in pool.clients:
-                if (provider_name, account_client.username) in exclude_accounts:
+        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str]]:
+            entry_provider = entry.get("provider") if entry else None
+            entry_account = entry.get("account") if entry else None
+            candidates = []
+            tpm_limited_models = []
+            for routed_model in candidate_models:
+                providers = cls._model_providers.get(routed_model) or []
+                if not providers:
+                    continue
+                if entry_provider and entry_provider not in providers:
+                    continue
+                if not await cls._model_tpm_available(routed_model):
+                    tpm_limited_models.append(routed_model)
                     continue
 
-                if await account_client.is_available(record_request=False) and account_client.is_model_available(model_id):
-                    available_clients.append((provider_name, account_client))
+                for provider_name in providers:
+                    if entry_provider and provider_name != entry_provider:
+                        continue
+                    pool = cls._provider_pools.get(provider_name)
+                    if not pool:
+                        continue
 
-        if not available_clients:
-            raise HTTPException(
-                status_code=429,
-                detail=f"模型 '{model_id}' 所有账号不可用"
-            )
+                    for account_client in pool.clients:
+                        if entry_account and account_client.username != entry_account:
+                            continue
+                        if (provider_name, account_client.username) in exclude_accounts:
+                            continue
+                        if not await account_client.can_accept(routed_model, messages):
+                            continue
 
-        # 按账号优先级选择，同优先级按权重随机
-        best_priority = min(client.priority for _, client in available_clients)
-        weighted_clients = [item for item in available_clients if item[1].priority == best_priority]
-        provider_name, account_client = random.choice([
-            item for item in weighted_clients
-            for _ in range(item[1].weight)
-        ])
-        if not await account_client.is_available() or not account_client.is_model_available(model_id):
-            # 当前选中的已被占满，递归重试（排除已知不可用的）
-            exclude_accounts.append((provider_name, account_client.username))
-            return await cls._get_available_client_with_provider(model_id, exclude_accounts)
-        
-        # 减少模型每日剩余额度（默认500，响应头会更新真实值）
-        if model_id not in account_client.model_daily_remaining:
-            account_client.model_daily_remaining[model_id] = 500
-        account_client.model_daily_remaining[model_id] -= 1
+                        route_info = cls._candidate_weight(provider_name, account_client, routed_model)
+                        if route_info["score"] <= 0:
+                            continue
+                        if route:
+                            route_info["score"] = account_client.weight / (1 + max(0, account_client.priority))
+                        route_info.update({
+                            "provider": provider_name,
+                            "account": account_client.username,
+                            "requested_model": model_id,
+                            "routed_model": routed_model,
+                            "route_type": route_type,
+                        })
+                        if route:
+                            route_info["route_id"] = route.get("id")
+                            route_info["entry_provider"] = entry_provider
+                            route_info["entry_account"] = entry_account or ""
+                        candidates.append({
+                            "provider_name": provider_name,
+                            "account_client": account_client,
+                            "routed_model": routed_model,
+                            "route_info": route_info,
+                        })
+            return candidates, tpm_limited_models
 
-        # 记录账号每日模型使用次数
-        from datetime import datetime
-        date_str = datetime.now().strftime('%Y-%m-%d')
-        key = (provider_name, account_client.username, model_id, date_str)
-        cls._daily_account_usage[key] = cls._daily_account_usage.get(key, 0) + 1
+        async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
+            while candidates:
+                candidate = cls._weighted_pick(candidates)
+                provider_name = candidate["provider_name"]
+                account_client = candidate["account_client"]
+                routed_model = candidate["routed_model"]
+                if await account_client.reserve(routed_model, messages):
+                    account_client.last_route_info = candidate["route_info"]
+                    return account_client.provider, provider_name, account_client
+                exclude_accounts.append((provider_name, account_client.username))
+                candidates = [c for c in candidates if c is not candidate]
+            return None
 
-        return account_client.provider, provider_name
+        if route:
+            for entry in route_entries:
+                candidates, _ = await collect_candidates(entry)
+                reserved = await reserve_from_candidates(candidates)
+                if reserved:
+                    return reserved
+            entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
+            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 专用线路不可用: {entries_desc}")
+
+        candidates, tpm_limited_models = await collect_candidates()
+        if not candidates:
+            if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
+                raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
+            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 所有账号不可用")
+
+        reserved = await reserve_from_candidates(candidates)
+        if reserved:
+            return reserved
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route)
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
         """轮询获取模型的可用客户端"""
-        client, _ = await cls._get_available_client_with_provider(model_id)
+        client, _, account_client = await cls._get_available_client_with_provider(model_id)
+        await account_client.release()
         return client
 
     @classmethod
     async def get_client_with_provider(cls, model_id: str, exclude_accounts: list[tuple[str, str]] = None) -> tuple[BaseProvider, str]:
         """轮询获取模型的可用客户端及提供商名称，支持排除账号"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts)
+        client, provider_name, account_client = await cls._get_available_client_with_provider(model_id, exclude_accounts)
+        await account_client.release()
+        return client, provider_name
+
+    @classmethod
+    async def acquire_client_with_provider(
+        cls,
+        model_id: str,
+        exclude_accounts: list[tuple[str, str]] = None,
+        messages: list[dict] | None = None,
+        route: dict | None = None,
+    ) -> tuple[BaseProvider, str, AccountClient]:
+        """获取模型客户端并保留账号并发占用，调用方需 release"""
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route)
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:
@@ -715,38 +1039,12 @@ class ModelClientPool:
         return None
 
     @classmethod
-    def update_account_quota_from_headers(cls, provider_name: str, username: str, headers: dict, model_id: str | None = None):
+    async def update_account_quota_from_headers(cls, provider_name: str, username: str, headers: dict, model_id: str | None = None):
         """通过 provider + username 更新账号配额（大小写不敏感）"""
         pool = cls._provider_pools.get(provider_name)
         if not pool:
             return
         for client in pool.clients:
             if client.username == username:
-                client.update_quota_from_headers(headers, model_id)
-                # 同时同步到 provider 的 CountQuota
-                if hasattr(client.provider, 'update_quota_from_headers'):
-                    client.provider.update_quota_from_headers(headers)
+                await client.provider.update_quota_from_headers(headers, model_id)
                 return
-
-    @classmethod
-    def get_account_daily_usage(cls, username: str) -> list[dict]:
-        """获取指定账号今日每个模型的使用次数"""
-        from datetime import datetime
-        date_str = datetime.now().strftime('%Y-%m-%d')
-        by_model: dict[str, int] = {}
-        for (_provider, user, model_id, d), count in cls._daily_account_usage.items():
-            if user == username and d == date_str:
-                by_model[model_id] = by_model.get(model_id, 0) + count
-        return [{"model": model, "count": count} for model, count in sorted(by_model.items())]
-
-    @classmethod
-    def reset_account_daily_usage(cls, username: str | None = None):
-        """重置账号每日使用统计（不传则重置全部）"""
-        from datetime import datetime
-        date_str = datetime.now().strftime('%Y-%m-%d')
-        if username is None:
-            cls._daily_account_usage.clear()
-        else:
-            keys_to_remove = [k for k in cls._daily_account_usage if k[1] == username and k[3] == date_str]
-            for k in keys_to_remove:
-                del cls._daily_account_usage[k]

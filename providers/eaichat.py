@@ -248,9 +248,10 @@ class EaiChatProvider(BaseProvider):
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
         headers = self._build_chat_headers(data=send_data)
 
+        conversation_id = None
         try:
             chunk_count = 0
-            async for message in self.send_sse_request("POST", url, headers, data=send_data):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback")):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
@@ -278,8 +279,11 @@ class EaiChatProvider(BaseProvider):
                     # 可能是状态事件（如 conversation_id, status 等）
                     status = event_data.get("status", "")
                     if status:
+                        conv_id = event_data.get('conversation_id', '')
+                        if conv_id:
+                            conversation_id = conv_id
                         logger.debug(
-                            f"[EaiChat] SSE status event: status={status}, conversation_id={event_data.get('conversation_id', '')}")
+                            f"[EaiChat] SSE status event: status={status}, conversation_id={conv_id}")
                     continue
 
                 delta = choices[0].get("delta", {})
@@ -320,6 +324,9 @@ class EaiChatProvider(BaseProvider):
                 except (json.JSONDecodeError, AttributeError):
                     pass
             raise e
+        finally:
+            if conversation_id:
+                asyncio.create_task(self._delete_conversation(conversation_id))
 
     async def _do_non_stream_chat(
             self,
@@ -363,9 +370,10 @@ class EaiChatProvider(BaseProvider):
         full_content = ""
         full_thinking = ""
         full_tool_calls = []
+        conversation_id = None
 
         try:
-            async for message in self.send_sse_request("POST", url, headers, data=send_data):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback")):
                 logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
 
                 if not message.strip():
@@ -388,6 +396,9 @@ class EaiChatProvider(BaseProvider):
 
                 choices = event_data.get("choices", [])
                 if not choices:
+                    conv_id = event_data.get('conversation_id', '')
+                    if conv_id:
+                        conversation_id = conv_id
                     continue
 
                 # 非流式响应用 message，流式用 delta，两者都尝试
@@ -413,6 +424,9 @@ class EaiChatProvider(BaseProvider):
                 except (json.JSONDecodeError, AttributeError):
                     pass
             raise e
+        finally:
+            if conversation_id:
+                asyncio.create_task(self._delete_conversation(conversation_id))
 
         logger.debug(
             f"[EaiChat] non-stream result: content_len={len(full_content)}, thinking_len={len(full_thinking)}, tool_calls={len(full_tool_calls)}")
@@ -476,6 +490,18 @@ class EaiChatProvider(BaseProvider):
         sign = hashlib.sha256(sign_str.encode('utf-8')).hexdigest()
 
         return sign
+
+    async def _delete_conversation(self, conversation_id: str):
+        """异步删除单个对话，不影响前端响应"""
+        try:
+            params = {'conversationId': conversation_id}
+            resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
+            if resp.get('resultCode') == 0:
+                logger.debug(f"[EaiChat] 删除对话成功: {conversation_id}")
+            else:
+                logger.warning(f"[EaiChat] 删除对话失败: {conversation_id}, resp={resp}")
+        except Exception as e:
+            logger.warning(f"[EaiChat] 删除对话异常: {conversation_id}, error={e}")
 
     # ==================== 清除对话 ====================
     async def clear_conversations(self, max_age_hours: int = 2):

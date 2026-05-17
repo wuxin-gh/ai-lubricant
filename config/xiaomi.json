@@ -1,7 +1,8 @@
 {
   "enabled": true,
   "rate_limit": {
-    "requests_per_minute_per_account": 30
+    "requests_per_minute_per_account": 30,
+    "concurrent_per_account": 0
   },
   "clear_conversation": {
     "enabled": true,
@@ -12,11 +13,13 @@
       "username": "18668178362",
       "password": "xiongrun@123",
       "proxy": null
-    },{
+    },
+    {
       "username": "19273417155",
       "password": "xiongrun@123",
       "proxy": null
-    },{
+    },
+    {
       "username": "19266898851",
       "password": "xiongrun@123",
       "cookies": "userId=3206690311; serviceToken=\"/vjQa88K2JeX+vuUvl6J6FxEnFY7p8kDnaRKYN7ZKSllusNWfd13c2IwdOY548SMocWNShJPSDvikYEWISqUJwzd2ng/Y9M8Tw2HT+S3pCYl30ji5SUH2xa1/uWemxDG/ZYZgv4dnq6LPgiEjiXCThMOuS0qlUs1QGWWQ0lLngFTU7bH6of8JDSVJd6UluNK2K72zxvyVmV2o0vNGqqw8V6qF/62tGwJ6LE5aTHEDv46KjmG6M7o9jGPMVe1uS+M0EByCoAJwVV25x3NeT1HoAq+TBN7E1TvbO3pJFqiuPPh4mlghQkLC8aZFnNKlHKSW2YXNpxuW+G23mFZn/E39bThPxOpCee5g4pKqEkGMW8=\"; xiaomichatbot_ph=\"5KomxzHD59sPiFfzoKkzeA==\"",

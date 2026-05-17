@@ -25,32 +25,14 @@ class ConfigStore(Protocol):
 
 
 class FileConfigStore:
-    def __init__(self, config_file: Path, config_dir: Path):
+    def __init__(self, config_file: Path):
         self.config_file = config_file
-        self.config_dir = config_dir
 
     def read_main(self) -> dict:
         return self._read_json(self.config_file)
 
     def write_main(self, data: dict) -> None:
         self._write_json(self.config_file, data)
-
-    def read_provider(self, name: str) -> dict:
-        return self._read_json(self.config_dir / f"{name}.json")
-
-    def write_provider(self, name: str, data: dict) -> None:
-        self._write_json(self.config_dir / f"{name}.json", data)
-
-    def list_providers(self) -> dict[str, dict]:
-        providers = {}
-        if not self.config_dir.exists():
-            return providers
-        for config_file in sorted(self.config_dir.glob("*.json")):
-            try:
-                providers[config_file.stem] = self._read_json(config_file)
-            except Exception:
-                pass
-        return providers
 
     @staticmethod
     def _read_json(path: Path) -> dict:
@@ -71,27 +53,15 @@ class PostgresConfigStore:
 
     async def init(self):
         await PostgresClient.init()
-        await self._migrate_from_files_if_empty()
         await self.refresh_cache()
 
     async def refresh_cache(self):
         self._main_cache = await PostgresClient.get_config("main") or self.fallback.read_main()
-        providers = await PostgresClient.list_provider_configs()
-        self._providers_cache = providers or self.fallback.list_providers()
+        self._providers_cache = await PostgresClient.list_provider_configs()
 
     @staticmethod
     def _bootstrap_main(data: dict) -> dict:
         return {k: v for k, v in data.items() if k in ("postgres", "redis", "server")}
-
-    async def _migrate_from_files_if_empty(self):
-        if await PostgresClient.get_config("main") is None:
-            await PostgresClient.set_config("main", self.fallback.read_main())
-        existing = await PostgresClient.list_provider_configs() or {}
-        file_providers = self.fallback.list_providers()
-        # 增量迁移：将文件系统中存在但 Postgres 中没有的 provider 同步过去
-        for name, cfg in file_providers.items():
-            if name not in existing:
-                await PostgresClient.set_config(f"provider:{name}", cfg)
 
     def _run(self, coro):
         try:
@@ -107,7 +77,10 @@ class PostgresConfigStore:
             self._main_cache = self.fallback.read_main()
             return self._main_cache
         data = self._run(PostgresClient.get_config("main"))
-        self._main_cache = data or self.fallback.read_main()
+        if data is None:
+            data = self.fallback.read_main()
+            self._run(PostgresClient.set_config("main", data))
+        self._main_cache = data
         return self._main_cache
 
     def write_main(self, data: dict) -> None:
@@ -124,13 +97,13 @@ class PostgresConfigStore:
         if self._providers_cache is not None and name in self._providers_cache:
             return self._providers_cache[name]
         if PostgresClient.pool is None:
-            return self.fallback.read_provider(name)
-        data = self._run(PostgresClient.get_config(f"provider:{name}"))
-        if data is not None:
-            if self._providers_cache is not None:
-                self._providers_cache[name] = data
-            return data
-        return self.fallback.read_provider(name)
+            raise FileNotFoundError(f"provider '{name}' 不存在 (数据库未连接)")
+        data = self._run(PostgresClient.get_provider_config(name))
+        if data is None:
+            raise FileNotFoundError(f"provider '{name}' 不存在")
+        if self._providers_cache is not None:
+            self._providers_cache[name] = data
+        return data
 
     def write_provider(self, name: str, data: dict) -> None:
         if self._providers_cache is not None:
@@ -138,27 +111,36 @@ class PostgresConfigStore:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            self._run(PostgresClient.set_config(f"provider:{name}", data))
+            self._run(PostgresClient.set_provider_config(name, data))
         else:
-            asyncio.create_task(PostgresClient.set_config(f"provider:{name}", data))
+            asyncio.create_task(PostgresClient.set_provider_config(name, data))
+
+    def delete_provider(self, name: str) -> None:
+        if self._providers_cache is not None:
+            self._providers_cache.pop(name, None)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._run(PostgresClient.delete_provider_config(name))
+            self._run(RedisConfigCache.delete_provider_cache(name))
+        else:
+            asyncio.create_task(PostgresClient.delete_provider_config(name))
+            asyncio.create_task(RedisConfigCache.delete_provider_cache(name))
 
     def list_providers(self) -> dict[str, dict]:
         if self._providers_cache is not None:
             return self._providers_cache
         if PostgresClient.pool is None:
-            self._providers_cache = self.fallback.list_providers()
-            return self._providers_cache
-        data = self._run(PostgresClient.list_provider_configs()) or {}
-        # 合并文件系统中的 provider（增量添加）
-        file_providers = self.fallback.list_providers()
-        for name, cfg in file_providers.items():
-            if name not in data:
-                data[name] = cfg
-        self._providers_cache = data
+            return {}
+        self._providers_cache = self._run(PostgresClient.list_provider_configs()) or {}
         return self._providers_cache
 
     async def read_main_async(self) -> dict:
-        self._main_cache = await PostgresClient.get_config("main") or self.fallback.read_main()
+        data = await PostgresClient.get_config("main")
+        if data is None:
+            data = self.fallback.read_main()
+            await PostgresClient.set_config("main", data)
+        self._main_cache = data
         return self._main_cache
 
     async def write_main_async(self, data: dict) -> None:
@@ -171,21 +153,26 @@ class PostgresConfigStore:
         await RedisConfigCache.set_main_cache(data)
 
     async def read_provider_async(self, name: str) -> dict:
-        data = await PostgresClient.get_config(f"provider:{name}")
-        if data is not None:
-            if self._providers_cache is not None:
-                self._providers_cache[name] = data
-            return data
-        return self.fallback.read_provider(name)
+        data = await PostgresClient.get_provider_config(name)
+        if data is None:
+            raise FileNotFoundError(f"provider '{name}' 不存在")
+        if self._providers_cache is not None:
+            self._providers_cache[name] = data
+        return data
 
     async def write_provider_async(self, name: str, data: dict) -> None:
-        await PostgresClient.set_config(f"provider:{name}", data)
+        await PostgresClient.set_provider_config(name, data)
         if self._providers_cache is not None:
             self._providers_cache[name] = data
 
+    async def delete_provider_async(self, name: str) -> None:
+        await PostgresClient.delete_provider_config(name)
+        await RedisConfigCache.delete_provider_cache(name)
+        if self._providers_cache is not None:
+            self._providers_cache.pop(name, None)
+
     async def list_providers_async(self) -> dict[str, dict]:
-        data = await PostgresClient.list_provider_configs()
-        self._providers_cache = data or self.fallback.list_providers()
+        self._providers_cache = await PostgresClient.list_provider_configs()
         return self._providers_cache
 
 
@@ -264,6 +251,10 @@ class RedisConfigCache:
     @classmethod
     async def set_provider_cache(cls, name: str, data: dict) -> None:
         await cls.set(f"{cls.PROVIDER_KEY_PREFIX}{name}", data)
+
+    @classmethod
+    async def delete_provider_cache(cls, name: str) -> None:
+        await cls.delete(f"{cls.PROVIDER_KEY_PREFIX}{name}")
 
     def _run(self, coro):
         return self.store._run(coro)
@@ -350,6 +341,19 @@ class RedisConfigCache:
     async def write_provider_async(self, name: str, data: dict) -> None:
         await self.store.write_provider_async(name, data)
         await self.set_provider_cache(name, data)
+
+    def delete_provider(self, name: str) -> None:
+        self.store.delete_provider(name)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._run(self.delete_provider_cache(name))
+        else:
+            asyncio.create_task(self.delete_provider_cache(name))
+
+    async def delete_provider_async(self, name: str) -> None:
+        await self.store.delete_provider_async(name)
+        await self.delete_provider_cache(name)
 
     def list_providers(self) -> dict[str, dict]:
         return self.store.list_providers()

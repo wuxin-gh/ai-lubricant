@@ -27,6 +27,9 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
     for msg in messages:
         role = msg.get("role", "user")
         content = msg.get("content", "")
+        reasoning_content = ""
+        if role == "assistant":
+            reasoning_content = msg.get("reasoning_content") or msg.get("thinking") or ""
 
         # assistant 的 tool_calls 即使 content 为空也需要保留
         if role == "assistant" and msg.get("tool_calls"):
@@ -46,6 +49,9 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
                 tool_call_id = msg.get("tool_call_id", "unknown")
                 tool_name = f"工具_{tool_call_id[:8]}"
             content = f"[工具结果({tool_name}): {content}]"
+
+        if reasoning_content:
+            parts.append(f"[助手思考链]: {reasoning_content}")
 
         if not content:
             continue
@@ -241,7 +247,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
             if role == "assistant":
                 msg_dict = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else ""}
-                thinking = reasoning_content or "\n".join(thinking_parts) or "\n".join(redacted_thinking_parts)
+                thinking = reasoning_content or "\n".join(thinking_parts)
                 if thinking:
                     msg_dict["reasoning_content"] = thinking
                 if tool_calls:
@@ -282,13 +288,12 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
     # 处理 thinking
     thinking = body.get("thinking")
-    if thinking:
-        kwargs["thinking_enabled"] = thinking.get("type") == "enabled"
-        kwargs["thinking_mode"] = "Thinking" if thinking.get("type") == "enabled" else "Fast"
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        kwargs["thinking_enabled"] = True
+        kwargs["thinking_mode"] = "Thinking"
         kwargs["auto_thinking"] = False
-        # thinking 必须带 budget_tokens
         budget = thinking.get("budget_tokens")
-        if budget:
+        if budget is not None:
             kwargs["thinking_budget"] = budget
 
     assistant_reasoning_count = sum(

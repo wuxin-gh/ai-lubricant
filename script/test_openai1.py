@@ -12,9 +12,9 @@ from openai import OpenAI
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://emtf.aipm9527.online/v1"
-API_KEY = "sk-7KAWl77Avoemwmv8ZldRQumNBKs5NtcdkmAdqtFZwt6e4tYw"  # 本地代理不需要真实key
-MODEL = "GLM-5.1"  # 根据实际可用模型调整
+BASE_URL = "https://dc.hhhl.cc/v1"
+API_KEY = "sk-free"  # 本地代理不需要真实key
+MODEL = "gpt-5.5"  # 根据实际可用模型调整
 
 
 def get_client():

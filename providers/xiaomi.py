@@ -1,4 +1,5 @@
 """小米 AI Studio 模型提供商"""
+import asyncio
 import json
 import time
 import uuid
@@ -59,21 +60,41 @@ class XiaomiProvider(BaseProvider):
         if self.cookies is not None:
             cookie = SimpleCookie()
             cookie.load(self.cookies)
-            cookie_dict = {k: v.value for k, v in cookie.items()}
-            self.xiaomichatbot_ph = cookie_dict['xiaomichatbot_ph'].replace('"', '')
+            cookie_value = cookie.get('xiaomichatbot_ph')
+            if cookie_value is not None:
+                self.xiaomichatbot_ph = cookie_value.value.replace('"', '')
         self._cookie_key = f"xiaomi:aistudio:{username}"
 
     def is_init(self):
-        return self.cookies is not None
+        return bool(self.cookies and self.xiaomichatbot_ph)
 
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证"""
-        if not self.is_init():
-            return False
-        if is_check:
-            return await self.check_auth()
-        return True
+        if self.cookies is None:
+            self.cookies = await AutoTool.get_aistudio_cookies(self.username, self.password)
+            if self.cookies:
+                cookie = SimpleCookie()
+                cookie.load(self.cookies)
+                cookie_value = cookie.get('xiaomichatbot_ph')
+                if cookie_value is not None:
+                    self.xiaomichatbot_ph = cookie_value.value.replace('"', '')
+                await self._save_cookies_to_db()
+
+        return await self.check_auth()
+
+    async def _save_cookies_to_db(self):
+        try:
+            from config import CONFIG_STORE
+            provider_cfg = await CONFIG_STORE.read_provider_async("xiaomi")
+            for acc in provider_cfg.get("accounts", []):
+                if acc.get("username") == self.username:
+                    acc["cookies"] = self.cookies
+                    break
+            await CONFIG_STORE.write_provider_async("xiaomi", provider_cfg)
+            logger.info(f"[Xiaomi] cookies 已保存到数据库: {self.username}")
+        except Exception as e:
+            logger.warning(f"[Xiaomi] 保存 cookies 到数据库失败: {e}")
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
@@ -102,7 +123,7 @@ class XiaomiProvider(BaseProvider):
 
         # 获取对话列表
         url = f"{self.BASE_URL}/open-apis/chat/conversation/list"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
         data = {
             "pageInfo": {
@@ -164,10 +185,12 @@ class XiaomiProvider(BaseProvider):
     # ==================== 模型列表 ====================
     async def fetch_model_list(self) -> list[dict]:
         """获取模型列表"""
-        await self.init_auth()
+        if not self.is_init():
+            logger.warning(f"[Xiaomi.models] {self.username} missing xiaomichatbot_ph cookie")
+            return []
 
         url = f"{self.BASE_URL}/open-apis/bot/config"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
         async with aiohttp.ClientSession() as session:
@@ -253,12 +276,13 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_stream_headers()
 
         chunk_count = 0
         async for message in self.send_sse_request(
-            "POST", url, headers, params=params, data=json.dumps(data)
+            "POST", url, headers, params=params, data=json.dumps(data),
+            response_headers_callback=kwargs.get("response_headers_callback")
         ):
             if chunk_count == 0:
                 yield {}
@@ -326,8 +350,9 @@ class XiaomiProvider(BaseProvider):
                     }
                 }
 
-        # 完成对话
+        # 完成对话并异步删除
         await self._finish_conversation(conversation_id, combined_content)
+        asyncio.create_task(self._delete_conversation(conversation_id))
 
     async def _do_non_stream_chat(
         self,
@@ -363,14 +388,15 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_stream_headers()
 
         full_content = ""
         full_thinking = ""
 
         async for message in self.send_sse_request(
-            "POST", url, headers, params=params, data=json.dumps(data)
+            "POST", url, headers, params=params, data=json.dumps(data),
+            response_headers_callback=kwargs.get("response_headers_callback")
         ):
 
             # 检测非 SSE 格式错误响应
@@ -398,6 +424,7 @@ class XiaomiProvider(BaseProvider):
                         full_content += content
 
         await self._finish_conversation(conversation_id, combined_content)
+        asyncio.create_task(self._delete_conversation(conversation_id))
 
         # 解析工具调用
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
@@ -436,7 +463,7 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/chat/conversation/save"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
         async with aiohttp.ClientSession() as session:
@@ -455,7 +482,7 @@ class XiaomiProvider(BaseProvider):
         }
 
         url = f"{self.BASE_URL}/open-apis/chat/conversation/genTitle"
-        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph}
+        params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
         async with aiohttp.ClientSession() as session:
@@ -463,6 +490,24 @@ class XiaomiProvider(BaseProvider):
                                     proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 assert resp['code'] == 0, resp
+
+    async def _delete_conversation(self, conversation_id: str):
+        """异步删除单个对话"""
+        try:
+            url = f"{self.BASE_URL}/open-apis/chat/conversation/delete"
+            params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
+            headers = self._build_headers()
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, params=params, json=[conversation_id],
+                                        headers=headers, proxy=self.proxy) as response:
+                    resp = json.loads(await response.text())
+                    if resp.get('code') == 0:
+                        logger.debug(f"[Xiaomi] 删除对话成功: {conversation_id}")
+                    else:
+                        logger.warning(f"[Xiaomi] 删除对话失败: {conversation_id}, resp={resp}")
+        except Exception as e:
+            logger.warning(f"[Xiaomi] 删除对话异常: {conversation_id}, error={e}")
 
 
 # 兼容旧导入

@@ -52,7 +52,52 @@ class TabbitProvider(BaseProvider):
         if self.access_token and time.time() < self._access_token_expires_at:
             if not is_check or await self.check_auth():
                 return True
+        if await self._load_auth_from_db():
+            if await self.check_auth():
+                return True
         return await self._login()
+
+    async def _load_auth_from_db(self) -> bool:
+        try:
+            from config import CONFIG_STORE
+            provider_cfg = await CONFIG_STORE.read_provider_async("tabbit")
+        except Exception as e:
+            logger.warning(f"[Tabbit] 读取数据库 provider 配置失败: {e}")
+            return False
+        for acc in provider_cfg.get("accounts", []):
+            if acc.get("username") == self.username:
+                access_token = acc.get("access_token")
+                expires_at = float(acc.get("expires_at") or 0)
+                if not access_token or time.time() >= expires_at:
+                    if acc.get("refresh_token"):
+                        self.refresh_token = acc["refresh_token"]
+                    return False
+                self.access_token = access_token
+                self._access_token_expires_at = expires_at
+                self._user_id = acc.get("user_id") or ""
+                if acc.get("refresh_token"):
+                    self.refresh_token = acc["refresh_token"]
+                logger.debug(f"[Tabbit] 数据库 auth 缓存命中: {self.username}")
+                return True
+        return False
+
+    async def _save_auth_to_db(self):
+        if not self.access_token:
+            return
+        try:
+            from config import CONFIG_STORE
+            provider_cfg = await CONFIG_STORE.read_provider_async("tabbit")
+            for acc in provider_cfg.get("accounts", []):
+                if acc.get("username") == self.username:
+                    acc["access_token"] = self.access_token
+                    acc["expires_at"] = self._access_token_expires_at
+                    acc["user_id"] = self._user_id
+                    acc["refresh_token"] = self.refresh_token
+                    break
+            await CONFIG_STORE.write_provider_async("tabbit", provider_cfg)
+            logger.debug(f"[Tabbit] auth 已保存到数据库: {self.username}")
+        except Exception as e:
+            logger.warning(f"[Tabbit] 保存 auth 到数据库失败: {e}")
 
     async def check_auth(self) -> bool:
         if not self.access_token:
@@ -94,10 +139,10 @@ class TabbitProvider(BaseProvider):
                 new_refresh = result.get("refresh_token")
                 if new_refresh:
                     self.refresh_token = new_refresh
-                    self._save_refresh_token()
 
         if self.access_token:
             await self._fetch_user_info()
+            await self._save_auth_to_db()
         return self.access_token is not None
 
     def _get_token_expires_at(self, token: str | None) -> float:
@@ -113,7 +158,6 @@ class TabbitProvider(BaseProvider):
             return time.time() + 10 * 60
 
     async def _fetch_user_info(self):
-        """从 base-info 接口获取 user_id"""
         url = f"{self.BASE_URL}/api/v0/user/base-info"
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
@@ -130,21 +174,6 @@ class TabbitProvider(BaseProvider):
                         logger.info(f"[Tabbit] 获取用户信息成功, user_id={self._user_id}")
         except Exception as e:
             logger.warning(f"[Tabbit] 获取用户信息失败: {e}")
-
-    def _save_refresh_token(self):
-        """将新 refresh_token 写回对应的 provider 配置文件"""
-        from pathlib import Path
-        cfg_file = Path(__file__).parent.parent / "config" / "tabbit.json"
-        try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-            for acc in cfg.get("accounts", []):
-                if acc.get("username") == self.username:
-                    acc["refresh_token"] = self.refresh_token
-                    cfg_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-                    logger.info(f"[Tabbit] refresh_token 已更新到配置文件")
-                    return
-        except Exception as e:
-            logger.warning(f"[Tabbit] 保存 refresh_token 失败: {e}")
 
     # ==================== 模型列表 ====================
 
@@ -307,6 +336,7 @@ class TabbitProvider(BaseProvider):
 
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=headers, json=data, cookies=cookies, proxy=self.proxy) as resp:
+                await self.record_response_headers(resp.headers, kwargs)
                 if resp.status != 200:
                     raise HTTPException(status_code=resp.status, detail=await resp.text())
 

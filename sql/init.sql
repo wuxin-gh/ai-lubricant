@@ -1,10 +1,69 @@
 -- 创建数据库（首次执行时需要取消注释）
+-- CREATE DATABASE "model-api";
 
 CREATE TABLE IF NOT EXISTS app_config (
     key TEXT PRIMARY KEY,
     data JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS provider_configs (
+    name TEXT PRIMARY KEY,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    rate_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
+    model_aliases JSONB NOT NULL DEFAULT '{}'::jsonb,
+    model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb,
+    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS provider_accounts (
+    id BIGSERIAL PRIMARY KEY,
+    provider_name TEXT NOT NULL REFERENCES provider_configs(name) ON DELETE CASCADE,
+    username TEXT NOT NULL,
+    switch BOOLEAN NOT NULL DEFAULT true,
+    priority INTEGER NOT NULL DEFAULT 0,
+    weight INTEGER NOT NULL DEFAULT 1,
+    account JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(provider_name, username)
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider
+    ON provider_accounts(provider_name);
+
+CREATE INDEX IF NOT EXISTS idx_provider_accounts_username
+    ON provider_accounts(username);
+
+-- 将旧 app_config(provider:*) 中的渠道基础配置导入 provider_configs。
+INSERT INTO provider_configs(name, enabled, rate_limit, model_aliases, model_whitelist, config, updated_at)
+SELECT
+    split_part(key, ':', 2) AS name,
+    coalesce((data->>'enabled')::boolean, true) AS enabled,
+    coalesce(data->'rate_limit', '{}'::jsonb) AS rate_limit,
+    coalesce(data->'model_aliases', '{}'::jsonb) AS model_aliases,
+    coalesce(data->'model_whitelist', '[]'::jsonb) AS model_whitelist,
+    data - 'accounts' - 'enabled' - 'rate_limit' - 'model_aliases' - 'model_whitelist' AS config,
+    now() AS updated_at
+FROM app_config
+WHERE key LIKE 'provider:%'
+ON CONFLICT(name) DO NOTHING;
+
+-- 将旧 app_config(provider:*) 中的账号数组导入 provider_accounts。
+INSERT INTO provider_accounts(provider_name, username, switch, priority, weight, account, updated_at)
+SELECT
+    split_part(c.key, ':', 2) AS provider_name,
+    acc.value->>'username' AS username,
+    coalesce((acc.value->>'switch')::boolean, true) AS switch,
+    coalesce((acc.value->>'priority')::integer, 0) AS priority,
+    coalesce((acc.value->>'weight')::integer, 1) AS weight,
+    acc.value - 'username' - 'switch' - 'priority' - 'weight' AS account,
+    now() AS updated_at
+FROM app_config c
+CROSS JOIN LATERAL jsonb_array_elements(coalesce(c.data->'accounts', '[]'::jsonb)) AS acc(value)
+WHERE c.key LIKE 'provider:%'
+  AND coalesce(acc.value->>'username', '') <> ''
+ON CONFLICT(provider_name, username) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS request_logs (
     id BIGSERIAL PRIMARY KEY,
@@ -25,17 +84,33 @@ CREATE TABLE IF NOT EXISTS request_logs (
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
     request_body JSONB,
     response_body JSONB,
     error TEXT
 );
 
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS parent_request_id TEXT;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS first_token_ms INTEGER;
+
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at
     ON request_logs(created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_provider
     ON request_logs(provider_name);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_account
+    ON request_logs(account_username);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_api_key
+    ON request_logs(api_key);
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_model
     ON request_logs(model);

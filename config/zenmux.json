@@ -1,7 +1,8 @@
 {
   "enabled": false,
   "rate_limit": {
-    "requests_per_minute_per_account": 10
+    "requests_per_minute_per_account": 10,
+    "concurrent_per_account": 0
   },
   "clear_conversation": {
     "enabled": true,
@@ -35,119 +36,155 @@
       "username": "wx@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=40d64ccb-cd93-4ca9-9e8e-479fc1fe3227;sessionId.sig=LiVtC45EFRb-jrTm-TphtuEhqQvcozm2hCc9BDbzIHg; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "wuxin@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=9e57225e-8367-4725-a5e8-5580255b93b0; sessionId.sig=sVdi_3uzHAZS5qidYtCpNYqp_T5sViNlEwkQK6rggyM; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "wx1@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=0c98afec-27b9-4578-bbdd-cca90d61795d; sessionId.sig=6VladDygz0vK-ljzaTHA_NmgtbCYvgFLXTYSaSdmzR0; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "run@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=a0a3f8b4-bcab-433c-a921-84fb9a721e67; sessionId.sig=C1EsXW4y_BsCYR8PuB7a6ri0ElKJpZvAC659Ln349WQ; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "run@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=9e57225e-8367-4725-a5e8-5580255b93b0; sessionId.sig=sVdi_3uzHAZS5qidYtCpNYqp_T5sViNlEwkQK6rggyM; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "wx11@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=8940c30e-3d92-4c83-91a6-670b09a0118f; sessionId.sig=uD3mEv-vyt9K2vJ8iH5WzgzJAHpjaed4zKmdLpcKb4I; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "rb@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=ea7f8502-0119-414b-b4cc-198408e3639b; sessionId.sig=Vx2qqvrbYPJ028ZxS7yrSEo3M4jaINIRobpGoIZQTOI; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "837@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=2d21a784-d8c7-4a44-8e3d-35535a0cbe23; sessionId.sig=nDWI9H6JGd27yAc2M9QIwwNfyZbKeIsIViaVcG7CzoU; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "wo90@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=fa67fcfb-eefb-4a7f-bae0-bbd8954da16d; sessionId.sig=-cgZixF9V39CYzn_H_dgA_slt9Bpjr2HO0EeylXc0j4; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "180aa@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=68a00e75-d2ce-4b54-8832-6ba05edbca50; sessionId.sig=pWfad6O4W_GOozijANb7tOwfesvuqtnirNAu2Uba8iA; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "xiongna@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=93442bee-9e3c-4abc-8dc6-ea8d438efbb7; sessionId.sig=Md66x1QyfN6dPBwWRrecKxRrRYlyfKy3bbQp-OlQ_pI; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "ljy@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=9fa641dc-9fe9-4b6b-95a1-7d0983a70946; sessionId.sig=FT-HucRIWsp6J3YUbJha6iqY34u6gi7_zxR4u6LdpRg; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "lzz@comic.xin",
       "password": "wuxin@123",
       "cookie": "sessionId=112f3121-315f-484c-a47f-dd9feacb9058; sessionId.sig=f29g0udt4Iav3p74ex8I8Ch6VajlDAGpDSBPQhtV2p0; locale=zh-CN;",
-      "proxy": null, "switch": false
+      "proxy": null,
+      "switch": false
     },
     {
       "username": "810344058@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=a23dc084-9713-4cce-b323-2bd82bb0527a; sessionId.sig=P2AZ9NMX_RxuscB8vA-0apVh2BG86LGUSqjGV_4nf94; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "759574229@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=54f7f7e1-c9d2-47da-91c5-0c54e7d8f6a2; sessionId.sig=87f-JbZkbrn74GsmdZNzoTARVsTadviQPrBi7Gu_SjQ; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "3667161134@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=3d75237d-2c6f-4dfd-a965-8933f252d218; sessionId.sig=GkcYxvzQxpjam5-69iTA0-tsXgnWkiYpTQRXB2ga59o; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "xr9998@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=d6539e52-cf27-4fb4-be6b-7b50f544bf64; sessionId.sig=i9No8fbp7XKGKxqBlsycXixf5GYDOAXoOLRFtVv2c24; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "xcg8@foxmail.com",
       "password": "wuxin@123",
       "cookie": "sessionId=6535bbdc-f9ce-4f40-b09c-df632a25387f; sessionId.sig=qK7jp1sQEhknEZdtDGZe0AVFfIcEQ61yxbGE1GeFQKM; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "ndcxtnkl_9@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=0800ea5f-53fc-4946-9e92-14c6c51c2cc4; sessionId.sig=dGmDDL48XotsTv9Obr9XMdGi9JiTYC2l7nMkc2s3Qg4; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "wuxin_19@yeah.net",
       "password": "wuxin@123",
       "cookie": "sessionId=a411a648-6cf4-4929-88a3-3da90b75a41c; sessionId.sig=s2cTNiALXQOz_6fS4RDoJb-F7XHLWKSF11eCqGZ8uwU; locale=zh-CN;",
-      "proxy": null, "switch": false
-    },{
+      "proxy": null,
+      "switch": false
+    },
+    {
       "username": "wuxin_20@yeah.net",
       "password": "wuxin@123",
       "cookie": "sessionId=ce4740ed-bd6e-440c-a26d-2166769239d5; sessionId.sig=TaNnqEyEIOeje-vNXfvIA0uQ6NQdoqpELfywyKantdM; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "wx_668@yeah.net",
       "password": "wuxin@123",
       "cookie": "sessionId=706eaef2-4e9a-48f9-80a0-a873a8c035f2; sessionId.sig=eMOUH4khlLICdlDXvshc00K2Q3ts8r4xUwy9Pe22VF0; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "wuxin_200424@163.com",
       "password": "wuxin@123",
       "cookie": "sessionId=c8b47225-e453-487c-8fda-2eafdc957055; sessionId.sig=AoQOeeSJeDJzxcE1FeeP5pR2Ld8LpHhUNgq-zEct47Y; locale=zh-CN;",
       "proxy": null
-    },{
+    },
+    {
       "username": "xiongrun@qq.com",
       "password": "wuxin@123",
       "cookie": "sessionId=a6907776-63a4-4219-8ee6-ab6d44e5b45d; sessionId.sig=fZPNwf7W0-QW6zAjQRX76VUghHnYs0Uxi9bZkZc6u98; locale=zh-CN;",

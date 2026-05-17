@@ -92,6 +92,7 @@ class PuterProvider(BaseProvider):
 
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
 
@@ -116,6 +117,7 @@ class PuterProvider(BaseProvider):
 
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
 
@@ -276,10 +278,11 @@ class PuterProvider(BaseProvider):
             data["args"]["instructions"] = kwargs["instructions"]
         return await self._call_driver(data)
 
-    async def _call_driver(self, data: dict):
+    async def _call_driver(self, data: dict, **kwargs):
         url = f"{self.BASE_URL}/drivers/call"
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
                 content_type = response.headers.get("Content-Type", "")

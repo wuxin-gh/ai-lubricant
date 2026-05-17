@@ -153,6 +153,7 @@ class JiekouProvider(BaseProvider):
                 url, headers=headers, data=json.dumps(data),
                 proxy=self.proxy
             ) as response:
+                await self.record_response_headers(response.headers, kwargs)
                 # 检查状态码
                 if response.status != 200:
                     error_text = await response.text()

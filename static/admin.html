@@ -129,10 +129,20 @@ a{color:var(--blue);text-decoration:none}
 .provider-card .card-models{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px}
 .provider-card .card-actions{display:flex;gap:6px;margin-top:12px}
 /* ====== 图表 ====== */
-.chart-bar{display:flex;align-items:flex-end;gap:8px;height:150px;padding:10px 0;border-bottom:1px solid var(--border)}
-.chart-bar .bar-item{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px}
+.chart-bar{display:flex;align-items:flex-end;gap:8px;height:170px;padding:10px 0 0;border-bottom:1px solid var(--border)}
+.chart-bar .bar-item{flex:1;min-width:18px;display:flex;flex-direction:column;align-items:center;gap:4px}
 .chart-bar .bar{width:100%;background:var(--blue);border-radius:4px 4px 0 0;min-height:4px;transition:height .3s}
-.chart-bar .bar-label{font-size:10px;color:var(--text2);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.chart-time-labels{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(18px,1fr);gap:8px;padding-top:6px;align-items:start}
+.chart-time-labels .bar-label{font-size:10px;color:var(--text2);text-align:center;white-space:normal;overflow:visible;text-overflow:clip;max-width:none;line-height:1.25;word-break:keep-all}
+.dd-series-controls{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
+.dd-series-toggle{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+.dd-series-toggle input{width:auto;margin:0}
+.dd-tooltip{position:fixed;z-index:300;pointer-events:none;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:8px 10px;box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:12px;color:var(--text);max-width:280px;display:none}
+.dd-tooltip .title{color:var(--textH);font-weight:600;margin-bottom:6px}
+.dd-tooltip .row{display:flex;align-items:center;justify-content:space-between;gap:12px;line-height:20px}
+.dd-tooltip .name{display:flex;align-items:center;gap:6px;min-width:0}
+.dd-tooltip .dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}
+.dd-tooltip .value{color:var(--textH);font-family:var(--fontM)}
 .chart-pie{display:flex;align-items:center;gap:20px}
 .chart-pie .pie{width:120px;height:120px;border-radius:50%;position:relative}
 .chart-pie .legend{display:flex;flex-direction:column;gap:6px;font-size:12px}
@@ -220,6 +230,10 @@ a{color:var(--blue);text-decoration:none}
 .tag-row .tag-item .remove:hover{color:var(--red)}
 
 .empty{text-align:center;padding:40px;color:var(--text2);font-size:13px}
+th,td{text-align:center;vertical-align:middle}
+.table-left{text-align:left}
+.table-actions{display:flex;justify-content:center;align-items:center;gap:6px}
+.table-stack{display:flex;flex-direction:column;align-items:center;gap:4px}
 
 /* 密码修改弹窗 */
 .pwd-modal .inp-row{display:flex;gap:10px;align-items:flex-end}
@@ -262,6 +276,10 @@ a{color:var(--blue);text-decoration:none}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         代理池
       </div>
+      <div class="nav-item" data-page="model-routing" onclick="navTo('model-routing')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h6a4 4 0 0 1 4 4v6"/><path d="M4 17h6a4 4 0 0 0 4-4V7"/><path d="M18 5l3 2-3 2"/><path d="M18 15l3 2-3 2"/></svg>
+        模型路由/分组
+      </div>
       <div class="nav-item" data-page="request-logs" onclick="navTo('request-logs')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h8M8 9h2"/></svg>
         请求日志
@@ -273,6 +291,10 @@ a{color:var(--blue);text-decoration:none}
       <div class="nav-item" data-page="test-model" onclick="navTo('test-model')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
         测试模型
+      </div>
+      <div class="nav-item" data-page="usage-guide" onclick="navTo('usage-guide')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>
+        使用方法
       </div>
       <div class="sep"></div>
     </div>
@@ -304,9 +326,55 @@ const $$ = (s, p=document) => [...p.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const escAttr = esc;
 const jsonText = v => esc(JSON.stringify(v ?? {}, null, 2));
+const maskKey = v => {
+  const s = String(v || '');
+  if (!s) return '';
+  return s.length > 12 ? `${s.slice(0, 8)}...${s.slice(-4)}` : s;
+};
 
 // ==================== 全局状态 ====================
-const S = {token:'',providers:[],stats:null,page:'dashboard',filter:'all',search:''};
+const S = {token:'',providers:[],providerDetails:{},stats:null,page:'dashboard',filter:'all',search:''};
+
+async function loadProviders() {
+  const providers = await api('/admin/providers');
+  S.providers = providers.map(p => {
+    const cached = S.providerDetails[p.name];
+    return cached ? {...cached, ...p, accounts: cached.accounts || []} : p;
+  });
+  return S.providers;
+}
+
+async function loadProviderDetail(name) {
+  const [base, accounts] = await Promise.all([
+    api(`/admin/providers/${encodeURIComponent(name)}/base`),
+    api(`/admin/providers/${encodeURIComponent(name)}/accounts`),
+  ]);
+  const summary = S.providers.find(p => p.name === name) || {};
+  const detail = {...summary, ...base, accounts: accounts || []};
+  S.providerDetails[name] = detail;
+  const idx = S.providers.findIndex(p => p.name === name);
+  if (idx >= 0) S.providers[idx] = detail;
+  else S.providers.push(detail);
+  return detail;
+}
+
+async function refreshProvidersAndNav() {
+  await loadProviders();
+  await loadProviderNav(false);
+}
+
+async function refreshProviderPage(name) {
+  await loadProviders();
+  await loadProviderNav(false);
+  await renderProviderDetail(name);
+}
+
+async function refreshProviderAccounts(name) {
+  await loadProviders();
+  await loadProviderDetail(name);
+  await loadProviderNav(false);
+  renderAccountList(name);
+}
 
 function applyTheme(){
   const theme=localStorage.getItem('adminTheme')||'dark';
@@ -449,7 +517,7 @@ function navTo(page) {
   $$('.nav-item').forEach(e => e.classList.remove('active'));
   const navItem = document.querySelector(`.nav-item[data-page="${page}"]`);
   if (navItem) navItem.classList.add('active');
-  const titles = {dashboard:['仪表盘','服务概览 & 渠道状态'],'main-config':['主配置','config.json'],'custom-channel-create':['创建自定义渠道','创建后会作为独立渠道出现在列表中'],'request-logs':['请求日志','请求、响应、重试与异常详情'],'data-dashboard':['数据看板','调用与消耗分布'],'api-keys':['API Keys','密钥管理'],'proxy-pool':['代理池','代理服务器管理'],'test-model':['测试模型','选择模型与测试类型进行调用测试']};
+  const titles = {dashboard:['仪表盘','服务概览 & 渠道状态'],'main-config':['主配置','config.json'],'custom-channel-create':['创建自定义渠道','创建后会作为独立渠道出现在列表中'],'request-logs':['请求日志','请求、响应、重试与异常详情'],'data-dashboard':['数据看板','调用与消耗分布'],'api-keys':['API Keys','密钥管理'],'proxy-pool':['代理池','代理服务器管理'],'model-routing':['模型路由/分组','模型专用线路、API Key 线路与模型组'],'test-model':['测试模型','选择模型与测试类型进行调用测试'],'usage-guide':['使用方法','接口、入参与可用模型']};
   const [t,s] = titles[page]||[page,''];
   document.getElementById('pageTitle').textContent = t;
   document.getElementById('pageSub').textContent = s;
@@ -458,19 +526,20 @@ function navTo(page) {
     case 'dashboard': renderDashboard(); break;
     case 'main-config': renderMainConfig(); break;
     case 'custom-channel-create': renderCustomCreatePage(); break;
-    case 'request-logs': renderRequestLogsPage(); break;
+    case 'request-logs': renderRequestLogsShell(); break;
     case 'data-dashboard': renderDataDashboardPage(); break;
     case 'api-keys': renderApiKeys(); break;
     case 'proxy-pool': renderProxyPoolPage(); break;
+    case 'model-routing': renderModelRoutingPage(); break;
     case 'test-model': renderTestModelPage(); break;
+    case 'usage-guide': renderUsageGuidePage(); break;
     default: renderProviderDetail(page);
   }
 }
 
-async function loadProviderNav() {
-  S.providers = await api('/admin/providers');
+async function loadProviderNav(refresh=true) {
+  if (refresh) await loadProviders();
   const nav = document.getElementById('sidebarNav');
-  // 移除旧的 provider 项
   $$('.nav-provider', nav).forEach(e => e.remove());
   S.providers.forEach(p => {
     const el = document.createElement('div');
@@ -478,22 +547,24 @@ async function loadProviderNav() {
     el.dataset.page = p.name;
     el.onclick = () => navTo(p.name);
     const onOff = p.enabled ? `<span style="color:var(--green);font-size:10px">●</span>` : `<span style="color:var(--text2);font-size:10px">●</span>`;
-    el.innerHTML = `${onOff} ${p.name} <span style="margin-left:auto;font-size:10px;color:var(--text2)">${p.accounts.filter(a=>a.switch&&a.auth).length}/${p.accounts.length}</span>`;
+    el.innerHTML = `${onOff} ${p.name} <span style="margin-left:auto;font-size:10px;color:var(--text2)">${p.auth_account_count || 0}/${p.account_count || 0}</span>`;
     nav.appendChild(el);
   });
 }
 
 // ==================== 仪表盘 ====================
 async function renderDashboard() {
-  S.providers = await api('/admin/providers');
-  S.stats = await api('/admin/stats');
-  const mainCfg = await api('/admin/config/main');
-  const activeAccounts = S.providers.reduce((s,p) => s+p.accounts.filter(a=>a.switch&&a.auth).length,0);
+  await loadProviders();
+  const [stats, mainCfg, logs] = await Promise.all([
+    api('/admin/stats'),
+    api('/admin/config/main'),
+    api('/admin/recent-logs?limit=20'),
+  ]);
+  S.stats = stats;
+  const activeAccounts = S.providers.reduce((s,p) => s + (p.auth_account_count || 0), 0);
   const totalReq = Object.values(S.stats.token_stats).reduce((s,v)=>s+(v.requests||0),0);
-  const cooldownAccounts = S.providers.reduce((s,p)=>s+p.accounts.filter(a=>a.cooldown).length,0);
-  const disabledAccounts = S.providers.reduce((s,p)=>s+p.accounts.filter(a=>!a.switch).length,0);
-
-  const logs = await api('/admin/recent-logs?limit=20');
+  const cooldownAccounts = S.providers.reduce((s,p)=>s + (p.cooldown_account_count || 0),0);
+  const disabledAccounts = S.providers.reduce((s,p)=>s + (p.disabled_account_count || 0),0);
   const logRows = logs.map(l => {
     const timeStr = new Date(l.time*1000).toLocaleTimeString();
     const statusTag = l.status==='ok' ? '<span class="tag on">OK</span>' : `<span class="tag err">${l.error||l.status}</span>`;
@@ -504,8 +575,8 @@ async function renderDashboard() {
       <td style="padding:5px 8px;font-family:var(--fontM);font-size:11px;color:var(--blue)">${l.model||'?'}</td>
       <td style="padding:5px 8px;font-size:11px">${l.endpoint||''}</td>
       <td style="padding:5px 8px">${statusTag}</td>
-      <td style="padding:5px 8px;text-align:right;font-family:var(--fontM);font-size:11px">${l.prompt_tokens||0}</td>
-      <td style="padding:5px 8px;text-align:right;font-family:var(--fontM);font-size:11px">${l.completion_tokens||0}</td>
+      <td style="padding:5px 8px;text-align:center;font-family:var(--fontM);font-size:11px">${l.prompt_tokens||0}</td>
+      <td style="padding:5px 8px;text-align:center;font-family:var(--fontM);font-size:11px">${l.completion_tokens||0}</td>
     </tr>`;
   }).join('');
 
@@ -525,10 +596,10 @@ async function renderDashboard() {
     <div class="card" style="margin-bottom:0"><div class="card-header"><h3>渠道列表</h3><button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button></div><div class="card-body">`;
 
   for (const p of S.providers) {
-    const authOk = p.accounts.filter(a => a.switch && a.auth).length;
-    const total = p.accounts.filter(a => a.switch).length;
-    const cooldown = p.accounts.filter(a => a.cooldown).length;
-    const off = p.accounts.filter(a => !a.switch).length;
+    const authOk = p.auth_account_count || 0;
+    const total = p.enabled_account_count || 0;
+    const cooldown = p.cooldown_account_count || 0;
+    const off = p.disabled_account_count || 0;
 
     html += `<div class="account-card" style="cursor:pointer" onclick="navTo('${p.name}')">
       <div class="a-left">
@@ -560,14 +631,14 @@ async function renderDashboard() {
   // 最近请求日志
   html += `<div class="card"><div class="card-header"><h3>最近请求日志</h3><span class="meta">最近 ${logs.length} 条</span></div><div class="card-body" style="padding:0;overflow-x:auto">
     <table style="width:100%;border-collapse:collapse">
-      <thead><tr style="font-size:11px;color:var(--text2);text-align:left;background:var(--bg3)">
+      <thead><tr style="font-size:11px;color:var(--text2);text-align:center;background:var(--bg3)">
         <th style="padding:7px 8px;font-weight:500">时间</th>
         <th style="padding:7px 8px;font-weight:500">API Key</th>
         <th style="padding:7px 8px;font-weight:500">模型</th>
         <th style="padding:7px 8px;font-weight:500">端点</th>
         <th style="padding:7px 8px;font-weight:500">状态</th>
-        <th style="padding:7px 8px;text-align:right;font-weight:500">输入Token</th>
-        <th style="padding:7px 8px;text-align:right;font-weight:500">输出Token</th>
+        <th style="padding:7px 8px;text-align:center;font-weight:500">输入Token</th>
+        <th style="padding:7px 8px;text-align:center;font-weight:500">输出Token</th>
       </tr></thead>
       <tbody>${logRows||'<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--text2)">暂无请求记录</td></tr>'}</tbody>
     </table>
@@ -579,16 +650,16 @@ async function renderDashboard() {
 // ==================== 渠道详情 ====================
 // 渠道类型判断
 function getChannelViewType(p) {
-  if (p.type === 'modelscope' || p.name === 'jiekou') return 'modelscope';
+  if (p.type === 'modelscope') return 'modelscope';
   if (p.custom_channel) return 'custom';
   return 'builtin';
 }
 
 function renderChannelLayout(name, p, viewType, ctx) {
   return `<div style="display:flex;justify-content:center;margin-bottom:14px">
-    <div style="display:flex;flex-direction:row;gap:0;max-width:1200px;width:100%;align-items:stretch">
-      <div style="flex:1;display:flex">${renderChannelConfig(name, p, viewType, ctx)}</div>
-      <div style="flex:1;display:flex">${renderModelConfig(name, p, viewType, ctx)}</div>
+    <div style="display:grid;grid-template-columns:minmax(520px,1.25fr) minmax(420px,1fr);gap:14px;max-width:1280px;width:100%;align-items:stretch">
+      <div style="display:flex;min-width:0">${renderChannelConfig(name, p, viewType, ctx)}</div>
+      <div style="display:flex;min-width:0">${renderModelConfig(name, p, viewType, ctx)}</div>
     </div>
   </div>`;
 }
@@ -610,39 +681,37 @@ function renderChannelConfig(name, p, viewType, ctx) {
 
 function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
-  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
+  return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">
       <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
       <button class="btn sm" onclick="navTo('test-model')">模型测试</button>
       ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
       <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
     </div>
-  </div><div class="card-body">
-    <div class="kv-col">
-      <span class="key">渠道备注</span>
-      <span class="val">${esc(p.remark || '-')}</span>
-    </div>
+  </div><div class="card-body" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start;flex:1">
     <div class="kv-col">
       <span class="key">账号状态</span>
       <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
     </div>
     <div class="kv-col">
-      <span class="key">账号默认优先级 / 权重</span>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
-        <span style="font-size:12px;color:var(--text2)">优先级</span>
-        <input type="number" id="prioVal" value="${p.account_priority ?? 0}" style="width:80px">
-        <span style="font-size:12px;color:var(--text2)">权重</span>
-        <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:80px">
-      </div>
+      <span class="key">账号默认优先级</span>
+      <input type="number" id="prioVal" value="${p.account_priority ?? 0}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">账号默认权重</span>
+      <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">每账号默认最大并发数</span>
+      <input type="number" id="concurrentVal" value="${p.rate_limit?.concurrent_per_account ?? 0}" style="width:100%;margin-top:4px">
     </div>
     <div class="kv-col">
       <span class="key">自动清理过期对话</span>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
-        ${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}
-        <span style="font-size:12px;color:var(--text2)">超过</span>
-        <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:60px" placeholder="小时">
-        <span style="font-size:12px;color:var(--text2)">小时</span>
-      </div>
+      <div style="margin-top:4px">${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}</div>
+    </div>
+    <div class="kv-col">
+      <span class="key">过期对话清理阈值（小时）</span>
+      <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:100%;margin-top:4px" placeholder="小时">
     </div>
   </div></div>`;
 }
@@ -734,12 +803,12 @@ function renderModelConfig(name, p, viewType, ctx) {
   const isReadonly = false;
   const showOpBtns = true;
   const showFetchBtn = true;
-  return `<div class="card" style="height:100%;display:flex;flex-direction:column;width:100%"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+  return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
     ${isReadonly ? '' : '<button class="btn sm" onclick="addModelRow(\''+name+'\')">+ 增加</button>'}
     <button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>
     <button class="btn primary sm" onclick="saveModelTable('${name}')">单独保存</button>
-  </div></div><div class="card-body" style="display:flex;flex-direction:column;flex:1;min-height:0">
-    <div style="max-height:300px;overflow-y:auto;overflow-x:auto;flex:1;min-height:0">
+  </div></div><div class="card-body" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden">
+    <div style="height:320px;max-height:320px;overflow-y:auto;overflow-x:auto;flex:1;min-height:0">
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
         <thead><tr style="border-bottom:1px solid var(--border)">
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">模型名</th>
@@ -771,8 +840,7 @@ async function saveChannelConfig(name) {
   const viewType = getChannelViewType(p);
   toast('正在保存...', 'success');
   await doSaveChannelConfig(name, viewType);
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function doSaveChannelConfig(name, viewType) {
@@ -780,7 +848,12 @@ async function doSaveChannelConfig(name, viewType) {
     if (viewType === 'builtin') {
       const prio = parseInt(document.getElementById('prioVal')?.value) || 0;
       const weight = parseInt(document.getElementById('weightVal')?.value) || 0;
-      await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_priority:prio,account_weight:weight})});
+      const concurrent = parseIntField('concurrentVal', 0);
+      const cfg = await api(`/admin/config/providers/${name}`);
+      cfg.account_priority = prio;
+      cfg.account_weight = weight;
+      cfg.rate_limit = {...(cfg.rate_limit || {}), concurrent_per_account: concurrent};
+      await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
 
       const clearToggle = document.getElementById('clearConvToggle');
       if (clearToggle) {
@@ -857,9 +930,13 @@ function collectModelWhitelist(name) {
 }
 
 async function renderProviderDetail(name) {
-  S.providers = await api('/admin/providers');
-  const p = S.providers.find(x => x.name === name);
-  if (!p) { document.getElementById('content').innerHTML = '<div class="empty">渠道不存在</div>'; return; }
+  let p;
+  try {
+    p = await loadProviderDetail(name);
+  } catch(e) {
+    document.getElementById('content').innerHTML = '<div class="empty">渠道不存在</div>';
+    return;
+  }
 
   document.getElementById('pageTitle').textContent = `渠道: ${name}`;
   document.getElementById('pageSub').textContent = p.custom_channel ? `自定义渠道 · 共 ${p.accounts.length} 个账号` : `共 ${p.accounts.length} 个账号`;
@@ -939,6 +1016,8 @@ function renderAccountList(name) {
     const barClass = rpmPct > 70 ? 'high' : rpmPct > 40 ? 'mid' : 'low';
     const tpmPct = a.tpm_limit > 0 ? (a.tpm_used / a.tpm_limit * 100) : 0;
     const tpmBarClass = tpmPct > 70 ? 'high' : tpmPct > 40 ? 'mid' : 'low';
+    const concurrentLimit = a.concurrent_limit || 0;
+    const concurrentUsed = a.concurrent_used || 0;
 
     return `<div class="account-card">
       <div class="a-left">
@@ -951,9 +1030,12 @@ function renderAccountList(name) {
               : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
+            ${p.type !== 'modelscope' && concurrentLimit > 0 ? `<span title="并发: ${concurrentUsed}/${concurrentLimit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">并发</span><span style="font-size:10px;color:${concurrentUsed>=concurrentLimit?'var(--red)':'var(--text2)'}">${concurrentUsed}/${concurrentLimit}</span></span>` : ''}
             ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
             ${p.type !== 'modelscope' && a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
             ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);font-weight:bold;cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
+            ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};" title="Token: ${(a.access_token||'').slice(0,30)}...">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
+            ${a.cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);" title="${(a.cookies||'').slice(0,60)}...">Cookie 已配置</span>` : ''}
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
             ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
             ${a.disable_reason ? `<span style="color:var(--red)" title="${escAttr(a.disable_reason)}">${esc(a.disable_reason).slice(0,30)}</span>` : ''}
@@ -1078,8 +1160,7 @@ async function showAccountDailyUsage(username, modelQuota, event) {
 async function toggleProviderEnabled(name, enabled) {
   await api(`/admin/providers/${name}/enabled?enabled=${enabled}`, {method:'PUT'});
   toast(`渠道 ${name} 已${enabled?'启用':'禁用'}`, 'success');
-  loadProviderNav();
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function updateRateLimits(name) {
@@ -1094,8 +1175,7 @@ async function updateRateLimits(name) {
   };
   await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
   toast(`速率限制已更新: RPM=${rpm} TPM=${tpm} 每模型TPM=${tpmModel}`, 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function updatePriorityWeight(name) {
@@ -1103,8 +1183,7 @@ async function updatePriorityWeight(name) {
   const w = parseInt(document.getElementById('weightVal').value) || 0;
   await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_priority:p,account_weight:w})});
   toast('优先级/权重已更新', 'success');
-  S.providers = await api('/admin/providers');
-  renderAccountList(name);
+  await refreshProviderAccounts(name);
 }
 
 async function updateClearConv(name) {
@@ -1122,8 +1201,7 @@ async function addWhitelist(name) {
   const wl = [...(p.model_whitelist||[]), mid];
   await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(wl)});
   toast(`已添加: ${mid}`, 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function removeWhitelist(name, mid) {
@@ -1131,8 +1209,7 @@ async function removeWhitelist(name, mid) {
   const wl = (p.model_whitelist||[]).filter(m=>m!==mid);
   await api(`/admin/providers/${name}/model-whitelist`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(wl)});
   toast(`已移除: ${mid}`, 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function addAlias(name) {
@@ -1143,8 +1220,7 @@ async function addAlias(name) {
   const aliases = {...(p.model_aliases||{}), [from]: to};
   await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
   toast(`已添加: ${from} → ${to}`, 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function removeAlias(name, key) {
@@ -1153,8 +1229,7 @@ async function removeAlias(name, key) {
   delete aliases[key];
   await api(`/admin/providers/${name}/model-aliases`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(aliases)});
   toast(`已删除别名: ${key}`, 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function healthCheckProvider(name) {
@@ -1162,111 +1237,38 @@ async function healthCheckProvider(name) {
   const r = await api(`/admin/providers/${name}/health-check`, {method:'POST'});
   const ok = (r.accounts || []).filter(a => a.ok).length;
   toast(`检测完成：${ok}/${(r.accounts || []).length} 可用`, ok ? 'success' : 'error');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function refreshProviderModels(name) {
   const r = await api(`/admin/providers/${name}/refresh-models`, {method:'POST'});
   toast(`模型已刷新，共 ${r.models?.length || 0} 个`, 'success');
-  S.providers = await api('/admin/providers');
-  if (S.page === 'dashboard') renderDashboard();
+  if (S.page === name) await refreshProviderPage(name);
+  else if (S.page === 'dashboard') await renderDashboard();
+  else await loadProviders();
 }
 
-async function renderCustomCreatePage() {
-  document.getElementById('topActions').innerHTML = '';
-  const cfg = {
-    protocol: 'openai',
-    model_source: 'api',
-    models_path: '/v1/models',
-    chat_path: '/v1/chat/completions',
-    custom_models: [],
-    model_aliases: {},
-    account_priority: 0,
-    account_weight: 0,
-    balance: {enabled:false,url:'',method:'GET',response_path:'balance',min_balance:0,check_interval_minutes:30},
-    health_check: {enabled:true,interval_minutes:30,test_model:'',test_prompt:'hi',max_tokens:1},
-    rate_limit: {rpm_per_account:0,tpm_per_account:0,tpm_per_model:0},
-    advanced_headers: {},
-  };
-  document.getElementById('content').innerHTML = `
-    <div class="card"><div class="card-header"><h3>创建自定义渠道</h3><span class="meta">创建后会作为独立渠道出现在左侧渠道列表</span></div><div class="card-body">
-      <div class="form-group"><label>渠道名 *</label><input id="ccName" placeholder="如 deepseek-official"><div class="form-hint">只能包含字母、数字、下划线、中划线，长度 2-50。</div></div>
-      <div class="form-group"><label>渠道备注</label><input id="ccRemark" placeholder="如：DeepSeek 官方渠道"></div>
-      <div class="form-row">
-        <div class="form-group"><label>协议</label><select id="ccProtocol"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic 兼容</option></select></div>
-        <div class="form-group"><label>协议设置</label><select id="ccStream"><option value="true">支持 stream</option><option value="false">不支持 stream</option></select></div>
-        <div class="form-group"><label>模型来源</label><select id="ccModelSource"><option value="api">从接口获取</option><option value="custom">手动填写</option></select></div>
-      </div>
-      <div class="form-group"><label>服务地址</label><input id="ccBaseUrl" placeholder="https://api.example.com"><div class="form-hint">填写上游 API 的基础地址。</div></div>
-      <div class="form-row">
-        <div class="form-group"><label>聊天接口路径</label><input id="ccChatPath" value="${cfg.chat_path}" placeholder="/v1/chat/completions 或 /v1/messages"></div>
-        <div class="form-group"><label>模型接口路径</label><input id="ccModelsPath" value="${cfg.models_path}"></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>账号默认优先级</label><input type="number" id="ccPriority" value="0"><div class="form-hint">数字越小越优先。</div></div>
-        <div class="form-group"><label>账号默认权重</label><input type="number" id="ccWeight" value="0"></div>
-        <div class="form-group"><label>重试次数</label><input type="number" id="ccRetryCount" value="3"></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>每账号 PRM</label><input type="number" id="ccRpm" value="0"><div class="form-hint">0 为不限制。</div></div>
-        <div class="form-group"><label>每账号 TPM</label><input type="number" id="ccAccountTpm" value="0"></div>
-        <div class="form-group"><label>每模型 TPM</label><input type="number" id="ccModelTpm" value="0"></div>
-      </div>
-      <div class="form-group"><label>手动模型列表 JSON</label><textarea id="ccModels" rows="5" placeholder='["model-a", {"id":"model-b","name":"模型B"}]'>${jsonText(cfg.custom_models)}</textarea></div>
-      <div class="form-group"><label>模型名重定向</label>
-        <div class="form-hint">每行一个映射：对外模型名=上游真实模型名。</div>
-        <textarea id="ccAliases" rows="4" placeholder="gpt-4o=upstream-model">${Object.entries(cfg.model_aliases).map(([k,v])=>`${k}=${v}`).join('\n')}</textarea>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>自动更新模型</label><select id="ccAutoUpdateModels"><option value="true">开启</option><option value="false">关闭</option></select></div>
-        <div class="form-group"><label>余额检测开关</label><select id="ccBalanceEnabled"><option value="false">关闭</option><option value="true">开启</option></select></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>余额接口</label><input id="ccBalanceUrl" placeholder="https://api.example.com/balance"></div>
-        <div class="form-group"><label>请求方法</label><select id="ccBalanceMethod"><option value="GET">GET</option><option value="POST">POST</option></select></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>余额字段路径</label><input id="ccBalancePath" value="balance" placeholder="data.balance"></div>
-        <div class="form-group"><label>最低余额</label><input type="number" id="ccBalanceMin" value="0"></div>
-        <div class="form-group"><label>检测间隔(分钟)</label><input type="number" id="ccBalanceInterval" value="30"></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label>自动测试开关</label><select id="ccHealthEnabled"><option value="true">开启</option><option value="false">关闭</option></select></div>
-        <div class="form-group"><label>测试模型</label><input id="ccHealthModel" placeholder="留空则使用第一个模型"></div>
-        <div class="form-group"><label>测试间隔(分钟)</label><input type="number" id="ccHealthInterval" value="30"></div>
-      </div>
-      <div class="form-group"><label>测试提示词</label><input id="ccHealthPrompt" value="hi"></div>
-      <div class="section-title">第一个账号</div>
-      <div class="form-row">
-        <div class="form-group"><label>用户名 / Key 名称 *</label><input id="ccAccountUser" placeholder="如 key-1"></div>
-        <div class="form-group"><label>API Key / 密码 *</label><input id="ccAccountPass" placeholder="sk-..."></div>
-      </div>
-      <div class="form-group"><label>账号代理（可选）</label><input id="ccAccountProxy" placeholder="http://127.0.0.1:7890"></div>
-      <div class="form-group"><label>高级附加参数 JSON</label><textarea id="ccHeaders" rows="3">${jsonText(cfg.advanced_headers)}</textarea><div class="form-hint">一般不用填；只有上游要求额外请求参数时才使用。</div></div>
-      <div style="display:flex;gap:8px;margin-top:14px">
-        <button class="btn" onclick="navTo('dashboard')">取消</button>
-        <button class="btn primary" onclick="createCustomChannelFromPage()">创建渠道</button>
-      </div>
-    </div></div>`;
-}
-
-async function createCustomChannelFromPage() {
-  const data = readCustomChannelForm(true);
-  await api('/admin/custom-providers', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-  toast('自定义渠道已创建', 'success');
-  S.providers = await api('/admin/providers');
-  await loadProviderNav();
-  navTo(data.name);
+function parseJson(id, fallback) {
+  const raw = document.getElementById(id)?.value.trim();
+  if (!raw) return fallback;
+  try { return JSON.parse(raw); } catch(e) { throw new Error(`${id} JSON 格式错误: ${e.message}`); }
 }
 
 function parseIntField(id, fallback=0) {
   const n = parseInt(document.getElementById(id)?.value);
   return Number.isFinite(n) ? n : fallback;
 }
+function setOptionalNumber(data, key, id) {
+  const raw = document.getElementById(id)?.value.trim();
+  if (raw !== '') data[key] = parseInt(raw, 10) || 0;
+}
+function setOptionalText(data, key, id) {
+  const raw = document.getElementById(id)?.value;
+  if (raw !== undefined && raw !== '') data[key] = raw;
+}
 
 function parseAliasLines(id) {
-  const raw = document.getElementById(id).value.trim();
+  const raw = document.getElementById(id)?.value.trim();
   if (!raw) return {};
   if (raw.startsWith('{')) return JSON.parse(raw);
   const result = {};
@@ -1278,61 +1280,135 @@ function parseAliasLines(id) {
   return result;
 }
 
-function readCustomChannelForm(requireName=false) {
-  const parseJson = (id, fallback) => {
-    const raw = document.getElementById(id).value.trim();
-    if (!raw) return fallback;
-    try { return JSON.parse(raw); } catch(e) { throw new Error(`${id} JSON 格式错误: ${e.message}`); }
-  };
-  const data = {
-    remark: document.getElementById('ccRemark').value.trim(),
-    protocol: document.getElementById('ccProtocol').value,
-    model_source: document.getElementById('ccModelSource').value,
-    base_url: document.getElementById('ccBaseUrl').value.trim(),
-    chat_path: document.getElementById('ccChatPath').value.trim(),
-    models_path: document.getElementById('ccModelsPath').value.trim(),
-    supports_stream: document.getElementById('ccStream') ? document.getElementById('ccStream').value === 'true' : true,
-    auto_update_models: document.getElementById('ccAutoUpdateModels') ? document.getElementById('ccAutoUpdateModels').value === 'true' : true,
-    retry_count: parseIntField('ccRetryCount', 3),
-    account_priority: parseIntField('ccPriority', 0),
-    account_weight: parseIntField('ccWeight', 0),
-    custom_models: parseJson('ccModels', []),
-    model_aliases: parseAliasLines('ccAliases'),
-    model_redirects: parseAliasLines('ccAliases'),
-    balance: {
-      enabled: document.getElementById('ccBalanceEnabled') ? document.getElementById('ccBalanceEnabled').value === 'true' : false,
-      url: document.getElementById('ccBalanceUrl')?.value.trim() || '',
-      method: document.getElementById('ccBalanceMethod')?.value || 'GET',
-      response_path: document.getElementById('ccBalancePath')?.value.trim() || 'balance',
-      min_balance: parseIntField('ccBalanceMin', 0),
-      check_interval_minutes: parseIntField('ccBalanceInterval', 30),
-    },
-    health_check: {
-      enabled: document.getElementById('ccHealthEnabled') ? document.getElementById('ccHealthEnabled').value === 'true' : true,
-      interval_minutes: parseIntField('ccHealthInterval', 30),
-      test_model: document.getElementById('ccHealthModel')?.value.trim() || '',
-      test_prompt: document.getElementById('ccHealthPrompt')?.value || 'hi',
-      max_tokens: parseIntField('ccHealthMaxTokens', 1),
-    },
-    advanced_headers: parseJson('ccHeaders', {}),
-    rate_limit: {rpm_per_account: parseIntField('ccRpm', 0), tpm_per_account: parseIntField('ccAccountTpm', 0), tpm_per_model: parseIntField('ccModelTpm', 0)},
-  };
-  if (requireName) {
-    data.name = document.getElementById('ccName').value.trim();
-    if (!data.name) throw new Error('渠道名必填');
-    const username = document.getElementById('ccAccountUser')?.value.trim();
-    const password = document.getElementById('ccAccountPass')?.value;
-    if (!username || !password) throw new Error('必须添加第一个账号');
-    const account = {
-      username,
-      password,
-      switch: true,
-    };
-    const proxy = document.getElementById('ccAccountProxy')?.value.trim();
-    if (proxy) account.proxy = proxy;
-    data.accounts = [account];
-  }
-  return data;
+async function renderModelRoutingPage() {
+  document.getElementById('topActions').innerHTML = '<button class="btn primary sm" onclick="saveModelRouting()">保存</button><button class="btn sm" onclick="renderModelRoutingPage()">刷新</button>';
+  const data = await api('/admin/model-routing');
+  window._modelRoutingMeta = data;
+  window._modelRoutes = (data.model_routes?.routes || []).map(r => ({...r, entries: Array.isArray(r.entries) ? r.entries : [{provider:r.provider||'', account:r.account||r.username||''}]}));
+  window._modelGroups = {...(data.model_groups?.groups || {})};
+  const keyLabel = item => item?.use_all_api_keys === false ? ((item.api_key_ids || []).length + (item.api_key_names || []).length + ' 个 API Key') : '全部 API Key';
+  const routeRows = window._modelRoutes.map((r, i) => `<tr style="border-bottom:1px solid var(--border)">
+    <td style="padding:8px"><input type="checkbox" class="mr-enabled" data-i="${i}" ${r.enabled!==false?'checked':''} onchange="window._modelRoutes[${i}].enabled=this.checked"></td>
+    <td style="padding:8px"><select class="mr-model" data-i="${i}" onchange="window._modelRoutes[${i}].model=this.value">${modelOptions(r.model || '')}</select></td>
+    <td style="padding:8px">${keyLabel(r)}</td>
+    <td style="padding:8px">${(r.entries||[]).map(e => `${esc(e.provider||'-')} / ${esc(e.account||'任意账号')}`).join('<br>') || '-'}</td>
+    <td style="padding:8px;text-align:right"><button class="btn sm" onclick="openRouteDetail(${i})">详情</button><button class="btn danger sm" onclick="deleteModelRoute(${i})">删除</button></td>
+  </tr>`).join('');
+  const groupRows = Object.entries(window._modelGroups).map(([name, g], i) => `<tr style="border-bottom:1px solid var(--border)">
+    <td style="padding:8px"><input type="checkbox" ${g.enabled!==false?'checked':''} onchange="window._modelGroups['${escAttr(name)}'].enabled=this.checked"></td>
+    <td style="padding:8px;font-family:var(--fontM)">${esc(name)}</td>
+    <td style="padding:8px">${(g.models||[]).length}</td>
+    <td style="padding:8px">${keyLabel(g)}</td>
+    <td style="padding:8px;text-align:right"><button class="btn sm" onclick="openGroupDetail('${escAttr(name)}')">详情</button><button class="btn danger sm" onclick="deleteModelGroup('${escAttr(name)}')">删除</button></td>
+  </tr>`).join('');
+  document.getElementById('content').innerHTML = `
+    <div class="card"><div class="card-header"><h3>模型专用线路</h3><div style="display:flex;gap:6px"><button class="btn sm" onclick="addModelRouteRow()">+ 增加线路</button><button class="btn primary sm" onclick="saveModelRouting()">保存</button></div></div><div class="card-body" style="padding:0;overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:12px" id="modelRouteTable"><thead><tr style="background:var(--bg3);color:var(--text2)"><th style="padding:8px;width:70px">启用</th><th style="padding:8px;width:260px">请求模型</th><th style="padding:8px;width:160px">API Key 范围</th><th style="padding:8px">渠道 / 账号顺序</th><th style="padding:8px;width:150px">操作</th></tr></thead><tbody>${routeRows || '<tr><td colspan="5" class="empty">暂无线路</td></tr>'}</tbody></table>
+    </div></div>
+    <div class="card"><div class="card-header"><h3>模型组</h3><div style="display:flex;gap:6px"><button class="btn sm" onclick="addModelGroupRow()">+ 增加模型组</button><button class="btn primary sm" onclick="saveModelRouting()">保存</button></div></div><div class="card-body" style="padding:0;overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:12px" id="modelGroupTable"><thead><tr style="background:var(--bg3);color:var(--text2)"><th style="padding:8px;width:70px">启用</th><th style="padding:8px;width:260px">组名</th><th style="padding:8px;width:100px">模型数量</th><th style="padding:8px">API Key 范围</th><th style="padding:8px;width:150px">操作</th></tr></thead><tbody>${groupRows || '<tr><td colspan="5" class="empty">暂无模型组</td></tr>'}</tbody></table>
+    </div></div>`;
+}
+
+function modelOptions(value='') {
+  const ids = ((window._modelRoutingMeta || {}).models || []).map(m => m.id).filter(Boolean);
+  return [''].concat(ids).map(m => `<option value="${escAttr(m)}" ${m===value?'selected':''}>${esc(m || '请选择模型')}</option>`).join('');
+}
+
+function apiKeyScopeHtml(item) {
+  const keys = ((window._modelRoutingMeta || {}).api_keys || []);
+  const selectedIds = new Set((item.api_key_ids || []).map(String));
+  return `<div class="form-group"><label><input type="checkbox" id="scopeAll" ${item.use_all_api_keys!==false?'checked':''} onchange="document.getElementById('scopeKeys').disabled=this.checked"> 全部 API Key 可使用</label></div>
+    <div class="form-group"><label>可使用 API Key</label><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select><div class="form-hint">来自数据库 API Key；名称为空时显示脱敏 Key。</div></div>`;
+}
+
+function readApiKeyScope() {
+  const useAll = document.getElementById('scopeAll').checked;
+  return {use_all_api_keys: useAll, api_key_ids: useAll ? [] : [...document.getElementById('scopeKeys').selectedOptions].map(o => o.value)};
+}
+
+function routeEntryRow(entry={}) {
+  const providers = ((window._modelRoutingMeta || {}).providers || []);
+  const provider = entry.provider || '';
+  const accounts = providers.find(p => p.name === provider)?.accounts || [];
+  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px"><select class="re-provider" onchange="refreshEntryAccounts(this)"><option value="">选择渠道</option>${providers.map(p => `<option value="${escAttr(p.name)}" ${p.name===provider?'selected':''}>${esc(p.name)}</option>`).join('')}</select></td><td style="padding:7px"><select class="re-account"><option value="">任意账号</option>${accounts.map(a => `<option value="${escAttr(a)}" ${a===(entry.account||'')?'selected':''}>${esc(a)}</option>`).join('')}</select></td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
+}
+
+function refreshEntryAccounts(sel) {
+  const row = sel.closest('tr');
+  const accounts = ((window._modelRoutingMeta || {}).providers || []).find(p => p.name === sel.value)?.accounts || [];
+  row.querySelector('.re-account').innerHTML = '<option value="">任意账号</option>' + accounts.map(a => `<option value="${escAttr(a)}">${esc(a)}</option>`).join('');
+}
+
+function moveRouteEntry(btn, dir) {
+  const row = btn.closest('tr');
+  const sibling = dir < 0 ? row.previousElementSibling : row.nextElementSibling;
+  if (sibling) row.parentNode.insertBefore(dir < 0 ? row : sibling, dir < 0 ? sibling : row);
+}
+
+function openRouteDetail(i) {
+  const route = window._modelRoutes[i];
+  openModal('模型专用线路详情', `<div class="form-group"><label>请求模型</label><select id="rdModel">${modelOptions(route.model || '')}</select></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>渠道 / 账号顺序</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">渠道</th><th style="padding:7px">账号</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="routeEntryBody">${(route.entries || []).map(routeEntryRow).join('') || routeEntryRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('routeEntryBody').insertAdjacentHTML('beforeend', routeEntryRow())">+ 增加顺序项</button></div>`, async () => {
+    window._modelRoutes[i] = {...route, enabled: route.enabled !== false, model: document.getElementById('rdModel').value.trim(), entries: [...document.querySelectorAll('#routeEntryBody tr')].map(tr => ({provider: tr.querySelector('.re-provider').value.trim(), account: tr.querySelector('.re-account').value.trim()})).filter(e => e.provider), ...readApiKeyScope()};
+    await saveModelRouting();
+  });
+}
+
+function refreshModelRoutingTables() {
+  const keyLabel = item => item?.use_all_api_keys === false ? ((item.api_key_ids || []).length + (item.api_key_names || []).length + ' 个 API Key') : '全部 API Key';
+  const routeRows = (window._modelRoutes || []).map((r, i) => `<tr style="border-bottom:1px solid var(--border)">
+    <td style="padding:8px"><input type="checkbox" class="mr-enabled" data-i="${i}" ${r.enabled!==false?'checked':''} onchange="window._modelRoutes[${i}].enabled=this.checked"></td>
+    <td style="padding:8px"><select class="mr-model" data-i="${i}" onchange="window._modelRoutes[${i}].model=this.value">${modelOptions(r.model || '')}</select></td>
+    <td style="padding:8px">${keyLabel(r)}</td>
+    <td style="padding:8px">${(r.entries||[]).map(e => `${esc(e.provider||'-')} / ${esc(e.account||'任意账号')}`).join('<br>') || '-'}</td>
+    <td style="padding:8px;text-align:right"><button class="btn sm" onclick="openRouteDetail(${i})">详情</button><button class="btn danger sm" onclick="deleteModelRoute(${i})">删除</button></td>
+  </tr>`).join('');
+  const groupRows = Object.entries(window._modelGroups || {}).map(([name, g]) => `<tr style="border-bottom:1px solid var(--border)">
+    <td style="padding:8px"><input type="checkbox" ${g.enabled!==false?'checked':''} onchange="window._modelGroups['${escAttr(name)}'].enabled=this.checked"></td>
+    <td style="padding:8px;font-family:var(--fontM)">${esc(name)}</td>
+    <td style="padding:8px">${(g.models||[]).length}</td>
+    <td style="padding:8px">${keyLabel(g)}</td>
+    <td style="padding:8px;text-align:right"><button class="btn sm" onclick="openGroupDetail('${escAttr(name)}')">详情</button><button class="btn danger sm" onclick="deleteModelGroup('${escAttr(name)}')">删除</button></td>
+  </tr>`).join('');
+  const routeBody = document.querySelector('#modelRouteTable tbody');
+  const groupBody = document.querySelector('#modelGroupTable tbody');
+  if (routeBody) routeBody.innerHTML = routeRows || '<tr><td colspan="5" class="empty">暂无线路</td></tr>';
+  if (groupBody) groupBody.innerHTML = groupRows || '<tr><td colspan="5" class="empty">暂无模型组</td></tr>';
+}
+
+function addModelRouteRow() {
+  window._modelRoutes.push({enabled:true, model:'', entries:[], use_all_api_keys:true, api_key_ids:[]});
+  refreshModelRoutingTables();
+}
+function deleteModelRoute(i) { window._modelRoutes.splice(i, 1); refreshModelRoutingTables(); }
+
+function groupModelRow(model='') {
+  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px"><select class="gm-model">${modelOptions(model)}</select></td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
+}
+
+function openGroupDetail(name) {
+  const group = window._modelGroups[name] || {enabled:true, models:[], use_all_api_keys:true};
+  openModal('模型组详情', `<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(name)}"></div><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map(groupModelRow).join('') || groupModelRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('groupModelBody').insertAdjacentHTML('beforeend', groupModelRow())">+ 增加模型</button></div>`, async () => {
+    const nextName = document.getElementById('gdName').value.trim();
+    if (nextName !== name) delete window._modelGroups[name];
+    window._modelGroups[nextName] = {...group, enabled: document.getElementById('gdEnabled').value === 'true', models: [...document.querySelectorAll('#groupModelBody .gm-model')].map(x => x.value.trim()).filter(Boolean), ...readApiKeyScope()};
+    await saveModelRouting();
+  });
+}
+
+function addModelGroupRow() {
+  let idx = Object.keys(window._modelGroups).length + 1;
+  let name = `group-${idx}`;
+  while (window._modelGroups[name]) name = `group-${++idx}`;
+  window._modelGroups[name] = {enabled:true, models:[], use_all_api_keys:true, api_key_ids:[]};
+  refreshModelRoutingTables();
+}
+function deleteModelGroup(name) { delete window._modelGroups[name]; refreshModelRoutingTables(); }
+
+async function saveModelRouting() {
+  await api('/admin/model-routing', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_routes:{routes:window._modelRoutes || []},model_groups:{groups:window._modelGroups || {}}})});
+  toast('模型路由/分组已保存', 'success');
+  await renderModelRoutingPage();
 }
 
 async function showCustomConfig(name) {
@@ -1353,29 +1429,104 @@ async function showCustomConfig(name) {
       <div class="form-group"><label>账号默认权重</label><input type="number" id="ccWeight" value="${cfg.account_weight ?? 1}"></div>
       <div class="form-group"><label>每账号 RPM</label><input type="number" id="ccRpm" value="${cfg.rate_limit?.rpm_per_account || cfg.rate_limit?.requests_per_minute_per_account || 30}"></div>
     </div>
+    <div class="form-row">
+      <div class="form-group"><label>每账号 TPM</label><input type="number" id="ccAccountTpm" value="${cfg.rate_limit?.tpm_per_account || 0}"><div class="form-hint">0 为不限制。</div></div>
+      <div class="form-group"><label>每模型 TPM</label><input type="number" id="ccModelTpm" value="${cfg.rate_limit?.tpm_per_model || 0}"></div>
+      <div class="form-group"><label>每账号并发</label><input type="number" id="ccConcurrent" value="${cfg.rate_limit?.concurrent_per_account || 0}"></div>
+    </div>
     <div class="form-group"><label>手动模型列表 JSON</label><textarea id="ccModels" rows="5" placeholder='["model-a", {"id":"model-b","name":"模型B"}]'>${jsonText(cfg.custom_models || [])}</textarea></div>
     <div class="form-group"><label>模型名重定向 JSON</label><textarea id="ccAliases" rows="4" placeholder='{"对外模型名":"上游真实模型名"}'>${jsonText(cfg.model_aliases || {})}</textarea></div>
     <div class="form-group"><label>余额配置 JSON</label><textarea id="ccBalance" rows="5">${jsonText(cfg.balance || {enabled:false})}</textarea><div class="form-hint">余额不足会禁用账号，不会禁用整个渠道。</div></div>
     <div class="form-group"><label>自动检测配置 JSON</label><textarea id="ccHealth" rows="4">${jsonText(cfg.health_check || {enabled:true,interval_minutes:30,test_model:''})}</textarea></div>
     <div class="form-group"><label>高级附加参数 JSON</label><textarea id="ccHeaders" rows="3" placeholder='{}'>${jsonText(cfg.advanced_headers || {})}</textarea><div class="form-hint">一般不用填；只有上游要求额外请求参数时才使用。</div></div>
   `, async () => {
-    const data = readCustomChannelForm(false);
+    const data = {
+      remark: document.getElementById('ccRemark').value.trim(),
+      protocol: document.getElementById('ccProtocol').value,
+      model_source: document.getElementById('ccModelSource').value,
+      base_url: document.getElementById('ccBaseUrl').value.trim(),
+      chat_path: document.getElementById('ccChatPath').value.trim(),
+      models_path: document.getElementById('ccModelsPath').value.trim(),
+      account_priority: parseIntField('ccPriority', 100),
+      account_weight: parseIntField('ccWeight', 1),
+      custom_models: parseJson('ccModels', []),
+      model_aliases: parseJson('ccAliases', {}),
+      balance: parseJson('ccBalance', {enabled:false}),
+      health_check: parseJson('ccHealth', {enabled:true,interval_minutes:30,test_model:''}),
+      advanced_headers: parseJson('ccHeaders', {}),
+      rate_limit: {
+        rpm_per_account: parseIntField('ccRpm', 30),
+        tpm_per_account: parseIntField('ccAccountTpm', 0),
+        tpm_per_model: parseIntField('ccModelTpm', 0),
+        concurrent_per_account: parseIntField('ccConcurrent', 0),
+      },
+    };
     await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast('自定义渠道配置已保存', 'success');
-    S.providers = await api('/admin/providers');
-    loadProviderNav();
-    renderProviderDetail(name);
+    await refreshProviderPage(name);
   });
 }
 
 // ==================== 账号操作 ====================
+function formatDateTimeLocal(ts) {
+  const d = new Date(ts * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function requestLogFilterOptions() {
+  const providers = [...new Set((S.providers || []).map(p => p.name).filter(Boolean))];
+  const models = [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))];
+  return {
+    providerOptions: providers.map(p => `<option value="${escAttr(p)}"></option>`).join(''),
+    modelOptions: models.map(m => `<option value="${escAttr(m)}"></option>`).join(''),
+  };
+}
+
+function dashboardSelectOptions(values, current, allLabel) {
+  return `<option value="">${allLabel}</option>` + values.map(v => `<option value="${escAttr(v)}" ${v===current?'selected':''}>${esc(v)}</option>`).join('');
+}
+
+function requestLogFilterHtml(provider='', model='', success='') {
+  const {providerOptions, modelOptions} = requestLogFilterOptions();
+  return `<div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
+    <div class="form-row">
+      <div class="form-group"><label>开始时间</label><input type="datetime-local" id="rlStart"></div>
+      <div class="form-group"><label>结束时间</label><input type="datetime-local" id="rlEnd"></div>
+      <div class="form-group"><label>渠道</label><input id="rlProvider" list="rlProviderOptions" value="${escAttr(provider)}" placeholder="全部渠道"><datalist id="rlProviderOptions">${providerOptions}</datalist></div>
+      <div class="form-group"><label>模型</label><input id="rlModel" list="rlModelOptions" value="${escAttr(model)}" placeholder="全部模型"><datalist id="rlModelOptions">${modelOptions}</datalist></div>
+      <div class="form-group"><label>状态</label><select id="rlSuccess"><option value="">全部</option><option value="true" ${success==='true'?'selected':''}>成功</option><option value="false" ${success==='false'?'selected':''}>失败</option></select></div>
+    </div><button class="btn primary" onclick="renderRequestLogsPage(1)">查询</button>
+  </div></div>`;
+}
+
+function renderRequestLogsShell() {
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20)">查询</button>';
+  if (!window._rlTimeRange) {
+    const now = Math.floor(Date.now()/1000);
+    window._rlTimeRange = {start: now - 86400, end: now + 7200};
+  }
+  const start = window._rlTimeRange.start;
+  const end = window._rlTimeRange.end;
+  document.getElementById('content').innerHTML = requestLogFilterHtml() + '<div class="card"><div class="card-body"><div class="empty">设置筛选条件后点击查询加载请求日志</div></div></div>';
+  document.getElementById('rlStart').value = formatDateTimeLocal(start);
+  document.getElementById('rlEnd').value = formatDateTimeLocal(end);
+  renderRequestLogsPage(1, window._rlPageSize || 20);
+}
+
 async function renderRequestLogsPage(page=1, pageSize=20) {
   window._rlPage = page;
   window._rlPageSize = pageSize;
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage()">刷新</button>';
-  const now = Math.floor(Date.now()/1000);
-  const start = document.getElementById('rlStart')?.value ? Math.floor(new Date(document.getElementById('rlStart').value).getTime()/1000) : now - 86400;
-  const end = document.getElementById('rlEnd')?.value ? Math.floor(new Date(document.getElementById('rlEnd').value).getTime()/1000) : now + 7200;
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20)">刷新</button>';
+  if (!window._rlTimeRange) {
+    const now = Math.floor(Date.now()/1000);
+    window._rlTimeRange = {start: now - 86400, end: now + 7200};
+  }
+  const startInput = document.getElementById('rlStart')?.value;
+  const endInput = document.getElementById('rlEnd')?.value;
+  const start = startInput ? Math.floor(new Date(startInput).getTime()/1000) : window._rlTimeRange.start;
+  const end = endInput ? Math.floor(new Date(endInput).getTime()/1000) : window._rlTimeRange.end;
+  window._rlTimeRange = {start, end};
   const provider = document.getElementById('rlProvider')?.value.trim() || '';
   const model = document.getElementById('rlModel')?.value.trim() || '';
   const success = document.getElementById('rlSuccess')?.value || '';
@@ -1389,18 +1540,45 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
   const total = data.total || 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
+  const attemptValue = (x, keys, fallback='') => {
+    for (const key of keys) {
+      if (x && x[key] !== undefined && x[key] !== null && x[key] !== '') return x[key];
+    }
+    return fallback;
+  };
+  const finalAttempt = (r) => Array.isArray(r.retry_path) && r.retry_path.length ? r.retry_path[r.retry_path.length - 1] : null;
+  const attemptError = (r) => {
+    const last = finalAttempt(r);
+    return String((last && attemptValue(last, ['error', 'detail', 'message'])) || r.error || '');
+  };
+  const mkErrorPreview = (text, maxWidth='150px') => {
+    const value = String(text || '');
+    if (!value) return '';
+    return `<div title="${escAttr(value)}" style="font-size:11px;color:var(--red);margin-top:2px;max-width:${maxWidth};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(value)}</div>`;
+  };
   const mkRetryTags = (rp) => {
-    if (!rp || !rp.length) return '';
-    return rp.map((x,i) => `<span class="tag ${x.ok!==false?'on':'err'}" style="font-size:10px;padding:1px 5px;margin:1px">${i+1}.${esc(x.provider||'?')}</span>`).join('');
+    if (!Array.isArray(rp) || !rp.length) return '';
+    return rp.map((x,i) => {
+      const provider = attemptValue(x, ['provider', 'provider_name', 'channel'], '?');
+      const account = attemptValue(x, ['account', 'account_username', 'username'], '?');
+      const model = attemptValue(x, ['routed_model', 'model', 'requested_model'], '');
+      const status = attemptValue(x, ['status'], x.ok === false ? 'error' : 'success');
+      const error = attemptValue(x, ['error', 'detail', 'message'], '');
+      const title = [`渠道: ${provider}`, `账号: ${account}`, model ? `模型: ${model}` : '', `状态: ${status}`, error ? `异常: ${error}` : ''].filter(Boolean).join('\n');
+      return `<span class="tag ${x.ok!==false && status !== 'error'?'on':'err'}" title="${escAttr(title)}" style="font-size:10px;padding:1px 5px;margin:1px">${i+1}.${esc(provider)}</span>`;
+    }).join('');
   };
   const mkTimeCell = (r) => {
-    const dur = ((r.duration_ms||0)/1000).toFixed(2);
-    const ttft = r.first_token_ms ? ((r.first_token_ms)/1000).toFixed(2) : '-';
+    const fmtSec = v => v != null ? `${(Number(v) / 1000).toFixed(2)}s` : '-';
+    const dur = fmtSec(r.duration_ms);
+    const ttft = r.first_token_ms ? fmtSec(r.first_token_ms) : '-';
     const streamTag = r.stream ? '<span class="tag on" style="font-size:10px;padding:1px 5px;margin-left:4px">流式</span>' : '';
-    return `<div><span style="font-weight:500">${dur}s</span><span style="color:var(--text2);font-size:11px;margin-left:4px">TTFT ${ttft}s</span>${streamTag}</div>`;
+    return `<div><span style="font-weight:500">${dur}</span><span style="color:var(--text2);font-size:11px;margin-left:4px">/ ${ttft}</span>${streamTag}</div>`;
   };
   const mkTokenCell = (r) => {
-    return `<div style="display:flex;gap:4px;align-items:center;justify-content:flex-end">
+    const total = (r.prompt_tokens||0) + (r.completion_tokens||0) + (r.cached_tokens||0);
+    if (!total) return '<span style="color:var(--text2);font-size:11px">-</span>';
+    return `<div style="display:flex;gap:4px;align-items:center;justify-content:center">
       <span class="tag on" style="font-size:10px;padding:1px 5px">入 ${r.prompt_tokens||0}</span>
       <span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(77,140,247,.15);color:var(--blue)">出 ${r.completion_tokens||0}</span>
       ${(r.cached_tokens||0)>0?'<span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(105,113,128,.15);color:var(--text2)">缓存 '+r.cached_tokens+'</span>':''}
@@ -1408,10 +1586,28 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
   };
   const mkStatusCell = (r) => {
     if (r.success) return '<span class="status-badge ok"><span class="dot-sm green"></span>成功</span>';
-    return `<span class="status-badge err"><span class="dot-sm red"></span>失败</span><div style="font-size:11px;color:var(--red);margin-top:2px;max-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.error||'')}</div>`;
+    return `<span class="status-badge err"><span class="dot-sm red"></span>失败</span>${mkErrorPreview(attemptError(r), '140px')}`;
   };
   const mkProviderCell = (r) => {
-    return `<div><span class="tag on" style="font-size:11px;padding:2px 8px">${esc(r.provider_name||'-')}</span><span class="tag" style="font-size:11px;padding:2px 8px;background:rgba(105,113,128,.12);color:var(--text2);margin-top:4px">${esc(r.account_username||'-')}</span></div>`;
+    const last = finalAttempt(r);
+    const provider = attemptValue(last, ['provider', 'provider_name', 'channel'], r.provider_name || '-');
+    const account = attemptValue(last, ['account', 'account_username', 'username'], r.account_username || '-');
+    return `<div class="table-stack"><span class="tag on" style="font-size:11px;padding:2px 8px">${esc(provider)}</span><span class="tag" style="font-size:11px;padding:2px 8px;background:rgba(105,113,128,.12);color:var(--text2);margin-top:4px">${esc(account)}</span></div>`;
+  };
+  const mkExecutionCell = (r) => {
+    const last = finalAttempt(r) || {};
+    const attempts = Array.isArray(r.retry_path) ? r.retry_path.length : 0;
+    const provider = attemptValue(last, ['provider', 'provider_name', 'channel'], r.provider_name || '-');
+    const account = attemptValue(last, ['account', 'account_username', 'username'], r.account_username || '-');
+    const model = attemptValue(last, ['routed_model', 'model', 'requested_model'], r.model || '-');
+    const status = attemptValue(last, ['status'], r.success ? 'success' : (r.status || 'error'));
+    const ok = r.success || status === 'success';
+    const title = [`尝试: ${attempts || 1}`, `渠道: ${provider}`, `账号: ${account}`, `模型: ${model}`, `状态: ${status}`, attemptError(r) ? `异常: ${attemptError(r)}` : ''].filter(Boolean).join('\n');
+    return `<div class="table-stack" title="${escAttr(title)}">
+      <span class="status-badge ${ok?'ok':'err'}"><span class="dot-sm ${ok?'green':'red'}"></span>${ok?'已执行':'执行失败'}</span>
+      <span style="font-size:11px;color:var(--text2);max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${attempts ? attempts + '次 ' : ''}${esc(provider)} / ${esc(account)}</span>
+      <span style="font-size:10px;color:var(--blue);font-family:var(--fontM);max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(model)}</span>
+    </div>`;
   };
 
   const tableRows = rows.map(r => `<tr style="font-size:12px;border-bottom:1px solid var(--border)">
@@ -1420,8 +1616,9 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
     <td style="padding:7px 8px">${esc(r.api_key_name||'-')}</td>
     <td style="padding:7px 8px;font-family:var(--fontM);color:var(--blue)">${esc(r.model||'-')}</td>
     <td style="padding:7px 8px">${mkStatusCell(r)}</td>
-    <td style="padding:7px 8px;text-align:right">${mkTimeCell(r)}</td>
-    <td style="padding:7px 8px;text-align:right">${mkTokenCell(r)}</td>
+    <td style="padding:7px 8px">${mkExecutionCell(r)}</td>
+    <td style="padding:7px 8px;text-align:center">${mkTimeCell(r)}</td>
+    <td style="padding:7px 8px;text-align:center">${mkTokenCell(r)}</td>
     <td style="padding:7px 8px">${mkRetryTags(r.retry_path)}</td>
     <td style="padding:7px 8px"><button class="btn sm" onclick="showRequestLogDetail(${r.id})">详情</button></td>
   </tr>`).join('');
@@ -1437,17 +1634,9 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
   const startIdx = total > 0 ? offset + 1 : 0;
   const endIdx = Math.min(offset + pageSize, total);
 
-  const filterHtml = `<div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
-    <div class="form-row">
-      <div class="form-group"><label>开始时间</label><input type="datetime-local" id="rlStart"></div>
-      <div class="form-group"><label>结束时间</label><input type="datetime-local" id="rlEnd"></div>
-      <div class="form-group"><label>渠道</label><input id="rlProvider" value="${escAttr(provider)}" placeholder="渠道名"></div>
-      <div class="form-group"><label>模型</label><input id="rlModel" value="${escAttr(model)}" placeholder="模型ID"></div>
-      <div class="form-group"><label>状态</label><select id="rlSuccess"><option value="">全部</option><option value="true" ${success==='true'?'selected':''}>成功</option><option value="false" ${success==='false'?'selected':''}>失败</option></select></div>
-    </div><button class="btn primary" onclick="renderRequestLogsPage(1)">查询</button>
-  </div></div>`;
+  const filterHtml = requestLogFilterHtml(provider, model, success);
 
-  document.getElementById('content').innerHTML = filterHtml + `<div class="card"><div class="card-header"><h3>请求日志</h3><span class="meta">${total} 条</span></div><div class="card-body" style="padding:0;overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr style="font-size:11px;color:var(--text2);text-align:left;background:var(--bg3)"><th style="padding:7px 8px">时间</th><th style="padding:7px 8px">渠道/账号</th><th style="padding:7px 8px">API Key</th><th style="padding:7px 8px">模型</th><th style="padding:7px 8px">状态</th><th style="padding:7px 8px;text-align:right">用时</th><th style="padding:7px 8px;text-align:right">Token</th><th style="padding:7px 8px">重试路径</th><th style="padding:7px 8px">操作</th></tr></thead><tbody>${tableRows||'<tr><td colspan="9" class="empty">暂无日志</td></tr>'}</tbody></table>
+  document.getElementById('content').innerHTML = filterHtml + `<div class="card"><div class="card-header"><h3>请求日志</h3><span class="meta">${total} 条</span></div><div class="card-body" style="padding:0;overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr style="font-size:11px;color:var(--text2);text-align:center;background:var(--bg3)"><th style="padding:7px 8px">时间</th><th style="padding:7px 8px">渠道/账号</th><th style="padding:7px 8px">API Key</th><th style="padding:7px 8px">模型</th><th style="padding:7px 8px">状态</th><th style="padding:7px 8px">识别/执行</th><th style="padding:7px 8px;text-align:center">用时/首字</th><th style="padding:7px 8px;text-align:center">输入/输出</th><th style="padding:7px 8px">重试路径</th><th style="padding:7px 8px">操作</th></tr></thead><tbody>${tableRows||'<tr><td colspan="10" class="empty">暂无日志</td></tr>'}</tbody></table>
   <div class="pagination">
     <div class="info">显示 ${startIdx}-${endIdx} / ${total} 条</div>
     <div class="pages">
@@ -1465,8 +1654,8 @@ async function renderRequestLogsPage(page=1, pageSize=20) {
       </select>
     </div>
   </div></div></div>`;
-  document.getElementById('rlStart').value = new Date(start*1000).toISOString().slice(0,16);
-  document.getElementById('rlEnd').value = new Date(end*1000).toISOString().slice(0,16);
+  document.getElementById('rlStart').value = formatDateTimeLocal(start);
+  document.getElementById('rlEnd').value = formatDateTimeLocal(end);
 }
 
 function renderJsonTree(obj, key='', level=0) {
@@ -1493,17 +1682,213 @@ function toggleJsonTree(id) {
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.toggle('expanded');
-  const btn = el.previousElementSibling || el.nextElementSibling;
-  if (btn) btn.classList.toggle('expanded');
+  const expanded = el.classList.contains('expanded');
+  [el.previousElementSibling, el.nextElementSibling].forEach(btn => {
+    if (btn?.classList?.contains('collapsible')) btn.classList.toggle('expanded', expanded);
+  });
+}
+
+function parseLogJsonValue(value, fallback) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try { return JSON.parse(value); } catch { return fallback; }
+  }
+  return value;
+}
+function renderLogJson(obj) {
+  return `<div class="json-tree" style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${renderJsonTree(obj ?? {})}</div>`;
+}
+function renderLogSection(title, html) {
+  return `<div class="form-group"><label>${esc(title)}</label><div style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${html || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>`;
+}
+function renderCollapsibleLogSection(title, html, open=false) {
+  const id = 'logsec_' + Math.random().toString(36).slice(2);
+  const body = html || '<span style="color:var(--text2);font-size:12px">无</span>';
+  return `<div class="form-group">
+    <label style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="document.getElementById('${id}')?.classList.toggle('expanded')">
+      <span>${esc(title)}</span><span class="tag" style="font-size:11px;padding:1px 6px">展开/收起</span>
+    </label>
+    <div id="${id}" class="nested ${open?'expanded':''}" style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${body}</div>
+  </div>`;
+}
+function compactLogContent(content) {
+  if (content === null || content === undefined) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(x => typeof x === 'string' ? x : (x?.text || x?.content || JSON.stringify(x))).join('\n');
+  return JSON.stringify(content);
+}
+function renderRequestParams(body) {
+  const keys = ['model','stream','max_tokens','temperature','top_p','tool_choice','thinking','reasoning','thinking_enabled','thinking_mode'];
+  const rows = keys.filter(k => body && body[k] !== undefined).map(k => `<div class="kv-row"><span class="key">${esc(k)}</span><span class="val">${esc(typeof body[k] === 'object' ? JSON.stringify(body[k]) : body[k])}</span></div>`).join('');
+  return rows ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${rows}</div>` : '';
+}
+function renderLogMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length) return '';
+  return messages.map((m,i) => `<div style="margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border)">
+    <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px"><span class="tag">${i+1}</span><span class="tag on">${esc(m.role || 'unknown')}</span></div>
+    <pre style="white-space:pre-wrap;margin:0;font-family:var(--fontM);font-size:12px;color:var(--text)">${esc(compactLogContent(m.content))}</pre>
+  </div>`).join('');
+}
+function renderClientTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return '';
+  return tools.map((t,i) => {
+    const fn = t.function || t;
+    const schema = fn.parameters || fn.input_schema || t.input_schema || {};
+    return `<div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+      <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px"><span class="tag">${i+1}</span><span class="tag on">${esc(fn.name || t.name || 'tool')}</span><span class="tag">${esc(t.type || 'function')}</span></div>
+      ${fn.description ? `<div style="color:var(--text2);font-size:12px;margin-bottom:6px">${esc(fn.description)}</div>` : ''}
+      ${renderLogJson(schema)}
+    </div>`;
+  }).join('');
+}
+function parseSseDataEvents(events) {
+  if (!Array.isArray(events)) return [];
+  const parsed = [];
+  for (const event of events) {
+    if (typeof event !== 'string') {
+      parsed.push(event);
+      continue;
+    }
+    let eventType = '';
+    for (const part of event.split('\n\n')) {
+      if (!part.trim()) continue;
+      let data = '';
+      for (const line of part.split('\n')) {
+        if (line.startsWith('event:')) eventType = line.slice(6).trim();
+        if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (!data || data === '[DONE]') continue;
+      try {
+        const obj = JSON.parse(data);
+        if (eventType) obj._event = eventType;
+        parsed.push(obj);
+      } catch {}
+    }
+  }
+  return parsed;
+}
+function mergeStreamToolCalls(toolDeltas) {
+  const byIndex = new Map();
+  for (const tc of toolDeltas) {
+    const key = tc.index ?? tc.id ?? byIndex.size;
+    const cur = byIndex.get(key) || {id: tc.id || '', type: tc.type || 'function', function: {name: '', arguments: ''}};
+    if (tc.id) cur.id = tc.id;
+    if (tc.type) cur.type = tc.type;
+    const fn = tc.function || {};
+    if (fn.name) cur.function.name = fn.name;
+    if (fn.arguments) cur.function.arguments += fn.arguments;
+    byIndex.set(key, cur);
+  }
+  return [...byIndex.values()];
+}
+function extractServerToolCalls(resp) {
+  if (!resp) return [];
+  if (Array.isArray(resp.tool_calls)) return resp.tool_calls;
+  const choices = resp.choices || [];
+  const openaiCalls = choices.flatMap(c => c?.message?.tool_calls || []);
+  if (openaiCalls.length) return openaiCalls;
+  const content = resp.content || [];
+  if (Array.isArray(content)) {
+    const calls = content.filter(x => x?.type === 'tool_use');
+    if (calls.length) return calls;
+  }
+  const events = parseSseDataEvents(resp.events);
+  if (events.length) {
+    const openaiDeltas = events.flatMap(e => e.choices?.flatMap(c => c?.delta?.tool_calls || []) || []);
+    if (openaiDeltas.length) return mergeStreamToolCalls(openaiDeltas);
+    const anthropicCalls = [];
+    const byIndex = new Map();
+    for (const event of events) {
+      if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+        byIndex.set(event.index, {...event.content_block, input_json: ''});
+      } else if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta' && byIndex.has(event.index)) {
+        byIndex.get(event.index).input_json += event.delta.partial_json || '';
+      } else if (event.type === 'content_block_stop' && byIndex.has(event.index)) {
+        const call = byIndex.get(event.index);
+        let input = call.input_json;
+        try { input = input ? JSON.parse(input) : call.input || {}; } catch {}
+        anthropicCalls.push({id: call.id, name: call.name, input});
+        byIndex.delete(event.index);
+      }
+    }
+    if (anthropicCalls.length) return anthropicCalls;
+  }
+  return [];
+}
+function renderServerToolCalls(calls) {
+  if (!Array.isArray(calls) || !calls.length) return '';
+  return calls.map((tc,i) => {
+    const fn = tc.function || tc;
+    const args = fn.arguments !== undefined ? fn.arguments : (tc.input !== undefined ? tc.input : {});
+    return `<div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+      <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px"><span class="tag">${i+1}</span><span class="tag on">${esc(fn.name || tc.name || 'tool_call')}</span><span class="tag">${esc(tc.id || '')}</span></div>
+      <pre style="white-space:pre-wrap;margin:0;font-family:var(--fontM);font-size:12px;color:var(--text)">${esc(typeof args === 'string' ? args : JSON.stringify(args, null, 2))}</pre>
+    </div>`;
+  }).join('');
+}
+function extractAssistantContent(resp) {
+  if (!resp) return '';
+  if (resp.stream_summary) return resp.content_preview || '';
+  const msg = resp.choices?.[0]?.message;
+  if (msg) {
+    const parts = [];
+    const reasoning = compactLogContent(msg.reasoning_content || msg.thinking || '');
+    const content = compactLogContent(msg.content || '');
+    if (reasoning) parts.push(`[Reasoning]\n${reasoning}`);
+    if (content) parts.push(`[Content]\n${content}`);
+    return parts.join('\n\n');
+  }
+  if (Array.isArray(resp.content)) {
+    const parts = [];
+    const thinking = resp.content.filter(x => x?.type === 'thinking').map(x => x.thinking || '').filter(Boolean).join('\n');
+    const text = resp.content.filter(x => x?.type !== 'tool_use' && x?.type !== 'thinking').map(x => x.text || x.content || '').filter(Boolean).join('\n');
+    if (thinking) parts.push(`[Reasoning]\n${thinking}`);
+    if (text) parts.push(`[Content]\n${text}`);
+    return parts.join('\n\n');
+  }
+  const events = parseSseDataEvents(resp.events);
+  if (events.length) {
+    const reasoning = events.map(e => e.choices?.[0]?.delta?.reasoning_content || e.choices?.[0]?.delta?.reasoning || e.choices?.[0]?.delta?.thinking || e.delta?.thinking || e.delta?.thinking_delta || '').filter(Boolean).join('');
+    const content = events.map(e => e.choices?.[0]?.delta?.content || e.delta?.text || '').filter(Boolean).join('');
+    const parts = [];
+    if (reasoning) parts.push(`[Reasoning]\n${reasoning}`);
+    if (content) parts.push(`[Content]\n${content}`);
+    return parts.join('\n\n');
+  }
+  return '';
+}
+function extractUsage(resp) {
+  if (resp?.usage) return resp.usage;
+  const events = parseSseDataEvents(resp?.events);
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.usage) return events[i].usage;
+    if (events[i]?.message?.usage) return events[i].message.usage;
+  }
+  return {};
 }
 
 async function showRequestLogDetail(id) {
   const r = await api(`/admin/request-logs/${id}`);
-  const reqBody = renderJsonTree(r.request_body || {});
-  const respBody = renderJsonTree(r.response_body || {});
-  const retryTags = (r.retry_path || []).map((x,i) => `<span class="tag ${x.ok!==false?'on':'err'}" style="margin:2px">${i+1}. ${esc(x.provider||'?')} / ${esc(x.account||'?')}</span>`).join('');
+  const req = parseLogJsonValue(r.request_body, {});
+  const resp = parseLogJsonValue(r.response_body, {});
+  const reqHeaders = parseLogJsonValue(r.request_headers, {});
+  const respHeaders = parseLogJsonValue(r.response_headers, {});
+  const retryPath = Array.isArray(r.retry_path) ? r.retry_path : [];
+  const retryTags = retryPath.map((x,i) => `<span class="tag ${x.ok!==false?'on':'err'}" style="margin:2px">${i+1}. ${esc(x.provider||'?')} / ${esc(x.account||'?')} ${x.routed_model?('→ '+esc(x.routed_model)):''}</span>`).join('');
   const duration = ((r.duration_ms||0)/1000).toFixed(2);
   const ttft = r.first_token_ms ? ((r.first_token_ms)/1000).toFixed(2) : '-';
+  const paramsHtml = renderRequestParams(req);
+  const messagesHtml = renderLogMessages(req.messages);
+  const clientToolsHtml = renderClientTools(req.tools);
+  const assistantHtml = extractAssistantContent(resp);
+  const serverToolCallsHtml = renderServerToolCalls(extractServerToolCalls(resp));
+  const usageHtml = Object.keys(extractUsage(resp)).length ? renderLogJson(extractUsage(resp)) : '';
+  const totalTokens = (r.prompt_tokens||0) + (r.completion_tokens||0) + (r.cached_tokens||0);
+  const tokenHtml = totalTokens ? `<div class="kv-row"><span class="key">Token</span><span class="val">
+      <span class="tag on">输入 ${r.prompt_tokens||0}</span>
+      <span class="tag" style="background:rgba(77,140,247,.15);color:var(--blue)">输出 ${r.completion_tokens||0}</span>
+      ${(r.cached_tokens||0)>0?'<span class="tag" style="background:rgba(105,113,128,.15);color:var(--text2)">缓存 '+r.cached_tokens+'</span>':''}
+    </span></div>` : '';
   openModal(`请求详情 #${id}`, `<div style="max-height:60vh;overflow-y:auto;padding-right:8px">
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
     <div class="kv-row"><span class="key">渠道</span><span class="val"><span class="tag on">${esc(r.provider_name||'-')}</span></span></div>
@@ -1512,85 +1897,248 @@ async function showRequestLogDetail(id) {
     <div class="kv-row"><span class="key">API Key</span><span class="val">${esc(r.api_key_name||'-')}</span></div>
     <div class="kv-row"><span class="key">用时</span><span class="val">${duration}s (TTFT ${ttft}s)</span></div>
     <div class="kv-row"><span class="key">流式</span><span class="val">${r.stream?'<span class="tag on">是</span>':'<span class="tag off">否</span>'}</span></div>
-    <div class="kv-row"><span class="key">Token</span><span class="val">
-      <span class="tag on">输入 ${r.prompt_tokens||0}</span>
-      <span class="tag" style="background:rgba(77,140,247,.15);color:var(--blue)">输出 ${r.completion_tokens||0}</span>
-      <span class="tag" style="background:rgba(105,113,128,.15);color:var(--text2)">缓存 ${r.cached_tokens||0}</span>
-    </span></div>
+    ${tokenHtml}
     <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':'<span class="status-badge err">失败: '+esc((r.error||'').slice(0,200))+'</span>'}</span></div>
   </div>
-  <div class="form-group"><label>重试路径</label><div style="display:flex;flex-wrap:wrap;gap:4px;padding:8px;background:var(--bg);border-radius:var(--radius)">${retryTags || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>
-  <div class="form-group"><label>请求内容</label><div class="json-tree" style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${reqBody}</div></div>
-  <div class="form-group"><label>返回内容</label><div class="json-tree" style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${respBody}</div></div>
+  ${renderLogSection('重试路径', `<div style="display:flex;flex-wrap:wrap;gap:4px">${retryTags || '<span style="color:var(--text2);font-size:12px">无</span>'}</div>`)}
+  ${renderLogSection('请求参数', paramsHtml)}
+  ${renderLogSection('消息体', messagesHtml)}
+  ${renderLogSection('请求工具定义', clientToolsHtml)}
+  ${renderCollapsibleLogSection('Raw Request', renderLogJson(req), false)}
+  ${renderCollapsibleLogSection('请求 Headers', renderLogJson(reqHeaders), false)}
+  ${renderLogSection('Assistant 内容 / Stream Preview', assistantHtml ? `<pre style="white-space:pre-wrap;margin:0;font-family:var(--fontM);font-size:12px;color:var(--text)">${esc(assistantHtml)}</pre>` : '')}
+  ${renderLogSection('服务端工具调用', serverToolCallsHtml)}
+  ${renderCollapsibleLogSection('Usage', usageHtml, false)}
+  ${renderCollapsibleLogSection('Raw Response', renderLogJson(resp), false)}
+  ${renderCollapsibleLogSection('响应 Headers', renderLogJson(respHeaders), false)}
   </div>`, async()=>{});
   document.getElementById('modalSaveBtn').style.display = 'none';
-  // Expand first level by default
-  document.querySelectorAll('.json-tree .nested').forEach(el => el.classList.add('expanded'));
-  document.querySelectorAll('.json-tree .collapsible').forEach(el => el.classList.add('expanded'));
 }
 
 async function renderDataDashboardPage() {
   document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderDataDashboardPage()">刷新</button>';
-  const now = Math.floor(Date.now()/1000);
-  const start = document.getElementById('ddStart')?.value ? Math.floor(new Date(document.getElementById('ddStart').value).getTime()/1000) : now - 3600;
-  const end = document.getElementById('ddEnd')?.value ? Math.floor(new Date(document.getElementById('ddEnd').value).getTime()/1000) : now;
+  if (!window._ddTimeRange) {
+    const now = Math.floor(Date.now()/1000);
+    window._ddTimeRange = {start: now - 24*3600, end: now + 2*3600};
+  }
+  const startInput = document.getElementById('ddStart')?.value;
+  const endInput = document.getElementById('ddEnd')?.value;
+  const start = startInput ? Math.floor(new Date(startInput).getTime()/1000) : window._ddTimeRange.start;
+  const end = endInput ? Math.floor(new Date(endInput).getTime()/1000) : window._ddTimeRange.end;
+  window._ddTimeRange = {start, end};
+  const grain = document.getElementById('ddGrain')?.value || 'hour';
   const provider = document.getElementById('ddProvider')?.value.trim() || '';
-  const account = document.getElementById('ddAccount')?.value.trim() || '';
-  const apiKey = document.getElementById('ddApiKey')?.value.trim() || '';
-  const qs = new URLSearchParams({start_time:String(start), end_time:String(end)});
-  if (provider) qs.set('provider_name', provider);
-  if (account) qs.set('account_username', account);
-  if (apiKey) qs.set('api_key_name', apiKey);
+  const model = document.getElementById('ddModel')?.value.trim() || '';
+  const chart = window._ddChart || 'provider_token_distribution';
+  const qs = new URLSearchParams({start:String(start), end:String(end), grain});
+  if (provider) qs.set('provider', provider);
+  if (model) qs.set('model', model);
   const data = await api('/admin/dashboard-stats?' + qs.toString());
   const s = data.summary || {};
-  const providers = data.by_provider || [];
-  const models = data.by_model || [];
-  const maxReq = Math.max(1, ...providers.map(x=>x.requests||0));
-  const colors = ['#4d8cf7','#26b752','#e8a828','#e5484d','#8b5cf6','#06b6d4','#f97316'];
-  const barHtml = providers.map((x,i)=>`<div class="bar-item"><div class="bar" style="height:${Math.max(4, (x.requests||0)/maxReq*130)}px;background:${colors[i%colors.length]}"></div><div class="bar-label" title="${esc(x.name)}">${esc(x.name)}</div><div style="font-size:10px;color:var(--text2)">${x.requests}</div></div>`).join('') || '<div class="empty">暂无数据</div>';
-  const totalModelTokens = Math.max(1, models.reduce((a,x)=>a+(x.tokens||0),0));
-  let deg = 0;
-  const stops = models.map((x,i)=>{ const next=deg+(x.tokens||0)/totalModelTokens*360; const seg=`${colors[i%colors.length]} ${deg}deg ${next}deg`; deg=next; return seg; }).join(',');
-  const pieStyle = stops ? `background:conic-gradient(${stops})` : 'background:var(--bg3)';
-  const legend = models.map((x,i)=>`<div class="legend-item"><span class="legend-color" style="background:${colors[i%colors.length]}"></span><span>${esc(x.name)} · ${x.requests}次 · ${x.tokens||0} tokens</span></div>`).join('') || '<div class="empty">暂无数据</div>';
+  const series = data.series || {};
+  const charts = {
+    provider_token_distribution: '渠道 token 消耗分布',
+    provider_call_distribution: '渠道调用次数分布',
+    model_call_distribution: '模型调用次数分布',
+    model_token_distribution: '模型 token 消耗分布',
+    exception_distribution: '异常问题分布',
+    provider_response_average: '渠道响应柱状图',
+    model_response_average: '模型响应柱状图',
+  };
+  const colorOf = (name) => {
+    const colors = ['#4d8cf7','#26b752','#e8a828','#e5484d','#8b5cf6','#06b6d4','#f97316','#14b8a6','#ec4899','#84cc16'];
+    let hash = 0;
+    String(name || '').split('').forEach(ch => { hash = ((hash << 5) - hash + ch.charCodeAt(0)) | 0; });
+    return colors[Math.abs(hash) % colors.length];
+  };
+  const bucketLabel = (bucket) => {
+    const d = new Date(bucket * 1000);
+    if (grain === 'week') return `${d.getMonth()+1}/${d.getDate()}周`;
+    if (grain === 'day') return `${d.getMonth()+1}/${d.getDate()}`;
+    return `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:00`;
+  };
+  const alignBucket = (ts) => {
+    const d = new Date(ts * 1000);
+    if (grain === 'week') {
+      d.setHours(0,0,0,0);
+      d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    } else if (grain === 'day') {
+      d.setHours(0,0,0,0);
+    } else {
+      d.setMinutes(0,0,0);
+    }
+    return Math.floor(d.getTime() / 1000);
+  };
+  const buildBuckets = () => {
+    const step = grain === 'week' ? 7 * 86400 : grain === 'day' ? 86400 : 3600;
+    const buckets = [];
+    for (let t = alignBucket(start); t <= alignBucket(end); t += step) buckets.push(t);
+    return buckets;
+  };
+  const buildBucketGroups = (buckets) => {
+    const maxVisibleLabels = 8;
+    const labelStep = buckets.length > maxVisibleLabels ? Math.ceil(buckets.length / maxVisibleLabels) : 1;
+    return buckets.map((bucket, index) => ({
+      key: bucket,
+      buckets: [bucket],
+      label: bucketLabel(bucket),
+      showLabel: index % labelStep === 0 || index === buckets.length - 1,
+    }));
+  };
+  const renderStackedBars = (rows, opts={}) => {
+    const bucketMap = new Map();
+    const bucketKeyByValue = new Map();
+    const names = new Set(opts.names || []);
+    (opts.bucketGroups || []).forEach(group => {
+      bucketMap.set(String(group.key), {bucket: group.key, label: group.label, showLabel: group.showLabel, values: new Map(), total: 0});
+      group.buckets.forEach(bucket => bucketKeyByValue.set(Number(bucket), String(group.key)));
+    });
+    (rows || []).forEach(r => {
+      const bucketValue = Number(r.bucket || 0);
+      const key = bucketKeyByValue.get(bucketValue) || String(bucketValue);
+      const name = opts.problem ? `${r.name || 'unknown'} · ${r.problem || 'unknown'}` : (r.name || 'unknown');
+      names.add(name);
+      if (!bucketMap.has(key)) bucketMap.set(key, {bucket: bucketValue, label: bucketLabel(bucketValue), values: new Map(), total: 0});
+      const bucket = bucketMap.get(key);
+      const value = Number(r.value || 0);
+      bucket.values.set(name, (bucket.values.get(name) || 0) + value);
+      bucket.total += value;
+    });
+    const allNames = [...names].sort();
+    window._ddHiddenSeriesByChart ||= {};
+    window._ddHiddenSeriesByChart[chart] ||= {};
+    const hidden = window._ddHiddenSeriesByChart[chart];
+    const visibleNames = allNames.filter(name => !hidden[name]);
+    const buckets = [...bucketMap.values()].sort((a,b)=>a.bucket-b.bucket);
+    const max = Math.max(1, ...buckets.map(b => visibleNames.reduce((sum, name) => sum + (b.values.get(name) || 0), 0)));
+    const formatValue = (value) => Number(value).toFixed(opts.decimals ?? 0);
+    const tooltipPayload = (b, seriesRows) => escAttr(JSON.stringify({title: b.label, rows: seriesRows.filter(x => x.value > 0).map(x => ({...x, value: formatValue(x.value)}))}));
+    const labelHtml = (b) => b.showLabel ? esc(b.label) : '&nbsp;';
+    const bars = buckets.map(b => {
+      const seriesRows = visibleNames.map(name => ({name, color: colorOf(name), value: b.values.get(name) || 0}));
+      const total = seriesRows.reduce((sum, item) => sum + item.value, 0);
+      const payload = tooltipPayload(b, seriesRows);
+      if (total <= 0) {
+        const zeroRows = seriesRows.length ? seriesRows : [{name: '总计', color: 'var(--text2)', value: 0}];
+        const payload = tooltipPayload(b, zeroRows);
+        return `<div class="bar-item" style="justify-content:flex-end"><div style="width:100%;display:flex;flex-direction:column-reverse;justify-content:flex-start;height:154px;border-radius:4px 4px 0 0;overflow:hidden"><div data-dd-tooltip="${payload}" style="height:3px;background:var(--text2);opacity:.25;border-top:1px solid rgba(255,255,255,.15)"></div></div></div>`;
+      }
+      const segs = seriesRows.map(item => {
+        if (item.value <= 0) return '';
+        const h = Math.max(3, item.value / max * 150);
+        return `<div data-dd-tooltip="${payload}" style="height:${h}px;background:${item.color};opacity:1;border-top:1px solid rgba(255,255,255,.15)"></div>`;
+      }).join('');
+      return `<div class="bar-item" style="justify-content:flex-end"><div style="width:100%;display:flex;flex-direction:column-reverse;justify-content:flex-start;height:154px;border-radius:4px 4px 0 0;overflow:hidden">${segs}</div></div>`;
+    }).join('');
+    const controls = allNames.map(name => `<label class="tag dd-series-toggle" style="margin:2px"><input type="checkbox" data-dd-series="${escAttr(name)}" ${hidden[name]?'':'checked'}><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${colorOf(name)}"></span>${esc(name)}</label>`).join('');
+    const controlsHtml = allNames.length ? `<div class="dd-series-controls"><button class="btn sm ghost" id="ddSeriesAll">全选</button><button class="btn sm ghost" id="ddSeriesNone">全不选</button>${controls}</div>` : '';
+    const labels = buckets.map(b => `<span class="bar-label" title="${escAttr(b.label)}">${b.showLabel ? esc(b.label) : '&nbsp;'}</span>`).join('');
+    return `${controlsHtml}<div class="chart-bar">${bars || '<div class="empty">暂无数据</div>'}</div><div class="chart-time-labels">${labels}</div>`;
+  };
+  const providerValues = [...new Set((S.providers || []).map(p => p.name).filter(Boolean))].sort();
+  const selectedProviderModels = provider ? (S.providers || []).filter(p => p.name === provider).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)) : [];
+  const modelValues = [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))].sort();
+  const rawRows = series[chart] || [];
+  const activeRows = chart.includes('response') ? rawRows.map(r => ({...r, value: Number(r.value || 0) / 1000})) : rawRows;
+  const chartNames = chart.startsWith('provider_') ? (provider ? [provider] : providerValues) : chart.startsWith('model_') ? (model ? [model] : (provider ? [...new Set(selectedProviderModels)].sort() : modelValues)) : [];
+  const chartBuckets = buildBuckets();
+  const chartBucketGroups = buildBucketGroups(chartBuckets);
+  const chartButtons = Object.entries(charts).map(([key,label]) => `<button class="btn sm ${chart===key?'primary':'ghost'}" onclick="window._ddChart='${key}';renderDataDashboardPage()">${label}</button>`).join('');
   document.getElementById('content').innerHTML = `
     <div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
       <div class="form-row">
         <div class="form-group"><label>开始时间</label><input type="datetime-local" id="ddStart"></div>
         <div class="form-group"><label>结束时间</label><input type="datetime-local" id="ddEnd"></div>
-        <div class="form-group"><label>渠道</label><input id="ddProvider" value="${escAttr(provider)}" placeholder="渠道名"></div>
-        <div class="form-group"><label>账号</label><input id="ddAccount" value="${escAttr(account)}" placeholder="账号"></div>
-        <div class="form-group"><label>API Key</label><input id="ddApiKey" value="${escAttr(apiKey)}" placeholder="Key 名称"></div>
+        <div class="form-group"><label>时间颗粒</label><select id="ddGrain"><option value="hour">小时</option><option value="day">天</option><option value="week">周</option></select></div>
+        <div class="form-group"><label>渠道</label><select id="ddProvider">${dashboardSelectOptions(providerValues, provider, '全部渠道')}</select></div>
+        <div class="form-group"><label>模型</label><select id="ddModel">${dashboardSelectOptions(modelValues, model, '全部模型')}</select></div>
       </div><button class="btn primary" onclick="renderDataDashboardPage()">查询</button>
     </div></div>
-    <div class="stat-grid">
-      <div class="stat-card"><div class="num">${s.requests||0}</div><div class="label">请求次数</div></div>
-      <div class="stat-card"><div class="num">${s.total_tokens||0}</div><div class="label">总 Token</div></div>
-      <div class="stat-card"><div class="num">${s.cached_tokens||0}</div><div class="label">缓存 Token</div></div>
-      <div class="stat-card"><div class="num">${(s.avg_duration_ms||0).toFixed(0)}ms</div><div class="label">平均耗时</div></div>
+    <div class="stat-grid" style="grid-template-columns:repeat(3,1fr)">
+      <div class="stat-card"><div style="font-size:22px">📊</div><div class="num">${s.requests||0}</div><div class="label">使用统计：${s.total_tokens||0} tokens</div></div>
+      <div class="stat-card"><div style="font-size:22px">⚡</div><div class="num">${(s.avg_prm||0).toFixed(2)} / ${(s.avg_tpm||0).toFixed(0)}</div><div class="label">平均 PRM / 平均 TPM</div></div>
+      <div class="stat-card"><div style="font-size:22px">⏱</div><div class="num">${((s.avg_duration_ms||0)/1000).toFixed(2)}s</div><div class="label">错误 ${s.error_count||0} · 重试 ${s.retry_count||0}</div></div>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px">
-      <div class="card"><div class="card-header"><h3>渠道调用柱状图</h3></div><div class="card-body"><div class="chart-bar">${barHtml}</div></div></div>
-      <div class="card"><div class="card-header"><h3>模型 Token 饼图</h3></div><div class="card-body"><div class="chart-pie"><div class="pie" style="${pieStyle}"></div><div class="legend">${legend}</div></div></div></div>
-    </div>`;
-  document.getElementById('ddStart').value = new Date(start*1000).toISOString().slice(0,16);
-  document.getElementById('ddEnd').value = new Date(end*1000).toISOString().slice(0,16);
+    <div class="card" style="margin-top:18px"><div class="card-header"><h3>数据分析</h3></div><div class="card-body">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">${chartButtons}</div>
+      ${renderStackedBars(activeRows, {problem: chart === 'exception_distribution', decimals: chart.includes('response') ? 2 : 0, names: chartNames, bucketGroups: chartBucketGroups})}
+    </div></div>`;
+  const hiddenState = window._ddHiddenSeriesByChart ||= {};
+  hiddenState[chart] ||= {};
+  document.querySelectorAll('[data-dd-series]').forEach(input => {
+    input.onchange = () => {
+      const name = input.dataset.ddSeries;
+      if (input.checked) delete hiddenState[chart][name];
+      else hiddenState[chart][name] = true;
+      renderDataDashboardPage();
+    };
+  });
+  document.getElementById('ddSeriesAll')?.addEventListener('click', () => {
+    hiddenState[chart] = {};
+    renderDataDashboardPage();
+  });
+  document.getElementById('ddSeriesNone')?.addEventListener('click', () => {
+    document.querySelectorAll('[data-dd-series]').forEach(input => { hiddenState[chart][input.dataset.ddSeries] = true; });
+    renderDataDashboardPage();
+  });
+  const tooltip = document.getElementById('ddTooltip') || document.createElement('div');
+  tooltip.id = 'ddTooltip';
+  tooltip.className = 'dd-tooltip';
+  if (!tooltip.parentNode) document.body.appendChild(tooltip);
+  const moveTooltip = (e) => {
+    const pad = 14;
+    tooltip.style.left = `${Math.min(e.clientX + pad, window.innerWidth - tooltip.offsetWidth - pad)}px`;
+    tooltip.style.top = `${Math.min(e.clientY + pad, window.innerHeight - tooltip.offsetHeight - pad)}px`;
+  };
+  document.querySelectorAll('[data-dd-tooltip]').forEach(el => {
+    el.addEventListener('mouseenter', e => {
+      const data = JSON.parse(el.dataset.ddTooltip || '{}');
+      const rows = data.rows || [];
+      tooltip.innerHTML = `<div class="title">${esc(data.title || '')}</div>` + (rows.length ? rows.map(r => `<div class="row"><span class="name"><span class="dot" style="background:${escAttr(r.color)}"></span><span>${esc(r.name)}</span></span><span class="value">${esc(r.value)}</span></div>`).join('') : '<div class="row"><span class="name">暂无非 0 数据</span></div>');
+      tooltip.style.display = 'block';
+      moveTooltip(e);
+    });
+    el.addEventListener('mousemove', moveTooltip);
+    el.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
+  });
+  document.getElementById('ddStart').value = formatDateTimeLocal(start);
+  document.getElementById('ddEnd').value = formatDateTimeLocal(end);
+  document.getElementById('ddGrain').value = grain;
 }
 
 async function showAddAccount(name) {
   const proxies = await api('/admin/config/proxies');
   const proxyOpts = proxies.map((p,i) => `<option value="${p.url.replace(/"/g,'&quot;')}">${p.name.replace(/</g,'&lt;')} — ${p.url.replace(/</g,'&lt;')}</option>`).join('');
+  const tabbitFields = name === 'tabbit' ? `
+    <div class="section-title">Tabbit Token</div>
+    <div class="form-row">
+      <div class="form-group"><label>client_id</label><input id="acClientId" placeholder="Tabbit client_id"></div>
+      <div class="form-group"><label>client_secret</label><input id="acClientSecret" placeholder="Tabbit client_secret"></div>
+    </div>
+    <div class="form-group"><label>refresh_token</label><input id="acRefreshToken" placeholder="用于刷新 access_token"></div>
+    <div class="form-group"><label>access_token</label><input id="acAccessToken" placeholder="可选；通常由 refresh_token 自动刷新"><div class="form-hint">refresh_token 会持久化并用于刷新 access_token。</div></div>
+  ` : '';
   openModal(`添加账号 - ${name}`, `
     <div class="form-row">
       <div class="form-group"><label>用户名 / Key 名称 *</label><input id="acUser" placeholder="如 key-1"></div>
       <div class="form-group"><label>API Key / 密码</label><input id="acPass" placeholder="sk-... 或密码"></div>
     </div>
-    <div class="form-group"><label>价格备注</label><input id="acPriceRemark" placeholder="如：输入 1 元/百万 token，输出 2 元/百万 token"></div>
+    <div class="form-row">
+      <div class="form-group"><label>优先级</label><input type="number" id="acPriority" placeholder="留空使用渠道默认"><div class="form-hint">数字越小越优先。</div></div>
+      <div class="form-group"><label>权重</label><input type="number" id="acWeight" placeholder="留空使用渠道默认"></div>
+      <div class="form-group"><label>每账号并发</label><input type="number" id="acConcurrent" placeholder="留空使用渠道默认"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>RPM 覆盖</label><input type="number" id="acRpm" placeholder="留空使用渠道默认"></div>
+      <div class="form-group"><label>TPM 覆盖</label><input type="number" id="acTpm" placeholder="留空使用渠道默认"></div>
+      <div class="form-group"><label>价格备注</label><input id="acPriceRemark" placeholder="如：输入 1 元/百万 token，输出 2 元/百万 token"></div>
+    </div>
     <div class="form-group"><label>代理（可选）</label>
       <select id="acProxy"><option value="">不使用代理</option>${proxyOpts}</select>
       <input id="acProxyCustom" placeholder="或手动输入代理URL" style="margin-top:4px;font-size:12px;color:var(--text2)">
       <div class="form-hint">可从代理池选择，也可手动输入</div>
     </div>
+    ${tabbitFields}
   `, async () => {
     const data = {switch:true};
     const user = document.getElementById('acUser').value.trim();
@@ -1598,13 +2146,24 @@ async function showAddAccount(name) {
     data.username = user;
     const pass = document.getElementById('acPass').value;
     if (pass) data.password = pass;
+    setOptionalNumber(data, 'priority', 'acPriority');
+    setOptionalNumber(data, 'weight', 'acWeight');
+    setOptionalNumber(data, 'rpm_limit', 'acRpm');
+    setOptionalNumber(data, 'tpm_limit', 'acTpm');
+    setOptionalNumber(data, 'concurrent_limit', 'acConcurrent');
     const priceRemark = document.getElementById('acPriceRemark').value.trim();
     if (priceRemark) data.price_remark = priceRemark;
     const proxy = document.getElementById('acProxyCustom').value.trim() || document.getElementById('acProxy').value;
     if (proxy) data.proxy = proxy;
+    if (name === 'tabbit') {
+      setOptionalText(data, 'client_id', 'acClientId');
+      setOptionalText(data, 'client_secret', 'acClientSecret');
+      setOptionalText(data, 'refresh_token', 'acRefreshToken');
+      setOptionalText(data, 'access_token', 'acAccessToken');
+    }
     await api(`/admin/providers/${name}/accounts/add`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast(`账号 ${user} 已添加`, 'success');
-    S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+    await refreshProviderPage(name);
   });
 }
 
@@ -1616,47 +2175,87 @@ async function editAccount(name, username) {
   if (!acc) { toast('账号不存在', 'error'); return; }
 
   const proxies = await api('/admin/config/proxies');
-  const proxyOpts = proxies.map((p,i) => `<option value="${p.url.replace(/"/g,'&quot;')}" ${acc.proxy===p.url?'selected':''}>${p.name.replace(/</g,'&lt;')} — ${p.url.replace(/</g,'&lt;')}</option>`).join('');
-
-  let fields = '';
+  const proxyOpts = proxies.map(p => `<option value="${escAttr(p.url)}" ${acc.proxy===p.url?'selected':''}>${esc(p.name)} — ${esc(p.url)}</option>`).join('');
+  const expiry = acc._access_token_expires_at || acc.expires_at || acc.token_expires_at || 0;
+  const expiryText = expiry ? new Date(Number(expiry) * 1000).toLocaleString() : '无';
+  const handled = new Set(['switch','username','password','priority','weight','rpm_limit','tpm_limit','concurrent_limit','proxy','client_id','client_secret','refresh_token','access_token','expires_at','token_expires_at','_access_token_expires_at']);
+  const passwordField = isModelScope ? '' : `<div class="form-group"><label>API Key / 密码</label><input id="ef_password" value="${escAttr(acc.password || '')}"></div>`;
+  const tabbitFields = name === 'tabbit' ? `
+    <div class="section-title">Tabbit Token</div>
+    <div class="form-row">
+      <div class="form-group"><label>client_id</label><input id="ef_client_id" value="${escAttr(acc.client_id || '')}"></div>
+      <div class="form-group"><label>client_secret</label><input id="ef_client_secret" value="${escAttr(acc.client_secret || '')}"></div>
+    </div>
+    <div class="form-group"><label>refresh_token</label><input id="ef_refresh_token" value="${escAttr(acc.refresh_token || '')}"><div class="form-hint">refresh_token 会持久化并用于刷新 access_token。</div></div>
+    <div class="form-group"><label>access_token</label><input id="ef_access_token" value="${escAttr(acc.access_token || '')}"></div>
+    <div class="form-group"><label>Token 过期时间</label><input value="${escAttr(expiryText)}" readonly></div>
+  ` : '';
+  let extraFields = '';
   Object.entries(acc).forEach(([k,v]) => {
-    if (k === 'switch') return;
-    if (k === 'priority' || k === 'weight') return;
-    if (isModelScope && k === 'password') return;
-    if (k === 'proxy') {
-      fields += `<div class="form-group"><label>代理（可选）</label>
-        <select id="ef_proxy"><option value="">不使用代理</option>${proxyOpts}</select>
-        <input id="ef_proxy_custom" placeholder="或手动输入代理URL" value="${String(v||'').replace(/"/g,'&quot;')}" style="margin-top:4px;font-size:12px;color:var(--text2)">
-        <div class="form-hint">可从代理池选择，也可手动输入</div></div>`;
-      return;
-    }
-    const sv = String(v ?? '');
-    const isLong = sv.length > 80;
-    if (isLong) {
-      fields += `<div class="form-group"><label>${k}</label><textarea id="ef_${k}" rows="3">${sv.replace(/</g,'&lt;')}</textarea></div>`;
+    if (handled.has(k) || (isModelScope && k === 'password')) return;
+    const sv = typeof v === 'object' && v !== null ? JSON.stringify(v, null, 2) : String(v ?? '');
+    const label = esc(k);
+    if (sv.length > 80 || sv.includes('\n')) {
+      extraFields += `<div class="form-group"><label>${label}</label><textarea id="ef_${escAttr(k)}" rows="3">${esc(sv)}</textarea></div>`;
     } else {
-      fields += `<div class="form-group"><label>${k}</label><input id="ef_${k}" value="${sv.replace(/"/g,'&quot;')}"></div>`;
+      extraFields += `<div class="form-group"><label>${label}</label><input id="ef_${escAttr(k)}" value="${escAttr(sv)}"></div>`;
     }
   });
 
-  openModal(`编辑账号 - ${username}`, fields, async () => {
-    const data = {};
+  openModal(`编辑账号 - ${esc(username)}`, `
+    <div class="form-row">
+      <div class="form-group"><label>用户名 / Key 名称 *</label><input id="ef_username" value="${escAttr(acc.username || '')}"></div>
+      ${passwordField}
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>优先级</label><input type="number" id="ef_priority" value="${escAttr(acc.priority ?? '')}" placeholder="留空使用渠道默认"><div class="form-hint">数字越小越优先。</div></div>
+      <div class="form-group"><label>权重</label><input type="number" id="ef_weight" value="${escAttr(acc.weight ?? '')}" placeholder="留空使用渠道默认"></div>
+      <div class="form-group"><label>每账号并发</label><input type="number" id="ef_concurrent_limit" value="${escAttr(acc.concurrent_limit ?? acc.concurrent_per_account ?? '')}" placeholder="留空使用渠道默认"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>RPM 覆盖</label><input type="number" id="ef_rpm_limit" value="${escAttr(acc.rpm_limit ?? acc.rpm_per_account ?? '')}" placeholder="留空使用渠道默认"></div>
+      <div class="form-group"><label>TPM 覆盖</label><input type="number" id="ef_tpm_limit" value="${escAttr(acc.tpm_limit ?? acc.tpm_per_account ?? '')}" placeholder="留空使用渠道默认"></div>
+    </div>
+    <div class="form-group"><label>代理（可选）</label>
+      <select id="ef_proxy"><option value="">不使用代理</option>${proxyOpts}</select>
+      <input id="ef_proxy_custom" placeholder="或手动输入代理URL" value="${escAttr(acc.proxy || '')}" style="margin-top:4px;font-size:12px;color:var(--text2)">
+      <div class="form-hint">可从代理池选择，也可手动输入</div>
+    </div>
+    ${tabbitFields}
+    ${extraFields}
+  `, async () => {
+    const data = {switch: acc.switch};
+    const nextUsername = document.getElementById('ef_username').value.trim();
+    if (!nextUsername) throw new Error('用户名必填');
+    data.username = nextUsername;
+    if (isModelScope) data.password = acc.password;
+    else setOptionalText(data, 'password', 'ef_password');
+    setOptionalNumber(data, 'priority', 'ef_priority');
+    setOptionalNumber(data, 'weight', 'ef_weight');
+    setOptionalNumber(data, 'rpm_limit', 'ef_rpm_limit');
+    setOptionalNumber(data, 'tpm_limit', 'ef_tpm_limit');
+    setOptionalNumber(data, 'concurrent_limit', 'ef_concurrent_limit');
+    const proxy = document.getElementById('ef_proxy_custom').value.trim() || document.getElementById('ef_proxy').value;
+    if (proxy) data.proxy = proxy;
+    if (name === 'tabbit') {
+      setOptionalText(data, 'client_id', 'ef_client_id');
+      setOptionalText(data, 'client_secret', 'ef_client_secret');
+      setOptionalText(data, 'refresh_token', 'ef_refresh_token');
+      setOptionalText(data, 'access_token', 'ef_access_token');
+    }
     Object.keys(acc).forEach(k => {
-      if (k === 'switch') { data.switch = acc.switch; return; }
-      if (k === 'priority' || k === 'weight') return;
-      if (isModelScope && k === 'password') { data.password = acc.password; return; }
-      if (k === 'proxy') {
-        const el = document.getElementById('ef_proxy_custom');
-        const sel = document.getElementById('ef_proxy');
-        data.proxy = el.value.trim() || sel.value;
-        return;
-      }
+      if (handled.has(k) || (isModelScope && k === 'password')) return;
       const el = document.getElementById('ef_'+k);
-      if (el) data[k] = el.value;
+      if (!el) return;
+      const oldValue = acc[k];
+      if (typeof oldValue === 'number') data[k] = Number(el.value) || 0;
+      else if (typeof oldValue === 'boolean') data[k] = el.value === 'true';
+      else if (typeof oldValue === 'object' && oldValue !== null) data[k] = parseJson('ef_'+k, oldValue);
+      else data[k] = el.value;
     });
     await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-    toast(`账号 ${username} 已更新`, 'success');
-    S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+    toast(`账号 ${nextUsername} 已更新`, 'success');
+    await refreshProviderPage(name);
   });
 }
 
@@ -1823,13 +2422,14 @@ async function runTestAndShowResult(name, model, username, testType, idx, signal
     if (signal?.aborted) return;
     const result = (r.results || [])[0];
     if (cell) {
+      const elapsed = result && result.duration_ms != null ? `${result.duration_ms}ms` : '-';
       if (result && result.ok) {
         const preview = result.preview ? `<br><span style="color:var(--text2);font-size:11px;word-break:break-all">${esc(result.preview)}</span>` : '';
-        cell.innerHTML = `<span style="color:var(--green)">✓ 可用</span>${preview}`;
+        cell.innerHTML = `<span style="color:var(--green)">✓ 可用 · ${elapsed}</span>${preview}`;
       } else {
         const statusCode = result && result.status_code ? `[${result.status_code}] ` : '';
         const error = result && result.error ? result.error : '未知错误';
-        cell.innerHTML = `<span style="color:var(--red)">✗ 失败</span><br><span style="color:var(--text2);font-size:11px;word-break:break-all">${esc(statusCode + error)}</span>`;
+        cell.innerHTML = `<span style="color:var(--red)">✗ 失败 · ${elapsed}</span><br><span style="color:var(--text2);font-size:11px;word-break:break-all">${esc(statusCode + error)}</span>`;
       }
     }
   } catch(e) {
@@ -1855,8 +2455,7 @@ async function addCustomModel(name) {
     
     await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
     toast(`模型 ${modelId} 已添加`, 'success');
-    S.providers = await api('/admin/providers');
-    renderProviderDetail(name);
+    await refreshProviderPage(name);
   } catch(e) {
     toast(`添加失败: ${e.message}`, 'error');
   }
@@ -1869,8 +2468,7 @@ async function fetchModelListFromAPI(name) {
     
     // 等待刷新完成
     await new Promise(resolve => setTimeout(resolve, 3000));
-    S.providers = await api('/admin/providers');
-    const p = S.providers.find(x => x.name === name);
+    const p = await loadProviderDetail(name);
     
     if (!p || !p.models || p.models.length === 0) {
       toast('未获取到模型列表', 'error');
@@ -1920,8 +2518,7 @@ async function fetchModelListFromAPI(name) {
       
       await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
       toast(`已添加 ${selected.length} 个模型`, 'success');
-      S.providers = await api('/admin/providers');
-      renderProviderDetail(name);
+      await refreshProviderPage(name);
     });
   } catch(e) {
     toast(`获取失败: ${e.message}`, 'error');
@@ -1980,7 +2577,7 @@ async function saveModelTable(name) {
       }
 
       toast(`已保存 ${whitelist.length} 个模型`, 'success');
-      S.providers = await api('/admin/providers');
+      await loadProviderDetail(name);
       const updated = S.providers.find(x => x.name === name);
       if (updated) {
         const modelCard = document.querySelector(`#modelTable-${name}`)?.closest('.card');
@@ -2018,8 +2615,7 @@ async function saveModelTable(name) {
     
     await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
     toast(`已保存 ${models.length} 个模型`, 'success');
-    S.providers = await api('/admin/providers');
-    renderProviderDetail(name);
+    await refreshProviderPage(name);
   } catch(e) {
     toast(`保存失败: ${e.message}`, 'error');
   }
@@ -2027,22 +2623,21 @@ async function saveModelTable(name) {
 
 async function refreshAccountList(name) {
   toast('正在刷新账号列表...', 'success');
-  S.providers = await api('/admin/providers');
-  renderProviderDetail(name);
+  await refreshProviderPage(name);
   toast('账号列表已刷新', 'success');
 }
 
 async function toggleAccountSwitch(name, username, sw) {
   await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}/switch?switch=${sw}`, {method:'PUT'});
   toast(`账号 ${username} ${sw?'启用':'停用'}`, 'success');
-  S.providers = await api('/admin/providers'); loadProviderNav(); renderAccountList(name);
+  await refreshProviderAccounts(name);
 }
 
 async function deleteAccount(name, username) {
   if (!confirm(`确定删除账号 "${username}"？此操作不可恢复。`)) return;
   await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}`, {method:'DELETE'});
   toast(`账号 ${username} 已删除`, 'success');
-  S.providers = await api('/admin/providers'); loadProviderNav(); renderProviderDetail(name);
+  await refreshProviderPage(name);
 }
 
 async function initAccount(name, username) {
@@ -2051,8 +2646,7 @@ async function initAccount(name, username) {
   try {
     const r = await api(`/admin/providers/${name}/accounts/${encodeURIComponent(username)}/init`, {method:'POST'});
     toast(`账号 ${username} ${r.ok?'初始化成功':'初始化失败'}`, r.ok?'success':'error');
-    S.providers = await api('/admin/providers');
-    renderAccountList(name);
+    await refreshProviderAccounts(name);
   } catch(e) {
     toast(`初始化失败: ${e.message}`, 'error');
   }
@@ -2064,8 +2658,7 @@ async function checkAllAccounts(name) {
   await api(`/admin/providers/${name}/check-accounts`, {method:'POST'});
   // 等几秒让后台检查跑完
   await new Promise(r => setTimeout(r, 3000));
-  S.providers = await api('/admin/providers');
-  renderAccountList(name);
+  await refreshProviderAccounts(name);
   toast('账号状态检查完成', 'success');
 }
 
@@ -2312,7 +2905,7 @@ async function renderApiKeys() {
     </div>
   </div></div>`;
 
-  html += `<div class="card"><div class="card-header"><h3>密钥列表</h3><div style="display:flex;align-items:center;gap:8px"><span class="meta">${keys.length} 个</span><button class="btn primary sm" onclick="showAddApiKey()">+ 添加 Key</button></div></div><div class="card-body">`;
+  html += `<div class="card"><div class="card-header"><h3>密钥列表</h3><div style="display:flex;align-items:center;gap:8px"><span class="meta">${keys.length} 个</span><button class="btn sm" onclick="renderApiKeys()">刷新</button><button class="btn primary sm" onclick="showAddApiKey()">+ 添加 Key</button></div></div><div class="card-body">`;
 
   keys.forEach((k, i) => {
     const ts = tokenStats[k.key] || {};
@@ -2326,14 +2919,17 @@ async function renderApiKeys() {
 
     const avatarClass = disabled ? 'off' : 'ok';
     const avatarIcon = disabled ? '✕' : '🔑';
+    const displayName = (k.name || '').trim() || maskKey(k.key) || `Key #${k.id}`;
+    const displayKey = maskKey(k.key);
 
     html += `<div class="account-card" style="${disabled?'opacity:.5':''}">
       <div class="a-left">
         <div class="avatar ${avatarClass}">${avatarIcon}</div>
         <div class="a-info" style="flex:1">
-          <div class="a-name ${disabled?'off':''}">${k.name||'未命名'} ${disabled?'<span class="tag off">已禁用</span>':''}</div>
+          <div class="a-name ${disabled?'off':''}">${esc(displayName)} ${disabled?'<span class="tag off">已禁用</span>':''}</div>
           <div class="a-meta" style="flex-wrap:wrap;gap:4px 14px">
-            <span style="font-family:var(--fontM);font-size:11px;color:var(--text)">${k.key||''}</span>
+            <span class="tag" style="font-size:10px;background:rgba(77,140,247,.12);color:var(--blue)">DB</span>
+            <span style="font-family:var(--fontM);font-size:11px;color:var(--text)">${esc(displayKey)}</span>
             <span>RPM: <span style="color:${rpmPct>90?'var(--red)':rpmPct>60?'var(--yellow)':'var(--green)'}">${usage.rpm_used}</span>/${usage.rpm_limit}
               <span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${rpmBarClass}" style="width:${Math.min(100,rpmPct)}%"></span></span></span>
             </span>
@@ -2382,17 +2978,14 @@ async function toggleApiKeyDisabled(keyId, disabled) {
 async function showAddApiKey() {
   openModal('添加 API Key', `
     <div class="form-group"><label>名称</label><input id="akName" placeholder="标识（可选）"></div>
-    <div class="form-group"><label>Key *</label><input id="akKey" placeholder="sk-..."></div>
     <div class="form-row">
       <div class="form-group"><label>RPM (每分钟)</label><input type="number" id="akRpm" value="6000"></div>
       <div class="form-group"><label>RPD (每天)</label><input type="number" id="akRpd" value="10000000"></div>
     </div>
   `, async () => {
-    const key = document.getElementById('akKey').value.trim();
-    if (!key) throw new Error('Key 不能为空');
-    const data = {key,name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
-    await api('/admin/config/api-keys/add', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-    toast('API Key 已添加', 'success');
+    const data = {name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
+    const res = await api('/admin/config/api-keys/add', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast(`API Key 已生成：${maskKey(res.key?.key || '')}`, 'success');
     renderApiKeys();
   });
 }
@@ -2404,13 +2997,12 @@ async function editApiKey(keyId, keyStr) {
 
   openModal('编辑 API Key', `
     <div class="form-group"><label>名称</label><input id="akName" value="${k.name||''}"></div>
-    <div class="form-group"><label>Key</label><input id="akKey" value="${k.key||''}"></div>
     <div class="form-row">
       <div class="form-group"><label>RPM</label><input type="number" id="akRpm" value="${k.rate_limit?.requests_per_minute||6000}"></div>
       <div class="form-group"><label>RPD</label><input type="number" id="akRpd" value="${k.rate_limit?.requests_per_day||10000000}"></div>
     </div>
   `, async () => {
-    const data = {key:document.getElementById('akKey').value,name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
+    const data = {name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
     await api(`/admin/config/api-keys/${keyId}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast('API Key 已更新', 'success');
     renderApiKeys();
@@ -2427,32 +3019,14 @@ async function deleteApiKey(keyId) {
 // ==================== 定时刷新 ====================
 setInterval(async () => {
   if (!S.token) return;
-  if (S.page === 'dashboard') { S.providers = await api('/admin/providers'); renderDashboard(); }
-  else if (S.providers.some(p => p.name === S.page)) { S.providers = await api('/admin/providers'); renderAccountList(S.page); }
-}, 20000);
-
-// 首次加载：检查是否已登录
-(async () => {
-  // 检查 URL 是否有 token
-  const savedToken = localStorage.getItem('adminToken');
-  if (savedToken) {
-    S.token = savedToken;
-    try {
-      const r = await api('/admin/check-auth');
-      if (r.ok) {
-        document.getElementById('loginPage').style.display = 'none';
-        document.getElementById('mainApp').style.display = 'flex';
-        loadProviderNav();
-        navTo('dashboard');
-        return;
-      }
-    } catch(e) {}
-    S.token = '';
-    localStorage.removeItem('adminToken');
+  if (S.page === 'dashboard') {
+    await renderDashboard();
+    return;
   }
-  document.getElementById('loginPage').style.display = 'flex';
-  document.getElementById('mainApp').style.display = 'none';
-})();
+  if (S.providers.some(p => p.name === S.page)) {
+    await refreshProviderAccounts(S.page);
+  }
+}, 20000);
 
 // ==================== 自定义渠道重构 ====================
 let _ccAccounts = [];
@@ -2495,6 +3069,7 @@ async function renderCustomCreatePage() {
           <div class="form-group"><label>每账号 RPM</label><input type="number" id="ccRpm" value="0"><div class="form-hint">0 为不限制。</div></div>
           <div class="form-group"><label>每账号 TPM</label><input type="number" id="ccAccountTpm" value="0"></div>
           <div class="form-group"><label>每模型 TPM</label><input type="number" id="ccModelTpm" value="0"></div>
+          <div class="form-group"><label>每账号并发</label><input type="number" id="ccConcurrent" value="0"></div>
         </div>
         <div class="section-title">高级配置</div>
         <div class="form-group"><label>重试次数</label><input type="number" id="ccRetryCount" value="3"></div>
@@ -2669,6 +3244,15 @@ function renderCcAccounts(proxyOpts) {
         <div class="form-group" style="margin-bottom:6px"><label>用户名 / Key 名称 *</label><input id="ccAccUser_${i}" value="${escAttr(a.username)}" placeholder="如 key-1"></div>
         <div class="form-group" style="margin-bottom:6px"><label>API Key / 密码 *</label><input id="ccAccPass_${i}" value="${escAttr(a.password)}" placeholder="sk-..."></div>
       </div>
+      <div class="form-row">
+        <div class="form-group" style="margin-bottom:6px"><label>优先级</label><input type="number" id="ccAccPriority_${i}" value="${escAttr(a.priority ?? '')}" placeholder="默认"></div>
+        <div class="form-group" style="margin-bottom:6px"><label>权重</label><input type="number" id="ccAccWeight_${i}" value="${escAttr(a.weight ?? '')}" placeholder="默认"></div>
+        <div class="form-group" style="margin-bottom:6px"><label>并发</label><input type="number" id="ccAccConcurrent_${i}" value="${escAttr(a.concurrent_limit ?? '')}" placeholder="默认"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group" style="margin-bottom:6px"><label>RPM</label><input type="number" id="ccAccRpm_${i}" value="${escAttr(a.rpm_limit ?? '')}" placeholder="默认"></div>
+        <div class="form-group" style="margin-bottom:6px"><label>TPM</label><input type="number" id="ccAccTpm_${i}" value="${escAttr(a.tpm_limit ?? '')}" placeholder="默认"></div>
+      </div>
       <div class="form-group" style="margin-bottom:6px"><label>代理（可选）</label>
         <select id="ccAccProxy_${i}"><option value="">不使用代理</option>${proxyOpts}</select>
         <input id="ccAccProxyCustom_${i}" placeholder="或手动输入代理URL" style="margin-top:4px;font-size:12px;color:var(--text2)" value="${escAttr(a.proxy||'')}">
@@ -2718,7 +3302,7 @@ function readCustomChannelForm(requireName=false) {
       test_prompt: document.getElementById('ccHealthPrompt')?.value || 'hi',
     },
     advanced_headers: parseJson('ccHeaders', {}),
-    rate_limit: {rpm_per_account: parseInt(document.getElementById('ccRpm')?.value) || 0, tpm_per_account: parseInt(document.getElementById('ccAccountTpm')?.value) || 0, tpm_per_model: parseInt(document.getElementById('ccModelTpm')?.value) || 0},
+    rate_limit: {rpm_per_account: parseInt(document.getElementById('ccRpm')?.value) || 0, tpm_per_account: parseInt(document.getElementById('ccAccountTpm')?.value) || 0, tpm_per_model: parseInt(document.getElementById('ccModelTpm')?.value) || 0, concurrent_per_account: parseInt(document.getElementById('ccConcurrent')?.value) || 0},
   };
   if (requireName) {
     data.name = document.getElementById('ccName').value.trim();
@@ -2730,6 +3314,11 @@ function readCustomChannelForm(requireName=false) {
     const password = document.getElementById('ccAccPass_'+i)?.value;
     if (!username || !password) continue;
     const acc = {username, password, switch: true};
+    setOptionalNumber(acc, 'priority', 'ccAccPriority_'+i);
+    setOptionalNumber(acc, 'weight', 'ccAccWeight_'+i);
+    setOptionalNumber(acc, 'rpm_limit', 'ccAccRpm_'+i);
+    setOptionalNumber(acc, 'tpm_limit', 'ccAccTpm_'+i);
+    setOptionalNumber(acc, 'concurrent_limit', 'ccAccConcurrent_'+i);
     const proxyCustom = document.getElementById('ccAccProxyCustom_'+i)?.value.trim();
     const proxySel = document.getElementById('ccAccProxy_'+i)?.value;
     const proxy = proxyCustom || proxySel;
@@ -2745,8 +3334,7 @@ async function createCustomChannelFromPage() {
   const data = readCustomChannelForm(true);
   await api('/admin/custom-providers', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
   toast('自定义渠道已创建', 'success');
-  S.providers = await api('/admin/providers');
-  await loadProviderNav();
+  await refreshProvidersAndNav();
   navTo(data.name);
 }
 
@@ -2835,6 +3423,57 @@ async function runTestModel() {
       window._tmMessages.push({role:'assistant',content:out||'[空响应]'}); tmRenderHistory();
     } else resultEl.textContent = JSON.stringify(data, null, 2);
   } catch(e) { resultEl.textContent = '测试失败: ' + e.message; }
+}
+
+async function renderUsageGuidePage() {
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderUsageGuidePage()">刷新模型</button>';
+  let models = [];
+  try {
+    const res = await api('/v1/models');
+    models = (res.data || []).map(m => m.id).filter(Boolean).sort();
+  } catch(e) {
+    toast('可用模型加载失败: ' + e.message, 'error');
+  }
+  const chatBody = {
+    model: models[0] || 'your-model',
+    messages: [{role: 'user', content: '你好，请介绍一下你自己'}],
+    stream: false,
+    temperature: 0.7,
+    max_tokens: 1024
+  };
+  const anthropicBody = {
+    model: models[0] || 'your-model',
+    max_tokens: 1024,
+    messages: [{role: 'user', content: '你好，请介绍一下你自己'}],
+    stream: false
+  };
+  const curlChat = `curl -X POST ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer YOUR_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(chatBody, null, 2)}'`;
+  const curlAnthropic = `curl -X POST ${location.origin}/v1/messages \\\n  -H "x-api-key: YOUR_API_KEY" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(anthropicBody, null, 2)}'`;
+  const endpointRows = [
+    ['/v1/chat/completions', 'POST', 'OpenAI Chat Completions 兼容接口，支持非流式和流式。'],
+    ['/v1/messages', 'POST', 'Anthropic Messages 兼容接口，支持 x-api-key 鉴权。'],
+    ['/v1/models', 'GET', '获取当前可用模型列表。'],
+  ].map(([path, method, desc]) => `<tr style="border-bottom:1px solid var(--border)"><td style="padding:10px;font-family:var(--fontM)">${path}</td><td style="padding:10px"><span class="tag on">${method}</span></td><td style="padding:10px">${desc}</td></tr>`).join('');
+  const modelTags = models.slice(0, 160).map(m => `<span class="model-tag">${esc(m)}</span>`).join('') || '<span style="color:var(--text2)">暂无可用模型</span>';
+  document.getElementById('content').innerHTML = `
+    <div class="card"><div class="card-header"><h3>接口列表</h3><span class="meta">鉴权使用占位 API Key，不展示真实密钥</span></div><div class="card-body" style="padding:0;overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr style="background:var(--bg3);color:var(--text2)"><th style="padding:10px">接口</th><th style="padding:10px;width:100px">方法</th><th style="padding:10px">说明</th></tr></thead><tbody>${endpointRows}</tbody></table>
+    </div></div>
+    <div class="card"><div class="card-header"><h3>OpenAI Chat Completions</h3></div><div class="card-body">
+      <div class="form-row">
+        <div class="form-group"><label>鉴权</label><div class="form-hint">Header: <code>Authorization: Bearer YOUR_API_KEY</code></div></div>
+        <div class="form-group"><label>核心入参</label><div class="form-hint"><code>model</code>、<code>messages</code>、<code>stream</code>、<code>temperature</code>、<code>max_tokens</code>、<code>tools</code></div></div>
+      </div>
+      <pre style="background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:12px;white-space:pre-wrap;font-size:12px;overflow:auto">${esc(curlChat)}</pre>
+    </div></div>
+    <div class="card"><div class="card-header"><h3>Anthropic Messages</h3></div><div class="card-body">
+      <div class="form-row">
+        <div class="form-group"><label>鉴权</label><div class="form-hint">Header: <code>x-api-key: YOUR_API_KEY</code></div></div>
+        <div class="form-group"><label>核心入参</label><div class="form-hint"><code>model</code>、<code>messages</code>、<code>max_tokens</code>、<code>stream</code>、<code>system</code>、<code>tools</code></div></div>
+      </div>
+      <pre style="background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:12px;white-space:pre-wrap;font-size:12px;overflow:auto">${esc(curlAnthropic)}</pre>
+    </div></div>
+    <div class="card"><div class="card-header"><h3>可用模型</h3><span class="meta">共 ${models.length} 个</span></div><div class="card-body"><div class="tag-row">${modelTags}</div>${models.length > 160 ? `<div class="form-hint" style="margin-top:10px">仅展示前 160 个模型，可通过 /v1/models 获取完整列表。</div>` : ''}</div></div>`;
 }
 
 // ==================== 初始化 ====================
