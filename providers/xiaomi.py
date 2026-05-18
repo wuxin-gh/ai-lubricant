@@ -274,6 +274,7 @@ class XiaomiProvider(BaseProvider):
             },
             "multiMedias": []
         }
+        self.apply_common_payload_params(data["modelConfig"], kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
@@ -281,8 +282,10 @@ class XiaomiProvider(BaseProvider):
 
         chunk_count = 0
         async for message in self.send_sse_request(
-            "POST", url, headers, params=params, data=json.dumps(data),
-            response_headers_callback=kwargs.get("response_headers_callback")
+            "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
+            response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_body_callback=kwargs.get("router_request_body_callback"),
+            router_response_body_callback=kwargs.get("router_response_body_callback")
         ):
             if chunk_count == 0:
                 yield {}
@@ -386,6 +389,7 @@ class XiaomiProvider(BaseProvider):
             },
             "multiMedias": []
         }
+        self.apply_common_payload_params(data["modelConfig"], kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
@@ -395,8 +399,10 @@ class XiaomiProvider(BaseProvider):
         full_thinking = ""
 
         async for message in self.send_sse_request(
-            "POST", url, headers, params=params, data=json.dumps(data),
-            response_headers_callback=kwargs.get("response_headers_callback")
+            "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
+            response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_body_callback=kwargs.get("router_request_body_callback"),
+            router_response_body_callback=kwargs.get("router_response_body_callback")
         ):
 
             # 检测非 SSE 格式错误响应

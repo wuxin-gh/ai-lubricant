@@ -162,6 +162,9 @@ class GeminiProvider(BaseProvider):
                 chat_messages.append(msg)
 
         # 构建 prompt：多轮对话用 JSON 编码历史
+        generation_notes = self._build_generation_notes(kwargs)
+        if generation_notes:
+            system_instruction = f"{system_instruction}\n\n{generation_notes}" if system_instruction else generation_notes
         prompt = self._build_prompt(chat_messages, system_instruction)
 
         logger.info(f"[Gemini.stream] model={model_id}, messages_count={len(chat_messages)}, "
@@ -229,6 +232,9 @@ class GeminiProvider(BaseProvider):
             else:
                 chat_messages.append(msg)
 
+        generation_notes = self._build_generation_notes(kwargs)
+        if generation_notes:
+            system_instruction = f"{system_instruction}\n\n{generation_notes}" if system_instruction else generation_notes
         prompt = self._build_prompt(chat_messages, system_instruction)
 
         logger.info(f"[Gemini.non_stream] model={model_id}, messages_count={len(chat_messages)}, "
@@ -269,6 +275,20 @@ class GeminiProvider(BaseProvider):
             raise HTTPException(status_code=500, detail=error_str[:200])
 
     # ==================== 内部方法 ====================
+    def _build_generation_notes(self, kwargs: dict) -> str:
+        notes = []
+        if kwargs.get("stop"):
+            notes.append(f"Stop sequences: {json.dumps(kwargs.get('stop'), ensure_ascii=False)}")
+        if kwargs.get("tool_choice"):
+            notes.append(f"Tool choice: {json.dumps(kwargs.get('tool_choice'), ensure_ascii=False)}")
+        if kwargs.get("metadata"):
+            notes.append(f"Request metadata: {json.dumps(kwargs.get('metadata'), ensure_ascii=False)}")
+        if kwargs.get("top_p") is not None:
+            notes.append(f"top_p={kwargs.get('top_p')}")
+        if kwargs.get("top_k") is not None:
+            notes.append(f"top_k={kwargs.get('top_k')}")
+        return "\n".join(notes)
+
     def _build_prompt(self, messages: list[dict], system_instruction: str = "") -> str:
         """将消息列表构建为 Gemini prompt
 

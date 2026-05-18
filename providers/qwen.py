@@ -33,6 +33,7 @@ class QwenProvider(BaseProvider):
         self.token = None
         self._cookie_key = f"model-api:qwen:{username}"
         self._hashed_password = hashlib.sha256(password.encode('utf-8')).hexdigest()
+        self._last_thinking_summary = ""
 
     # ==================== 内部方法 ====================
     def _build_auth_headers(self) -> dict:
@@ -105,6 +106,8 @@ class QwenProvider(BaseProvider):
                 async with session.request(method, f"{self.BASE_URL}{path}", headers=headers, proxy=self.proxy,
                                            **kwargs) as response:
                     resp = json.loads(await response.text())
+                    if resp.get('success') is False:
+                        logger.warning(f"{self.username} 发送请求失败，返回结果: {resp}")
                     return resp
         except Exception:
             logger.error(f"Qwen {self.username} send {method} request {path}, {kwargs},发送请求失败: {traceback.format_exc()}")
@@ -112,8 +115,11 @@ class QwenProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
-        resp = await self.send_request("GET", "/api/v1/auths/")
-        return resp.get('id') is not None
+        if self.token is not None:
+            resp = await self.send_request("GET", "/api/v1/auths/")
+            logger.warning(f"{self.username}: {resp}")
+            return resp.get('id') is not None
+        return False
 
     def is_init(self):
         return self.token is not None
@@ -184,44 +190,63 @@ class QwenProvider(BaseProvider):
         combined_content = self.prepare_messages(messages, tools_prompt)
 
         request_messages = [{
+            "fid": str(uuid.uuid4()),
+            "parentId": None,
+            "childrenIds": [str(uuid.uuid4())],
             "role": "user",
             "content": combined_content,
+            "user_action": "chat",
+            "files": [],
+            "timestamp": int(time.time()),
+            "models": [model_id],
             "chat_type": "t2t",
-            "feature_config": feature_config
+            "feature_config": feature_config,
+            "extra": {"meta": {"subChatType": "t2t"}},
+            "sub_chat_type": "t2t",
+            "parent_id": None
         }]
 
         data = {
-            "chat_id": chat_id,
-            "model": model_id,
-            "messages": request_messages,
             "stream": True,
-            "temperature": temperature,
+            "version": "2.1",
             "incremental_output": True,
+            "chat_id": chat_id,
+            "chat_mode": "normal",
+            "model": model_id,
+            "parent_id": None,
+            "messages": request_messages,
+            "temperature": temperature,
+            "timestamp": int(time.time()),
         }
 
         if tools:
             data["response_format"] = {"type": "json_object"}
+        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()
         params = {'chat_id': chat_id}
 
         chunk_count = 0
+        self._last_thinking_summary = ""
         try:
             async for message in self.send_sse_request(
                 "POST", url, headers,
-                params=params, data=json.dumps(data),
-                response_headers_callback=kwargs.get("response_headers_callback")
+                params=params, data=json.dumps(data, ensure_ascii=False),
+                response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_body_callback=kwargs.get("router_request_body_callback"),
+                router_response_body_callback=kwargs.get("router_response_body_callback")
             ):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
-                content, thinking, tool_calls = self.parse_sse_data(message)
-                if content or thinking or tool_calls:
+                content, thinking, tool_calls, usage = self._parse_qwen_sse_data(message)
+                if content or thinking or tool_calls or usage:
                     yield {
                         "content": content,
                         "thinking": thinking,
-                        "tool_calls": tool_calls
+                        "tool_calls": tool_calls,
+                        "usage": usage
                     }
         finally:
             asyncio.create_task(self._delete_chat(chat_id))
@@ -247,23 +272,38 @@ class QwenProvider(BaseProvider):
         combined_content = self.prepare_messages(messages, tools_prompt)
 
         request_messages = [{
+            "fid": str(uuid.uuid4()),
+            "parentId": None,
+            "childrenIds": [str(uuid.uuid4())],
             "role": "user",
             "content": combined_content,
+            "user_action": "chat",
+            "files": [],
+            "timestamp": int(time.time()),
+            "models": [model_id],
             "chat_type": "t2t",
-            "feature_config": feature_config
+            "feature_config": feature_config,
+            "extra": {"meta": {"subChatType": "t2t"}},
+            "sub_chat_type": "t2t",
+            "parent_id": None
         }]
 
         data = {
-            "chat_id": chat_id,
-            "model": model_id,
-            "messages": request_messages,
             "stream": True,
-            "temperature": temperature,
+            "version": "2.1",
             "incremental_output": True,
+            "chat_id": chat_id,
+            "chat_mode": "normal",
+            "model": model_id,
+            "parent_id": None,
+            "messages": request_messages,
+            "temperature": temperature,
+            "timestamp": int(time.time()),
         }
 
         if tools:
             data["response_format"] = {"type": "json_object"}
+        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()
@@ -272,17 +312,23 @@ class QwenProvider(BaseProvider):
         full_content = ""
         full_thinking = ""
         full_tool_calls = []
+        full_usage = None
 
+        self._last_thinking_summary = ""
         try:
             async for message in self.send_sse_request(
                 "POST", url, headers,
-                params=params, data=json.dumps(data),
-                response_headers_callback=kwargs.get("response_headers_callback")
+                params=params, data=json.dumps(data, ensure_ascii=False),
+                response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_body_callback=kwargs.get("router_request_body_callback"),
+                router_response_body_callback=kwargs.get("router_response_body_callback")
             ):
-                content, thinking, tool_calls = self.parse_sse_data(message)
+                content, thinking, tool_calls, usage = self._parse_qwen_sse_data(message)
                 full_content += content
                 full_thinking += thinking
                 full_tool_calls.extend(tool_calls)
+                if usage:
+                    full_usage = usage
         finally:
             asyncio.create_task(self._delete_chat(chat_id))
 
@@ -291,11 +337,75 @@ class QwenProvider(BaseProvider):
         all_tool_calls = full_tool_calls + parsed_tool_calls
 
         completion_id = generate_completion_id()
-        return self.build_openai_response(
+        result = self.build_openai_response(
             completion_id, model_id, cleaned_content,
             thinking=full_thinking,
             tool_calls=all_tool_calls if all_tool_calls else None
         )
+        if full_usage:
+            result["usage"] = full_usage
+        return result
+
+    def _thinking_summary_delta(self, event: dict) -> str:
+        choices = event.get("choices") or []
+        if not choices:
+            return ""
+        delta = (choices[0] or {}).get("delta") or {}
+        if delta.get("phase") != "thinking_summary":
+            return ""
+        contents = (((delta.get("extra") or {}).get("summary_thought") or {}).get("content") or [])
+        if not isinstance(contents, list):
+            return ""
+        summary = "\n\n".join(str(item) for item in contents if item)
+        if not summary or summary == self._last_thinking_summary:
+            return ""
+        if self._last_thinking_summary and summary.startswith(self._last_thinking_summary):
+            result = summary[len(self._last_thinking_summary):].lstrip("\n")
+        else:
+            result = summary
+        self._last_thinking_summary = summary
+        return result
+
+    @staticmethod
+    def _normalize_usage(usage: dict | None) -> dict | None:
+        if not usage:
+            return None
+        prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or prompt_tokens + completion_tokens)
+        normalized = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        }
+        if usage.get("input_tokens_details"):
+            normalized["prompt_tokens_details"] = usage["input_tokens_details"]
+        if usage.get("output_tokens_details"):
+            normalized["completion_tokens_details"] = usage["output_tokens_details"]
+        normalized["input_tokens"] = prompt_tokens
+        normalized["output_tokens"] = completion_tokens
+        return normalized
+
+    def _parse_qwen_sse_data(self, message: str) -> tuple[str, str, list, dict | None]:
+        content, thinking, tool_calls = self.parse_sse_data(message)
+        latest_usage = None
+        for line in message.strip().split('\n'):
+            if not line.startswith("data:"):
+                continue
+            line_data = line[5:].strip()
+            if not line_data or line_data == "[DONE]":
+                continue
+            try:
+                event = json.loads(line_data)
+            except json.JSONDecodeError:
+                continue
+            usage = self._normalize_usage(event.get("usage"))
+            if usage:
+                latest_usage = usage
+            thinking_delta = self._thinking_summary_delta(event)
+            if thinking_delta:
+                thinking += thinking_delta
+        return content, thinking, tool_calls, latest_usage
 
     async def clear_conversations(self, max_age_hours: int = 2):
         resp = await self.send_request("GET", "/api/v2/chats/", params={'page': 1, 'exclude_project': 'true'})
@@ -334,6 +444,8 @@ class QwenProvider(BaseProvider):
             "chat_type": "t2t",
         }
         resp = await self.send_request("POST", "/api/v2/chats/new", data=json.dumps(data))
+        if resp['data'] is None or resp['data'].get('id') is None:
+            logger.error(resp)
         return resp['data']['id']
 
     async def _delete_chat(self, chat_id: str):

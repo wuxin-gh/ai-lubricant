@@ -489,6 +489,15 @@ async def update_retry_config(max_retries: int = 3, token: str = Header(None, al
     return {"ok": True, "max_retries": max_retries}
 
 
+@router.put("/config/main/system")
+async def update_system_config(debug: bool = False, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("system", {})["debug"] = debug
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "debug": debug}
+
+
 # ==================== API Keys ====================
 
 @router.get("/config/api-keys")

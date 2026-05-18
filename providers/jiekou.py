@@ -46,6 +46,8 @@ class JiekouProvider(BaseProvider):
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
+        if self.token is None:
+            return False
         try:
             headers = {
                 'user-agent': user_agent,
@@ -125,10 +127,10 @@ class JiekouProvider(BaseProvider):
             "response_format": {"type": "json_object"},
             "max_tokens": kwargs.get('max_tokens', 4096),
             "temperature": kwargs.get('temperature', 1),
-            "presence_penalty": 0,
-            "frequency_penalty": 0,
-            "min_p": 0,
-            "top_k": 50,
+            "presence_penalty": kwargs.get('presence_penalty', 0),
+            "frequency_penalty": kwargs.get('frequency_penalty', 0),
+            "min_p": kwargs.get('min_p', 0),
+            "top_k": kwargs.get('top_k', 50),
             "model": model_id,
             "tools": jiekou_tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
@@ -137,6 +139,7 @@ class JiekouProvider(BaseProvider):
             "messages": jiekou_messages,
             "trigger": "submit-message"
         }
+        self.apply_common_payload_params(data, kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/api/free-trial/chat"
         headers = self._build_headers()
@@ -149,14 +152,16 @@ class JiekouProvider(BaseProvider):
 
         # 使用 aiohttp 直接发送请求，检查状态码
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(data, kwargs)
             async with session.post(
-                url, headers=headers, data=json.dumps(data),
+                url, headers=headers, data=json.dumps(data, ensure_ascii=False),
                 proxy=self.proxy
             ) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 # 检查状态码
                 if response.status != 200:
                     error_text = await response.text()
+                    await self.record_router_response_body(error_text, kwargs)
                     logger.error(f"[Jiekou._do_stream_chat] status={response.status}, error={error_text[:500]}")
                     yield {"content": f"Error: {response.status}", "thinking": "", "tool_calls": []}
                     return
@@ -167,6 +172,7 @@ class JiekouProvider(BaseProvider):
                 # 读取 SSE 流
                 buffer = b''
                 async for chunk in response.content.iter_any():
+                    await self.record_router_response_body(chunk.decode('utf-8', errors='ignore'), kwargs)
                     buffer += chunk
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')

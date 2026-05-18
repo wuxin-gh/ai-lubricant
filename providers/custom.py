@@ -188,6 +188,7 @@ class CustomProvider(BaseProvider):
             return
 
         data = self._build_openai_payload(model_id, messages, True, **kwargs)
+        await self.record_router_request_body(data, kwargs)
         started = False
 
         async def _on_headers(headers):
@@ -198,7 +199,7 @@ class CustomProvider(BaseProvider):
                 )
                 logger.debug(f"[ModelScope] 流式响应已同步配额: account_remaining={dict(headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(headers).get('modelscope-ratelimit-model-requests-remaining')}")
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -211,10 +212,12 @@ class CustomProvider(BaseProvider):
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
 
         data = self._build_openai_payload(model_id, messages, False, **kwargs)
+        await self.record_router_request_body(data, kwargs)
         async with aiohttp.ClientSession() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
+                await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
                 if self.PROVIDER_NAME == 'modelscope':
@@ -227,8 +230,9 @@ class CustomProvider(BaseProvider):
 
     async def _anthropic_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
         data = self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, True, **kwargs))
+        await self.record_router_request_body(data, kwargs)
         started = False
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, response_headers_callback=kwargs.get("response_headers_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -242,10 +246,12 @@ class CustomProvider(BaseProvider):
 
     async def _anthropic_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         data = self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, False, **kwargs))
+        await self.record_router_request_body(data, kwargs)
         async with aiohttp.ClientSession() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
+                await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
                 resp = json.loads(text)
@@ -283,8 +289,9 @@ class CustomProvider(BaseProvider):
             "stream": stream,
         }
         for key in (
-            "temperature", "max_tokens", "tools", "tool_choice", "top_p", "frequency_penalty",
-            "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
+            "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
+            "metadata", "service_tier", "container", "context_management", "mcp_servers",
+            "frequency_penalty", "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
             "auto_thinking", "thinking_format", "thinking_budget", "auto_search", "research_mode"
         ):
             val = kwargs.get(key)
@@ -319,10 +326,15 @@ class CustomProvider(BaseProvider):
         }
         if system_parts:
             data["system"] = "\n\n".join(system_parts)
-        if payload.get("temperature") is not None:
-            data["temperature"] = payload["temperature"]
+        for key in ("temperature", "top_p", "top_k", "metadata", "service_tier", "container", "context_management", "mcp_servers"):
+            if payload.get(key) is not None:
+                data[key] = payload[key]
+        if payload.get("stop") is not None:
+            data["stop_sequences"] = payload["stop"] if isinstance(payload["stop"], list) else [payload["stop"]]
         if payload.get("tools"):
             data["tools"] = [self._openai_tool_to_anthropic(t) for t in payload["tools"] if t.get("type") == "function"]
+        if payload.get("tool_choice") is not None:
+            data["tool_choice"] = self._openai_tool_choice_to_anthropic(payload["tool_choice"])
         if payload.get("thinking_enabled"):
             thinking = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
             data["thinking"] = thinking
@@ -336,6 +348,18 @@ class CustomProvider(BaseProvider):
             "description": fn.get("description", ""),
             "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
         }
+
+    @staticmethod
+    def _openai_tool_choice_to_anthropic(tool_choice):
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function":
+                return {"type": "tool", "name": (tool_choice.get("function") or {}).get("name", "")}
+            return tool_choice
+        if tool_choice == "required":
+            return {"type": "any"}
+        if tool_choice in ("auto", "none"):
+            return {"type": tool_choice}
+        return tool_choice
 
     def _headers(self) -> dict:
         headers = {

@@ -286,6 +286,21 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
             })
         kwargs["tools"] = openai_tools
 
+    tool_choice = body.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        if tool_choice.get("type") == "tool":
+            kwargs["tool_choice"] = {"type": "function", "function": {"name": tool_choice.get("name", "")}}
+        elif tool_choice.get("type") in ("auto", "any", "none"):
+            kwargs["tool_choice"] = "required" if tool_choice.get("type") == "any" else tool_choice.get("type")
+    elif tool_choice is not None:
+        kwargs["tool_choice"] = tool_choice
+
+    if body.get("stop_sequences") is not None:
+        kwargs["stop"] = body.get("stop_sequences")
+    for key in ("top_p", "top_k", "metadata", "service_tier", "container", "context_management", "mcp_servers"):
+        if body.get(key) is not None:
+            kwargs[key] = body.get(key)
+
     # 处理 thinking
     thinking = body.get("thinking")
     if isinstance(thinking, dict) and thinking.get("type") == "enabled":

@@ -324,7 +324,7 @@ class TabbitProvider(BaseProvider):
             "parallel_group_id": None,
             "task_name": "chat",
             "agent_mode": bool(tools),
-            "metadatas": {"html_content": f"<p>{combined_content[:200]}</p>"},
+            "metadatas": {"html_content": f"<p>{combined_content[:200]}</p>", **(kwargs.get('metadata') if isinstance(kwargs.get('metadata'), dict) else {})},
             "references": [],
             "entity": {
                 "key": hashlib.md5(b"").hexdigest(),
@@ -332,19 +332,24 @@ class TabbitProvider(BaseProvider):
             },
         }
 
+        self.apply_common_payload_params(data, kwargs, {"stop": "stop_sequences"})
         logger.debug(f"[Tabbit] chat request session_id={session_id}, model={real_model_id}, agent_mode={bool(tools)}, content_len={len(combined_content)}")
 
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=headers, json=data, cookies=cookies, proxy=self.proxy) as resp:
                 await self.record_response_headers(resp.headers, kwargs)
                 if resp.status != 200:
-                    raise HTTPException(status_code=resp.status, detail=await resp.text())
+                    text = await resp.text()
+                    await self.record_router_response_body(text, kwargs)
+                    raise HTTPException(status_code=resp.status, detail=text)
 
                 yield {}
 
                 current_event = None
                 async for line in resp.content:
                     text = line.decode('utf-8', errors='ignore').rstrip('\n').rstrip('\r')
+                    await self.record_router_response_body(text, kwargs)
                     if text.startswith("event:"):
                         current_event = text[len("event:"):].strip()
                     elif text.startswith("data:") and current_event:

@@ -54,6 +54,38 @@ class BaseProvider(ABC):
         if inspect.isawaitable(result):
             await result
 
+    async def record_router_request_body(self, body, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("router_request_body_callback")
+        if not callback:
+            return
+        if isinstance(body, dict) and set(body.keys()) == {"data"} and isinstance(body.get("data"), str):
+            try:
+                body = json.loads(body["data"])
+            except json.JSONDecodeError:
+                body = body["data"]
+        result = callback(body)
+        if inspect.isawaitable(result):
+            await result
+
+    async def record_router_response_body(self, body, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("router_response_body_callback")
+        if not callback:
+            return
+        result = callback(body)
+        if inspect.isawaitable(result):
+            await result
+
+    def apply_common_payload_params(self, payload: dict, kwargs: dict, key_map: dict | None = None) -> None:
+        key_map = key_map or {}
+        for key in (
+            "top_p", "top_k", "stop", "tool_choice", "metadata", "service_tier", "container",
+            "context_management", "mcp_servers", "frequency_penalty", "presence_penalty",
+            "repetition_penalty", "min_p", "top_a"
+        ):
+            val = kwargs.get(key)
+            if val is not None:
+                payload[key_map.get(key, key)] = val
+
     # ==================== 认证相关 ====================
     @abstractmethod
     async def init_auth(self, is_check: bool = False) -> bool:
@@ -402,6 +434,11 @@ class BaseProvider(ABC):
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
         response_headers_callback = kwargs.pop('response_headers_callback', None)
+        router_request_body_callback = kwargs.pop('router_request_body_callback', None)
+        router_response_body_callback = kwargs.pop('router_response_body_callback', None)
+        if router_request_body_callback:
+            request_body = {k: v for k, v in kwargs.items() if k in ("json", "data", "params")}
+            await self.record_router_request_body(request_body, {"router_request_body_callback": router_request_body_callback})
         original_on_headers = on_headers
         if response_headers_callback:
             async def _record_headers(headers):
@@ -427,6 +464,7 @@ class BaseProvider(ABC):
                         await result
                 if response.status != 200:
                     message = await response.text()
+                    await self.record_router_response_body(message, {"router_response_body_callback": router_response_body_callback})
                     header_text = json.dumps(headers, ensure_ascii=False, indent=4)
                     kw_text = json.dumps(kwargs, ensure_ascii=False, indent=4)
                     logger.debug(f"send sse request error, method: {method}, url: {url}, \nheaders: {header_text[:100]}, \nkwargs: {kw_text[:100]}")
@@ -435,11 +473,14 @@ class BaseProvider(ABC):
                     buffer += chunk
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
-                        yield buffer[:idx + 2].decode('utf-8')
+                        event = buffer[:idx + 2].decode('utf-8')
+                        await self.record_router_response_body(event, {"router_response_body_callback": router_response_body_callback})
+                        yield event
                         buffer = buffer[idx + 2:]
                 if buffer:
                     decoded = buffer.decode('utf-8', errors='ignore')
                     if decoded.strip():
+                        await self.record_router_response_body(decoded, {"router_response_body_callback": router_response_body_callback})
                         yield decoded
 
     @staticmethod

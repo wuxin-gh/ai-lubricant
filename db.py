@@ -112,6 +112,8 @@ class PostgresClient:
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
                     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
                     request_body JSONB,
+                    router_request_body JSONB,
+                    router_response_body JSONB,
                     response_body JSONB,
                     request_headers JSONB,
                     response_headers JSONB,
@@ -123,6 +125,8 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_request_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_account ON request_logs(account_username)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_api_key ON request_logs(api_key)")
@@ -375,9 +379,10 @@ class PostgresClient:
                     request_id, parent_request_id, created_at, api_key, api_key_name, provider_name, account_username,
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
                     prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path,
-                    request_body, response_body, request_headers, response_headers, error
+                    request_body, router_request_body, router_response_body, response_body,
+                    request_headers, response_headers, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26
                 )
                 """,
                 data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
@@ -386,6 +391,8 @@ class PostgresClient:
                 data.get("first_token_ms"), int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
                 int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), cls._dumps(data.get("retry_path") or []),
                 cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
+                cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
+                cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
@@ -456,6 +463,8 @@ class PostgresClient:
         data = dict(row)
         data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
         data["request_body"] = cls._loads_json(data.get("request_body"), {})
+        data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
+        data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
         data["response_body"] = cls._loads_json(data.get("response_body"), {})
         data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
         data["response_headers"] = cls._loads_json(data.get("response_headers"), {})

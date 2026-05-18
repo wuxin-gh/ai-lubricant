@@ -214,6 +214,47 @@ def _stream_response_headers() -> dict:
     }
 
 
+def _duration_ms(start: float) -> int:
+    return max(1, int(round((time.time() - start) * 1000)))
+
+
+def _retry_path_first_token_ms(retry_path: list[dict]) -> int | None:
+    if not retry_path:
+        return None
+    for item in reversed(retry_path):
+        value = item.get("ttft_ms")
+        if value is not None:
+            return max(1, int(value))
+    return None
+
+
+def _retry_path_router_request_body(retry_path: list[dict]):
+    if retry_path:
+        return retry_path[-1].get("router_request_body")
+    return None
+
+
+def _retry_path_router_response_body(retry_path: list[dict]):
+    if retry_path:
+        return retry_path[-1].get("router_response_body")
+    return None
+
+
+def _append_limited_router_response(route_info: dict, body, limit: int = 20) -> None:
+    if body is None:
+        return
+    if isinstance(body, str) and len(body) > 20000 and not config.Config.system_debug_enabled():
+        body = body[:20000] + "...[truncated]"
+    items = route_info.setdefault("router_response_body", [])
+    if isinstance(items, list):
+        if config.Config.system_debug_enabled() or len(items) < limit:
+            items.append(body)
+        elif len(items) == limit:
+            items.append("...[truncated]")
+    else:
+        route_info["router_response_body"] = body
+
+
 def _upstream_response_headers(retry_path: list[dict]) -> dict:
     if retry_path:
         return retry_path[-1].get("response_headers") or {}
@@ -380,17 +421,19 @@ async def _collect_non_stream_result(stream_gen):
     """收集非流式结果，若为空则抛出 500"""
     result = None
     retry_path = []
-    first_token_ms = None
-    start_time = time.time()
-    async for r in stream_gen:
-        if first_token_ms is None and r:
-            first_token_ms = int((time.time() - start_time) * 1000)
-        if isinstance(r, dict) and "_retry_path" in r:
-            retry_path = r.get("_retry_path") or []
-            continue
-        result = r
+    try:
+        async for r in stream_gen:
+            if isinstance(r, dict) and "_retry_path" in r:
+                retry_path = r.get("_retry_path") or []
+                continue
+            result = r
+    except Exception as e:
+        if retry_path:
+            setattr(e, "_retry_path", retry_path)
+        raise
     if not result:
         raise HTTPException(status_code=500, detail="模型无响应")
+    first_token_ms = _retry_path_first_token_ms(retry_path)
     if isinstance(result, dict):
         if retry_path:
             result["_retry_path"] = retry_path
@@ -459,8 +502,16 @@ def _build_openai_kwargs(body: dict) -> dict:
         kwargs["reasoning_effort"] = reasoning_effort
     if thinking_budget is not None:
         kwargs["thinking_budget"] = thinking_budget
-    # 透传可选采样参数（供 zenmux 等渠道使用）
-    for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+
+    if body.get("stop_sequences") is not None and body.get("stop") is None:
+        kwargs["stop"] = body.get("stop_sequences")
+
+    # 透传可选采样和客户端控制参数（供兼容渠道使用）
+    for key in (
+        'tool_choice', 'top_p', 'top_k', 'stop', 'metadata', 'service_tier', 'container',
+        'context_management', 'mcp_servers', 'frequency_penalty', 'presence_penalty',
+        'repetition_penalty', 'min_p', 'top_a'
+    ):
         val = body.get(key)
         if val is not None:
             kwargs[key] = val
@@ -490,7 +541,6 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         response_headers = _stream_response_headers()
 
         async def logging_stream():
-            first_token_ms = None
             retry_path = []
             status = "ok"
             error = ""
@@ -499,8 +549,6 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             response_body = _new_stream_log_body()
             try:
                 async for chunk in stream_gen:
-                    if first_token_ms is None and chunk:
-                        first_token_ms = int((time.time() - start_time) * 1000)
                     if isinstance(chunk, dict) and "_retry_path" in chunk:
                         retry_path = chunk.get("_retry_path") or []
                         continue
@@ -514,6 +562,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             finally:
                 usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
                 log_response_body = usage_body or response_body
+                first_token_ms = _retry_path_first_token_ms(retry_path)
                 log_data = {
                     "request_id": request_id,
                     "parent_request_id": kwargs.get("parent_request_id"),
@@ -527,10 +576,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     "success": status == "ok",
                     "status": status,
                     "stream": True,
-                    "duration_ms": int((time.time() - start_time) * 1000),
+                    "duration_ms": _duration_ms(start_time),
                     "first_token_ms": first_token_ms,
                     "retry_path": retry_path,
                     "request_body": body,
+                    "router_request_body": _retry_path_router_request_body(retry_path),
+                    "router_response_body": _retry_path_router_response_body(retry_path),
                     "response_body": log_response_body,
                     "request_headers": request_headers,
                     "response_headers": _upstream_response_headers(retry_path),
@@ -548,21 +599,28 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     try:
         result = await _collect_non_stream_result(stream_gen)
     except Exception as e:
+        retry_path = getattr(e, "_retry_path", []) or []
         await _log_request({
             "request_id": request_id,
             "parent_request_id": kwargs.get("parent_request_id"),
             "created_at": start_time,
             "api_key": api_key,
             "api_key_name": _api_key_name(api_key),
+            "provider_name": retry_path[-1].get("provider") if retry_path else None,
+            "account_username": retry_path[-1].get("account") if retry_path else None,
             "model": model,
             "endpoint": "/v1/chat/completions",
             "success": False,
             "status": "error",
             "stream": False,
-            "duration_ms": int((time.time() - start_time) * 1000),
+            "duration_ms": _duration_ms(start_time),
+            "retry_path": retry_path,
             "request_body": body,
+            "router_request_body": _retry_path_router_request_body(retry_path),
+            "router_response_body": _retry_path_router_response_body(retry_path),
+            "response_body": {"error": str(e)},
             "request_headers": request_headers,
-            "response_headers": {},
+            "response_headers": _upstream_response_headers(retry_path),
             "error": str(e),
         })
         raise
@@ -602,11 +660,13 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         "success": True,
         "status": "ok",
         "stream": False,
-        "duration_ms": int((time.time() - start_time) * 1000),
+        "duration_ms": _duration_ms(start_time),
         "first_token_ms": first_token_ms,
         **usage_for_stats,
         "retry_path": retry_path,
         "request_body": body,
+        "router_request_body": _retry_path_router_request_body(retry_path),
+        "router_response_body": _retry_path_router_response_body(retry_path),
         "response_body": result,
         "request_headers": request_headers,
         "response_headers": _upstream_response_headers(retry_path),
@@ -656,12 +716,20 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 upstream_headers.update(_sanitize_headers(headers))
                 route_info["response_headers"] = dict(upstream_headers)
 
+            def router_request_body_callback(payload):
+                route_info["router_request_body"] = payload
+
+            def router_response_body_callback(payload):
+                _append_limited_router_response(route_info, payload)
+
             attempt_kwargs = dict(kwargs)
             attempt_kwargs["response_headers_callback"] = response_headers_callback
+            attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, retry={retry_count}/{max_retries}")
             async for chunk in client.chat(route_info.get("routed_model") or model, messages, stream=stream, **attempt_kwargs):
-                if not ttft_recorded and chunk:
-                    ttft_ms = int((time.time() - attempt_start) * 1000)
+                if stream and not ttft_recorded and chunk:
+                    ttft_ms = _duration_ms(attempt_start)
                     ModelClientPool.record_channel_ttft(provider_name, username, route_info.get("routed_model") or model, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
                     ttft_recorded = True
@@ -676,14 +744,19 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
         except HTTPException as e:
             last_error = e
             if provider_name:
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
                 ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
+                if route_info and route_info not in retry_path:
+                    retry_path.append(route_info)
             if e.status_code == 429:
                 if client is not None:
                     tried_accounts.append((provider_name, username))
-                    if route_info:
-                        retry_path.append(route_info)
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool and username:
                         pool.mark_account_429(username)
@@ -692,14 +765,23 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             elif e.status_code == 404 and provider_name == 'modelscope':
                 if client is not None:
                     tried_accounts.append((provider_name, username))
-                    if route_info:
-                        retry_path.append(route_info)
                     logger.info(f"[404重试._chat_with_retry] 账号 {username} 遇到 404，切换账号重试 (retry={retry_count + 1}/{max_retries})")
                 continue
+            yield {"_retry_path": retry_path}
             raise
         except Exception as e:
             if provider_name:
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
                 ModelClientPool.record_channel_failure(provider_name, username, str(e))
+                route_info["status"] = "error"
+                route_info["error"] = str(e)
+                if route_info and route_info not in retry_path:
+                    retry_path.append(route_info)
+            yield {"_retry_path": retry_path}
             raise
         finally:
             if account_client is not None:
@@ -707,6 +789,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 account_client = None
                 client = None
 
+    if retry_path:
+        yield {"_retry_path": retry_path}
     raise last_error or HTTPException(status_code=429, detail="所有账号均不可用")
 
 
@@ -758,7 +842,6 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         retry_path = []
         status = "ok"
         error = ""
-        first_token_ms = None
         response_summary = _new_stream_summary()
         response_body = _new_stream_log_body()
 
@@ -774,12 +857,10 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         anthropic_stream = convert_stream_to_anthropic(openai_stream_with_log(), model)
 
         async def anthropic_stream_with_error():
-            nonlocal status, error, first_token_ms
+            nonlocal status, error
             chunk_count = 0
             try:
                 async for chunk in anthropic_stream:
-                    if first_token_ms is None and chunk:
-                        first_token_ms = int((time.time() - start_time) * 1000)
                     chunk_count += 1
                     _append_stream_log_body(response_body, chunk)
                     yield chunk
@@ -800,6 +881,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 openai_summary = _stream_summary_to_openai_response(model, response_summary)
                 usage_body = openai_summary or {}
                 log_response_body = openai_to_anthropic_response(openai_summary, model) if openai_summary else response_body
+                first_token_ms = _retry_path_first_token_ms(retry_path)
                 log_data = {
                     "request_id": request_id,
                     "created_at": start_time,
@@ -812,10 +894,12 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     "success": status == "ok",
                     "status": status,
                     "stream": True,
-                    "duration_ms": int((time.time() - start_time) * 1000),
+                    "duration_ms": _duration_ms(start_time),
                     "first_token_ms": first_token_ms,
                     "retry_path": retry_path,
                     "request_body": body,
+                    "router_request_body": _retry_path_router_request_body(retry_path),
+                    "router_response_body": _retry_path_router_response_body(retry_path),
                     "response_body": log_response_body,
                     "request_headers": request_headers,
                     "response_headers": _upstream_response_headers(retry_path),
@@ -830,7 +914,33 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             headers=response_headers,
         )
 
-    result = await _collect_non_stream_result(openai_stream)
+    try:
+        result = await _collect_non_stream_result(openai_stream)
+    except Exception as e:
+        retry_path = getattr(e, "_retry_path", []) or []
+        await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": _api_key_name(api_key),
+            "provider_name": retry_path[-1].get("provider") if retry_path else None,
+            "account_username": retry_path[-1].get("account") if retry_path else None,
+            "model": model,
+            "endpoint": "/v1/messages",
+            "success": False,
+            "status": "error",
+            "stream": False,
+            "duration_ms": _duration_ms(start_time),
+            "retry_path": retry_path,
+            "request_body": body,
+            "router_request_body": _retry_path_router_request_body(retry_path),
+            "router_response_body": _retry_path_router_response_body(retry_path),
+            "response_body": {"error": str(e)},
+            "request_headers": request_headers,
+            "response_headers": _upstream_response_headers(retry_path),
+            "error": str(e),
+        })
+        raise
     retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
@@ -865,11 +975,13 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         "success": True,
         "status": "ok",
         "stream": False,
-        "duration_ms": int((time.time() - start_time) * 1000),
+        "duration_ms": _duration_ms(start_time),
         "first_token_ms": first_token_ms,
         **usage_for_stats,
         "retry_path": retry_path,
         "request_body": body,
+        "router_request_body": _retry_path_router_request_body(retry_path),
+        "router_response_body": _retry_path_router_response_body(retry_path),
         "response_body": anthropic_result,
         "request_headers": request_headers,
         "response_headers": _upstream_response_headers(retry_path),

@@ -243,6 +243,7 @@ class EaiChatProvider(BaseProvider):
             "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
+        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
@@ -251,7 +252,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
         try:
             chunk_count = 0
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
@@ -360,6 +361,7 @@ class EaiChatProvider(BaseProvider):
             "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
+        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
@@ -373,7 +375,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
 
         try:
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
 
                 if not message.strip():

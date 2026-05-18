@@ -255,6 +255,10 @@ class Config:
     def get_log_level(cls) -> str:
         return cls._load().get("logging", {}).get("level", "DEBUG").upper()
 
+    @classmethod
+    def system_debug_enabled(cls) -> bool:
+        return bool(cls._load().get("system", {}).get("debug", False))
+
     # ==================== Server ====================
     @classmethod
     def get_server_host(cls) -> str:

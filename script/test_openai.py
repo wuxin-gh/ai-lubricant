@@ -19,7 +19,7 @@ API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实ke
 MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
 # MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
 MODEL = "glm-5"  # 根据实际可用模型调整
-# MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
+MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
 # IMAGE_MODEL = "gpt-image-2"
 
 def get_client():
@@ -57,6 +57,16 @@ def print_tool_calls(tool_calls):
         print(f"  [{i}] ID: {getattr(tc, 'id', None)}")
         print(f"      Function: {getattr(func, 'name', None)}")
         print(f"      Arguments: {format_tool_call_arguments(getattr(func, 'arguments', None))}")
+
+
+def print_chat_response(response):
+    message = response.choices[0].message
+    print(f"Content: {message.content}")
+    reasoning = getattr(message, 'reasoning_content', None)
+    if reasoning:
+        print(f"Reasoning: {reasoning[:800]}{'...' if len(reasoning) > 800 else ''}")
+    if message.tool_calls:
+        print_tool_calls(message.tool_calls)
 
 
 # ============ 测试函数 ============
@@ -549,6 +559,215 @@ def test_image_generation_b64():
         print(f"  [{i}] b64_json len={len(b64)}, preview={b64[:50]}...")
 
 
+def test_system_variants():
+    """测试 system 字段和 system 消息变体"""
+    print_separator("16. System 变体")
+    client = get_client()
+
+    cases = [
+        (
+            "简短 system",
+            [
+                {"role": "system", "content": "你是一个严谨的中文技术助手，回答必须简洁。"},
+                {"role": "user", "content": "用两句话说明什么是 API 网关。"},
+            ],
+        ),
+        (
+            "多段 system 内容",
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "你负责检查请求字段兼容性。"},
+                        {"type": "text", "text": "输出格式固定为：结论、依据、风险。"},
+                    ],
+                },
+                {"role": "user", "content": "判断 max_tokens 与 temperature 是否属于应透传字段。"},
+            ],
+        ),
+    ]
+
+    for name, messages in cases:
+        print(f"\n-- {name} --")
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            stream=False,
+        )
+        print_chat_response(response)
+
+
+def test_diverse_message_content():
+    """测试字符串、分段文本、工具调用结果等多样 messages"""
+    print_separator("17. 多样 messages 内容")
+    client = get_client()
+
+    messages = [
+        {"role": "system", "content": "你是请求兼容性测试助手。"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "第一段：请记住项目名 model-api。"},
+            {"type": "text", "text": "第二段：请后续只输出要点。"},
+        ]},
+        {"role": "assistant", "content": "已记住：项目名 model-api；后续只输出要点。"},
+        {"role": "user", "content": "现在用三点总结这个项目的请求日志字段。"},
+    ]
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        stream=False,
+    )
+    print_chat_response(response)
+
+
+def test_tool_result_messages():
+    """测试上一轮工具调用和 tool 结果消息"""
+    print_separator("18. Tool Call + Tool Result Messages")
+    client = get_client()
+
+    messages = [
+        {"role": "system", "content": "你会根据工具结果回答，不要编造工具结果之外的数据。"},
+        {"role": "user", "content": "北京和上海今天分别多少度？"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_weather_beijing",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": json.dumps({"city": "北京"}, ensure_ascii=False)},
+                },
+                {
+                    "id": "call_weather_shanghai",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": json.dumps({"city": "上海"}, ensure_ascii=False)},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_weather_beijing", "content": json.dumps({"city": "北京", "temperature": "12℃", "condition": "晴"}, ensure_ascii=False)},
+        {"role": "tool", "tool_call_id": "call_weather_shanghai", "content": json.dumps({"city": "上海", "temperature": "18℃", "condition": "多云"}, ensure_ascii=False)},
+        {"role": "user", "content": "请基于工具结果给出简短对比。"},
+    ]
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        stream=False,
+    )
+    print_chat_response(response)
+
+
+def test_thinking_variants():
+    """测试多种 thinking 入参形式"""
+    print_separator("19. Thinking 参数变体")
+    client = get_client()
+
+    cases = [
+        ("thinking_enabled + budget", {"thinking_enabled": True, "thinking_budget": 1024}),
+        ("thinking object enabled", {"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+        ("reasoning effort high", {"reasoning_effort": "high"}),
+        ("auto thinking", {"auto_thinking": True, "thinking_format": "summary"}),
+        ("disabled", {"thinking_enabled": False, "thinking_mode": "Disabled"}),
+    ]
+
+    for name, extra_body in cases:
+        print(f"\n-- {name} --")
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": "比较 9.11 和 9.9 哪个数字更大，并说明判断依据。"}],
+            stream=False,
+            extra_body=extra_body,
+        )
+        print_chat_response(response)
+
+
+def test_context_management():
+    """测试 context_management 透传"""
+    print_separator("20. Context Management")
+    client = get_client()
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": "你是上下文管理测试助手。"},
+            {"role": "user", "content": "请记住：A=请求体，B=渠道请求体，C=渠道响应体。"},
+            {"role": "assistant", "content": "已记住 A/B/C 的含义。"},
+            {"role": "user", "content": "现在只回答 B 是什么。"},
+        ],
+        stream=False,
+        extra_body={
+            "context_management": {
+                "edits": [
+                    {"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": 20000}},
+                ]
+            },
+            "metadata": {"test_case": "context_management"},
+        },
+    )
+    print_chat_response(response)
+
+
+def test_previous_reasoning_context():
+    """测试上一轮思考内容作为上下文传入"""
+    print_separator("21. 上一轮思考内容上下文")
+    client = get_client()
+
+    messages = [
+        {"role": "system", "content": "你是推理上下文兼容性测试助手。"},
+        {"role": "user", "content": "计算 17 * 23，并解释方法。"},
+        {
+            "role": "assistant",
+            "content": "17 * 23 = 391。",
+            "reasoning_content": "上一轮思考：把 23 拆成 20+3，17*20=340，17*3=51，总和 391。",
+        },
+        {"role": "user", "content": "沿用上一轮思路，计算 17 * 24，只输出最终结果和一句方法。"},
+    ]
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        stream=False,
+        extra_body={
+            "thinking_enabled": True,
+            "thinking_mode": "Enabled",
+        },
+    )
+    print_chat_response(response)
+
+
+def test_previous_reasoning_stream():
+    """测试上一轮思考内容 + 流式 thinking"""
+    print_separator("22. 上一轮思考内容 + Stream")
+    client = get_client()
+
+    stream = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": "你是推理上下文兼容性测试助手。"},
+            {"role": "user", "content": "判断 3.14 和 3.2 哪个更大。"},
+            {
+                "role": "assistant",
+                "content": "3.2 更大。",
+                "reasoning_content": "上一轮思考：对齐小数位，3.14 与 3.20 比较，所以 3.20 更大。",
+            },
+            {"role": "user", "content": "沿用这个比较方式，判断 5.09 和 5.1 哪个更大。"},
+        ],
+        stream=True,
+        extra_body={"thinking_enabled": True, "thinking_mode": "Enabled"},
+    )
+
+    for chunk in stream:
+        if len(chunk.choices) == 0:
+            continue
+        delta = chunk.choices[0].delta
+        reasoning = getattr(delta, 'reasoning_content', None)
+        if reasoning:
+            print(f"[Thinking] {reasoning}", end="", flush=True)
+        if delta.content:
+            print(f"[Content] {delta.content}", end="", flush=True)
+    print()
+
+
 # ============ 主函数 ============
 
 def main():
@@ -575,6 +794,13 @@ def main():
         ("组合功能", test_combined_features),
         ("图片生成", test_image_generation),
         ("图片生成(b64_json)", test_image_generation_b64),
+        ("System 变体", test_system_variants),
+        ("多样 messages 内容", test_diverse_message_content),
+        ("Tool Result Messages", test_tool_result_messages),
+        ("Thinking 参数变体", test_thinking_variants),
+        ("Context Management", test_context_management),
+        ("上一轮思考内容上下文", test_previous_reasoning_context),
+        ("上一轮思考内容+Stream", test_previous_reasoning_stream),
     ]
 
     print("\n可用测试:")

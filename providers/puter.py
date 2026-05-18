@@ -91,17 +91,22 @@ class PuterProvider(BaseProvider):
         url = f"{self.BASE_URL}/drivers/call"
 
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=await response.text())
+                    text = await response.text()
+                    await self.record_router_response_body(text, kwargs)
+                    raise HTTPException(status_code=response.status, detail=text)
 
                 # 连接成功，发送空信号
                 yield {}
 
                 buffer = ""
                 async for chunk in response.content.iter_any():
-                    buffer += chunk.decode('utf-8', errors='ignore')
+                    text = chunk.decode('utf-8', errors='ignore')
+                    await self.record_router_response_body(text, kwargs)
+                    buffer += text
                     while "\n" in buffer:
                         line, buffer = buffer.split("\n", 1)
                         async for parsed in self._parse_stream_line(line):
@@ -116,12 +121,17 @@ class PuterProvider(BaseProvider):
         url = f"{self.BASE_URL}/drivers/call"
 
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=await response.text())
+                    text = await response.text()
+                    await self.record_router_response_body(text, kwargs)
+                    raise HTTPException(status_code=response.status, detail=text)
 
-                resp = json.loads(await response.text())
+                text = await response.text()
+                await self.record_router_response_body(text, kwargs)
+                resp = json.loads(text)
 
         result = resp.get("result", {})
         message = result.get("message", {})
@@ -154,6 +164,7 @@ class PuterProvider(BaseProvider):
 
         if kwargs.get("auto_search"):
             args.setdefault("tools", []).append({"type": "web_search"})
+        self.apply_common_payload_params(args, kwargs)
 
         return {
             "interface": "puter-chat-completion",
@@ -281,10 +292,13 @@ class PuterProvider(BaseProvider):
     async def _call_driver(self, data: dict, **kwargs):
         url = f"{self.BASE_URL}/drivers/call"
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=await response.text())
+                    text = await response.text()
+                    await self.record_router_response_body(text, kwargs)
+                    raise HTTPException(status_code=response.status, detail=text)
                 content_type = response.headers.get("Content-Type", "")
                 if "application/json" in content_type or "json" in content_type:
                     return json.loads(await response.text())

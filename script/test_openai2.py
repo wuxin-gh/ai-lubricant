@@ -6,18 +6,23 @@ import asyncio
 import json
 import traceback
 
+import httpx
 from openai import OpenAI
 
 
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://123887766.xyz/v1"
-API_KEY = "sk-3vWtACjDADYnSde89VyKO5MEjmSTWLea827yNoyNABJxGSSj"  # 本地代理不需要真实key
+BASE_URL = "https://api.zhengmi.org/v1"
+API_KEY = "sk-sP4mHTJovUY9K1tvRhNZfnKK2scIVNAztrGcopJwuVMhp0EG"  # 本地代理不需要真实key
 MODEL = "gpt-5.5"  # 根据实际可用模型调整
+MODEL = "claude-opus-4-6"  # 根据实际可用模型调整
 
 
 def get_client():
+    # proxy_url = "http://127.0.0.1:7890"
+    # http_client = httpx.Client(proxy=proxy_url)
+    # return OpenAI(base_url=BASE_URL, api_key=API_KEY, http_client=http_client)
     return OpenAI(base_url=BASE_URL, api_key=API_KEY)
 
 

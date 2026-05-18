@@ -87,7 +87,11 @@ CREATE TABLE IF NOT EXISTS request_logs (
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
     request_body JSONB,
+    router_request_body JSONB,
+    router_response_body JSONB,
     response_body JSONB,
+    request_headers JSONB,
+    response_headers JSONB,
     error TEXT
 );
 
@@ -99,6 +103,18 @@ ALTER TABLE request_logs
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS first_token_ms INTEGER;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS request_headers JSONB;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS response_headers JSONB;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS router_request_body JSONB;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS router_response_body JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at
     ON request_logs(created_at DESC);

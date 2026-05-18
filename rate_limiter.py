@@ -215,6 +215,9 @@ class AccountClient:
         if self.disabled:
             return False
 
+        if not self.provider.is_init():
+            return False
+
         if now < self._cooldown_until:
             return False
 

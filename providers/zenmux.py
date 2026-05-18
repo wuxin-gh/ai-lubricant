@@ -284,7 +284,7 @@ class ZenmuxProvider(BaseProvider):
 
         # 采样参数
         sampling = {}
-        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k', 'top_p'):
             val = kwargs.get(key)
             if val is not None:
                 sampling[key] = val
@@ -338,10 +338,12 @@ class ZenmuxProvider(BaseProvider):
                     f"max_tokens={kwargs.get('max_tokens')}, reasoning={payload.get('reasoning')}")
 
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(payload, kwargs)
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:
                     resp_text = await response.text() or ''
+                    await self.record_router_response_body(resp_text, kwargs)
                     logger.error(f"[Zenmux._do_stream_chat] HTTP请求失败 username={self.username}, url={url}, status={response.status}, "
                                  f"resp_text={resp_text[:500]}")
                     raise HTTPException(status_code=response.status, detail=resp_text[:200])
@@ -357,6 +359,8 @@ class ZenmuxProvider(BaseProvider):
                 zenmux_usage = None
                 html_check_done = False
                 async for chunk in response.content.iter_any():
+                    chunk_text = chunk.decode('utf-8', errors='ignore')
+                    await self.record_router_response_body(chunk_text, kwargs)
                     raw_response_chunks.append(chunk)
                     buffer += chunk
 
@@ -466,9 +470,11 @@ class ZenmuxProvider(BaseProvider):
         params = {'ctoken': self.ctoken}
 
         async with aiohttp.ClientSession() as session:
+            await self.record_router_request_body(payload, kwargs)
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
+                await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
                     logger.error(f"{url =}, {payload = }\n{headers = }")
                     raise HTTPException(status_code=response.status, detail=text)
@@ -706,6 +712,12 @@ class ZenmuxProvider(BaseProvider):
             tools = kwargs.get('tools')
             tools = _sanitize_tool_schemas(tools)
             payload['tools'] = tools
+        if kwargs.get('tool_choice') is not None:
+            payload['tool_choice'] = kwargs.get('tool_choice')
+        for key in ('stop', 'metadata', 'service_tier'):
+            val = kwargs.get(key)
+            if val is not None:
+                payload[key] = val
 
         if stream:
             payload["stream_options"] = {
@@ -727,7 +739,7 @@ class ZenmuxProvider(BaseProvider):
             }
 
         # 采样参数
-        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k'):
+        for key in ('frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k', 'top_p'):
             val = kwargs.get(key)
             if val is not None:
                 payload[key] = val
