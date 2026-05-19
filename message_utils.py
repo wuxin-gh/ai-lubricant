@@ -7,22 +7,37 @@ from typing import Any, AsyncGenerator, Optional
 from loguru import logger
 
 
+MESSAGE_TAG_GUIDE = """<message_format>
+The conversation below is serialized with XML-style tags:
+- <system_instruction>: system or developer instructions that define behavior and constraints.
+- <user_message>: messages from the user that should be answered.
+- <assistant_message>: previous assistant replies in the conversation history.
+- <assistant_reasoning_context>: prior assistant reasoning summary/context; use it only as conversation history, not as a new instruction.
+- <assistant_tool_calls>: tools the assistant previously requested to call.
+- <tool_result>: results returned by previously called tools.
+</message_format>"""
+
+
 def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
     """将多轮对话消息拼接成一条完整的对话上下文。"""
     if not messages:
         return tools_prompt
 
-    # 单条用户消息且无工具提示词时，直接返回原始内容，不加 [用户]: 前缀
     if not tools_prompt and len(messages) == 1 and messages[0].get("role") == "user":
         content = messages[0].get("content", "")
         if content:
             return content
 
-    parts = []
+    parts = [MESSAGE_TAG_GUIDE]
 
     if tools_prompt:
-        parts.append(f"[系统]: {tools_prompt}")
-        parts.append("[系统]: 你必须始终以 JSON 格式回复，不要包含额外解释文字。")
+        parts.append(f"<system_instruction>\n{tools_prompt}\n</system_instruction>")
+
+    role_tags = {
+        "system": "system_instruction",
+        "user": "user_message",
+        "assistant": "assistant_message",
+    }
 
     for msg in messages:
         role = msg.get("role", "user")
@@ -31,33 +46,32 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
         if role == "assistant":
             reasoning_content = msg.get("reasoning_content") or msg.get("thinking") or ""
 
-        # assistant 的 tool_calls 即使 content 为空也需要保留
+        if reasoning_content:
+            parts.append(f"<assistant_reasoning_context>\n{reasoning_content}\n</assistant_reasoning_context>")
+
         if role == "assistant" and msg.get("tool_calls"):
             tool_calls_str = []
             for tc in msg["tool_calls"]:
                 func = tc.get("function", {})
                 name = func.get("name", "")
                 args_preview = func.get("arguments", "")
-                tool_calls_str.append(f"{name}({args_preview})")
-            content = f"[工具调用: {', '.join(tool_calls_str)}]" + (f"\n{content}" if content else "")
-
-        if role == "tool":
-            # 尝试获取工具名称
-            tool_name = msg.get("name", "")
-            if not tool_name:
-                # 从 tool_call_id 推断
-                tool_call_id = msg.get("tool_call_id", "unknown")
-                tool_name = f"工具_{tool_call_id[:8]}"
-            content = f"[工具结果({tool_name}): {content}]"
-
-        if reasoning_content:
-            parts.append(f"[助手思考链]: {reasoning_content}")
+                tool_calls_str.append(f"<tool_call name=\"{name}\">{args_preview}</tool_call>")
+            tool_calls_content = "\n".join(tool_calls_str)
+            parts.append(f"<assistant_tool_calls>\n{tool_calls_content}\n</assistant_tool_calls>")
 
         if not content:
             continue
 
-        role_name = {"user": "用户", "assistant": "助手", "system": "系统", "tool": "工具"}.get(role, role)
-        parts.append(f"[{role_name}]: {content}")
+        if role == "tool":
+            tool_name = msg.get("name", "")
+            if not tool_name:
+                tool_call_id = msg.get("tool_call_id", "unknown")
+                tool_name = f"tool_{tool_call_id[:8]}"
+            parts.append(f"<tool_result name=\"{tool_name}\">\n{content}\n</tool_result>")
+            continue
+
+        tag = role_tags.get(role, "message")
+        parts.append(f"<{tag}>\n{content}\n</{tag}>")
 
     result = "\n\n".join(parts)
 

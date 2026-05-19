@@ -185,6 +185,10 @@ async def _log_request(data: dict):
         logger.warning(f"写入请求日志失败: {e}")
 
 
+def _schedule_log_request(data: dict):
+    asyncio.create_task(_log_request(data))
+
+
 def _api_key_name(api_key: str | None) -> str:
     if not api_key:
         return ""
@@ -588,7 +592,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     "error": error,
                 }
                 log_data.update(_usage(usage_body, body))
-                await _log_request(log_data)
+                _schedule_log_request(log_data)
 
         return StreamingResponse(
             logging_stream(),
@@ -906,7 +910,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     "error": error,
                 }
                 log_data.update(_usage(usage_body, body))
-                await _log_request(log_data)
+                _schedule_log_request(log_data)
 
         return StreamingResponse(
             anthropic_stream_with_error(),

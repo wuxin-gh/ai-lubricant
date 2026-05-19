@@ -117,7 +117,6 @@ class QwenProvider(BaseProvider):
         """检查认证状态"""
         if self.token is not None:
             resp = await self.send_request("GET", "/api/v1/auths/")
-            logger.warning(f"{self.username}: {resp}")
             return resp.get('id') is not None
         return False
 

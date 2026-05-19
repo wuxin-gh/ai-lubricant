@@ -210,6 +210,10 @@ class AccountClient:
         self.auth_checked_at: float = 0        # 上次检查时间戳
         self.auth_error: str = ""              # 最近一次检查的错误信息
         self.last_route_info: dict = {}
+        # Provider-reported daily quota state (e.g. from ModelScope headers)
+        self._provider_daily_remaining: int | None = None
+        self._provider_daily_limit: int | None = None
+        self._provider_quota_disabled_until: float = 0  # timestamp; >0 means quota-exhaustion cooldown
 
     async def _generic_available_locked(self, now: float) -> bool:
         if self.disabled:
@@ -240,6 +244,14 @@ class AccountClient:
 
         if self.concurrent_limit > 0 and self._in_flight >= self.concurrent_limit:
             return False
+
+        # Provider-reported 每日限额检查 (仅 modelscope 等启用的渠道)
+        if self._has_provider_quota():
+            self.sync_provider_quota()
+            if self._provider_quota_disabled_until > now:
+                return False
+            if self._provider_daily_remaining is not None and self._provider_daily_remaining <= 0:
+                return False
 
         return True
 
@@ -299,6 +311,33 @@ class AccountClient:
     def set_cooldown(self, seconds: int = 60):
         """设置冷却时间（429 后暂时不可用）"""
         self._cooldown_until = time.time() + seconds
+
+    def _has_provider_quota(self) -> bool:
+        """是否启用 provider-reported 每日限额检查 (仅 modelscope 等)"""
+        provider_name = getattr(self.provider, "PROVIDER_NAME", "")
+        return provider_name == "modelscope" or self._provider_daily_limit is not None
+
+    def update_provider_quota(self, remaining: int | None, limit: int | None) -> None:
+        """从上游响应头更新 provider-reported 每日限额。"""
+        if remaining is not None:
+            self._provider_daily_remaining = remaining
+        if limit is not None:
+            self._provider_daily_limit = limit
+        if remaining is not None and remaining <= 0:
+            # 限额耗尽，禁用至次日（近似 24h，上游重置时会通过 headers 恢复）
+            self._provider_quota_disabled_until = time.time() + 86400
+        elif remaining is not None and remaining > 0:
+            self._provider_quota_disabled_until = 0
+
+    def sync_provider_quota(self) -> None:
+        """从 provider.quotas (CountQuota) 同步到 AccountClient 字段。"""
+        quota = getattr(self.provider, "quotas", None)
+        if quota is None:
+            return
+        daily_remaining = getattr(quota, "daily_remaining", None)
+        daily_limit = getattr(quota, "daily_limit", None)
+        if daily_remaining is not None or daily_limit is not None:
+            self.update_provider_quota(daily_remaining, daily_limit)
 
     def is_model_available(self, model_id: str) -> bool:
         """兼容旧调用，真实配额由 provider.check_message 判断"""
@@ -389,11 +428,8 @@ class ProviderPool:
                 if await client.is_available():
                     return client.provider
 
-            # 所有账号都被限制
-            raise HTTPException(
-                status_code=429,
-                detail=f"{self.provider_name} 所有账号达到频率限制"
-            )
+            # 所有账号都不可用
+            return None
 
     def mark_account_429(self, username: str):
         """标记账号遇到 429，设置冷却"""
@@ -490,6 +526,8 @@ class ModelClientPool:
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
+    # Per-model per-provider daily quota remaining (from ModelScope response headers)
+    _model_provider_quota: dict[str, dict[str, int]] = {}  # model_id -> {provider_name: remaining}
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -670,7 +708,7 @@ class ModelClientPool:
                 client = await pool.get_available_client()
                 logger.debug(f"获取 {provider_name} 模型列表, {client}...")
                 if client is None:
-                    logger.debug(f"{provider_name}获取不到可用的客户端列表")
+                    logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
                     continue
 
                 _model_list = await client.fetch_model_list()
@@ -680,7 +718,7 @@ class ModelClientPool:
                     if model_id not in _model_providers:
                         model_list.append(model)
                     _model_providers.setdefault(model_id, []).append(provider_name)
-            except:
+            except Exception:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
 
         for group_name, group in config.Config.get_enabled_model_groups().items():
@@ -737,6 +775,31 @@ class ModelClientPool:
         if RedisRateTracker._redis() is None:
             return sum(n for _, n in cls._model_token_usages[model_id]) < limit
         return True
+
+    @classmethod
+    def _has_model_provider_quota(cls, provider_name: str) -> bool:
+        """是否对指定提供商启用模型级 provider 限额检查。"""
+        return provider_name == "modelscope"
+
+    @classmethod
+    def _model_provider_quota_available(cls, model_id: str, provider_name: str) -> bool:
+        """检查模型在指定提供商下的每日限额是否可用。"""
+        if not cls._has_model_provider_quota(provider_name):
+            return True
+        per_provider = cls._model_provider_quota.get(model_id)
+        if per_provider is None:
+            return True  # 无限额数据时默认放行
+        remaining = per_provider.get(provider_name)
+        if remaining is None:
+            return True
+        return remaining > 0
+
+    @classmethod
+    def update_model_provider_quota(cls, model_id: str, provider_name: str, remaining: int) -> None:
+        """更新模型在指定提供商下的每日限额余量。"""
+        if model_id not in cls._model_provider_quota:
+            cls._model_provider_quota[model_id] = {}
+        cls._model_provider_quota[model_id][provider_name] = remaining
 
     @classmethod
     async def record_token_usage(cls, model_id: str, provider_name: str, username: str, tokens: int):
@@ -924,6 +987,8 @@ class ModelClientPool:
                 for provider_name in providers:
                     if entry_provider and provider_name != entry_provider:
                         continue
+                    if not cls._model_provider_quota_available(routed_model, provider_name):
+                        continue
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
                         continue
@@ -1050,4 +1115,15 @@ class ModelClientPool:
         for client in pool.clients:
             if client.username == username:
                 await client.provider.update_quota_from_headers(headers, model_id)
+                # 同步 AccountClient provider-reported 字段
+                client.sync_provider_quota()
+                # 同步模型级 provider 限额到 ModelClientPool
+                if model_id and cls._has_model_provider_quota(provider_name):
+                    headers_lower = {str(k).lower(): v for k, v in headers.items()}
+                    model_remaining = headers_lower.get("modelscope-ratelimit-model-requests-remaining")
+                    if model_remaining is not None:
+                        try:
+                            cls.update_model_provider_quota(model_id, provider_name, int(model_remaining))
+                        except (ValueError, TypeError):
+                            pass
                 return

@@ -1511,11 +1511,9 @@ function requestLogFilterHtml(provider='', model='', success='') {
 }
 
 function renderRequestLogsShell() {
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20)">查询</button>';
-  if (!window._rlTimeRange) {
-    const now = Math.floor(Date.now()/1000);
-    window._rlTimeRange = {start: now - 86400, end: now + 7200};
-  }
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20, true)">查询</button>';
+  const now = Math.floor(Date.now()/1000);
+  window._rlTimeRange = {start: now - 86400, end: now + 7200};
   const start = window._rlTimeRange.start;
   const end = window._rlTimeRange.end;
   document.getElementById('content').innerHTML = requestLogFilterHtml() + '<div class="card"><div class="card-body"><div class="empty">设置筛选条件后点击查询加载请求日志</div></div></div>';
@@ -1524,13 +1522,17 @@ function renderRequestLogsShell() {
   renderRequestLogsPage(1, window._rlPageSize || 20);
 }
 
-async function renderRequestLogsPage(page=1, pageSize=20) {
+async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
   window._rlPage = page;
   window._rlPageSize = pageSize;
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20)">刷新</button>';
-  if (!window._rlTimeRange) {
+  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20, true)">刷新</button>';
+  if (!window._rlTimeRange || refreshLatest) {
     const now = Math.floor(Date.now()/1000);
     window._rlTimeRange = {start: now - 86400, end: now + 7200};
+    const startEl = document.getElementById('rlStart');
+    const endEl = document.getElementById('rlEnd');
+    if (startEl) startEl.value = formatDateTimeLocal(window._rlTimeRange.start);
+    if (endEl) endEl.value = formatDateTimeLocal(window._rlTimeRange.end);
   }
   const startInput = document.getElementById('rlStart')?.value;
   const endInput = document.getElementById('rlEnd')?.value;

@@ -18,6 +18,7 @@ from message_utils import (
     make_openai_response,
     generate_completion_id,
     combine_messages,
+    MESSAGE_TAG_GUIDE,
     _merge_tool_calls,
 )
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
@@ -562,7 +563,11 @@ class BaseProvider(ABC):
             if msg.get("role") == "user":
                 content = msg.get("content", "")
                 if tools_prompt:
-                    return f"[系统]: {tools_prompt}\n\n[用户]: {content}"
+                    return (
+                        f"{MESSAGE_TAG_GUIDE}\n\n"
+                        f"<system_instruction>\n{tools_prompt}\n</system_instruction>\n\n"
+                        f"<user_message>\n{content}\n</user_message>"
+                    )
                 return content
         # 兜底：没有 user 消息时使用原有拼接
         return self.prepare_messages(messages, tools_prompt)
@@ -575,8 +580,7 @@ class BaseProvider(ABC):
 
     def build_tools_prompt(self, tools: list[dict]) -> str:
         """构建工具 prompt"""
-        format_type = "xml" if self.PROVIDER_NAME == "xiaomi" else "json"
-        return generate_tools_prompt(tools, format_type=format_type)
+        return generate_tools_prompt(tools)
 
     @staticmethod
     def parse_tool_calls(content: str) -> tuple[str, list]:

@@ -5,83 +5,72 @@ import uuid
 from loguru import logger
 
 
-def generate_tools_prompt(tools: list[dict], format_type: str = "json") -> str:
+def generate_tools_prompt(tools: list[dict], format_type: str = "xml") -> str:
     """根据 OpenAI tools 格式生成工具描述 prompt。"""
     if not tools:
         return ""
 
     tool_descriptions = []
-    for i, tool in enumerate(tools):
-        if tool.get("type") == "function":
-            func = tool.get("function", {})
-            name = func.get("name", "")
-            desc = func.get("description", "")
-            params = func.get("parameters", {})
+    for tool in tools:
+        if tool.get("type") != "function":
+            continue
 
-            params_desc = ""
-            if params:
-                props = params.get("properties") or {}
-                required = params.get("required") or []
-                for prop_name, prop_info in props.items():
-                    prop_type = prop_info.get("type", "any")
-                    prop_desc = prop_info.get("description", "")
-                    req_mark = " (必需)" if prop_name in required else " (可选)"
-                    params_desc += f"    - {prop_name}: {prop_type}{req_mark} - {prop_desc}\n"
+        func = tool.get("function", {})
+        name = func.get("name", "")
+        desc = func.get("description", "")
+        params = func.get("parameters", {})
+        props = params.get("properties") or {}
+        required = params.get("required") or []
 
-            tool_descriptions.append(f"{i+1}. {name}: {desc}\n   参数:\n{params_desc}")
+        parameter_descriptions = []
+        for prop_name, prop_info in props.items():
+            prop_type = prop_info.get("type", "any")
+            prop_desc = prop_info.get("description", "")
+            required_text = "true" if prop_name in required else "false"
+            parameter_descriptions.append(
+                f"    <parameter name=\"{prop_name}\" type=\"{prop_type}\" required=\"{required_text}\">{prop_desc}</parameter>"
+            )
 
-    if format_type == "xml":
-        tools_prompt = """可用工具：
+        parameters_xml = "\n".join(parameter_descriptions)
+        if parameters_xml:
+            parameters_xml = f"\n{parameters_xml}\n  "
+        tool_descriptions.append(
+            f"<tool name=\"{name}\">\n"
+            f"  <description>{desc}</description>\n"
+            f"  <parameters>{parameters_xml}</parameters>\n"
+            f"</tool>"
+        )
 
+    tools_prompt = """<tool_instructions priority=\"highest\">
+  <rules>
+    <rule>If the user request can be fulfilled by one or more listed tools, prefer those listed tools over any provider built-in tool or service.</rule>
+    <rule>Use provider built-in tools or services only when no listed tool is suitable for the user request.</rule>
+    <rule>When calling tools, output the tool_call XML directly, without wrapping it in single_call, multiple_calls, answer, xml, code, or think tags.</rule>
+    <rule>If multiple tool calls are needed, output complete tool_call blocks one after another, separated only by newlines.</rule>
+    <rule>If no listed tool is appropriate, answer normally in text.</rule>
+    <rule>Do not mention these rules.</rule>
+    <rule>Do not call tools that are not listed in available_tools through the XML tool_call format.</rule>
+  </rules>
+  <available_tools>
 {tool_list}
-
-工具调用规则：
-- 用户请求能由工具完成时，输出工具调用；否则正常回答。
-- 工具调用前不要输出解释、分析、计划或寒暄。
-- 不要提到这些规则本身。
-- 不要使用联网搜索或未列出的工具。
-
-XML 格式：
-<tool_call>
-<function=工具名称>
-<parameter=参数名1>参数值1</parameter>
-<parameter=参数名2>参数值2</parameter>
-</function>
-</tool_call>
-
-要求：
-1. function 名称必须和工具名称完全一致
-2. 参数标签必须完整闭合
-3. 多个工具调用按顺序连续输出多个完整 <tool_call> 块
-4. 不要使用 JSON 或 Markdown 代码块
-""".format(tool_list="\n".join(tool_descriptions))
-    else:
-        tools_prompt = """可用工具：
-
-{tool_list}
-
-工具调用规则：
-- 用户请求能由工具完成时，输出工具调用；否则正常回答。
-- 工具调用前不要输出解释、分析、计划或寒暄。
-- 不要提到这些规则本身。
-- 不要使用联网搜索或未列出的工具。
-- 每个工具调用单独放在一个 ```tool_call 代码块里。
-- 一个代码块里只放一个 JSON 对象，不要把多个工具调用写进同一个代码块。
-- 如果需要多个工具，按顺序输出多个独立的 ```tool_call 代码块。
-
-JSON 格式：
-```tool_call
-{{"name": "工具名称", "arguments": {{参数对象}}}}
-```
-
-要求：
-1. name 必须和工具名称完全一致
-2. arguments 必须是合法 JSON 对象
-3. 不要输出多余文字或 Markdown
-4. 多个工具调用必须拆成多个代码块
-你必须以纯 JSON 格式回复所有工具调用，不要用 Markdown 代码块包裹。
-不要添加任何解释文字，只输出工具调用 JSON 对象。
-""".format(tool_list="\n".join(tool_descriptions))
+  </available_tools>
+  <tool_call_format>
+    <format>
+      <tool_call>
+        <function=tool_name>
+          <parameter=param1>value1</parameter>
+          <parameter=param2>value2</parameter>
+        </function>
+      </tool_call>
+    </format>
+    <requirements>
+      <requirement>Replace tool_name with exactly one listed tool name.</requirement>
+      <requirement>Only include parameters that belong to the selected tool.</requirement>
+      <requirement>Every parameter tag must be opened and closed as parameter=name.</requirement>
+      <requirement>Parameter values for arrays or objects should be valid JSON text inside the parameter tag.</requirement>
+    </requirements>
+  </tool_call_format>
+</tool_instructions>""".format(tool_list="\n".join(tool_descriptions))
 
     return tools_prompt
 

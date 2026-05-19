@@ -431,7 +431,7 @@ class PostgresClient:
             total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
-                SELECT id, request_id, extract(epoch from created_at) AS time, api_key_name, provider_name,
+                SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path, error
                 FROM request_logs
@@ -441,7 +441,12 @@ class PostgresClient:
                 """,
                 *args,
             )
-        return {"total": total, "rows": [dict(r) for r in rows]}
+        result_rows = []
+        for row in rows:
+            item = dict(row)
+            item["retry_path"] = cls._loads_json(item.get("retry_path"), [])
+            result_rows.append(item)
+        return {"total": total, "rows": result_rows}
 
     @staticmethod
     def _loads_json(value, default=None):
