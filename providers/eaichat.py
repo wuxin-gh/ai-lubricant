@@ -49,21 +49,21 @@ class EaiChatProvider(BaseProvider):
         'X-Eai-Env': 'pubWeb',
         'X-Eai-Mode': 'eai',
         'X-Eai-Source': 'web-eai',
-        'X-Eai-Version': '202050902',
+        'X-Eai-Version': '202060101',
         'X-User-Agent': user_agent,
-        'Yl-Main-Version': '202050902',
+        'Yl-Main-Version': '202060101',
         'Yl-Product-Id': '5',
         "X-Eai-Env-Code": "",
         "X-Eai-Gw-Code": ""
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, **extra):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **extra)
         # cookie 参数直接从配置读取
         self.tenant_id = ''
         self.xuid = uuid.uuid4()
         self.token = None
-        self.sk = None
+        self.ssid = None
 
     @classmethod
     def get_clear_lock(cls) -> asyncio.Lock:
@@ -79,7 +79,7 @@ class EaiChatProvider(BaseProvider):
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
         """初始化认证 - 直接使用配置中的 cookie"""
-        if self.sk is None or self.token is None:
+        if self.ssid is None or self.token is None:
             await self.login()
         if self.tenant_id is None:
             self.tenant_id = await self.get_tenant_info()
@@ -97,7 +97,7 @@ class EaiChatProvider(BaseProvider):
         return False
 
     async def check_me(self):
-        resp = await self.send_request('GET', '/ai/portal/wenc/v1/user/queryUserInfo', is_auth=False)
+        resp = await self.send_request('GET', '/ai/portal/v1/user/queryUserInfo', is_auth=False)
         return resp['resultCode'] == 0
 
     async def send_request(self, method, path, params=None, data=None, is_auth=True):
@@ -112,8 +112,8 @@ class EaiChatProvider(BaseProvider):
                 try:
                     return json.loads(resp_text)
                 except Exception as e:
-                    headers_text = json.dumps(headers, ensure_ascii=False)[:200]
-                    # headers_text = json.dumps(headers, ensure_ascii=False)
+                    # headers_text = json.dumps(headers, ensure_ascii=False)[:200]
+                    headers_text = json.dumps(headers, ensure_ascii=False)
                     params_text = json.dumps(params, ensure_ascii=False)[:200]
                     data_text = json.dumps(data, ensure_ascii=False)[:200]
                     logger.debug(f"{path}, {headers_text = }, \n{params_text = }, \n{data_text = }")
@@ -144,10 +144,10 @@ class EaiChatProvider(BaseProvider):
         "qwen3:32b": "qwen3-32b",
     }
 
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         """获取模型列表"""
         params = {'type': 'all'}
-        resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/queryModels", params)
+        resp = await self.send_request("GET", "/ai/portal/v2/openai/chat/queryModels", params)
         model_list = resp.get('data', [])
 
         models = []
@@ -193,21 +193,65 @@ class EaiChatProvider(BaseProvider):
 
                 model = {
                     "id": alias,
+                    "alias": alias,
+                    "upstream_id": mid,
+                    "key_model": key_model,
                     "name": model_name or alias,
                     "owned_by": "eaichat",
                     "created": int(time.time()),
                     "object": "model",
                     "auto_thinking": metadata.get('hasThinkMode', False),
                     "capabilities": {},
+                    "raw": m,
                 }
-                models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+                models.append(model)
 
         logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
         return models
 
+    async def fetch_model_list(self) -> list[dict]:
+        models = await self.fetch_upstream_model_list()
+        return [apply_model_metadata(self.PROVIDER_NAME, model) for model in models]
+
     async def get_tenant_info(self):
-        resp = await self.send_request("GET", "/ai/portal/wenc/v2/user/queryUserTenantInfo")
+        resp = await self.send_request("GET", "/ai/portal/v2/user/queryUserTenantInfo")
         return resp['data']['data'][0]['tenantId']
+
+    async def upload_file(
+            self,
+            file_content: bytes,
+            filename: str,
+            desk_uuid: str | None = None,
+            content_type: str | None = None,
+    ) -> dict:
+        """Upload a file to EAI Chat vector storage."""
+        await self.init_auth()
+
+        url = f"{self.BASE_URL}/ai/portal/v2/vector/upload"
+        form = aiohttp.FormData()
+        form.add_field("desk_uuid", desk_uuid or f"pubweb_{uuid.uuid4()}")
+        form.add_field(
+            "file",
+            file_content,
+            filename=filename,
+            content_type=content_type or "application/octet-stream",
+        )
+
+        headers = self._build_chat_headers()
+        headers.pop("Content-Type", None)
+        headers["Origin"] = self.BASE_URL
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, data=form, proxy=self.proxy) as response:
+                resp_text = await response.text()
+                try:
+                    return json.loads(resp_text)
+                except Exception as e:
+                    logger.error(
+                        f"{self.PROVIDER_NAME} upload response is not JSON, "
+                        f"status={response.status}, response={resp_text[:500]}"
+                    )
+                    raise e
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
@@ -245,7 +289,7 @@ class EaiChatProvider(BaseProvider):
         }
         self.apply_common_payload_params(data, kwargs)
 
-        url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
+        url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
         headers = self._build_chat_headers(data=send_data)
 
@@ -275,14 +319,16 @@ class EaiChatProvider(BaseProvider):
                 if not event_data:
                     continue
 
+                # 任何事件只要带 conversation_id 就更新（state 事件 / 内容 chunk 顶层都可能出现）
+                conv_id = event_data.get('conversation_id', '')
+                if conv_id:
+                    conversation_id = conv_id
+
                 choices = event_data.get("choices", [])
                 if not choices:
-                    # 可能是状态事件（如 conversation_id, status 等）
+                    # state 事件（begin / generating / complete 等）
                     status = event_data.get("status", "")
                     if status:
-                        conv_id = event_data.get('conversation_id', '')
-                        if conv_id:
-                            conversation_id = conv_id
                         logger.debug(
                             f"[EaiChat] SSE status event: status={status}, conversation_id={conv_id}")
                     continue
@@ -363,7 +409,7 @@ class EaiChatProvider(BaseProvider):
         }
         self.apply_common_payload_params(data, kwargs)
 
-        url = f"{self.BASE_URL}/ai/portal/wenc/v3/openai/chat/completions"
+        url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
         headers = self._build_chat_headers(data=send_data)
 
@@ -396,11 +442,13 @@ class EaiChatProvider(BaseProvider):
                 if not event_data:
                     continue
 
+                # 任何事件只要带 conversation_id 就更新（state 事件 / 内容 chunk 顶层都可能出现）
+                conv_id = event_data.get('conversation_id', '')
+                if conv_id:
+                    conversation_id = conv_id
+
                 choices = event_data.get("choices", [])
                 if not choices:
-                    conv_id = event_data.get('conversation_id', '')
-                    if conv_id:
-                        conversation_id = conv_id
                     continue
 
                 # 非流式响应用 message，流式用 delta，两者都尝试
@@ -459,9 +507,9 @@ class EaiChatProvider(BaseProvider):
         if is_signature:
             headers['Web-Random'] = random_str = uuid.uuid4().hex[:8]
             headers['Web-Timestamp'] = timestamp = str(int(time.time() * 1000) + 1)
-            headers['Cookie'] = f'YL-Token={self.token};'
-            signature = self.generate_signature(random_str, timestamp, params, data)
-            headers['Web-Signature'] = signature
+            headers['Cookie'] = f'YL-Token={self.token};YL-Ssid={self.ssid}; '
+            # signature = self.generate_signature(random_str, timestamp, params, data)
+            # headers['Web-Signature'] = signature
         return headers
 
     def generate_signature(self, random_str, timestamp, params=None, data=None):
@@ -497,7 +545,7 @@ class EaiChatProvider(BaseProvider):
         """异步删除单个对话，不影响前端响应"""
         try:
             params = {'conversationId': conversation_id}
-            resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
+            resp = await self.send_request("GET", "/ai/portal/v2/openai/chat/removeConversation", params)
             if resp.get('resultCode') == 0:
                 logger.debug(f"[EaiChat] 删除对话成功: {conversation_id}")
             else:
@@ -516,7 +564,7 @@ class EaiChatProvider(BaseProvider):
             删除的对话数量（成功返回 1，失败返回 0）
         """
         params = {'isClearAll': 'true'}
-        resp = await self.send_request("GET", "/ai/portal/wenc/v2/openai/chat/removeConversation", params)
+        resp = await self.send_request("GET", "/ai/portal/v2/openai/chat/removeConversation", params)
         if resp.get('resultCode') != 0:
             logger.error(f"{self.username}清除历史对话失败")
         return 1 if resp.get('resultCode') == 0 else 0
@@ -524,27 +572,27 @@ class EaiChatProvider(BaseProvider):
     async def login(self):
         ticket = await JdbcClient.redis.get(f'{self.redis_prefix}:ticket')
         token = await JdbcClient.redis.get(f'{self.redis_prefix}:token')
-        sk = await JdbcClient.redis.get(f'{self.redis_prefix}:sk')
-        if token is not None and sk is not None:
+        ssid = await JdbcClient.redis.get(f'{self.redis_prefix}:ssid')
+        # if token is not None and sk is not None:
+        if ssid is not None and token is not None:
             self.token = token
-            self.sk = sk
+            self.ssid = ssid
             if await self.check_me():
                 return
             self.token = None
-            self.sk = None
-        logger.debug(f"{ticket = }, {token = }, {sk = }")
+            self.ssid = None
         if ticket is None:
             ticket = await self.get_ticket()
-            token, sk = await self.ticket_authorize(ticket)
+            token, ssid = await self.ticket_authorize(ticket)
         else:
-            token, sk = await self.ticket_authorize(ticket)
+            token, ssid = await self.ticket_authorize(ticket)
             if token is None:
                 ticket = await self.get_ticket()
-                token, sk = await self.ticket_authorize(ticket)
+                token, ssid = await self.ticket_authorize(ticket)
         if token is None:
             raise TypeError(f'{self.username}登录失败，获取token失败')
         self.token = token
-        self.sk = sk
+        self.ssid = ssid
 
     async def get_ticket(self):
         url = self.LOGIN_URL + "/cloudB/dy/iam/api/auth/iam/login"
@@ -594,17 +642,17 @@ class EaiChatProvider(BaseProvider):
         return None
 
     async def ticket_authorize(self, ticket):
-        sys_info = await self.get_sys_info()
-        ssopk, ssopkid = sys_info['ssopk'], sys_info['ssopkid']
-        raw_client_key, client_key = self.generate_client_key(ssopk)
+        # sys_info = await self.get_sys_info()
+        # ssopk, ssopkid = sys_info['ssopk'], sys_info['ssopkid']
+        # raw_client_key, client_key = self.generate_client_key(ssopk)
 
         data = {
             'loginType': 'iamTicket',
             'clientId': 'eaiapp',
             'iamTicket': ticket,
             'redirectUri': 'https://eaichat.ctyun.cn:443/chat/#/aichat',
-            'clientKeyId': ssopkid,
-            'clientKey': client_key
+            # 'clientKeyId': ssopkid,
+            # 'clientKey': client_key
         }
         headers = self._build_chat_headers()
         headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
@@ -615,13 +663,15 @@ class EaiChatProvider(BaseProvider):
                 resp = json.loads(resp_text)
                 if resp.get('resultCode') != 0:
                     return None, None
-                sessionKey = resp['data']['sessionKey']
+                # sessionKey = resp['data']['sessionKey']
                 token = response.cookies.get('YL-Token').value
-        sk = self.decrypt_skcache(sessionKey, raw_client_key)
-        await JdbcClient.redis.set(f'model-api:eaichat:{self.username}:token', token, ex=7 * 24 * 3600)
-        await JdbcClient.redis.set(f'model-api:eaichat:{self.username}:sk', sk, ex=7 * 24 * 3600)
+                ssid = response.cookies.get('YL-Ssid').value
+        # sk = self.decrypt_skcache(sessionKey, raw_client_key)
+        await JdbcClient.redis.set(f'{self.redis_prefix}:token', token, ex=7 * 24 * 3600)
+        if ssid:
+            await JdbcClient.redis.set(f'{self.redis_prefix}:ssid', ssid, ex=7 * 24 * 3600)
         logger.debug(f"{self.username} 账号登录成功")
-        return token, sk
+        return token, ssid
 
     async def get_sys_info(self):
         headers = self._build_chat_headers()
@@ -678,105 +728,4 @@ class EaiChatProvider(BaseProvider):
         return plaintext.decode('utf-8')
 
 
-async def main():
-    token = "eyJraWQiOiJIUzI1Ni0yMDIzLTA2LTEzLTAwIiwidHlwIjoiSldUIiwiYWxnIjoiSFMyNTYifQ.eyJjbGllbnRJZCI6ImVhaWFwcCIsInJvbGUiOiJsb2dpblVzZXIiLCJwcm9kdWN0SWQiOjUsInJlc291cmNlIjoid2ViIiwiaXNzIjoiY3RnLnlpbGlhbi5zc28iLCJpYW1FbnZJZCI6MCwiZXhwIjoxNzc3OTkwOTY3LCJ0b2tlbiI6IllMLVNTT0lBTS1hMDIzOTY0YTU1MjQ0MGY1ODRhZmU1M2ZjNmQxZDNmZiJ9.KJR617glGGIvRix7-X_zx-ZQV8j9oxjcL8P4RvdG0hQ"
-    sk = "b95852060ab241f8aa4b99af55aaeadf"
-    USERNAME = "18668172265"
-    password = 'A@1866817'
 
-    await JdbcClient.ping()
-
-    provider = EaiChatProvider(
-        username=USERNAME,
-        password=password,
-    )
-    print(await provider.init_auth())
-    print(await provider.check_auth())
-
-    await provider.clear_conversations()
-
-    # 2. 获取模型列表
-    print("=" * 60)
-    print("Step 2: 获取模型列表")
-    print("=" * 60)
-    models = await provider.fetch_model_list()
-    print(f"✅ 获取到 {len(models)} 个模型({[i['name'] for i in models]})")
-    logger.debug(models)
-
-    print("=" * 60)
-    print("Step 4: 流式聊天测试")
-    print("=" * 60)
-
-    test_model = models[0]['id']
-    # test_messages = [{"role": "user", "content": "你好，请简单介绍一下你自己"}]
-    test_messages = [
-        {"role": "system", "content": "你是一个专业的Python编程助手"},
-        {"role": "user", "content": "什么是装饰器？"},
-        {"role": "assistant", "content": "装饰器是Python中一种用于修改函数行为的语法糖..."},
-        {"role": "user", "content": "请给我一个简单的装饰器示例"}
-    ]
-
-    test_messages = [{"role": "user", "content": "今天北京天气怎么样？"}]
-
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "description": "获取指定城市的天气信息",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "city": {
-                            "type": "string",
-                            "description": "城市名称，如：北京、上海"
-                        },
-                        "unit": {
-                            "type": "string",
-                            "enum": ["celsius", "fahrenheit"],
-                            "description": "温度单位"
-                        }
-                    },
-                    "required": ["city"]
-                }
-            }
-        }
-    ]
-
-    print(f"  测试模型: {test_model}")
-    print(f"  测试消息: {test_messages}")
-    print(f"  开始流式输出:\n")
-
-    try:
-        full_content = ""
-        full_thinking = ""
-        async for chunk in provider.chat(test_model, test_messages, tools=tools):
-            logger.debug(chunk)
-            if chunk.get("thinking"):
-                full_thinking += chunk["thinking"]
-                print(f"[思考] {chunk['thinking']}")
-            if chunk.get("content"):
-                full_content += chunk["content"]
-                print(f"[内容] {chunk['content']}")
-        print(f"\n✅ 流式聊天完成")
-        print(f"  总内容长度: {len(full_content)}")
-        print(f"  总思考长度: {len(full_thinking)}")
-    except Exception as e:
-        print(f"❌ 流式聊天失败: {traceback.format_exc()}")
-
-    # 5. 清除对话
-    print("=" * 60)
-    print("Step 5: 清除所有对话")
-    print("=" * 60)
-    try:
-        result = await provider.clear_conversations()
-        print(f"✅ 清除对话结果: {result}")
-    except Exception as e:
-        print(f"❌ 清除对话失败: {e}")
-
-
-# ==================== 调试脚本 ====================
-if __name__ == "__main__":
-    # print(decrypt_skcache('HqvXq1qdIFoStTw0r0v39B6/Lz7HaQhKDjADU0Ou4nn2pwMaeU5xCWjHO9Si z5nw', "8St~O?{;,sc}~+4v"))
-    # print(decrypt_sysinfo("39BvvmrbP7UzKvS7u4zsITtar4Oh4F77EZ7X3ED05oEwQOoKFR62UhOq+vAHVYfEvNOjg8NCRPYl\r\nyLrsAdH0VGmJpnoMlevBPBgCF7KdXX6SPQZveecfnLWCwaAufErkXTx2FA5sEpCfQdSlbDOScg3j\r\nxqHUY6BymMuYpqvHUAjTgkI+3TsksbcZu/1gvUE32DJominenAoesMNJxzusNVg8yADPWaGIqc/F\r\ndrXvW6/Q1NxBvISt6qNeyE5oGGe1FNrrz0Orh4R8HwsqSF73iKK+naShI2jg99jouaQD0H4ed7FY\r\naaD9+rBnJvndMqaxGCnIF5fPV9hUnX+YNVEzKJsEqbJDCp014BC/XUhKF/IkvaGIWlxrIC+wxjrL\r\nkekoDoVrdAhbTEvzrOppGxJ3xEaBRVHWwZMQmW7Hnuh8URMKgFvVM1vGAoMnRL+T59xNT72NqvMC\r\niHGyF4ouWv8DEztar4Oh4F77EZ7X3ED05oEwQOoKFR62UhOq+vAHVYfEvNOjg8NCRPYlyLrsAdH0\r\nVGmJpnoMlevBPBgCF7KdXX6XCeK05gtV/a76tFLnIgHfmbLC3Bqx+LY7b4Y+mO5+I3IWvsX9M8px\r\nZN9eLLctZqn1fqUtMXMuypHaeH5xI+M8NiORaH/zUOUyOGZjzl4+pxKtQHrPZoC4xRSVqD1ilclo\r\n78kpIS0nDFMhA/76svHN0HU9jUVjFqR+9b0Cudr6449DBayJS4R5T5TAAZwTdGCpCBBQjxvSbqQ3\r\n1cTgBKKqBB+myxNkv1eXNFo0OTmoF0vsN8TmoIcCuUQ0bfcv6xcGcJlOZI2+rK5b28ORP94Q3thN\r\njQpMUsmMaWoWrRLlxK5nKIYjEYf3tW1JEs18Gof9lR6bsoEcA6UKtmB2fXws2+dsDbkKY2Wsh26D\r\nJUfOvZULbu2OZ1GXWDVr6fFm5KQhUJ/adYKo4MOO8FGQZEDB3UU7gjc21bi6nKRe5dviYD2PehQg\r\nJ8On5se59TzDSCdAAInLXILJ1TaOz1ZLRLaPLmqEbt+E0lzsX+BCHUjM24m+bCRlbFP0bULPm5vN\r\naBOGkz5GaXrsFrC4FRgEEpn/vpUePRtCQVfwimCjKLOUFg=="))
-    asyncio.run(main())

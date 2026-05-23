@@ -29,11 +29,19 @@ class QwenProvider(BaseProvider):
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.token = None
         self._cookie_key = f"model-api:qwen:{username}"
         self._hashed_password = hashlib.sha256(password.encode('utf-8')).hexdigest()
         self._last_thinking_summary = ""
+
+    async def _clear_auth_token(self) -> None:
+        """Clear the in-memory and cached Qwen token."""
+        self.token = None
+        try:
+            await JdbcClient.redis.delete(self._cookie_key)
+        except Exception:
+            logger.warning(f"Qwen {self.username} clear token cache failed: {traceback.format_exc()}")
 
     # ==================== 内部方法 ====================
     def _build_auth_headers(self) -> dict:
@@ -66,7 +74,10 @@ class QwenProvider(BaseProvider):
             if token is not None:
                 logger.debug(f"Qwen {self.username} login success")
                 self.token = token
-                return True
+                if is_check and not await self.check_auth():
+                    await self._clear_auth_token()
+                else:
+                    return True
 
         url = f"{self.BASE_URL}/api/v2/auths/signin"
         data = {
@@ -97,7 +108,19 @@ class QwenProvider(BaseProvider):
             logger.debug(resp_text)
             return False
 
+    @staticmethod
+    def _is_auth_expired_response(resp: dict | None) -> bool:
+        if not isinstance(resp, dict):
+            return False
+        data = resp.get("data")
+        if not isinstance(data, dict):
+            return False
+        code = str(data.get("code") or "").lower()
+        details = str(data.get("details") or "").lower()
+        return code == "unauthorized" or "token has expired" in details
+
     async def send_request(self, method, path, **kwargs):
+        retry_auth = kwargs.pop("retry_auth", True)
         headers = self._build_auth_headers()
 
         resp_text = ""
@@ -108,6 +131,11 @@ class QwenProvider(BaseProvider):
                     resp = json.loads(await response.text())
                     if resp.get('success') is False:
                         logger.warning(f"{self.username} 发送请求失败，返回结果: {resp}")
+                        if retry_auth and self._is_auth_expired_response(resp):
+                            logger.info(f"Qwen {self.username} token expired, refreshing auth and retrying {method} {path}")
+                            await self._clear_auth_token()
+                            if await self.init_auth(is_force=True):
+                                return await self.send_request(method, path, retry_auth=False, **kwargs)
                     return resp
         except Exception:
             logger.error(f"Qwen {self.username} send {method} request {path}, {kwargs},发送请求失败: {traceback.format_exc()}")
@@ -128,20 +156,31 @@ class QwenProvider(BaseProvider):
         """获取模型列表"""
         await self.init_auth()
         resp = await self.send_request("GET", "/api/models", )
+        raw_models = resp.get("data") if isinstance(resp, dict) else []
         return [
-            apply_model_metadata(self.PROVIDER_NAME, {
-                "id": m["id"], "name": m.get("name", m["id"]),
-                "max_context_tokens": m.get('meta', {}).get('max_context_length'),
-                "max_tokens": m.get('meta', {}).get('max_context_length'),
-                'owned_by': 'qwen',
-                "object": "model",
-                "created": int(time.time()),
-                'auto_search': m.get('meta', {}).get('auto_search', False),
-                'auto_thinking': m.get('meta', {}).get('auto_thinking', False),
-                'capabilities': m.get('meta', {}).get('capabilities', {}),
-                'multimodal': m.get('meta', {}).get('modality', ["text"]),
-                'function_calling': True,
-            }) for m in resp['data']]
+            self._normalize_qwen_model(m)
+            for m in raw_models
+            if isinstance(m, dict)
+        ]
+
+    def _normalize_qwen_model(self, m: dict) -> dict:
+        info = m.get("info") if isinstance(m.get("info"), dict) else {}
+        meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
+        normalized = {
+            "id": m["id"],
+            "name": m.get("name", m["id"]),
+            "max_context_tokens": meta.get("max_context_length") or meta.get("max_context_tokens"),
+            "max_tokens": meta.get("max_summary_generation_length") or meta.get("max_generation_length") or meta.get("max_context_length"),
+            "owned_by": "qwen",
+            "object": "model",
+            "created": int(time.time()),
+            "auto_search": meta.get("auto_search", False),
+            "auto_thinking": meta.get("auto_thinking", False),
+            "capabilities": meta.get("capabilities", {}),
+            "multimodal": meta.get("modality", ["text"]),
+            "function_calling": True,
+        }
+        return apply_model_metadata(self.PROVIDER_NAME, normalized)
 
     def _build_feature_config(self, kwargs: dict) -> dict:
         thinking_mode = kwargs.get('thinking_mode', "Fast")
@@ -409,11 +448,12 @@ class QwenProvider(BaseProvider):
     async def clear_conversations(self, max_age_hours: int = 2):
         resp = await self.send_request("GET", "/api/v2/chats/", params={'page': 1, 'exclude_project': 'true'})
         conversations = resp['data']
-        if isinstance(conversations, list) is False:
+        if not isinstance(conversations, list):
             logger.error(resp)
+            return 0
         if len(conversations) == 0:
             logger.info(f"[qwen.clear] {self.username} no conversations")
-            return
+            return 0
 
         # 找出过期的对话
         cutoff_time = time.time() - max_age_hours * 3600
@@ -423,7 +463,13 @@ class QwenProvider(BaseProvider):
             update_time = conv.get('updateTime', '')
             if not update_time:
                 continue
-            if update_time < cutoff_time:
+            try:
+                # 解析 ISO 格式时间字符串为时间戳
+                from datetime import datetime
+                ts = datetime.fromisoformat(update_time.replace('Z', '+00:00')).timestamp()
+            except (ValueError, TypeError):
+                continue
+            if ts < cutoff_time:
                 resp = await self.send_request("DELETE", f"/api/v2/chats/{conv['id']}")
                 if not resp.get('success'):
                     logger.warning(f"[qwen.clear] {self.username} delete failure")
@@ -465,17 +511,4 @@ Qwen = QwenProvider
 
 from message_utils import generate_completion_id
 
-
-async def main():
-    await JdbcClient.ping()
-    qwen = QwenProvider("wx1@comic.xin", "wuxin@123")
-    await qwen.init_auth()
-    logger.debug(qwen.token)
-    logger.debug(await qwen.fetch_model_list())
-    logger.debug(await qwen.check_auth())
-    logger.debug(await qwen.clear_conversations())
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
 

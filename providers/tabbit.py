@@ -28,7 +28,7 @@ class TabbitProvider(BaseProvider):
     def __init__(self, username: str = "", password: str = "", proxy: str = None,
                  client_id: str = "", client_secret: str = "", refresh_token: str = "",
                  model_aliases: dict = None, model_whitelist: list[str] = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.client_id = client_id or "2dd8eb4c1ed9c344d173"
         self.client_secret = client_secret or "fa03b81f164397addeea1551265f2e1e21183ecc"
         self.refresh_token = refresh_token
@@ -191,7 +191,7 @@ class TabbitProvider(BaseProvider):
                 return display_name
         return model_id
 
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         await self.init_auth(True)
         if not self.access_token:
             return []
@@ -216,8 +216,6 @@ class TabbitProvider(BaseProvider):
             alias = self.model_aliases.get(display_name, display_name)
 
             # 白名单过滤
-            if self.model_whitelist and alias not in self.model_whitelist and display_name not in self.model_whitelist:
-                continue
             if alias in seen_aliases:
                 continue
             seen_aliases.add(alias)
@@ -226,18 +224,26 @@ class TabbitProvider(BaseProvider):
 
             model = {
                 "id": alias,
+                "alias": alias,
+                "upstream_id": display_name,
                 "name": display_name,
                 "owned_by": "tabbit",
                 "created": int(time.time()),
                 "object": "model",
                 "auto_thinking": item.get("support_thinking", False),
                 "capabilities": {},
+                "raw": item,
             }
-            models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+            models.append(model)
         logger.info(f"[Tabbit] 获取到 {len(models)} 个模型")
         return models
 
     # ==================== 聊天接口 ====================
+
+    async def fetch_model_list(self) -> list[dict]:
+        models = await self.fetch_upstream_model_list()
+        models = self.apply_model_whitelist(models)
+        return [apply_model_metadata(self.PROVIDER_NAME, model) for model in models]
 
     async def _create_chat_session(self) -> str:
         """通过 Next.js RSC 请求创建真实的聊天会话，获取 session_id"""
@@ -450,73 +456,3 @@ class TabbitProvider(BaseProvider):
         return headers
 
 
-async def main():
-    """测试脚本"""
-    import sys, traceback
-    from rd import JdbcClient
-
-    await JdbcClient.ping()
-
-    cfg = {
-        "username": "user_a1b1bc1c1139",
-        "client_id": "2dd8eb4c1ed9c344d173",
-        "client_secret": "fa03b81f164397addeea1551265f2e1e21183ecc",
-        "refresh_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJuYW1lIjoidXNlcl9hMWIxYmMxYzExMzkiLCJpZCI6IjUyNDI3OTgxLTE3MDYtNGI3Mi1hZTJiLWM4ZGM2ZWJiMmIxOSIsInRva2VuVHlwZSI6InJlZnJlc2gtdG9rZW4iLCJ0YWciOiIiLCJzY29wZSI6InRhYiIsImF6cCI6IjJkZDhlYjRjMWVkOWMzNDRkMTczIiwiaXNzIjoiaHR0cHM6Ly93ZWIudGFiLWJyb3dzZXIuY29tIiwic3ViIjoiNTI0Mjc5ODEtMTcwNi00YjcyLWFlMmItYzhkYzZlYmIyYjE5IiwiYXVkIjpbIjJkZDhlYjRjMWVkOWMzNDRkMTczIl0sImV4cCI6MTc4MDg5NjA0NCwibmJmIjoxNzc4MzA0MDQ0LCJpYXQiOjE3NzgzMDQwNDQsImp0aSI6ImFkbWluLzc2ODVjYmMzLTc1ZjktNDNhZS04YzdjLTdiZGFkNjMwNzNkNyJ9.S-EId3QR6ETBvBlAuUHP31pMT5DmRL9H9ZCIzwOW5wnlF58quo5MIE0dkvMIbCypRJAOr-yb8ewBpVgIydSBjfiaDH2MWazpVAEofsCF5p7S2nyPru87i5Qf7R40vHhlD4jr-ZQGy4_nCxGIjqaghUh6IphHsq_ilB-abc3Kl3SEwo8gOoA6RYI6y45c2YvZrxbIauzy0W5cO_56NhdkAWfNlmGEVgmyKXj56c1hnMS1J08pvBtKQdcbAUlc23YpBkfklRg2VW9udsuYRBg28a8eZWHgLFoXmqfC6CBw6zwkGIWnRmJBAn0Ph8KRqeO5hlPQv3IHVlxx3aY4Uj6vDll6juLraU6MJMp_XLVmcBh9vYIbArPfNJrDctv8-Wn6vmMBaCLqYrgyIVlcTuVdfIIkVil6HDvUe1YTz5CEFJRs25o-EjbGSgE-PoBvRGu8JqsrfRN9czTgHZ0DCsxlMjXvaz_mL9zOcBCJ-ecOw-xoQhVMDpfCIO-MNzMmIi4lEtZrlLAjOVWJsgALfjvQe9aJdwZNjmgLMI_qocBjWUlnS_j9-PsIKVyObBKROtHq5cWZxAstKqcSspSlwPlXMNtUub7wEs49bSNj0iilDJlyLnsjYsbabEYNFJsycZSVxcl1ntUOsJfKKgerl9BXaW6PMDzQwRJViIPS_fIheVk",
-    }
-
-    provider = TabbitProvider(**cfg)
-
-    print("=" * 60)
-    print("Step 1: 初始化认证")
-    print("=" * 60)
-    ok = await provider.init_auth()
-    print(f"初始化: {ok}")
-    print(f"access_token: {provider.access_token[:80] if provider.access_token else 'None'}...")
-
-    print("=" * 60)
-    print("Step 2: 检查认证状态")
-    print("=" * 60)
-    print(f"认证状态: {await provider.check_auth()}")
-
-    print("=" * 60)
-    print("Step 3: 获取模型列表")
-    print("=" * 60)
-    models = await provider.fetch_model_list()
-    print(f"获取到 {len(models)} 个模型: {[m['id'] for m in models]}")
-
-    print("=" * 60)
-    print("Step 4: 流式聊天测试")
-    print("=" * 60)
-    test_model = "DeepSeek-V4-Pro"
-    test_messages = [{"role": "user", "content": "你好，用一句话介绍你自己"}]
-    print(f"模型: {test_model}")
-    print(f"流式输出:\n")
-
-    try:
-        full_content = ""
-        full_thinking = ""
-        async for chunk in provider.chat(test_model, test_messages, thinking_enabled=True):
-            if isinstance(chunk, str):
-                # BaseProvider.chat() 流式模式 yield SSE 字符串
-                content, thinking, _ = BaseProvider.parse_sse_data(chunk)
-                if thinking:
-                    full_thinking += thinking
-                    print(f"[思考] {thinking}", end='', flush=True)
-                if content:
-                    full_content += content
-                    print(f"{content}", end='', flush=True)
-            elif isinstance(chunk, dict):
-                if chunk.get("thinking"):
-                    full_thinking += chunk["thinking"]
-                    print(f"[思考] {chunk['thinking']}", end='', flush=True)
-                if chunk.get("content"):
-                    full_content += chunk["content"]
-                    print(f"{chunk['content']}", end='', flush=True)
-        print(f"\n\n✅ 完成, 内容: {len(full_content)}字, 思考: {len(full_thinking)}字")
-    except Exception as e:
-        print(f"\n❌ 失败: {traceback.format_exc()}")
-
-
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())

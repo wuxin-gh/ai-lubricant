@@ -6,10 +6,12 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 import config
@@ -19,6 +21,7 @@ from rate_limiter import RateLimiter, ModelClientPool
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode
 from rd import JdbcClient
 from db import PostgresClient
+BASE_DIR = Path(__file__).resolve().parent
 
 
 # Token 使用统计
@@ -111,7 +114,29 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(admin_router)
+
+
+@app.get("/project-docs")
+async def project_docs():
+    return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
+
+
+@app.get("/project-docs/raw/{doc_path:path}")
+async def project_docs_raw(doc_path: str):
+    docs_root = (BASE_DIR / "docs").resolve()
+    plans_root = (BASE_DIR / "plans").resolve()
+    if doc_path.startswith("plans/"):
+        path = (plans_root / doc_path.removeprefix("plans/")).resolve()
+        allowed_root = plans_root
+    else:
+        path = (docs_root / doc_path).resolve()
+        allowed_root = docs_root
+    if allowed_root not in path.parents or path.suffix.lower() != ".md" or not path.exists():
+        raise HTTPException(status_code=404, detail="document not found")
+    with path.open("r", encoding="utf-8") as f:
+        return PlainTextResponse(f.read(), media_type="text/markdown; charset=utf-8")
 
 
 async def validate_api_key(api_key: Optional[str]) -> bool:
@@ -122,15 +147,14 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
     if not api_key:
         raise HTTPException(status_code=401, detail="缺少 API Key")
 
-    if not config.Config.get_api_key_config(api_key):
+    apikey = config.Config.get_api_key_config(api_key, include_disabled=True)
+    if not apikey:
         raise HTTPException(status_code=401, detail="无效的 API Key")
 
-    apikey = config.Config.get_api_key_config(api_key)
     if apikey and apikey.get("disabled"):
         raise HTTPException(status_code=403, detail="API Key 已被禁用")
 
     # 检查速率限制
-    await RateLimiter.acquire(api_key)
     return True
 
 
@@ -145,6 +169,23 @@ async def _extract_api_key(request: Request, authorization: Optional[str], suppo
 
     await validate_api_key(api_key)
     return api_key
+
+
+async def _acquire_api_key_limit(request: Request, api_key: str | None) -> None:
+    if api_key and config.Config.api_keys_enabled():
+        request.state.api_key_limit_lease = await RateLimiter.acquire(api_key)
+
+
+async def _release_api_key_limit(request: Request) -> None:
+    lease = getattr(request.state, "api_key_limit_lease", None)
+    if lease:
+        request.state.api_key_limit_lease = None
+        await RateLimiter.release(lease)
+
+
+async def _record_api_key_usage(api_key: str | None, usage: dict) -> None:
+    if api_key:
+        await RateLimiter.record_usage(api_key, usage.get("total_tokens", 0))
 
 
 def _validate_chat_request(body: dict, api_key: str | None = None):
@@ -532,6 +573,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     body = await request.json()
     model, messages = _validate_chat_request(body, api_key)
+    await _acquire_api_key_limit(request, api_key)
 
     stream = body.get("stream", False)
     kwargs = _build_openai_kwargs(body)
@@ -592,6 +634,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     "error": error,
                 }
                 log_data.update(_usage(usage_body, body))
+                await _record_api_key_usage(api_key, log_data)
+                await _release_api_key_limit(request)
                 _schedule_log_request(log_data)
 
         return StreamingResponse(
@@ -627,12 +671,14 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             "response_headers": _upstream_response_headers(retry_path),
             "error": str(e),
         })
+        await _release_api_key_limit(request)
         raise
 
     retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
     usage_for_stats = _usage(result, body)
+    await _record_api_key_usage(api_key, usage_for_stats)
     if api_key:
         update_token_stats(
             api_key,
@@ -676,6 +722,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         "response_headers": _upstream_response_headers(retry_path),
     })
 
+    await _release_api_key_limit(request)
     return JSONResponse(result)
 
 
@@ -808,6 +855,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     body = await request.json()
     model, _ = _validate_chat_request(body, api_key)
+    await _acquire_api_key_limit(request, api_key)
 
     # 客户端原始请求统计
     client_messages = body.get("messages", [])
@@ -910,6 +958,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     "error": error,
                 }
                 log_data.update(_usage(usage_body, body))
+                await _record_api_key_usage(api_key, log_data)
+                await _release_api_key_limit(request)
                 _schedule_log_request(log_data)
 
         return StreamingResponse(
@@ -944,12 +994,14 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             "response_headers": _upstream_response_headers(retry_path),
             "error": str(e),
         })
+        await _release_api_key_limit(request)
         raise
     retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
     anthropic_result = openai_to_anthropic_response(result, model)
     usage_for_stats = _usage(anthropic_result, body)
+    await _record_api_key_usage(api_key, usage_for_stats)
     if api_key:
         update_token_stats(
             api_key,
@@ -990,6 +1042,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         "request_headers": request_headers,
         "response_headers": _upstream_response_headers(retry_path),
     })
+    await _release_api_key_limit(request)
     return JSONResponse(anthropic_result)
 
 
@@ -1062,11 +1115,7 @@ async def images_generations(request: Request, authorization: Optional[str] = He
     """OpenAI 图片生成接口"""
 
     # 提取 API Key
-    api_key = None
-    if authorization and authorization.startswith("Bearer "):
-        api_key = authorization[7:]
-
-    await validate_api_key(api_key)
+    api_key = await _extract_api_key(request, authorization)
 
     body = await request.json()
 
@@ -1079,6 +1128,7 @@ async def images_generations(request: Request, authorization: Optional[str] = He
         raise HTTPException(status_code=400, detail="缺少 prompt 参数")
 
     # 获取可用客户端
+    await _acquire_api_key_limit(request, api_key)
     client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model)
 
     try:
@@ -1098,6 +1148,7 @@ async def images_generations(request: Request, authorization: Optional[str] = He
             raise HTTPException(status_code=400, detail=f"渠道 {provider_name} 不支持图片生成")
     finally:
         await account_client.release()
+        await _release_api_key_limit(request)
 
 
 if __name__ == "__main__":

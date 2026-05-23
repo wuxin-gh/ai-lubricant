@@ -1,8 +1,10 @@
 """速率限制和账号池管理"""
 import asyncio
+import hashlib
 import random
 import time
 import traceback
+import uuid
 from collections import defaultdict
 from typing import Optional
 
@@ -10,11 +12,13 @@ from fastapi import HTTPException
 from loguru import logger
 
 import config
+from limits import LimitManager
+from limits.backend import RedisLimitBackend
 from notice import NoticeUtil
 from providers.base import BaseProvider
 
 
-class RateLimiter:
+class LegacyRateLimiter:
     """API Key 速率限制器"""
 
     _minute_requests: dict[str, list[float]] = defaultdict(list)
@@ -42,14 +46,16 @@ class RateLimiter:
                 t for t in cls._day_requests[api_key] if now - t < 86400
             ]
 
-            if len(cls._minute_requests[api_key]) >= rpm:
+            if rpm > 0 and len(cls._minute_requests[api_key]) >= rpm:
                 return False
 
-            if len(cls._day_requests[api_key]) >= rpd:
+            if rpd > 0 and len(cls._day_requests[api_key]) >= rpd:
                 return False
 
-            cls._minute_requests[api_key].append(now)
-            cls._day_requests[api_key].append(now)
+            if rpm > 0:
+                cls._minute_requests[api_key].append(now)
+            if rpd > 0:
+                cls._day_requests[api_key].append(now)
             return True
 
     @classmethod
@@ -185,6 +191,201 @@ class RedisRateTracker:
         return True
 
 
+class RateLimiter:
+    """API Key request, token, and concurrency limiter."""
+
+    _request_events: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    _token_events: dict[str, dict[str, list[tuple[float, int]]]] = defaultdict(lambda: defaultdict(list))
+    _in_flight: dict[str, int] = defaultdict(int)
+    _lock = asyncio.Lock()
+    REQUEST_WINDOWS = {
+        "requests_per_minute": ("rpm", 60),
+        "requests_per_5h": ("rp5h", 5 * 3600),
+        "requests_per_day": ("rpd", 86400),
+        "requests_per_week": ("rpw", 7 * 86400),
+    }
+    TOKEN_WINDOWS = {
+        "tokens_per_minute": ("tpm", 60),
+        "tokens_per_day": ("tpd", 86400),
+        "tokens_per_week": ("tpw", 7 * 86400),
+    }
+
+    @classmethod
+    def _subject(cls, api_key: str) -> str:
+        return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:32]
+
+    @classmethod
+    def _limits(cls, api_key: str) -> dict:
+        rate_config = config.Config.get_api_key_rate_limit(api_key)
+        return {
+            "requests_per_minute": int(rate_config.get("requests_per_minute", rate_config.get("rpm", 60)) or 0),
+            "requests_per_5h": int(rate_config.get("requests_per_5h", rate_config.get("requests_per_5_hours", 0)) or 0),
+            "requests_per_day": int(rate_config.get("requests_per_day", rate_config.get("rpd", 1000)) or 0),
+            "requests_per_week": int(rate_config.get("requests_per_week", rate_config.get("rpw", 0)) or 0),
+            "tokens_per_minute": int(rate_config.get("tokens_per_minute", rate_config.get("tpm", 0)) or 0),
+            "tokens_per_day": int(rate_config.get("tokens_per_day", rate_config.get("tpd", 0)) or 0),
+            "tokens_per_week": int(rate_config.get("tokens_per_week", rate_config.get("tpw", 0)) or 0),
+            "concurrent_requests": int(rate_config.get("concurrent_requests", rate_config.get("concurrent", 0)) or 0),
+        }
+
+    @staticmethod
+    def _prune(values: list[float], now: float, window_seconds: int) -> list[float]:
+        return [t for t in values if now - t < window_seconds]
+
+    @staticmethod
+    def _prune_tokens(values: list[tuple[float, int]], now: float, window_seconds: int) -> list[tuple[float, int]]:
+        return [(t, n) for t, n in values if now - t < window_seconds]
+
+    @classmethod
+    async def check(cls, api_key: str) -> bool:
+        """Check API Key limits without recording a new request."""
+        limits = cls._limits(api_key)
+        subject = cls._subject(api_key)
+
+        for field, (_, window) in cls.REQUEST_WINDOWS.items():
+            limit = limits[field]
+            if limit <= 0:
+                continue
+            used = await RedisLimitBackend.count_events(f"api-key:{subject}:{field}", window)
+            if used is not None and used >= limit:
+                return False
+        for field, (_, window) in cls.TOKEN_WINDOWS.items():
+            limit = limits[field]
+            if limit <= 0:
+                continue
+            used = await RedisLimitBackend.sum_events(f"api-key:{subject}:{field}", window)
+            if used is not None and used >= limit:
+                return False
+        concurrent_limit = limits["concurrent_requests"]
+        if concurrent_limit > 0:
+            used = await RedisLimitBackend.concurrency_used(f"api-key:{subject}")
+            if used is not None and used >= concurrent_limit:
+                return False
+
+        async with cls._lock:
+            now = time.time()
+            for field, (_, window) in cls.REQUEST_WINDOWS.items():
+                limit = limits[field]
+                if limit <= 0:
+                    continue
+                values = cls._prune(cls._request_events[subject][field], now, window)
+                cls._request_events[subject][field] = values
+                if len(values) >= limit:
+                    return False
+            for field, (_, window) in cls.TOKEN_WINDOWS.items():
+                limit = limits[field]
+                if limit <= 0:
+                    continue
+                values = cls._prune_tokens(cls._token_events[subject][field], now, window)
+                cls._token_events[subject][field] = values
+                if sum(n for _, n in values) >= limit:
+                    return False
+            if concurrent_limit > 0 and cls._in_flight[subject] >= concurrent_limit:
+                return False
+            return True
+
+    @classmethod
+    async def acquire(cls, api_key: str) -> dict:
+        """Reserve request and concurrency capacity for an API Key."""
+        if not await cls.check(api_key):
+            raise HTTPException(status_code=429, detail="API Key rate limit exceeded")
+
+        limits = cls._limits(api_key)
+        subject = cls._subject(api_key)
+        lease = {"subject": subject, "lease_id": f"api-key-lease:{uuid.uuid4().hex}", "concurrency_acquired": False}
+        concurrent_limit = limits["concurrent_requests"]
+        if concurrent_limit > 0:
+            acquired = await RedisLimitBackend.acquire_concurrency(f"api-key:{subject}", concurrent_limit, lease["lease_id"])
+            if acquired is False:
+                raise HTTPException(status_code=429, detail="API Key concurrent limit exceeded")
+            lease["concurrency_acquired"] = acquired is True
+
+        try:
+            now = time.time()
+            for field, (_, window) in cls.REQUEST_WINDOWS.items():
+                limit = limits[field]
+                if limit <= 0:
+                    continue
+                recorded = await RedisLimitBackend.try_record_event(f"api-key:{subject}:{field}", window, limit)
+                if recorded is False:
+                    raise HTTPException(status_code=429, detail=f"API Key {field} exceeded")
+            async with cls._lock:
+                redis_available = RedisLimitBackend.redis() is not None
+                for field, (_, window) in cls.REQUEST_WINDOWS.items():
+                    limit = limits[field]
+                    if limit <= 0:
+                        continue
+                    values = cls._prune(cls._request_events[subject][field], now, window)
+                    if not redis_available and len(values) >= limit:
+                        raise HTTPException(status_code=429, detail=f"API Key {field} exceeded")
+                    values.append(now)
+                    cls._request_events[subject][field] = values
+                if concurrent_limit > 0:
+                    if not lease["concurrency_acquired"] and cls._in_flight[subject] >= concurrent_limit:
+                        raise HTTPException(status_code=429, detail="API Key concurrent limit exceeded")
+                    cls._in_flight[subject] += 1
+            return lease
+        except Exception:
+            await cls.release(lease)
+            raise
+
+    @classmethod
+    async def release(cls, lease: dict | None) -> None:
+        if not lease:
+            return
+        subject = lease.get("subject")
+        if lease.get("concurrency_acquired"):
+            await RedisLimitBackend.release_concurrency(f"api-key:{subject}", lease.get("lease_id", ""))
+        async with cls._lock:
+            if subject and cls._in_flight.get(subject, 0) > 0:
+                cls._in_flight[subject] -= 1
+
+    @classmethod
+    async def record_usage(cls, api_key: str, total_tokens: int = 0) -> None:
+        tokens = int(total_tokens or 0)
+        if not api_key or tokens <= 0:
+            return
+        limits = cls._limits(api_key)
+        subject = cls._subject(api_key)
+        now = time.time()
+        for field, (_, window) in cls.TOKEN_WINDOWS.items():
+            if limits[field] > 0:
+                await RedisLimitBackend.record_event(f"api-key:{subject}:{field}", window, tokens)
+        async with cls._lock:
+            for field, (_, window) in cls.TOKEN_WINDOWS.items():
+                if limits[field] <= 0:
+                    continue
+                values = cls._prune_tokens(cls._token_events[subject][field], now, window)
+                values.append((now, tokens))
+                cls._token_events[subject][field] = values
+
+    @classmethod
+    async def get_usage(cls, api_key: str) -> dict:
+        """Return current API Key usage without recording a request."""
+        limits = cls._limits(api_key)
+        subject = cls._subject(api_key)
+        now = time.time()
+        result = {}
+        for field, (prefix, window) in cls.REQUEST_WINDOWS.items():
+            used = await RedisLimitBackend.count_events(f"api-key:{subject}:{field}", window)
+            if used is None:
+                used = len(cls._prune(cls._request_events[subject].get(field, []), now, window))
+            result[f"{prefix}_limit"] = limits[field]
+            result[f"{prefix}_used"] = used
+        for field, (prefix, window) in cls.TOKEN_WINDOWS.items():
+            used = await RedisLimitBackend.sum_events(f"api-key:{subject}:{field}", window)
+            if used is None:
+                used = sum(n for _, n in cls._prune_tokens(cls._token_events[subject].get(field, []), now, window))
+            result[f"{prefix}_limit"] = limits[field]
+            result[f"{prefix}_used"] = used
+        concurrent_used = await RedisLimitBackend.concurrency_used(f"api-key:{subject}")
+        if concurrent_used is None:
+            concurrent_used = cls._in_flight.get(subject, 0)
+        result["concurrent_limit"] = limits["concurrent_requests"]
+        result["concurrent_used"] = concurrent_used
+        return result
+
+
 class AccountClient:
     """单个账号客户端"""
 
@@ -203,6 +404,7 @@ class AccountClient:
         self.balance_checked_at: float = 0
         self._requests: list[float] = []
         self._token_usages: list[tuple[float, int]] = []
+        self._limit_leases = []
         self._lock = asyncio.Lock()
         self._cooldown_until: float = 0  # 冷却时间戳
         # auth 状态缓存
@@ -216,72 +418,33 @@ class AccountClient:
         self._provider_quota_disabled_until: float = 0  # timestamp; >0 means quota-exhaustion cooldown
 
     async def _generic_available_locked(self, now: float) -> bool:
-        if self.disabled:
-            return False
-
-        if not self.provider.is_init():
-            return False
-
-        if now < self._cooldown_until:
-            return False
-
-        self._requests = [t for t in self._requests if now - t < 60]
-        self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
-
-        if self.rpm_limit > 0:
-            redis_allowed = await RedisRateTracker.check_rpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", self.rpm_limit)
-            if not redis_allowed:
-                return False
-            if RedisRateTracker._redis() is None and len(self._requests) >= self.rpm_limit:
-                return False
-
-        if self.tpm_limit > 0:
-            redis_allowed = await RedisRateTracker.check_tpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", self.tpm_limit)
-            if not redis_allowed:
-                return False
-            if RedisRateTracker._redis() is None and sum(n for _, n in self._token_usages) >= self.tpm_limit:
-                return False
-
-        if self.concurrent_limit > 0 and self._in_flight >= self.concurrent_limit:
-            return False
-
-        # Provider-reported 每日限额检查 (仅 modelscope 等启用的渠道)
-        if self._has_provider_quota():
-            self.sync_provider_quota()
-            if self._provider_quota_disabled_until > now:
-                return False
-            if self._provider_daily_remaining is not None and self._provider_daily_remaining <= 0:
-                return False
-
-        return True
+        decision = await self.provider.check_limits(context={"account_client": self})
+        return decision.allowed
 
     async def can_accept(self, model_id: str, messages: list[dict] | None = None) -> bool:
         """检查账号是否可接收新请求，不记录请求"""
-        now = time.time()
         async with self._lock:
-            if not await self._generic_available_locked(now):
-                return False
-            return await self.provider.check_message(model_id, messages)
+            decision = await self.provider.check_limits(
+                model_id,
+                messages,
+                context={"account_client": self},
+            )
+            return decision.allowed
 
     async def reserve(self, model_id: str, messages: list[dict] | None = None) -> bool:
         """预占账号请求名额"""
-        now = time.time()
         async with self._lock:
-            if not await self._generic_available_locked(now):
-                return False
-            if not await self.provider.check_message(model_id, messages):
-                return False
-            await self.provider.record_message(model_id, messages)
-            await RedisRateTracker.record_rpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}")
-            self._requests.append(now)
-            self._in_flight += 1
-            return True
+            lease = await self.provider.reserve_limits(
+                model_id,
+                messages,
+                context={"account_client": self},
+            )
+            return lease is not None
 
     async def release(self):
         """释放账号并发占用"""
         async with self._lock:
-            if self._in_flight > 0:
-                self._in_flight -= 1
+            await self.provider.release_limits(context={"account_client": self})
 
     async def is_available(
         self,
@@ -301,12 +464,12 @@ class AccountClient:
     async def record_tokens(self, tokens: int):
         if tokens <= 0:
             return
-        if self.tpm_limit > 0:
-            await RedisRateTracker.record_tpm(f"account:{self.provider.PROVIDER_NAME}:{self.username}", tokens)
         async with self._lock:
-            now = time.time()
-            self._token_usages = [(t, n) for t, n in self._token_usages if now - t < 60]
-            self._token_usages.append((now, tokens))
+            await self.provider.record_limit_usage(
+                "",
+                {"total_tokens": tokens},
+                context={"account_client": self},
+            )
 
     def set_cooldown(self, seconds: int = 60):
         """设置冷却时间（429 后暂时不可用）"""
@@ -330,14 +493,20 @@ class AccountClient:
             self._provider_quota_disabled_until = 0
 
     def sync_provider_quota(self) -> None:
-        """从 provider.quotas (CountQuota) 同步到 AccountClient 字段。"""
+        """从 provider.quotas (WindowQuota/CountQuota) 同步到 AccountClient 字段。"""
         quota = getattr(self.provider, "quotas", None)
         if quota is None:
             return
+        # 兼容旧 CountQuota
         daily_remaining = getattr(quota, "daily_remaining", None)
         daily_limit = getattr(quota, "daily_limit", None)
         if daily_remaining is not None or daily_limit is not None:
             self.update_provider_quota(daily_remaining, daily_limit)
+        # 同步 WindowQuota 维度到 AccountClient 快照字段
+        if hasattr(quota, "dimensions"):
+            for dim in quota.dimensions():
+                if dim.name == "requests_daily":
+                    self.update_provider_quota(dim.remaining, dim.limit)
 
     def is_model_available(self, model_id: str) -> bool:
         """兼容旧调用，真实配额由 provider.check_message 判断"""
@@ -346,16 +515,31 @@ class AccountClient:
     @property
     def daily_requests_limit(self) -> int | None:
         quota = getattr(self.provider, "quotas", None)
+        if quota and hasattr(quota, "dimension"):
+            dim = quota.dimension("requests_daily")
+            if dim:
+                return dim.limit
         return getattr(quota, "daily_limit", None) if quota else None
 
     @property
     def daily_requests_remaining(self) -> int | None:
         quota = getattr(self.provider, "quotas", None)
+        if quota and hasattr(quota, "dimension"):
+            dim = quota.dimension("requests_daily")
+            if dim:
+                return dim.remaining
         return getattr(quota, "daily_remaining", None) if quota else None
 
     @property
     def model_daily_remaining(self) -> dict[str, int]:
         quota = getattr(self.provider, "quotas", None)
+        if quota and hasattr(quota, "dimensions"):
+            model_remaining: dict[str, int] = {}
+            for dim in quota.dimensions():
+                if isinstance(dim.name, str) and dim.name.startswith("requests_daily_model:"):
+                    model_remaining[dim.name.split(":", 1)[1]] = dim.remaining or 0
+            if model_remaining:
+                return model_remaining
         if quota and hasattr(quota, "model_remaining"):
             return quota.model_remaining
         return {}
@@ -398,9 +582,10 @@ class ProviderPool:
                 proxy=acc.get("proxy"),
                 **extra
             )
+            account_rpm_limit = rpm_limit if getattr(provider, "USES_ACCOUNT_RPM", True) else 0
             self.clients.append(AccountClient(
                 provider,
-                rpm_limit,
+                account_rpm_limit,
                 int(acc.get("priority", provider_extra.get("account_priority", 0)) or 0),
                 int(acc.get("weight", provider_extra.get("account_weight", 1)) or 1),
                 int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
@@ -554,6 +739,7 @@ class ModelClientPool:
             provider_extra.update({
                 "model_aliases": model_aliases,
                 "model_whitelist": model_whitelist,
+                "rate_limit": provider_config.get("rate_limit", {}),
                 "provider_name": provider_name
             })
             pool.add_accounts(accounts, rpm, provider_extra)
@@ -681,6 +867,39 @@ class ModelClientPool:
         }
 
     @classmethod
+    async def fetch_provider_upstream_models(cls, provider_name: str) -> dict:
+        """Fetch a provider's full upstream model list for admin configuration."""
+        pool = cls.get_provider_pool(provider_name)
+        if not pool:
+            raise HTTPException(status_code=404, detail=f"渠道 '{provider_name}' 不存在")
+
+        client = await pool.get_available_client()
+        logger.debug(f"获取 {provider_name} 上游模型列表, {client}...")
+        if client is None:
+            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号")
+
+        models = await client.fetch_upstream_model_list()
+        whitelist = set(config.Config.get_provider_model_whitelist(provider_name) or [])
+        model_redirects = {}
+        for model in models:
+            model_id = model.get("id")
+            upstream_id = model.get("upstream_id") or model_id
+            if model_id and upstream_id and model_id != upstream_id:
+                model_redirects[model_id] = upstream_id
+            model["whitelisted"] = (
+                not whitelist
+                or model_id in whitelist
+                or model.get("alias") in whitelist
+                or upstream_id in whitelist
+            )
+        return {
+            "provider": provider_name,
+            "models": models,
+            "whitelist": list(whitelist),
+            "model_redirects": model_redirects,
+        }
+
+    @classmethod
     async def check_account(cls):
         """刷新所有模型列表（全量）"""
         for provider_name in ModelClientPool.get_provider_names():
@@ -767,14 +986,9 @@ class ModelClientPool:
         if not limits:
             return True
         limit = max(limits)
-        redis_allowed = await RedisRateTracker.check_tpm(f"model:{model_id}", limit)
-        if not redis_allowed:
-            return False
         now = time.time()
         cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
-        if RedisRateTracker._redis() is None:
-            return sum(n for _, n in cls._model_token_usages[model_id]) < limit
-        return True
+        return await LimitManager.model_tpm_available(model_id, limit, cls._model_token_usages[model_id])
 
     @classmethod
     def _has_model_provider_quota(cls, provider_name: str) -> bool:
@@ -806,7 +1020,7 @@ class ModelClientPool:
         if tokens <= 0:
             return
         now = time.time()
-        await RedisRateTracker.record_tpm(f"model:{model_id}", tokens)
+        await LimitManager.record_model_tokens(model_id, tokens)
         cls._model_token_usages[model_id] = [(t, n) for t, n in cls._model_token_usages[model_id] if now - t < 60]
         cls._model_token_usages[model_id].append((now, tokens))
         pool = cls._provider_pools.get(provider_name)

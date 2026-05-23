@@ -1,5 +1,6 @@
 """配置管理模块"""
 import os
+import secrets
 from pathlib import Path
 from typing import Optional
 
@@ -94,9 +95,12 @@ class Config:
         return cls._load().get("api_keys", {}).get("enabled", False)
 
     @classmethod
-    def get_api_key_config(cls, api_key: str) -> Optional[dict]:
+    def get_api_key_config(cls, api_key: str, include_disabled: bool = False) -> Optional[dict]:
+        if not api_key:
+            return None
         for k in cls._api_keys_cache:
-            if k.get("key") == api_key and not k.get("disabled"):
+            key = k.get("key") or ""
+            if secrets.compare_digest(str(key), str(api_key)) and (include_disabled or not k.get("disabled")):
                 return k
         return None
 
@@ -151,7 +155,7 @@ class Config:
         legacy_api_key_name = scoped.get("api_key_name")
         has_scope = bool(names or ids or keys or legacy_api_key or legacy_api_key_name)
         if not has_scope:
-            return True
+            return False
 
         if api_key and (legacy_api_key == api_key or api_key in keys):
             return True

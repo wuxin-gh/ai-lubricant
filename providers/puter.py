@@ -30,7 +30,7 @@ class PuterProvider(BaseProvider):
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.token = token
 
     def is_init(self) -> bool:
@@ -308,17 +308,3 @@ class PuterProvider(BaseProvider):
 PuterModel = PuterProvider
 
 
-async def main():
-    null = None
-    config = {
-          "username": "759574229@qq.com",
-          "password": "Wuxin@123",
-          "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXBlIjoiZ3VpIiwidmVyc2lvbiI6IjAuMC4wIiwidXVpZCI6IjU2MzJjNGYyLTkyYzAtNDgxYi04N2YwLWQ1YzQ4MTJjNDc3MCIsInVzZXJfdWlkIjoiY2JiM2Q1OGQtOTA3ZS00NTFkLWE4YzAtNWI4YWUxMGJhMzRiIiwiaWF0IjoxNzc3NDU4NjM4fQ.JrrUPP8a8d-ygtRKx4EPCZkiTa1Wc6YswGkFLkz1TBY",
-          "proxy": null
-        }
-    provider = PuterProvider(**config)
-    model_list = await provider.fetch_model_list()
-    provider.send_sse_request()
-
-if __name__ == '__main__':
-    asyncio.run(main())

@@ -22,7 +22,7 @@ class GeminiProvider(BaseProvider):
 
     def __init__(self, username: str, password: str, proxy: str = None,
                  secure_1psid: str = None, secure_1psidts: str = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.secure_1psid = secure_1psid
         self.secure_1psidts = secure_1psidts
         self._client: GeminiClient | None = None
@@ -324,51 +324,3 @@ class GeminiProvider(BaseProvider):
 GeminiModel = GeminiProvider
 
 
-async def main():
-    """调试脚本"""
-    null = None
-    config = {
-        "username": "test@gmail.com",
-        "password": "",
-        "proxy": 'http://10.31.2.56:20171',
-        "secure_1psid": "g.a0009givo6TSniTq9hCDToQFpOOvwCdLp53Ug43g2voM79OVvjB2YpCkRlmnNNsKZLsKzbawUgACgYKAXASARcSFQHGX2Mi5M0M6QtReJixOTzQBbKwoxoVAUF8yKoqheeZBKqx2RIQuxmbvtbh0076",
-        "secure_1psidts": "sidts-CjcBhkeRd1comPY8k8RuYyFUB7r3j6nUa4hcp6SgFRApHbU1cfkqguKSYguhyQAqyQwWkfZkFW6FEAA",
-    }
-    provider = GeminiProvider(**config)
-
-    # 测试认证
-    print("=" * 60)
-    print("Step 1: 初始化认证")
-    init_result = await provider.init_auth()
-    print(f"  初始化结果: {init_result}")
-
-    # 测试获取模型列表
-    print("=" * 60)
-    print("Step 2: 获取模型列表")
-    models = await provider.fetch_model_list()
-    print(f"  获取到 {len(models)} 个模型:")
-    for m in models:
-        print(f"    - {m['id']}: {m['name']}")
-
-    # 测试流式聊天
-    if models:
-        print("=" * 60)
-        print("Step 3: 测试流式聊天")
-        test_model = models[0]["id"]
-        test_messages = [{"role": "user", "content": "Hello, introduce yourself briefly"}]
-        try:
-            async for chunk in provider._do_stream_chat(test_model, test_messages):
-                if chunk.get("thinking"):
-                    print(f"[思考] {chunk['thinking'][:100]}")
-                if chunk.get("content"):
-                    print(f"[内容] {chunk['content'][:100]}")
-            print("  流式聊天完成")
-        except Exception as e:
-            print(f"  流式聊天失败: {e}")
-
-    print("=" * 60)
-    print("测试完成")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

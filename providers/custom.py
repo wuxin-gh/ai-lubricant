@@ -1,4 +1,4 @@
-"""自定义 OpenAI / Anthropic 兼容渠道"""
+"""Custom OpenAI / Anthropic-compatible provider."""
 import json
 import time
 import uuid
@@ -15,13 +15,13 @@ from providers.base import BaseProvider
 
 
 class CustomProvider(BaseProvider):
-    """用户自定义兼容渠道"""
+    """User-defined compatible provider."""
 
     PROVIDER_NAME = "custom"
     SUPPORTS_MULTI_MESSAGES = True
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.protocol = kwargs.get("protocol", "openai").lower()
         self.PROVIDER_NAME = kwargs.get("provider_name") or kwargs.get("channel_name") or self.PROVIDER_NAME
         self.base_url = (kwargs.get("base_url") or "").rstrip("/")
@@ -62,10 +62,12 @@ class CustomProvider(BaseProvider):
             return False
 
     async def health_check(self) -> bool:
-        models = await self.fetch_model_list()
-        model_id = self.test_model or (models[0]["id"] if models else None)
+        model_id = self.test_model
+        if not model_id and self.custom_models:
+            normalized = self._normalize_models(self.custom_models)
+            model_id = normalized[0]["id"] if normalized else None
         if not model_id:
-            return False
+            return await self._probe_models_endpoint()
 
         payload = {
             "model": model_id,
@@ -85,18 +87,18 @@ class CustomProvider(BaseProvider):
                 return response.status < 500
 
     async def fetch_model_list(self) -> list[dict]:
-        if self.model_source == "custom":
-            models = self._normalize_models(self.custom_models)
-        else:
-            models = await self._fetch_models_from_api()
-            if not models and self.custom_models:
-                models = self._normalize_models(self.custom_models)
-
-        if self.model_whitelist:
-            allowed = set(self.model_whitelist)
-            models = [m for m in models if m.get("id") in allowed]
-
+        models = await self.fetch_upstream_model_list()
+        models = self.apply_model_whitelist(models)
         return [apply_model_metadata(self.PROVIDER_NAME, m) for m in models]
+
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        if self.model_source == "custom":
+            return self._normalize_models(self.custom_models)
+
+        models = await self._fetch_models_from_api()
+        if not models and self.custom_models:
+            return self._normalize_models(self.custom_models)
+        return models
 
     async def check_balance(self) -> tuple[bool, float | None, str]:
         if not self.balance_config.get("enabled"):
@@ -115,17 +117,17 @@ class CustomProvider(BaseProvider):
                 async with session.request(method, url, headers=self._headers(), proxy=self.proxy) as response:
                     text = await response.text()
                     if response.status >= 400:
-                        return False, None, f"余额查询失败: HTTP {response.status} {text[:120]}"
+                        return False, None, f"Balance check failed: HTTP {response.status} {text[:120]}"
                     data = json.loads(text)
                     balance = self._get_path_value(data, path)
                     balance = float(balance)
                     self._last_balance = balance
                     self._balance_checked_at = time.time()
                     if balance < min_balance:
-                        return False, balance, f"余额不足: {balance} < {min_balance}"
+                        return False, balance, f"Insufficient balance: {balance} < {min_balance}"
                     return True, balance, ""
         except Exception as e:
-            return False, None, f"余额查询异常: {e}"
+            return False, None, f"Balance check error: {e}"
 
     async def _fetch_models_from_api(self) -> list[dict]:
         if not self.base_url:
@@ -133,17 +135,34 @@ class CustomProvider(BaseProvider):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(self._url(self.models_path), headers=self._headers(), proxy=self.proxy) as response:
+                models_url = self._url(self.models_path)
+                async with session.get(models_url, headers=self._headers(), proxy=self.proxy) as response:
+                    text = await response.text()
                     if response.status != 200:
-                        logger.warning(f"[Custom] fetch models failed: status={response.status}, body={(await response.text())[:200]}")
+                        logger.warning(f"[Custom] fetch models failed: provider={self.PROVIDER_NAME} username={self.username} status={response.status}")
                         return []
-                    data = json.loads(await response.text())
+                    data = json.loads(text)
         except Exception as e:
             logger.warning(f"[Custom] fetch models exception: {e}")
             return []
 
         raw_models = data.get("data") if isinstance(data, dict) else data
         return self._normalize_models(raw_models or [])
+
+    async def _probe_models_endpoint(self) -> bool:
+        if not self.base_url:
+            return False
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(self._url(self.models_path), headers=self._headers(), proxy=self.proxy) as response:
+                    if response.status in (401, 403):
+                        return False
+                    if response.status >= 500:
+                        return False
+                    return response.status < 500
+        except Exception as e:
+            logger.debug(f"[Custom] probe models endpoint failed provider={self.PROVIDER_NAME} username={self.username}: {e}")
+            return False
 
     def _normalize_models(self, raw_models: list) -> list[dict]:
         models = []
@@ -162,10 +181,17 @@ class CustomProvider(BaseProvider):
                 continue
 
             public_id = self._public_model_id(model["id"])
+            upstream_id = model["id"]
             model["id"] = public_id
+            model["alias"] = public_id
+            model["upstream_id"] = upstream_id
             model.setdefault("owned_by", "custom")
             model.setdefault("created", int(time.time()))
             model.setdefault("object", "model")
+            context_tokens = self._extract_context_tokens(model)
+            if context_tokens is not None:
+                model.setdefault("max_context_tokens", context_tokens)
+                model.setdefault("max_tokens", context_tokens)
             model.setdefault("function_calling", True)
             model.setdefault("auto_search", False)
             model.setdefault("auto_thinking", False)
@@ -174,6 +200,34 @@ class CustomProvider(BaseProvider):
                 model["channel_remark"] = self.channel_remark
             models.append(model)
         return models
+
+    @staticmethod
+    def _extract_context_tokens(model: dict) -> int | None:
+        info = model.get("info") if isinstance(model.get("info"), dict) else {}
+        meta = model.get("meta") if isinstance(model.get("meta"), dict) else {}
+        info_meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
+        for key in (
+            "max_context_tokens",
+            "max_context_length",
+            "context_length",
+            "context_window",
+            "max_model_len",
+            "model_max_length",
+            "max_sequence_length",
+            "max_input_tokens",
+            "max_tokens",
+        ):
+            value = model.get(key)
+            if value is None:
+                value = meta.get(key)
+            if value is None:
+                value = info_meta.get(key)
+            try:
+                if value is not None:
+                    return int(value)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> AsyncGenerator[dict, None]:
         if not self.supports_stream:
@@ -192,12 +246,14 @@ class CustomProvider(BaseProvider):
         started = False
 
         async def _on_headers(headers):
-            if self.PROVIDER_NAME == 'modelscope':
-                from rate_limiter import ModelClientPool
-                await ModelClientPool.update_account_quota_from_headers(
-                    self.PROVIDER_NAME, self.username, dict(headers), model_id
-                )
-                logger.debug(f"[ModelScope] 流式响应已同步配额: account_remaining={dict(headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(headers).get('modelscope-ratelimit-model-requests-remaining')}")
+            try:
+                await self.on_response_headers(dict(headers), model_id, kwargs)
+            except Exception as e:
+                failed_hook = getattr(self, "on_response_headers_failed", None)
+                if failed_hook:
+                    await failed_hook(dict(headers or {}), model_id, kwargs, e)
+                else:
+                    raise
 
         async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
@@ -206,6 +262,9 @@ class CustomProvider(BaseProvider):
             content, thinking, tool_calls = self.parse_sse_data(event)
             if content or thinking or tool_calls:
                 yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
+            usage = self.parse_sse_usage(event)
+            if usage:
+                yield {"content": "", "thinking": "", "tool_calls": [], "usage": usage}
 
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         if self.protocol == "anthropic":
@@ -220,19 +279,28 @@ class CustomProvider(BaseProvider):
                 await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
-                if self.PROVIDER_NAME == 'modelscope':
-                    from rate_limiter import ModelClientPool
-                    await ModelClientPool.update_account_quota_from_headers(
-                        self.PROVIDER_NAME, self.username, dict(response.headers), model_id
-                    )
-                    logger.debug(f"[ModelScope] 非流式响应已同步配额: account_remaining={dict(response.headers).get('modelscope-ratelimit-requests-remaining')}, model_remaining={dict(response.headers).get('modelscope-ratelimit-model-requests-remaining')}")
+                try:
+                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                except Exception as e:
+                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
                 return json.loads(text)
 
     async def _anthropic_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
         data = self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, True, **kwargs))
         await self.record_router_request_body(data, kwargs)
         started = False
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+
+        async def _on_headers(headers):
+            try:
+                await self.on_response_headers(dict(headers), model_id, kwargs)
+            except Exception as e:
+                failed_hook = getattr(self, "on_response_headers_failed", None)
+                if failed_hook:
+                    await failed_hook(dict(headers or {}), model_id, kwargs, e)
+                else:
+                    raise
+
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -254,6 +322,10 @@ class CustomProvider(BaseProvider):
                 await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=text)
+                try:
+                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                except Exception as e:
+                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
                 resp = json.loads(text)
 
         content_parts = []

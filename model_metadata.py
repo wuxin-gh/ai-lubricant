@@ -51,8 +51,8 @@ def apply_model_metadata(provider: str, model: dict) -> dict:
         if model.get(key) is None:
             model[key] = value
 
-    if is_default_model and model['max_tokens'] == 4086:
-        logger.warning(f"模型：{model['id']} 使用默认模型，请进行配置")
+    if is_default_model and model['max_tokens'] == 4096:
+        logger.warning(f"模型：{model['id']} 使用默认模型，max_tokens 为 4096，请进行配置")
 
     if "multimodal" not in model and "input_modalities" in model:
         model["multimodal"] = model["input_modalities"]

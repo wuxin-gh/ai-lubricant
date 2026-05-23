@@ -20,6 +20,7 @@ class XiaomiProvider(BaseProvider):
 
     BASE_URL = "https://aistudio.xiaomimimo.com"
     PROVIDER_NAME = "xiaomi"
+    NEEDS_STREAM_TOOL_FALLBACK = True
 
     # 各模型默认 max_completion_tokens（当 API 未返回 generation.maxTokens 时使用）
     MODEL_MAX_TOKENS = {
@@ -54,7 +55,7 @@ class XiaomiProvider(BaseProvider):
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, cookies=None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.cookies = cookies
         self.xiaomichatbot_ph = None
         if self.cookies is not None:

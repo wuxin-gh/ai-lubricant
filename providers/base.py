@@ -22,6 +22,7 @@ from message_utils import (
     _merge_tool_calls,
 )
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
+from limits import ProviderLimitState
 
 
 class BaseProvider(ABC):
@@ -31,12 +32,19 @@ class BaseProvider(ABC):
     DEFAULT_HEADERS: dict = {}
     PROVIDER_NAME: str = ""
     SUPPORTS_MULTI_MESSAGES: bool = False
+    NEEDS_STREAM_TOOL_FALLBACK: bool = False
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
         self.password = password
         self.proxy = proxy
         self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
+        self._session: aiohttp.ClientSession | None = None
+        self.limits = ProviderLimitState(
+            self,
+            config=kwargs.get("rate_limit") or {},
+            account_config=kwargs,
+        )
 
     async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
         return True
@@ -46,6 +54,33 @@ class BaseProvider(ABC):
 
     async def update_quota_from_headers(self, headers: dict, model_id: str | None = None) -> None:
         pass
+
+    async def check_limits(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+        return await self.limits.check(model_id, messages, context)
+
+    async def reserve_limits(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+        return await self.limits.reserve(model_id, messages, context)
+
+    async def release_limits(self, lease=None, context: dict | None = None) -> None:
+        await self.limits.release(lease, context)
+
+    async def record_limit_usage(self, model_id: str, usage: dict | None = None, context: dict | None = None) -> None:
+        await self.limits.record_usage(model_id, usage, context)
+
+    async def on_response_headers(self, headers: dict, model_id: str | None = None, context: dict | None = None) -> None:
+        await self.limits.update_from_headers(headers, model_id, context)
+
+    async def on_response_headers_failed(
+        self,
+        headers: dict,
+        model_id: str | None = None,
+        context: dict | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        pass
+
+    async def get_limit_snapshot(self) -> dict:
+        return await self.limits.snapshot()
 
     async def record_response_headers(self, headers, kwargs: dict | None = None) -> None:
         callback = (kwargs or {}).get("response_headers_callback")
@@ -118,6 +153,37 @@ class BaseProvider(ABC):
     async def fetch_model_list(self) -> list[dict]:
         """获取模型列表，返回 [{"id": str, "name": str}] 格式"""
         pass
+
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        """Fetch the provider's full model list before whitelist filtering.
+
+        Providers with aliases or upstream/public id mappings should override this.
+        """
+        models = await self.fetch_model_list()
+        return [self._model_with_upstream_defaults(model) for model in models]
+
+    def _model_with_upstream_defaults(self, model: dict, upstream_id: str | None = None, raw: dict | None = None) -> dict:
+        item = dict(model)
+        public_id = item.get("id") or upstream_id
+        item["id"] = public_id
+        item.setdefault("name", item.get("display_name") or public_id)
+        item.setdefault("alias", public_id)
+        item.setdefault("upstream_id", upstream_id or public_id)
+        if raw is not None:
+            item["raw"] = raw
+        return item
+
+    def apply_model_whitelist(self, models: list[dict]) -> list[dict]:
+        whitelist = getattr(self, "model_whitelist", None) or []
+        if not whitelist:
+            return models
+        allowed = set(whitelist)
+        return [
+            model for model in models
+            if model.get("id") in allowed
+            or model.get("alias") in allowed
+            or model.get("upstream_id") in allowed
+        ]
 
     # ==================== 聊天接口 ====================
     async def chat(
@@ -323,8 +389,8 @@ class BaseProvider(ABC):
                     logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_fallback_parse, count={len(parsed_tool_calls)}")
                     yield tc
 
-            # 小米流式工具调用不稳定时，使用非流式结果兜底解析 tool_calls
-            if not full_tool_calls and kwargs.get("tools") and self.PROVIDER_NAME == "xiaomi":
+            # 对声明需要流式工具调用兜底的渠道，使用非流式结果兜底解析 tool_calls
+            if not full_tool_calls and kwargs.get("tools") and getattr(self, "NEEDS_STREAM_TOOL_FALLBACK", False):
                 logger.warning(f"[BaseProvider.chat.tool_fallback_needed] completion_id={completion_id}, "
                                f"provider={self.PROVIDER_NAME}, tools_count={len(kwargs.get('tools') or [])}, "
                                f"content_len={len(full_content)}, content_tail={full_content[-200:]!r}")
@@ -443,7 +509,10 @@ class BaseProvider(ABC):
         original_on_headers = on_headers
         if response_headers_callback:
             async def _record_headers(headers):
-                await self.record_response_headers(headers, {"response_headers_callback": response_headers_callback})
+                try:
+                    await self.record_response_headers(headers, {"response_headers_callback": response_headers_callback})
+                except Exception as e:
+                    logger.warning(f"[BaseProvider.response_headers_callback] failed provider={self.PROVIDER_NAME}: {e}")
                 if original_on_headers:
                     result = original_on_headers(headers)
                     if inspect.isawaitable(result):
@@ -451,8 +520,11 @@ class BaseProvider(ABC):
             on_headers = _record_headers
         buffer = b''
 
-        async with aiohttp.ClientSession() as session:
-            async with session.request(
+        session = self._session
+        if session is None or session.closed:
+            session = aiohttp.ClientSession()
+            self._session = session
+        async with session.request(
                 method, url,
                 headers=headers,
                 chunked=True,
@@ -526,10 +598,28 @@ class BaseProvider(ABC):
                         )
                         if delta.get("tool_calls"):
                             tool_calls.extend(delta["tool_calls"])
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as e:
+            logger.warning(f"[BaseProvider.parse_sse_data] JSON decode failed: {e}, raw={event_str[:200]!r}")
 
         return content, thinking, tool_calls
+
+    @staticmethod
+    def parse_sse_usage(event_str: str) -> dict | None:
+        """从 OpenAI 兼容 SSE 事件中提取 usage（若存在）。"""
+        try:
+            for line in event_str.strip().split('\n'):
+                if not line.startswith("data:"):
+                    continue
+                line_data = line[5:].strip()
+                if line_data == "[DONE]" or not line_data:
+                    continue
+                event = json.loads(line_data)
+                usage = event.get("usage")
+                if usage:
+                    return usage
+        except json.JSONDecodeError:
+            pass
+        return None
 
     @staticmethod
     def parse_sse_type(event_str: str) -> tuple[str, dict]:
@@ -581,6 +671,11 @@ class BaseProvider(ABC):
     def build_tools_prompt(self, tools: list[dict]) -> str:
         """构建工具 prompt"""
         return generate_tools_prompt(tools)
+
+    async def close(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
 
     @staticmethod
     def parse_tool_calls(content: str) -> tuple[str, list]:

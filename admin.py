@@ -1,6 +1,7 @@
 """配置管理 API - 热更新 + 认证 + 账号状态"""
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 import config
 from providers import CustomProvider, ModelScopeProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
+from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
 
@@ -290,6 +292,7 @@ def _update_pool_extra(provider_name: str, model_aliases: dict, model_whitelist:
     if pool:
         for c in pool.clients:
             c.provider.model_aliases = model_aliases
+            c.provider.model_redirects = model_aliases
             c.provider.model_whitelist = model_whitelist
 
 
@@ -512,9 +515,9 @@ async def get_api_keys(token: str = Header(None, alias="Authorization")):
 @router.put("/config/api-keys/enabled")
 async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
+    cfg = await _read_json_async(CONFIG_FILE)
     cfg.setdefault("api_keys", {})["enabled"] = enabled
-    _write_json(CONFIG_FILE, cfg)
+    await _write_json_async(CONFIG_FILE, cfg)
     return {"ok": True}
 
 
@@ -599,6 +602,7 @@ def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
     valid_ids = {str(k.get("id")) for k in api_keys if k.get("id") is not None}
     valid_names = {(k.get("name") or "").strip() for k in api_keys if (k.get("name") or "").strip()}
     names_by_id = {str(k.get("id")): (k.get("name") or "").strip() for k in api_keys if k.get("id") is not None}
+    ids_by_key = {str(k.get("key")): str(k.get("id")) for k in api_keys if k.get("key") and k.get("id") is not None}
 
     use_all = bool(item.get("use_all_api_keys", True))
     ids = [str(x).strip() for x in item.get("api_key_ids", []) if str(x).strip()]
@@ -606,6 +610,13 @@ def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
     legacy_name = str(item.get("api_key_name") or "").strip()
     if legacy_name:
         names.append(legacy_name)
+    for raw_key in [str(x).strip() for x in item.get("api_keys", []) if str(x).strip()]:
+        if raw_key not in ids_by_key:
+            raise HTTPException(status_code=400, detail="API Key scope contains an unknown legacy key")
+        ids.append(ids_by_key[raw_key])
+
+    if not use_all and not ids and not names:
+        raise HTTPException(status_code=400, detail="限定 API Key 时至少需要选择一个 API Key")
 
     resolved_names = []
     for key_id in ids:
@@ -684,7 +695,7 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
+    cfg = await _read_json_async(CONFIG_FILE)
     provider_configs = config.Config.get_providers()
     providers = []
     for name in _provider_names():
@@ -812,6 +823,19 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     pool = ModelClientPool.get_provider_pool(name)
     accounts = []
+    provider_models = [m.get("id") for m in _provider_models(name) if m.get("id")]
+    model_tpm_limit = int(cfg.get("rate_limit", {}).get("tpm_per_model", 0) or 0)
+    model_tpm_usage = []
+    for model_id in provider_models:
+        redis_used = await RedisLimitBackend.sum_events(f"model:{model_id}:tokens", 60)
+        if redis_used is None:
+            now = time.time()
+            redis_used = sum(n for t, n in ModelClientPool._model_token_usages[model_id] if now - t < 60)
+        model_tpm_usage.append({
+            "model": model_id,
+            "used": int(redis_used or 0),
+            "limit": model_tpm_limit,
+        })
 
     for client in (pool.clients if pool else []):
         now = time.time()
@@ -822,7 +846,27 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         quota_snapshot = {}
         get_quota_snapshot = getattr(client.provider, "get_quota_snapshot", None)
         if get_quota_snapshot:
-            quota_snapshot = await get_quota_snapshot()
+            quota_result = get_quota_snapshot()
+            quota_snapshot = await quota_result if inspect.isawaitable(quota_result) else quota_result
+        # 优先使用 WindowQuota.dimensions() 统一格式
+        if hasattr(client.provider, "quotas") and hasattr(client.provider.quotas, "dimensions"):
+            try:
+                dims = client.provider.quotas.dimensions()
+                if dims:
+                    quota_snapshot["_dimensions"] = [d.to_snapshot() for d in dims]
+            except Exception:
+                pass
+        dimensions = quota_snapshot.get("_dimensions") or quota_snapshot.get("dimensions") or []
+        daily_requests_remaining = quota_snapshot.get("daily_requests_remaining")
+        daily_requests_limit = quota_snapshot.get("daily_requests_limit")
+        model_daily_remaining = dict(quota_snapshot.get("model_daily_remaining") or {})
+        for dim in dimensions:
+            dim_name = dim.get("name")
+            if dim_name == "requests_daily":
+                daily_requests_remaining = dim.get("remaining")
+                daily_requests_limit = dim.get("limit")
+            elif isinstance(dim_name, str) and dim_name.startswith("requests_daily_model:"):
+                model_daily_remaining[dim_name.split(":", 1)[1]] = dim.get("remaining")
 
         account_info = {
             "username": client.username,
@@ -847,9 +891,10 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "weight": client.weight,
             "cooldown": in_cooldown,
             "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
-            "daily_requests_remaining": quota_snapshot.get("daily_requests_remaining"),
-            "daily_requests_limit": quota_snapshot.get("daily_requests_limit"),
-            "model_daily_remaining": quota_snapshot.get("model_daily_remaining", {}),
+            "daily_requests_remaining": daily_requests_remaining,
+            "daily_requests_limit": daily_requests_limit,
+            "model_daily_remaining": model_daily_remaining,
+            "model_tpm_usage": model_tpm_usage,
             "quota_source": quota_snapshot.get("quota_source"),
             "quota_updated_at": quota_snapshot.get("quota_updated_at", 0),
             "quota_redis_available": quota_snapshot.get("quota_redis_available"),
@@ -857,10 +902,10 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
 
         provider = client.provider
         if hasattr(provider, 'access_token') and hasattr(provider, '_access_token_expires_at'):
-            account_info["access_token"] = provider.access_token
+            account_info["has_access_token"] = bool(provider.access_token)
             account_info["token_expires_at"] = provider._access_token_expires_at
         if hasattr(provider, 'cookies') and provider.cookies:
-            account_info["cookies"] = provider.cookies
+            account_info["has_cookies"] = True
 
         accounts.append(account_info)
 
@@ -1062,10 +1107,16 @@ async def update_model_whitelist(name: str, whitelist: list[str], token: str = H
 async def refresh_provider_models(name: str, authorization: Optional[str] = Header(None)):
     """手动刷新模型列表"""
     await _require_admin(authorization)
-    if not ModelClientPool.get_provider_pool(name):
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    upstream = await ModelClientPool.fetch_provider_upstream_models(name)
     await ModelClientPool.refresh_models()
-    return {"ok": True, "models": ModelClientPool.get_models_response().get("data", [])}
+    return {"ok": True, **upstream}
+
+
+@router.get("/providers/{name}/upstream-models")
+async def get_provider_upstream_models(name: str, authorization: Optional[str] = Header(None)):
+    """获取渠道上游全量模型列表，用于管理白名单。"""
+    await _require_admin(authorization)
+    return {"ok": True, **await ModelClientPool.fetch_provider_upstream_models(name)}
 
 
 @router.post("/providers/{name}/health-check")
@@ -1264,18 +1315,57 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             else:
                 chunks = []
                 response_body = {"stream": stream, "events": []} if stream else None
+                preview_full = False
+                usage_info: dict | None = None
+                final_text = ""
                 async for chunk in c.provider.chat(model, test_messages, stream=stream, max_tokens=8):
                     if stream:
                         response_body["events"].append(chunk)
-                        chunks.append(str(chunk)[:500])
-                        if len(chunks) >= 3:
-                            break
+                        if not preview_full:
+                            chunks.append(str(chunk)[:500])
+                            if len(chunks) >= 3:
+                                preview_full = True
+                        if isinstance(chunk, str):
+                            for line in chunk.split("\n"):
+                                if not line.startswith("data:"):
+                                    continue
+                                line_data = line[5:].strip()
+                                if not line_data or line_data == "[DONE]":
+                                    continue
+                                try:
+                                    evt = json.loads(line_data)
+                                except json.JSONDecodeError:
+                                    continue
+                                if evt.get("usage"):
+                                    usage_info = evt["usage"]
+                                for choice in evt.get("choices", []) or []:
+                                    delta = choice.get("delta") or {}
+                                    if delta.get("content"):
+                                        final_text += delta["content"]
                     else:
                         response_body = chunk
                         chunks.append(str(chunk)[:500])
+                        if isinstance(chunk, dict):
+                            if chunk.get("usage"):
+                                usage_info = chunk["usage"]
+                            for choice in chunk.get("choices", []) or []:
+                                msg = choice.get("message") or {}
+                                if msg.get("content"):
+                                    final_text += msg["content"]
                 result = {"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000], "duration_ms": int((time.time() - start_time) * 1000)}
+                if usage_info:
+                    result["usage"] = usage_info
                 results.append(result)
                 log_data.update({"success": True, "status": "ok", "response_body": response_body})
+                if usage_info:
+                    log_data["prompt_tokens"] = int(usage_info.get("prompt_tokens") or usage_info.get("input_tokens") or 0)
+                    log_data["completion_tokens"] = int(usage_info.get("completion_tokens") or usage_info.get("output_tokens") or 0)
+                    log_data["total_tokens"] = int(usage_info.get("total_tokens") or (log_data["prompt_tokens"] + log_data["completion_tokens"]))
+                    log_data["cached_tokens"] = int(usage_info.get("cached_tokens") or (usage_info.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                    try:
+                        await ModelClientPool.record_token_usage(model, name, c.username, log_data["total_tokens"])
+                    except Exception:
+                        pass
         except Exception as e:
             error_info = {"username": c.username, "ok": False}
             if hasattr(e, 'status_code'):
@@ -1296,22 +1386,47 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
 
 
 @router.get("/accounts/{username}/daily-usage")
-async def get_account_daily_usage(username: str, token: str = Header(None, alias="Authorization")):
-    """获取指定账号今日在各渠道的使用次数"""
+async def get_account_daily_usage(username: str, provider_name: str = "", token: str = Header(None, alias="Authorization")):
+    """获取指定账号今日在各渠道的使用次数
+
+    可选 provider_name 用于精确指定渠道，避免同名 username 跨渠道首匹配命中错误的 provider。
+    """
     await _require_admin(token)
     usage = await PostgresClient.account_daily_usage(username)
     daily_remaining = None
     daily_limit = None
-    for pool in ModelClientPool._provider_pools.values():
+    model_daily_remaining: dict = {}
+    matched_provider: str | None = None
+    for pool_name, pool in ModelClientPool._provider_pools.items():
+        if provider_name and pool_name != provider_name:
+            continue
         for c in pool.clients:
             if c.username == username:
                 get_quota_snapshot = getattr(c.provider, "get_quota_snapshot", None)
                 if get_quota_snapshot:
-                    quota_snapshot = await get_quota_snapshot()
+                    quota_result = get_quota_snapshot()
+                    quota_snapshot = await quota_result if inspect.isawaitable(quota_result) else quota_result
                     daily_remaining = quota_snapshot.get("daily_requests_remaining")
                     daily_limit = quota_snapshot.get("daily_requests_limit")
+                    if daily_remaining is None or daily_limit is None:
+                        for dim in quota_snapshot.get("dimensions", []) or quota_snapshot.get("_dimensions", []) or []:
+                            if dim.get("name") == "requests_daily":
+                                daily_remaining = dim.get("remaining")
+                                daily_limit = dim.get("limit")
+                                break
+                    model_daily_remaining = quota_snapshot.get("model_daily_remaining") or {}
+                matched_provider = pool_name
                 break
-    return {"ok": True, "usage": usage, "daily_remaining": daily_remaining, "daily_limit": daily_limit}
+        if matched_provider:
+            break
+    return {
+        "ok": True,
+        "usage": usage,
+        "daily_remaining": daily_remaining,
+        "daily_limit": daily_limit,
+        "model_daily_remaining": model_daily_remaining,
+        "provider_name": matched_provider,
+    }
 
 
 @router.post("/providers/{name}/accounts/{username}/init")

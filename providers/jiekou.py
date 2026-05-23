@@ -28,7 +28,7 @@ class JiekouProvider(BaseProvider):
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None, **kwargs):
-        super().__init__(username, password, proxy)
+        super().__init__(username, password, proxy, **kwargs)
         self.token = token  # 从配置中获取 token
 
     def is_init(self) -> bool:
@@ -123,7 +123,7 @@ class JiekouProvider(BaseProvider):
         jiekou_tools = self._convert_tools(tools) if tools else []
 
         data = {
-            "system_content": "做一个乐于助人的助手",
+            "system_content": next((m.get("content", "") for m in messages if m.get("role") == "system"), "做一个乐于助人的助手"),
             "response_format": {"type": "json_object"},
             "max_tokens": kwargs.get('max_tokens', 4096),
             "temperature": kwargs.get('temperature', 1),
@@ -163,7 +163,7 @@ class JiekouProvider(BaseProvider):
                     error_text = await response.text()
                     await self.record_router_response_body(error_text, kwargs)
                     logger.error(f"[Jiekou._do_stream_chat] status={response.status}, error={error_text[:500]}")
-                    yield {"content": f"Error: {response.status}", "thinking": "", "tool_calls": []}
+                    raise HTTPException(status_code=response.status, detail=error_text[:500])
                     return
 
                 # 连接成功，发送空信号
@@ -402,59 +402,3 @@ class JiekouProvider(BaseProvider):
 JiekouModel = JiekouProvider
 
 
-async def main():
-    model = JiekouModel(**{
-          "username": "wj@yeah.net",
-          "password": "wuxin@123",
-          "proxy": None,
-          "token": "G_JpoO8LLudhIklIpZMOp5eheXyosdgXeIiDMd8nW9iQg34dm2nYsXgFWSt4hh-CfaSqY3QvijsY934_ZbjFYQ=="
-        })
-    await model.check_auth()
-    messages = [{"role": "user", "content": "你好，请用一句话介绍你自己"}]
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "calculate",
-                "description": "执行数学计算",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "expression": {
-                            "type": "string",
-                            "description": "数学表达式，如：2+3*4"
-                        }
-                    },
-                    "required": ["expression"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "description": "获取指定城市的天气信息",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "city": {
-                            "type": "string",
-                            "description": "城市名称"
-                        },
-                        "unit": {
-                            "type": "string",
-                            "enum": ["celsius", "fahrenheit"],
-                            "description": "温度单位"
-                        }
-                    },
-                    "required": ["city"]
-                }
-            }
-        }
-    ]
-    print(json.dumps(model._convert_tools(tools), ensure_ascii=False, indent=4))
-    # async for message in model.chat('gpt-5.4-pro', messages):
-    #     logger.debug(message)
-
-if __name__ == '__main__':
-    asyncio.run(main())

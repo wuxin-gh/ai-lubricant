@@ -17,9 +17,9 @@ API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实ke
 # BASE_URL = 'https://newapi.grep.dpdns.org/v1'
 # MODEL = "gpt-5.2"  # 根据实际可用模型调整
 MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
-# MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
+MODEL = "deepseek-v4-pro"  # 根据实际可用模型调整
 # MODEL = "glm-5"  # 根据实际可用模型调整
-MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
+# MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
 # IMAGE_MODEL = "gpt-image-2"
 
 def get_client():
@@ -106,24 +106,41 @@ def test_stream_completion():
 
 
 def test_multi_messages():
-    """测试多消息体（多轮对话）"""
+    """测试多消息体（多轮对话）—— 通过让模型复述前文中的私密信息来验证历史确实被透传"""
     print_separator("3. 多消息体 (多轮对话)")
     client = get_client()
 
+    # 用一个上游不可能凭空猜到的暗号 + 数字，保证只能依赖历史回答出来
+    secret_code = "Sisyphus-42"
+    favorite_number = "7391"
+
     messages = [
-        {"role": "system", "content": "你是一个专业的Python编程助手"},
-        {"role": "user", "content": "什么是装饰器？"},
-        {"role": "assistant", "content": "装饰器是Python中一种用于修改函数行为的语法糖..."},
-        {"role": "user", "content": "请给我一个简单的装饰器示例"}
+        {"role": "system", "content": "你是一个严谨的助手，必须如实复述用户在历史消息中提到的信息，不要编造。"},
+        {"role": "user", "content": f"请记住：我的项目代号是 {secret_code}，我的幸运数字是 {favorite_number}。"},
+        {"role": "assistant", "content": f"好的，我已经记住你的项目代号是 {secret_code}，幸运数字是 {favorite_number}。"},
+        {"role": "user", "content": "请只用一句话回答：我刚才告诉你的项目代号和幸运数字分别是什么？直接给出值即可，不要解释。"}
     ]
 
     response = client.chat.completions.create(
         model=MODEL,
         messages=messages,
-        stream=False
+        stream=False,
+        temperature=0,
     )
 
-    print(f"Response: {response.choices[0].message.content}")
+    answer = response.choices[0].message.content or ""
+    print(f"Response: {answer}")
+
+    code_ok = secret_code in answer
+    num_ok = favorite_number in answer
+    print(f"  ↳ 历史信号 项目代号={secret_code!r} 命中: {code_ok}")
+    print(f"  ↳ 历史信号 幸运数字={favorite_number!r} 命中: {num_ok}")
+
+    if code_ok and num_ok:
+        print("✅ 多轮上下文透传 OK，模型成功复述历史消息中的私密信息")
+    else:
+        missing = [n for n, ok in (("项目代号", code_ok), ("幸运数字", num_ok)) if not ok]
+        raise AssertionError(f"多轮上下文校验失败：模型未复述出 {missing}，可能历史消息未被透传给上游")
 
 
 def test_tool_call():

@@ -317,7 +317,7 @@ th,td{text-align:center;vertical-align:middle}
     <div class="topbar">
       <div class="left"><h1 id="pageTitle">仪表盘</h1><span class="sub" id="pageSub"></span></div>
       <div style="display:flex;align-items:center;gap:10px">
-        <button class="btn ghost" onclick="toggleTheme()" title="切换主题">🎨 主题</button><button class="btn ghost" onclick="navTo(S.page)" title="刷新当前页面">🔄 刷新</button>
+        <button class="btn ghost" onclick="window.open('/project-docs', '_blank')" title="查看项目文档">文档</button><button class="btn ghost" onclick="toggleTheme()" title="切换主题">🎨 主题</button><button class="btn ghost" onclick="navTo(S.page)" title="刷新当前页面">🔄 刷新</button>
         <div id="topActions"></div>
       </div>
     </div>
@@ -340,6 +340,55 @@ const maskKey = v => {
   if (!s) return '';
   return s.length > 12 ? `${s.slice(0, 8)}...${s.slice(-4)}` : s;
 };
+function renderQuotaDimensions(a, opts={}) {
+  const hidden = new Set(opts.hide || []);
+  const dims = (a._dimensions || []).filter(d => !hidden.has(d.name || ''));
+  if (!dims.length) return '';
+  return dims.map(d => {
+    const name = d.name || '';
+    const limit = d.limit || 0;
+    const used = d.used || 0;
+    const remaining = d.remaining;
+    const pct = limit > 0 ? Math.min((used / limit) * 100, 100) : 0;
+    const barColor = pct > 70 ? 'var(--red)' : pct > 40 ? 'var(--yellow)' : 'var(--green)';
+    let label = name;
+    if (name === 'rpm') label = 'RPM';
+    else if (name === 'tpm') label = 'TPM';
+    else if (name === 'requests_daily') label = '日额度';
+    else if (name.startsWith('requests_') && name.endsWith('s')) {
+      const sec = name.replace('requests_', '').replace('s', '');
+      label = sec + '秒额度';
+    }
+    const valText = limit > 0 ? used + '/' + limit : (remaining !== null && remaining !== undefined ? '剩余 ' + remaining : '');
+    return '<span title="' + escAttr(label) + ': ' + escAttr(valText) + '" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">' + esc(label) + '</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:' + Math.min(pct,100) + '%;background:' + barColor + ';border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">' + esc(valText) + '</span></span>';
+  }).join('');
+}
+
+function showModelTpmUsage(username, usage, event) {
+  if (event) event.stopPropagation();
+  const items = usage || [];
+  const html = items.length
+    ? `<div style="display:flex;flex-direction:column;gap:10px">${items.map(m => {
+        const limit = m.limit || 0;
+        const used = m.used || 0;
+        const pct = limit > 0 ? Math.min((used / limit) * 100, 100) : 0;
+        const barColor = pct > 70 ? 'var(--red)' : pct > 40 ? 'var(--yellow)' : 'var(--green)';
+        return `<div style="display:flex;align-items:center;gap:10px">
+          <div style="flex:1;min-width:0">
+            <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px">
+              <span style="font-size:12px;color:var(--textH);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.model || '')}</span>
+              <span style="font-size:12px;font-family:var(--fontM);color:var(--text2);white-space:nowrap">${esc(limit > 0 ? `${used}/${limit}` : `${used}`)}</span>
+            </div>
+            <div style="height:6px;background:var(--bg3);border-radius:3px;overflow:hidden">
+              <div style="height:100%;width:${pct}%;background:${barColor};border-radius:3px"></div>
+            </div>
+          </div>
+        </div>`;
+      }).join('')}</div>`
+    : `<div style="padding:20px;text-align:center;color:var(--text2)">暂无模型 TPM 用量</div>`;
+  openModal(`模型 TPM 用量 - ${esc(username)}`, html, null);
+}
+
 
 // ==================== 全局状态 ====================
 const S = {token:'',providers:[],providerDetails:{},stats:null,page:'dashboard',filter:'all',search:''};
@@ -667,7 +716,7 @@ function getChannelViewType(p) {
 
 function renderChannelLayout(name, p, viewType, ctx) {
   return `<div style="display:flex;justify-content:center;margin-bottom:14px">
-    <div style="display:grid;grid-template-columns:minmax(520px,1.25fr) minmax(420px,1fr);gap:14px;max-width:1280px;width:100%;align-items:stretch">
+    <div style="display:grid;grid-template-columns:minmax(460px,.95fr) minmax(620px,1.45fr);gap:16px;max-width:1500px;width:100%;align-items:stretch">
       <div style="display:flex;min-width:0">${renderChannelConfig(name, p, viewType, ctx)}</div>
       <div style="display:flex;min-width:0">${renderModelConfig(name, p, viewType, ctx)}</div>
     </div>
@@ -794,13 +843,14 @@ function renderModelConfig(name, p, viewType, ctx) {
   const allModels = new Map();
   modelList.forEach(m => {
     const id = typeof m === 'object' ? (m.id || m.name) : m;
-    allModels.set(id, { id, aliasTo: aliases[id] || '', inWhitelist: whitelist.includes(id), source: 'model' });
+    allModels.set(id, { id, aliasTo: aliases[id] || '', inWhitelist: !whitelist.length || whitelist.includes(id), source: 'model' });
   });
   Object.entries(aliases).forEach(([k, v]) => {
     if (!allModels.has(k)) {
-      allModels.set(k, { id: k, aliasTo: v, inWhitelist: whitelist.includes(k), source: 'alias' });
+      allModels.set(k, { id: k, aliasTo: v, inWhitelist: !whitelist.length || whitelist.includes(k), source: 'alias' });
     } else {
       allModels.get(k).aliasTo = v;
+      allModels.get(k).inWhitelist = !whitelist.length || whitelist.includes(k);
     }
   });
   whitelist.forEach(id => {
@@ -813,7 +863,7 @@ function renderModelConfig(name, p, viewType, ctx) {
   const isReadonly = false;
   const showOpBtns = true;
   const showFetchBtn = true;
-  return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+  return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column;min-width:620px"><div class="card-header" style="align-items:flex-start;gap:12px"><h3 style="white-space:nowrap">模型管理</h3><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center">
     ${isReadonly ? '' : '<button class="btn sm" onclick="addModelRow(\''+name+'\')">+ 增加</button>'}
     <button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>
     <button class="btn primary sm" onclick="saveModelTable('${name}')">单独保存</button>
@@ -821,6 +871,7 @@ function renderModelConfig(name, p, viewType, ctx) {
     <div style="height:320px;max-height:320px;overflow-y:auto;overflow-x:auto;flex:1;min-height:0">
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
         <thead><tr style="border-bottom:1px solid var(--border)">
+          <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600;width:64px">白名单</th>
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">模型名</th>
           <th style="width:24px"></th>
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">原模型名</th>
@@ -828,6 +879,7 @@ function renderModelConfig(name, p, viewType, ctx) {
         </tr></thead>
         <tbody>
           ${modelRows.map((m, idx) => `<tr style="border-bottom:1px solid rgba(255,255,255,.03)" data-model-id="${escAttr(m.id)}" data-source="${m.source}">
+            <td style="padding:8px;text-align:center"><input type="checkbox" class="model-input-whitelist" ${m.inWhitelist ? 'checked' : ''}></td>
             <td style="padding:8px;width:38%"><input class="model-input-id" value="${esc(m.id)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
             <td style="padding:4px 0;width:24px;text-align:center;font-size:14px;color:var(--blue)">→</td>
             <td style="padding:8px;width:38%"><input class="model-input-alias" value="${esc(m.aliasTo)}" ${isReadonly?'disabled':''} style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
@@ -836,7 +888,7 @@ function renderModelConfig(name, p, viewType, ctx) {
               <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
             </td>` : ''}
           </tr>`).join('')}
-          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="4" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
+          ${modelRows.length === 0 ? `<tr class="empty-row"><td colspan="5" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"增加"添加</td></tr>` : ''}
         </tbody>
       </table>
     </div>
@@ -889,12 +941,13 @@ async function doSaveChannelConfig(name, viewType) {
         tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
           const idInput = tr.querySelector('.model-input-id');
           const aliasInput = tr.querySelector('.model-input-alias');
+          const whitelistInput = tr.querySelector('.model-input-whitelist');
           const id = idInput?.value.trim();
           const alias = aliasInput?.value.trim();
           if (!id || seen.has(id)) return;
           seen.add(id);
           models.push({ id, name: id });
-          whitelist.push(id);
+          if (!whitelistInput || whitelistInput.checked) whitelist.push(id);
           if (alias) aliases[alias] = id;
         });
       }
@@ -932,8 +985,9 @@ function collectModelWhitelist(name) {
   if (tbody) {
     tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
       const idInput = tr.querySelector('.model-input-id');
+      const whitelistInput = tr.querySelector('.model-input-whitelist');
       const id = idInput?.value.trim();
-      if (id) whitelist.push(id);
+      if (id && (!whitelistInput || whitelistInput.checked)) whitelist.push(id);
     });
   }
   return whitelist;
@@ -1040,12 +1094,12 @@ function renderAccountList(name) {
               : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
-            ${p.type !== 'modelscope' && concurrentLimit > 0 ? `<span title="并发: ${concurrentUsed}/${concurrentLimit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">并发</span><span style="font-size:10px;color:${concurrentUsed>=concurrentLimit?'var(--red)':'var(--text2)'}">${concurrentUsed}/${concurrentLimit}</span></span>` : ''}
+            ${concurrentLimit > 0 ? `<span title="并发: ${concurrentUsed}/${concurrentLimit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">并发</span><span style="font-size:10px;color:${concurrentUsed>=concurrentLimit?'var(--red)':'var(--text2)'}">${concurrentUsed}/${concurrentLimit}</span></span>` : ''}
             ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
-            ${p.type !== 'modelscope' && a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_used || 0}/${a.tpm_limit}</span></span>` : ''}
-            ${p.type === 'modelscope' && a.daily_requests_remaining !== null && a.daily_requests_remaining !== undefined ? `<span style="color:var(--blue);font-weight:bold;cursor:pointer" onclick="showAccountDailyUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_daily_remaining||{}).replace(/"/g,'&quot;')}, event)" title="点击查看今日使用量和模型配额">每日剩余 ${a.daily_requests_remaining}/${a.daily_requests_limit || 2000}</span>` : ''}
-            ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};" title="Token: ${(a.access_token||'').slice(0,30)}...">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
-            ${a.cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);" title="${(a.cookies||'').slice(0,60)}...">Cookie 已配置</span>` : ''}
+            ${(a.tpm_limit > 0 || (p.type === 'modelscope' && (a.model_tpm_usage || []).length)) ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit || 0}" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" onclick="showModelTpmUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_tpm_usage || []).replace(/"/g,'&quot;')}, event)"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_limit > 0 ? `${a.tpm_used || 0}/${a.tpm_limit}` : '模型'}</span></span>` : ''}
+            ${renderQuotaDimensions(a, p.type === 'modelscope' ? {hide:['rpm','tpm']} : {})}
+            ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
+            ${a.has_cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);">Cookie 已配置</span>` : ''}
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
             ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
             ${a.disable_reason ? `<span style="color:var(--red)" title="${escAttr(a.disable_reason)}">${esc(a.disable_reason).slice(0,30)}</span>` : ''}
@@ -1179,6 +1233,7 @@ async function updateRateLimits(name) {
   const tpmModel = parseInt(document.getElementById('tpmModelVal')?.value) || 0;
   const cfg = await api(`/admin/config/providers/${name}`);
   cfg.rate_limit = {
+    ...(cfg.rate_limit || {}),
     rpm_per_account: rpm,
     tpm_per_account: tpm,
     tpm_per_model: tpmModel
@@ -2110,7 +2165,7 @@ async function renderDataDashboardPage() {
     </div></div>
     <div class="stat-grid" style="grid-template-columns:repeat(3,1fr)">
       <div class="stat-card"><div style="font-size:22px">📊</div><div class="num">${s.requests||0}</div><div class="label">使用统计：${s.total_tokens||0} tokens</div></div>
-      <div class="stat-card"><div style="font-size:22px">⚡</div><div class="num">${(s.avg_prm||0).toFixed(2)} / ${(s.avg_tpm||0).toFixed(0)}</div><div class="label">平均 PRM / 平均 TPM</div></div>
+      <div class="stat-card"><div style="font-size:22px">⚡</div><div class="num">${(s.avg_tpm||0).toFixed(0)}</div><div class="label">平均 TPM</div></div>
       <div class="stat-card"><div style="font-size:22px">⏱</div><div class="num">${((s.avg_duration_ms||0)/1000).toFixed(2)}s</div><div class="label">错误 ${s.error_count||0} · 重试 ${s.retry_count||0}</div></div>
     </div>
     <div class="card" style="margin-top:18px"><div class="card-header"><h3>数据分析</h3></div><div class="card-body">
@@ -2390,6 +2445,7 @@ async function testSingleModel(name, model, idx) {
   const account = document.getElementById('taAccount')?.value || '';
   const type = document.getElementById('taType')?.value || 'chat';
   await runTestAndShowResult(name, model, account, type, idx);
+  refreshProviderAccountsSilent(name);
 }
 
 let _testAbortController = null;
@@ -2449,6 +2505,7 @@ async function runBatchTestConcurrent(name, items) {
     }
   });
   await Promise.all(workers);
+  refreshProviderAccountsSilent(name);
 
   // 恢复按钮
   if (footer) {
@@ -2518,11 +2575,18 @@ async function addCustomModel(name) {
 async function fetchModelListFromAPI(name) {
   try {
     toast('正在获取模型列表...', 'success');
-    const r = await api(`/admin/providers/${name}/refresh-models`, {method:'POST'});
+    const r = await api(`/admin/providers/${name}/upstream-models`);
+    const upstreamModels = r.models || [];
+    if (upstreamModels.length === 0) {
+      toast('未获取到上游模型列表', 'error');
+      return;
+    }
     
     // 等待刷新完成
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    const p = await loadProviderDetail(name);
+    const p = {
+      ...(S.providers.find(x => x.name === name) || {}),
+      models: upstreamModels,
+    };
     
     if (!p || !p.models || p.models.length === 0) {
       toast('未获取到模型列表', 'error');
@@ -2588,7 +2652,9 @@ function addModelRow(name) {
   const tr = document.createElement('tr');
   tr.style.cssText = 'border-bottom:1px solid rgba(255,255,255,.03)';
   tr.innerHTML = `
+    <td style="padding:8px;text-align:center"><input type="checkbox" class="model-input-whitelist" checked></td>
     <td style="padding:8px"><input class="model-input-id" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+    <td style="padding:4px 0;width:24px;text-align:center;font-size:14px;color:var(--blue)">→</td>
     <td style="padding:8px"><input class="model-input-alias" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
     <td style="padding:8px">
       <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
@@ -2603,11 +2669,14 @@ function copyModelRow(btn) {
   if (!tr) return;
   const idInput = tr.querySelector('.model-input-id');
   const aliasInput = tr.querySelector('.model-input-alias');
+  const whitelistInput = tr.querySelector('.model-input-whitelist');
   const tbody = tr.parentElement;
   const newTr = document.createElement('tr');
   newTr.style.cssText = 'border-bottom:1px solid rgba(255,255,255,.03)';
   newTr.innerHTML = `
+    <td style="padding:8px;text-align:center"><input type="checkbox" class="model-input-whitelist" ${!whitelistInput || whitelistInput.checked ? 'checked' : ''}></td>
     <td style="padding:8px"><input class="model-input-id" value="${idInput ? idInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="模型ID"></td>
+    <td style="padding:4px 0;width:24px;text-align:center;font-size:14px;color:var(--blue)">→</td>
     <td style="padding:8px"><input class="model-input-alias" value="${aliasInput ? aliasInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none" placeholder="映射到的模型名（留空则不映射）"></td>
     <td style="padding:8px">
       <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
@@ -2679,6 +2748,12 @@ async function refreshAccountList(name) {
   toast('正在刷新账号列表...', 'success');
   await refreshProviderPage(name);
   toast('账号列表已刷新', 'success');
+}
+
+async function refreshProviderAccountsSilent(name) {
+  try {
+    await refreshProviderAccounts(name);
+  } catch (e) { /* 静默刷新失败不打断测试流程 */ }
 }
 
 async function toggleAccountSwitch(name, username, sw) {
@@ -2923,6 +2998,52 @@ async function saveMainRetry() {
 }
 
 // ==================== API Keys ====================
+function apiKeyLimitValue(rateLimit, key, fallback = 0) {
+  return rateLimit?.[key] ?? fallback;
+}
+function apiKeyLimitInput(id, label, value, hint = '0 为不限制') {
+  return `<div class="form-group"><label>${label}</label><input type="number" id="${id}" value="${value ?? 0}" min="0"><div class="form-hint">${hint}</div></div>`;
+}
+function collectApiKeyRateLimit() {
+  return {
+    requests_per_minute: parseInt(document.getElementById('akRpm')?.value) || 0,
+    requests_per_5h: parseInt(document.getElementById('akRp5h')?.value) || 0,
+    requests_per_day: parseInt(document.getElementById('akRpd')?.value) || 0,
+    requests_per_week: parseInt(document.getElementById('akRpw')?.value) || 0,
+    tokens_per_minute: parseInt(document.getElementById('akTpm')?.value) || 0,
+    tokens_per_day: parseInt(document.getElementById('akTpd')?.value) || 0,
+    tokens_per_week: parseInt(document.getElementById('akTpw')?.value) || 0,
+    concurrent_requests: parseInt(document.getElementById('akConcurrent')?.value) || 0
+  };
+}
+function apiKeyLimitForm(rateLimit = {}) {
+  return `<div class="form-row">
+      ${apiKeyLimitInput('akRpm', 'RPM', apiKeyLimitValue(rateLimit, 'requests_per_minute', 6000), '每分钟请求数')}
+      ${apiKeyLimitInput('akConcurrent', '并发', apiKeyLimitValue(rateLimit, 'concurrent_requests', 0), '同时处理中的请求数')}
+    </div>
+    <div class="form-row">
+      ${apiKeyLimitInput('akRp5h', '5小时请求', apiKeyLimitValue(rateLimit, 'requests_per_5h', 0))}
+      ${apiKeyLimitInput('akRpd', '每日请求', apiKeyLimitValue(rateLimit, 'requests_per_day', 10000000))}
+    </div>
+    <div class="form-row">
+      ${apiKeyLimitInput('akRpw', '每周请求', apiKeyLimitValue(rateLimit, 'requests_per_week', 0))}
+      ${apiKeyLimitInput('akTpm', 'TPM', apiKeyLimitValue(rateLimit, 'tokens_per_minute', 0), '每分钟 token')}
+    </div>
+    <div class="form-row">
+      ${apiKeyLimitInput('akTpd', '每日 Token', apiKeyLimitValue(rateLimit, 'tokens_per_day', 0))}
+      ${apiKeyLimitInput('akTpw', '每周 Token', apiKeyLimitValue(rateLimit, 'tokens_per_week', 0))}
+    </div>`;
+}
+function renderApiKeyLimitMetric(label, used, limit) {
+  used = used || 0;
+  limit = limit || 0;
+  const pct = limit > 0 ? used / limit * 100 : 0;
+  const cls = pct > 70 ? 'high' : pct > 40 ? 'mid' : 'low';
+  const text = limit > 0 ? `${used.toLocaleString()}/${limit.toLocaleString()}` : `${used.toLocaleString()}/不限`;
+  return `<span>${label}: <span style="color:${pct>90?'var(--red)':pct>60?'var(--yellow)':'var(--green)'}">${text}</span>
+    ${limit > 0 ? `<span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${cls}" style="width:${Math.min(100,pct)}%"></span></span></span>` : ''}
+  </span>`;
+}
 async function renderApiKeys() {
   const ak = await api('/admin/config/api-keys');
   const keys = ak.keys || [];
@@ -2947,7 +3068,7 @@ async function renderApiKeys() {
   keys.forEach((k, i) => {
     const ts = tokenStats[k.key] || {};
     const disabled = k.disabled === true;
-    const usage = usageMap[k.key] || {rpm_limit: k.rate_limit?.requests_per_minute || 6000, rpm_used: 0, rpd_limit: k.rate_limit?.requests_per_day || 10000000, rpd_used: 0};
+    const usage = usageMap[k.key] || {};
 
     const rpmPct = usage.rpm_limit > 0 ? (usage.rpm_used / usage.rpm_limit * 100) : 0;
     const rpdPct = usage.rpd_limit > 0 ? (usage.rpd_used / usage.rpd_limit * 100) : 0;
@@ -2967,12 +3088,14 @@ async function renderApiKeys() {
           <div class="a-meta" style="flex-wrap:wrap;gap:4px 14px">
             <span class="tag" style="font-size:10px;background:rgba(77,140,247,.12);color:var(--blue)">DB</span>
             <span style="font-family:var(--fontM);font-size:11px;color:var(--text)">${esc(displayKey)}</span>
-            <span>RPM: <span style="color:${rpmPct>90?'var(--red)':rpmPct>60?'var(--yellow)':'var(--green)'}">${usage.rpm_used}</span>/${usage.rpm_limit}
-              <span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${rpmBarClass}" style="width:${Math.min(100,rpmPct)}%"></span></span></span>
-            </span>
-            <span>RPD: <span style="color:${rpdPct>90?'var(--red)':rpdPct>60?'var(--yellow)':'var(--green)'}">${usage.rpd_used}</span>/${usage.rpd_limit}
-              <span class="bar" style="display:inline-flex;vertical-align:middle;margin-left:4px"><span class="bar-bg" style="width:45px"><span class="bar-fill ${rpdBarClass}" style="width:${Math.min(100,rpdPct)}%"></span></span></span>
-            </span>
+            ${renderApiKeyLimitMetric('RPM', usage.rpm_used, usage.rpm_limit)}
+            ${renderApiKeyLimitMetric('5H', usage.rp5h_used, usage.rp5h_limit)}
+            ${renderApiKeyLimitMetric('RPD', usage.rpd_used, usage.rpd_limit)}
+            ${renderApiKeyLimitMetric('RPW', usage.rpw_used, usage.rpw_limit)}
+            ${renderApiKeyLimitMetric('TPM', usage.tpm_used, usage.tpm_limit)}
+            ${renderApiKeyLimitMetric('TPD', usage.tpd_used, usage.tpd_limit)}
+            ${renderApiKeyLimitMetric('TPW', usage.tpw_used, usage.tpw_limit)}
+            ${renderApiKeyLimitMetric('并发', usage.concurrent_used, usage.concurrent_limit)}
             <span>累计请求: <b style="color:var(--textH)">${(ts.requests||0).toLocaleString()}</b></span>
             <span>Token 入:<b style="color:var(--green)">${((ts.prompt_tokens||0)/1000).toFixed(1)}k</b> 出:<b style="color:var(--blue)">${((ts.completion_tokens||0)/1000).toFixed(1)}k</b></span>
           </div>
@@ -3040,6 +3163,33 @@ async function editApiKey(keyId, keyStr) {
     </div>
   `, async () => {
     const data = {name:document.getElementById('akName').value||'default',rate_limit:{requests_per_minute:parseInt(document.getElementById('akRpm').value)||6000,requests_per_day:parseInt(document.getElementById('akRpd').value)||10000000}};
+    await api(`/admin/config/api-keys/${keyId}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast('API Key 已更新', 'success');
+    renderApiKeys();
+  });
+}
+
+async function showAddApiKey() {
+  openModal('添加 API Key', `
+    <div class="form-group"><label>名称</label><input id="akName" placeholder="标识（可选）"></div>
+    ${apiKeyLimitForm({requests_per_minute:6000, requests_per_day:10000000})}
+  `, async () => {
+    const data = {name:document.getElementById('akName').value||'default',rate_limit:collectApiKeyRateLimit()};
+    const res = await api('/admin/config/api-keys/add', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast(`API Key 已生成：${maskKey(res.key?.key || '')}`, 'success');
+    renderApiKeys();
+  });
+}
+
+async function editApiKey(keyId, keyStr) {
+  const ak = await api('/admin/config/api-keys');
+  const k = (ak.keys||[]).find(x => x.id === keyId);
+  if (!k) { toast('Key 不存在', 'error'); return; }
+  openModal('编辑 API Key', `
+    <div class="form-group"><label>名称</label><input id="akName" value="${escAttr(k.name||'')}"></div>
+    ${apiKeyLimitForm(k.rate_limit || {})}
+  `, async () => {
+    const data = {name:document.getElementById('akName').value||'default',rate_limit:collectApiKeyRateLimit()};
     await api(`/admin/config/api-keys/${keyId}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast('API Key 已更新', 'success');
     renderApiKeys();
