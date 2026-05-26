@@ -15,9 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 import config
+import model_metadata
 from admin import router as admin_router
 from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider
-from rate_limiter import RateLimiter, ModelClientPool
+from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode
 from rd import JdbcClient
 from db import PostgresClient
@@ -67,6 +68,7 @@ async def lifespan(_app: FastAPI):
     await PostgresClient.init()
     await config.Config.initialize_store()
     await JdbcClient.ping()
+    await model_metadata.init_cache()
 
     # 注册内置提供商
     ModelClientPool.register_provider("qwen", QwenProvider)
@@ -210,6 +212,7 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
         if model_info:
             model_max_tokens = model_info.get("max_tokens")
             if model_max_tokens and requested_max_tokens > model_max_tokens:
+                logger.debug(body)
                 logger.warning(f"max_tokens 超限: model={model}, requested={requested_max_tokens}, model_max={model_max_tokens}")
                 raise HTTPException(
                     status_code=400,
@@ -306,6 +309,18 @@ def _upstream_response_headers(retry_path: list[dict]) -> dict:
     return {}
 
 
+def _upstream_status(retry_path: list[dict]) -> str | None:
+    if not retry_path:
+        return None
+    last = retry_path[-1] or {}
+    status = last.get("upstream_status")
+    if status:
+        return str(status)
+    headers = last.get("response_headers") or {}
+    status = headers.get(":status")
+    return str(status) if status else None
+
+
 def _estimate_tokens_from_text(text: str) -> int:
     if not text:
         return 0
@@ -355,7 +370,7 @@ def _estimate_usage(request_body: dict | None, response_body: dict | None) -> di
 
     prompt = _estimate_tokens_from_text(prompt_text)
     completion = _estimate_tokens_from_text(completion_text)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0}
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0, "cache_creation_tokens": 0}
 
 
 def _usage(result: dict, request_body: dict | None = None) -> dict:
@@ -363,10 +378,15 @@ def _usage(result: dict, request_body: dict | None = None) -> dict:
     prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
     cached = int(usage.get("cached_tokens") or usage.get("prompt_tokens_details", {}).get("cached_tokens") or 0)
+    cache_creation = int(usage.get("cache_creation_tokens") or usage.get("cache_creation_input_tokens") or usage.get("prompt_tokens_details", {}).get("cache_creation_input_tokens") or 0)
     total = int(usage.get("total_tokens") or prompt + completion)
     if total <= 0 and request_body is not None:
         return _estimate_usage(request_body, result)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total, "cached_tokens": cached}
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total, "cached_tokens": cached, "cache_creation_tokens": cache_creation}
+
+
+def _zero_usage() -> dict:
+    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0}
 
 
 def _stream_payloads(chunk) -> list[dict]:
@@ -490,7 +510,7 @@ async def _collect_non_stream_result(stream_gen):
 @app.get("/v1/models")
 @app.get("/models")
 async def list_models():
-    """获取模型列表"""
+    """获取模型列表 —— 直接返回内存里聚合好的 _models，id 即 provider_models.model_id。"""
     return ModelClientPool.get_models_response()
 
 
@@ -533,7 +553,7 @@ def _build_openai_kwargs(body: dict) -> dict:
         auto_thinking = explicit_auto_thinking if explicit_auto_thinking is not None else derive_auto_thinking_from_mode(thinking_mode)
 
     kwargs = {
-        "temperature": body.get("temperature", 0.7),
+        "temperature": body.get("temperature"),
         "max_tokens": body.get("max_tokens"),
         "tools": body.get("tools"),
         "thinking_enabled": thinking_enabled,
@@ -543,6 +563,8 @@ def _build_openai_kwargs(body: dict) -> dict:
         "auto_search": body.get("auto_search", message_feature_config.get("auto_search", False)),
         "research_mode": body.get("research_mode", message_feature_config.get("research_mode", "normal")),
     }
+    if kwargs["temperature"] is None:
+        kwargs.pop("temperature")
     if reasoning_effort is not None and str(reasoning_effort).strip() != "":
         kwargs["reasoning_effort"] = reasoning_effort
     if thinking_budget is not None:
@@ -593,6 +615,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             usage_info = None
             response_summary = _new_stream_summary()
             response_body = _new_stream_log_body()
+            skip_log = False
             try:
                 async for chunk in stream_gen:
                     if isinstance(chunk, dict) and "_retry_path" in chunk:
@@ -604,8 +627,13 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             except Exception as e:
                 status = "error"
                 error = str(e)
+                if isinstance(e, NoAvailableAccountError):
+                    skip_log = True
                 raise
             finally:
+                if skip_log:
+                    await _release_api_key_limit(request)
+                    return
                 usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
                 log_response_body = usage_body or response_body
                 first_token_ms = _retry_path_first_token_ms(retry_path)
@@ -631,9 +659,10 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     "response_body": log_response_body,
                     "request_headers": request_headers,
                     "response_headers": _upstream_response_headers(retry_path),
+            "upstream_status": _upstream_status(retry_path),
                     "error": error,
                 }
-                log_data.update(_usage(usage_body, body))
+                log_data.update(_zero_usage() if status != "ok" else _usage(usage_body, body))
                 await _record_api_key_usage(api_key, log_data)
                 await _release_api_key_limit(request)
                 _schedule_log_request(log_data)
@@ -646,6 +675,10 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     try:
         result = await _collect_non_stream_result(stream_gen)
+    except NoAvailableAccountError:
+        # acquisition 失败，未发起上游请求；不写日志，直接抛给客户端
+        await _release_api_key_limit(request)
+        raise
     except Exception as e:
         retry_path = getattr(e, "_retry_path", []) or []
         await _log_request({
@@ -669,6 +702,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             "response_body": {"error": str(e)},
             "request_headers": request_headers,
             "response_headers": _upstream_response_headers(retry_path),
+            "upstream_status": _upstream_status(retry_path),
             "error": str(e),
         })
         await _release_api_key_limit(request)
@@ -720,14 +754,19 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         "response_body": result,
         "request_headers": request_headers,
         "response_headers": _upstream_response_headers(retry_path),
+            "upstream_status": _upstream_status(retry_path),
     })
 
     await _release_api_key_limit(request)
     return JSONResponse(result)
 
 
-async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, **kwargs):
-    """带 429 自动切换账号的 chat 请求"""
+async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
+    """带 429 自动切换账号的 chat 请求
+
+    ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
+    传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
+    """
     route = config.Config.resolve_model_route(model, api_key, api_key_name)
     route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
     route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
@@ -738,19 +777,20 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             if model_providers:
                 break
     retry_provider = route_provider or (model_providers[0] if model_providers else model)
-    max_retries = max(1, config.Config.get_provider_retry_count(retry_provider))
+    max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
+    total_attempts = max_retries + 1
     tried_accounts = []
     retry_path = []
     last_error = None
 
     client = None
     account_client = None
-    for retry_count in range(max_retries):
+    for retry_count in range(total_attempts):
         provider_name = None
         username = None
         route_info = {}
         try:
-            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route)
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key)
             username = getattr(client, 'username', None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
             route_info.setdefault("provider", provider_name)
@@ -765,6 +805,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             def response_headers_callback(headers):
                 upstream_headers.clear()
                 upstream_headers.update(_sanitize_headers(headers))
+                status = upstream_headers.get(":status") or (headers or {}).get(":status")
+                if status:
+                    route_info["upstream_status"] = str(status)
                 route_info["response_headers"] = dict(upstream_headers)
 
             def router_request_body_callback(payload):
@@ -777,11 +820,16 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
-            logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, retry={retry_count}/{max_retries}")
-            async for chunk in client.chat(route_info.get("routed_model") or model, messages, stream=stream, **attempt_kwargs):
+            logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
+            chat_callable = getattr(client, chat_method)
+            public_model_id = route_info.get("routed_model") or model
+            upstream_model_id = ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
+            async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 if stream and not ttft_recorded and chunk:
                     ttft_ms = _duration_ms(attempt_start)
-                    ModelClientPool.record_channel_ttft(provider_name, username, route_info.get("routed_model") or model, ttft_ms)
+                    ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
                     ttft_recorded = True
                 yield chunk
@@ -792,6 +840,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             yield {"_retry_path": retry_path}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
+        except NoAvailableAccountError:
+            # acquisition 阶段失败：没碰到上游，重试无意义；直接抛给客户端，不写日志
+            raise
         except HTTPException as e:
             last_error = e
             if provider_name:
@@ -803,23 +854,31 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
+                route_info["upstream_status"] = str(e.status_code)
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
-            if e.status_code == 429:
-                if client is not None:
-                    tried_accounts.append((provider_name, username))
-                    pool = ModelClientPool.get_provider_pool(provider_name)
-                    if pool and username:
-                        pool.mark_account_429(username)
-                    logger.info(f"[429重试._chat_with_retry] 账号 {username} 遇到 429，切换账号重试 (retry={retry_count + 1}/{max_retries})")
-                continue
-            elif e.status_code == 404 and provider_name == 'modelscope':
-                if client is not None:
-                    tried_accounts.append((provider_name, username))
-                    logger.info(f"[404重试._chat_with_retry] 账号 {username} 遇到 404，切换账号重试 (retry={retry_count + 1}/{max_retries})")
-                continue
-            yield {"_retry_path": retry_path}
-            raise
+            else:
+                # acquisition 阶段就失败：补一条占位的 retry_path，避免重试链断档
+                retry_path.append({
+                    "provider": None,
+                    "account": None,
+                    "requested_model": model,
+                    "routed_model": model,
+                    "retry": retry_count,
+                    "status": "error",
+                    "error": str(e.detail),
+                    "upstream_status": str(e.status_code),
+                })
+            is_rate_limit = e.status_code == 429 or (provider_name and e.status_code in config.Config.get_rate_limit_status_codes(provider_name))
+            if client is not None:
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool:
+                    kind = pool.handle_response_error(username, e.status_code)
+                    if kind:
+                        logger.info(f"[重试调度._chat_with_retry] 账号 {username} 遇到 {e.status_code} ({kind})，切换账号重试 (attempt={retry_count + 1}/{total_attempts})")
+            # 任何上游错误（限频/异常）都触发重试；retry 耗尽后由循环外统一包装
+            continue
         except Exception as e:
             if provider_name:
                 route_info.setdefault("provider", provider_name)
@@ -842,7 +901,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
 
     if retry_path:
         yield {"_retry_path": retry_path}
-    raise last_error or HTTPException(status_code=429, detail="所有账号均不可用")
+    # 重试耗尽：上游错误保留为限流包装；无可用账号返回服务不可用
+    if last_error is not None:
+        if isinstance(last_error, HTTPException):
+            last_provider = retry_path[-1].get("provider") if retry_path else None
+            rate_codes = set(config.Config.get_rate_limit_status_codes(last_provider)) | {429}
+            is_rate_limit = last_error.status_code in rate_codes
+            detail = {
+                "upstream_status": last_error.status_code,
+                "message": str(last_error.detail),
+                "retries": max_retries,
+                "kind": "rate_limit" if is_rate_limit else "exception",
+            }
+            raise HTTPException(status_code=429, detail=detail)
+        raise last_error
+    raise HTTPException(status_code=503, detail="所有账号均不可用")
 
 
 @app.post("/v1/messages")
@@ -874,6 +947,9 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     full_kwargs = _build_openai_kwargs(body)
     full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools、thinking 等已正确转换）
 
+    # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
+    full_kwargs["_raw_anthropic_body"] = body
+
     stream = body.get("stream", False)
 
     # 转换后的实际请求统计
@@ -887,39 +963,46 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_id = f"req_{uuid.uuid4().hex[:12]}_{int(time.time()*1000)}"
     full_kwargs["request_id"] = request_id
     start_time = time.time()
-    openai_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **full_kwargs)
+    # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
+    # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
+    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), chat_method="chat_anthropic", **full_kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
         retry_path = []
         status = "ok"
         error = ""
-        response_summary = _new_stream_summary()
         response_body = _new_stream_log_body()
-
-        async def openai_stream_with_log():
-            nonlocal retry_path, response_summary
-            async for chunk in openai_stream:
-                if isinstance(chunk, dict) and "_retry_path" in chunk:
-                    retry_path = chunk.get("_retry_path") or []
-                    continue
-                _append_stream_summary(response_summary, chunk)
-                yield chunk
-
-        anthropic_stream = convert_stream_to_anthropic(openai_stream_with_log(), model)
+        captured_usage: dict | None = None
+        captured_message_id: str | None = None
+        skip_log = False
 
         async def anthropic_stream_with_error():
-            nonlocal status, error
+            nonlocal status, error, retry_path, captured_usage, captured_message_id, skip_log
             chunk_count = 0
             try:
                 async for chunk in anthropic_stream:
+                    if isinstance(chunk, dict):
+                        if "_retry_path" in chunk:
+                            retry_path = chunk.get("_retry_path") or []
+                            continue
+                        if chunk.get("_passthrough_done"):
+                            if chunk.get("usage"):
+                                captured_usage = chunk["usage"]
+                            if chunk.get("message_id"):
+                                captured_message_id = chunk["message_id"]
+                            continue
+                        # 其他 dict（如 TTFT 信号空字典）忽略
+                        continue
                     chunk_count += 1
                     _append_stream_log_body(response_body, chunk)
                     yield chunk
-                logger.info(f"[anthropic_stream] stream completed, total_chunks={chunk_count}")
+                logger.info(f"[anthropic_stream] passthrough completed, total_chunks={chunk_count}, usage={captured_usage}, message_id={captured_message_id}")
             except Exception as e:
                 status = "error"
                 error = str(e)
+                if isinstance(e, NoAvailableAccountError):
+                    skip_log = True
                 logger.error(f"[anthropic_stream] error after {chunk_count} chunks: {type(e).__name__}: {e}")
                 logger.exception(e)
                 from message_utils import make_anthropic_sse_event
@@ -930,9 +1013,11 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 _append_stream_log_body(response_body, error_event)
                 yield error_event
             finally:
-                openai_summary = _stream_summary_to_openai_response(model, response_summary)
-                usage_body = openai_summary or {}
-                log_response_body = openai_to_anthropic_response(openai_summary, model) if openai_summary else response_body
+                if skip_log:
+                    await _release_api_key_limit(request)
+                    return
+                usage_body = {"usage": captured_usage} if captured_usage else {}
+                log_response_body = response_body
                 first_token_ms = _retry_path_first_token_ms(retry_path)
                 log_data = {
                     "request_id": request_id,
@@ -955,9 +1040,10 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     "response_body": log_response_body,
                     "request_headers": request_headers,
                     "response_headers": _upstream_response_headers(retry_path),
+                    "upstream_status": _upstream_status(retry_path),
                     "error": error,
                 }
-                log_data.update(_usage(usage_body, body))
+                log_data.update(_zero_usage() if status != "ok" else _usage(usage_body, body))
                 await _record_api_key_usage(api_key, log_data)
                 await _release_api_key_limit(request)
                 _schedule_log_request(log_data)
@@ -969,7 +1055,11 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         )
 
     try:
-        result = await _collect_non_stream_result(openai_stream)
+        result = await _collect_non_stream_result(anthropic_stream)
+    except NoAvailableAccountError:
+        # acquisition 失败，未发起上游请求；不写日志，直接抛给客户端
+        await _release_api_key_limit(request)
+        raise
     except Exception as e:
         retry_path = getattr(e, "_retry_path", []) or []
         await _log_request({
@@ -992,6 +1082,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             "response_body": {"error": str(e)},
             "request_headers": request_headers,
             "response_headers": _upstream_response_headers(retry_path),
+            "upstream_status": _upstream_status(retry_path),
             "error": str(e),
         })
         await _release_api_key_limit(request)
@@ -999,8 +1090,15 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
-    anthropic_result = openai_to_anthropic_response(result, model)
-    usage_for_stats = _usage(anthropic_result, body)
+    # chat_anthropic 非流式返回 {"_passthrough_anthropic": True, "body": ..., "usage": ..., "message_id": ...}
+    if isinstance(result, dict) and result.get("_passthrough_anthropic"):
+        anthropic_result = result.get("body") or {}
+        usage_holder = {"usage": result.get("usage") or {}}
+    else:
+        # 兜底：未识别格式时按 openai 响应处理
+        anthropic_result = openai_to_anthropic_response(result, model)
+        usage_holder = anthropic_result
+    usage_for_stats = _usage(usage_holder, body)
     await _record_api_key_usage(api_key, usage_for_stats)
     if api_key:
         update_token_stats(
@@ -1041,6 +1139,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         "response_body": anthropic_result,
         "request_headers": request_headers,
         "response_headers": _upstream_response_headers(retry_path),
+            "upstream_status": _upstream_status(retry_path),
     })
     await _release_api_key_limit(request)
     return JSONResponse(anthropic_result)
@@ -1123,13 +1222,14 @@ async def images_generations(request: Request, authorization: Optional[str] = He
     if not model:
         raise HTTPException(status_code=400, detail="缺少 model 参数")
 
+
     prompt = body.get("prompt")
     if not prompt:
         raise HTTPException(status_code=400, detail="缺少 prompt 参数")
 
     # 获取可用客户端
     await _acquire_api_key_limit(request, api_key)
-    client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model)
+    client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, api_key=api_key)
 
     try:
         # 提取图片生成参数

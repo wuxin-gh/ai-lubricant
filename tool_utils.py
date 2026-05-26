@@ -42,9 +42,15 @@ def generate_tools_prompt(tools: list[dict], format_type: str = "xml") -> str:
         )
 
     tools_prompt = """<tool_instructions priority=\"highest\">
+  <meaning>
+    The tools listed below are external client-side functions, not built-in model abilities.
+    You cannot execute them yourself and you cannot know their result until a later tool_result message is provided.
+  </meaning>
   <rules>
     <rule>If the user request can be fulfilled by one or more listed tools, prefer those listed tools over any provider built-in tool or service.</rule>
     <rule>Use provider built-in tools or services only when no listed tool is suitable for the user request.</rule>
+    <rule>When a listed tool is needed, output only the tool_call XML for the selected tool and then stop; do not answer the user's request in the same message.</rule>
+    <rule>Do not simulate, guess, or invent a tool result. Wait for the next conversation turn containing a tool_result before using the result to answer.</rule>
     <rule>When calling tools, output the tool_call XML directly, without wrapping it in single_call, multiple_calls, answer, xml, code, or think tags.</rule>
     <rule>If multiple tool calls are needed, output complete tool_call blocks one after another, separated only by newlines.</rule>
     <rule>If no listed tool is appropriate, answer normally in text.</rule>

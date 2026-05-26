@@ -13,7 +13,6 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from rd import JdbcClient
-from model_metadata import apply_model_metadata
 
 
 class QwenProvider(BaseProvider):
@@ -152,7 +151,7 @@ class QwenProvider(BaseProvider):
         return self.token is not None
 
     # ==================== 模型列表 ====================
-    async def fetch_model_list(self, retry=0) -> list[dict]:
+    async def fetch_upstream_model_list(self, retry=0) -> list[dict]:
         """获取模型列表"""
         await self.init_auth()
         resp = await self.send_request("GET", "/api/models", )
@@ -164,23 +163,13 @@ class QwenProvider(BaseProvider):
         ]
 
     def _normalize_qwen_model(self, m: dict) -> dict:
-        info = m.get("info") if isinstance(m.get("info"), dict) else {}
-        meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
-        normalized = {
+        return {
             "id": m["id"],
             "name": m.get("name", m["id"]),
-            "max_context_tokens": meta.get("max_context_length") or meta.get("max_context_tokens"),
-            "max_tokens": meta.get("max_summary_generation_length") or meta.get("max_generation_length") or meta.get("max_context_length"),
             "owned_by": "qwen",
             "object": "model",
             "created": int(time.time()),
-            "auto_search": meta.get("auto_search", False),
-            "auto_thinking": meta.get("auto_thinking", False),
-            "capabilities": meta.get("capabilities", {}),
-            "multimodal": meta.get("modality", ["text"]),
-            "function_calling": True,
         }
-        return apply_model_metadata(self.PROVIDER_NAME, normalized)
 
     def _build_feature_config(self, kwargs: dict) -> dict:
         thinking_mode = kwargs.get('thinking_mode', "Fast")

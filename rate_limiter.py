@@ -12,10 +12,18 @@ from fastapi import HTTPException
 from loguru import logger
 
 import config
+from db import PostgresClient
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
+from model_metadata import apply_model_metadata
 from notice import NoticeUtil
 from providers.base import BaseProvider
+
+
+class NoAvailableAccountError(HTTPException):
+    """acquisition 阶段就失败：没有任何账号可用 / TPM 超限 / 专用线路不可用。
+    未发起任何上游请求，重试无意义，且不写请求日志。"""
+    pass
 
 
 class LegacyRateLimiter:
@@ -593,6 +601,16 @@ class ProviderPool:
             ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
+    async def restore_cooldowns(self):
+        """从 Redis 恢复账号冷却状态（重启后调用）。"""
+        for client in self.clients:
+            try:
+                until = await RedisLimitBackend.get_account_cooldown_until(self.provider_name, client.username)
+                if until is not None and until > time.time():
+                    client._cooldown_until = until
+            except Exception:
+                pass
+
     async def get_available_client(self, exclude_accounts: list[str] = None) -> BaseProvider | None:
         """轮询获取可用客户端，可排除指定账号"""
         if not self.clients:
@@ -601,6 +619,11 @@ class ProviderPool:
         exclude_accounts = exclude_accounts or []
 
         async with self._lock:
+            if not self.clients:
+                return None
+            # 账号被增删后 _current_index 可能越界，访问前先归一
+            if self._current_index >= len(self.clients) or self._current_index < 0:
+                self._current_index = 0
             # 遍历所有账号
             for _ in range(len(self.clients)):
                 client = self.clients[self._current_index]
@@ -616,13 +639,61 @@ class ProviderPool:
             # 所有账号都不可用
             return None
 
-    def mark_account_429(self, username: str):
-        """标记账号遇到 429，设置冷却"""
+    def mark_account_429(self, username: str, cooldown_seconds: int | None = None):
+        """标记账号遇到限频状态码，按渠道/全局配置或传入秒数设置冷却"""
+        if cooldown_seconds is None:
+            cooldown_seconds = config.Config.get_rate_limit_cooldown(self.provider_name)
+        seconds = max(0, int(cooldown_seconds or 0))
         for client in self.clients:
             if client.username == username:
-                client.set_cooldown(60)  # 冷却 60 秒
-                logger.warning(f"[{self.provider_name}] 账号 {username} 遇到 429，已设置 60 秒冷却")
+                client.set_cooldown(seconds)
+                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds))
+                logger.warning(f"[{self.provider_name}] 账号 {username} 触发限频，已设置 {seconds} 秒冷却")
                 break
+
+    def mark_account_exception(self, username: str, cooldown_seconds: int | None = None):
+        """标记账号遇到非限频异常，按渠道/全局配置或传入秒数设置异常冷却"""
+        if cooldown_seconds is None:
+            cooldown_seconds = config.Config.get_exception_cooldown(self.provider_name)
+        seconds = max(0, int(cooldown_seconds or 0))
+        if seconds <= 0:
+            return
+        for client in self.clients:
+            if client.username == username:
+                client.set_cooldown(seconds)
+                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds))
+                logger.warning(f"[{self.provider_name}] 账号 {username} 遇到异常，已设置 {seconds} 秒冷却")
+                break
+
+    def clear_account_cooldown(self, username: str):
+        """清除账号冷却（解冻），同时清除 Redis 中的冷却记录"""
+        for client in self.clients:
+            if client.username == username:
+                client._cooldown_until = 0
+                break
+        asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
+
+    def handle_response_error(self, username: str | None, status_code: int) -> str:
+        """请求异常的统一入口，自动按类别冷却该账号。
+
+        返回值：
+        - ``"rate_limit"``: 命中限频状态码，已按限频冷却时间设置冷却
+        - ``"exception"``: 其他错误，已按异常冷却时间设置冷却
+        - ``""``: 未做任何处理（无 username 或状态码无效）
+        """
+        if not username:
+            return ""
+        try:
+            code = int(status_code)
+        except (TypeError, ValueError):
+            return ""
+        rate_codes = set(config.Config.get_rate_limit_status_codes(self.provider_name))
+        rate_codes.add(429)
+        if code in rate_codes:
+            self.mark_account_429(username)
+            return "rate_limit"
+        self.mark_account_exception(username)
+        return "exception"
 
     async def init_all(self):
         """初始化所有账号"""
@@ -708,6 +779,7 @@ class ModelClientPool:
     _provider_pools: dict[str, ProviderPool] = {}
     _models: list[dict] = {}
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers
+    _model_upstream_map: dict[tuple[str, str], str] = {}  # (provider, model_id) -> upstream_model_id
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
@@ -732,13 +804,9 @@ class ModelClientPool:
         pool = cls._provider_pools.get(provider_name)
         if pool:
             rpm = config.Config.get_provider_rpm_limit(provider_name)
-            model_aliases = config.Config.get_provider_model_aliases(provider_name)
-            model_whitelist = config.Config.get_provider_model_whitelist(provider_name)
             provider_config = config.Config.get_providers().get(provider_name, {})
             provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({
-                "model_aliases": model_aliases,
-                "model_whitelist": model_whitelist,
                 "rate_limit": provider_config.get("rate_limit", {}),
                 "provider_name": provider_name
             })
@@ -750,8 +818,15 @@ class ModelClientPool:
         cls._model_providers[model_id] = providers
 
     @classmethod
+    def resolve_upstream_id(cls, provider_name: str, model_id: str) -> str:
+        """根据 (provider, model_id) 查上游真实 id；找不到返回 model_id 本身。"""
+        return cls._model_upstream_map.get((provider_name, model_id), model_id)
+
+    @classmethod
     async def initialize(cls):
         """初始化"""
+        for pool in cls._provider_pools.values():
+            await pool.restore_cooldowns()
         tasks = [pool.init_all() for pool in cls._provider_pools.values()]
         asyncio.gather(*tasks)
         for provider_pool in cls._provider_pools.values():
@@ -762,8 +837,7 @@ class ModelClientPool:
 
         await ModelClientPool.clean_message()
 
-        if config.Config.model_refresh_enabled():
-            cls._refresh_task = asyncio.create_task(cls.refresh_models_loop())
+        cls._refresh_task = asyncio.create_task(cls.refresh_models_loop())
 
         if config.Config.message_delete_enabled():
             cls._delete_task = asyncio.create_task(cls.delete_message_loop())
@@ -774,11 +848,24 @@ class ModelClientPool:
 
     @classmethod
     async def check_account_loop(cls):
+        last_check: dict[str, float] = {}
         while True:
-            await asyncio.sleep(30 * 60)
+            await asyncio.sleep(60)
             try:
-                logger.info("定时刷新账号状态...")
-                await cls.check_account()
+                now = time.time()
+                for provider_name in list(cls._provider_pools.keys()):
+                    interval_minutes = config.Config.get_provider_check_interval(provider_name)
+                    if now - last_check.get(provider_name, 0) < interval_minutes * 60:
+                        continue
+                    last_check[provider_name] = now
+                    pool = cls._provider_pools.get(provider_name)
+                    if not pool:
+                        continue
+                    try:
+                        logger.info(f"定时刷新账号状态: {provider_name} (interval={interval_minutes}min)")
+                        await pool.check_account()
+                    except Exception as e:
+                        logger.error(f"刷新 {provider_name} 失败: {e}")
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -868,35 +955,45 @@ class ModelClientPool:
 
     @classmethod
     async def fetch_provider_upstream_models(cls, provider_name: str) -> dict:
-        """Fetch a provider's full upstream model list for admin configuration."""
+        """打上游拉全量模型列表，与 provider_models 表中该渠道已有行做 join，供管理端选择导入。"""
         pool = cls.get_provider_pool(provider_name)
         if not pool:
             raise HTTPException(status_code=404, detail=f"渠道 '{provider_name}' 不存在")
+        if not pool.clients:
+            raise HTTPException(status_code=400, detail=f"渠道 '{provider_name}' 未配置任何账号")
 
         client = await pool.get_available_client()
         logger.debug(f"获取 {provider_name} 上游模型列表, {client}...")
         if client is None:
-            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号")
+            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号（全部冷却或鉴权失败）")
 
         models = await client.fetch_upstream_model_list()
-        whitelist = set(config.Config.get_provider_model_whitelist(provider_name) or [])
-        model_redirects = {}
+        if not models:
+            fetch_err = getattr(client, "_last_fetch_models_error", "") or ""
+            if fetch_err:
+                logger.warning(f"[{provider_name}] 上游模型列表获取失败: {fetch_err}")
+                raise HTTPException(status_code=502, detail=f"上游模型列表获取失败: {fetch_err}")
+
+        existing_rows = await PostgresClient.list_provider_models(provider_name)
+        # provider_models 行以 upstream_model_id 为键
+        tracked_map = {r["upstream_model_id"]: r["model_id"] for r in existing_rows}
+
+        upstream_models = []
         for model in models:
-            model_id = model.get("id")
-            upstream_id = model.get("upstream_id") or model_id
-            if model_id and upstream_id and model_id != upstream_id:
-                model_redirects[model_id] = upstream_id
-            model["whitelisted"] = (
-                not whitelist
-                or model_id in whitelist
-                or model.get("alias") in whitelist
-                or upstream_id in whitelist
-            )
+            upstream_id = (model.get("id") or "").strip()
+            if not upstream_id:
+                continue
+            current_model_id = tracked_map.get(upstream_id, upstream_id)
+            upstream_models.append({
+                "upstream_model_id": upstream_id,
+                "name": model.get("name") or upstream_id,
+                "tracked": upstream_id in tracked_map,
+                "current_model_id": current_model_id,
+                "raw": model.get("raw"),
+            })
         return {
             "provider": provider_name,
-            "models": models,
-            "whitelist": list(whitelist),
-            "model_redirects": model_redirects,
+            "upstream_models": upstream_models,
         }
 
     @classmethod
@@ -913,35 +1010,81 @@ class ModelClientPool:
 
     @classmethod
     async def refresh_models(cls):
-        """刷新所有模型列表（全量）"""
-        model_list = []
-        _model_providers = {}
+        """刷新所有模型列表。
 
-        for provider_name in ModelClientPool.get_provider_names():
-            pool = ModelClientPool.get_provider_pool(provider_name)
-            if not pool:
+        语义：
+        1. 每个 auto_update_models=True 的渠道：拉上游，只 **新增** synced_upstream_ids 中未见过的上游模型。
+           不再 auto-delete 表里的行 —— 删除完全由管理端控制（避免上游短暂消失导致丢配置；
+           更重要的是，admin 删一条之后，下次刷新不会把它当作"新模型"再加回来）。
+        2. 从 provider_models 全表重建内存里的 _models / _model_providers / _model_upstream_map。
+        3. 追加 enabled 的模型组作为虚拟模型。
+        """
+        for provider_name in cls.get_provider_names():
+            pool = cls.get_provider_pool(provider_name)
+            if not pool or not pool.clients:
+                continue
+
+            any_provider = pool.clients[0].provider
+            if not getattr(any_provider, "auto_update_models", True):
+                logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
                 continue
 
             try:
-                # 获取模型列表
                 client = await pool.get_available_client()
-                logger.debug(f"获取 {provider_name} 模型列表, {client}...")
                 if client is None:
                     logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
                     continue
-
-                _model_list = await client.fetch_model_list()
-                logger.debug(f"{provider_name} 模型列表: {[i['id'] for i in _model_list]}")
-                for model in _model_list:
-                    model_id = model["id"]
-                    if model_id not in _model_providers:
-                        model_list.append(model)
-                    _model_providers.setdefault(model_id, []).append(provider_name)
+                upstream = await client.fetch_upstream_model_list()
             except Exception:
-                logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
+                logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
+                continue
+
+            upstream_ids = {(m.get("id") or "").strip() for m in upstream if m.get("id")}
+            upstream_ids.discard("")
+            existing = await PostgresClient.list_provider_models(provider_name)
+            existing_ids = {r["upstream_model_id"] for r in existing}
+            synced = await PostgresClient.get_provider_synced_upstream_ids(provider_name)
+
+            if not synced and existing_ids:
+                # 历史数据 / 已被管理端维护过的渠道：本轮不动表，只把当前上游打上 synced 标记
+                to_add: set[str] = set()
+            else:
+                # 仅新增"从未被自动同步过"的上游模型；admin 删过的不会再被加回
+                to_add = upstream_ids - synced - existing_ids
+
+            for uid in to_add:
+                await PostgresClient.upsert_provider_model(provider_name, uid, uid)
+
+            # 累加 synced：所有已经在表里的 + 当前上游的 + 之前同步过的
+            await PostgresClient.set_provider_synced_upstream_ids(
+                provider_name, synced | upstream_ids | existing_ids,
+            )
+
+            logger.debug(
+                f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
+                f"新增 {len(to_add)} 个，表中保留 {len(existing_ids)} 个"
+            )
+
+        rows = await PostgresClient.list_provider_models(None)
+        by_model: dict[str, list[str]] = {}
+        upstream_map: dict[tuple[str, str], str] = {}
+        for r in rows:
+            by_model.setdefault(r["model_id"], []).append(r["provider"])
+            upstream_map[(r["provider"], r["model_id"])] = r["upstream_model_id"]
+
+        model_list: list[dict] = []
+        for model_id in by_model:
+            item = {
+                "id": model_id,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "model-api",
+            }
+            apply_model_metadata(None, item)
+            model_list.append(item)
 
         for group_name, group in config.Config.get_enabled_model_groups().items():
-            if group_name in _model_providers:
+            if group_name in by_model:
                 continue
             members = config.Config.get_model_group_models(group_name)
             if not members:
@@ -954,8 +1097,10 @@ class ModelClientPool:
                 "type": "model_group",
                 "models": members,
             })
+
         cls._models = model_list
-        cls._model_providers = _model_providers
+        cls._model_providers = by_model
+        cls._model_upstream_map = upstream_map
 
     @classmethod
     async def clean_message(cls):
@@ -1173,6 +1318,7 @@ class ModelClientPool:
         exclude_accounts: list[tuple[str, str]] = None,
         messages: list[dict] | None = None,
         route: dict | None = None,
+        api_key: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
@@ -1182,6 +1328,12 @@ class ModelClientPool:
 
         if not candidate_models:
             raise HTTPException(status_code=400, detail=f"模型 `{model_id}` 不存在或模型组为空")
+
+        group_whitelist, group_blacklist = (set(), set())
+        if config.Config.is_model_group(model_id):
+            group_whitelist, group_blacklist = config.Config.get_model_group_provider_filter(model_id)
+
+        key_whitelist, key_blacklist = config.Config.get_api_key_provider_filter(api_key)
 
         async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str]]:
             entry_provider = entry.get("provider") if entry else None
@@ -1200,6 +1352,14 @@ class ModelClientPool:
 
                 for provider_name in providers:
                     if entry_provider and provider_name != entry_provider:
+                        continue
+                    if group_whitelist and provider_name not in group_whitelist:
+                        continue
+                    if group_blacklist and provider_name in group_blacklist:
+                        continue
+                    if key_whitelist and provider_name not in key_whitelist:
+                        continue
+                    if key_blacklist and provider_name in key_blacklist:
                         continue
                     if not cls._model_provider_quota_available(routed_model, provider_name):
                         continue
@@ -1259,18 +1419,18 @@ class ModelClientPool:
                 if reserved:
                     return reserved
             entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
-            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 专用线路不可用: {entries_desc}")
+            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 专用线路不可用: {entries_desc}")
 
         candidates, tpm_limited_models = await collect_candidates()
         if not candidates:
             if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
-                raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
-            raise HTTPException(status_code=429, detail=f"模型 '{model_id}' 所有账号不可用")
+                raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
+            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 所有账号不可用")
 
         reserved = await reserve_from_candidates(candidates)
         if reserved:
             return reserved
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key)
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
@@ -1293,9 +1453,10 @@ class ModelClientPool:
         exclude_accounts: list[tuple[str, str]] = None,
         messages: list[dict] | None = None,
         route: dict | None = None,
+        api_key: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型客户端并保留账号并发占用，调用方需 release"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key)
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:

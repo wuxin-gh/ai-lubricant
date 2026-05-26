@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from gemini_webapi import GeminiClient
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
-from model_metadata import apply_model_metadata
 
 
 class GeminiProvider(BaseProvider):
@@ -89,7 +88,7 @@ class GeminiProvider(BaseProvider):
         return 0
 
     # ==================== 模型列表 ====================
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         """获取 Gemini 可用模型列表"""
         if not self.secure_1psid:
             return []
@@ -119,16 +118,8 @@ class GeminiProvider(BaseProvider):
                     "owned_by": "google",
                     "created": int(time.time()),
                     "object": "model",
-                    "max_tokens": 65536,
-                    "max_context_tokens": 1048576,
-                    "function_calling": True,
-                    "auto_search": True,
-                    "auto_thinking": "thinking" in model_name.lower() or "pro" in model_name.lower(),
-                    "capabilities": {},
-                    "input_modalities": ["text", "image", "audio", "video"],
-                    "output_modalities": ["text"],
                 }
-                models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+                models.append(model)
 
             logger.info(f"[Gemini] 获取到 {len(models)} 个模型: {[m['id'] for m in models]}")
             return models

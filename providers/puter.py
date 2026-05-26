@@ -10,7 +10,6 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
-from model_metadata import apply_model_metadata
 
 
 class PuterProvider(BaseProvider):
@@ -47,7 +46,7 @@ class PuterProvider(BaseProvider):
     async def clear_conversations(self, max_age_hours: int = 2) -> int:
         return 0
 
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         if not self.token:
             return []
 
@@ -63,27 +62,13 @@ class PuterProvider(BaseProvider):
                     model_id = item.get("id")
                     if not model_id:
                         continue
-
-                    modalities = item.get("modalities", {})
-                    model = {
+                    models.append({
                         "id": model_id,
                         "name": model_id,
                         "owned_by": "puter",
                         "created": int(time.time()),
                         "object": "model",
-                        "max_tokens": item.get("max_tokens"),
-                        "max_context_tokens": item.get("context"),
-                        "input_modalities": modalities.get("input", ["text"]),
-                        "output_modalities": modalities.get("output", ["text"]),
-                        "function_calling": item.get("tool_call", False),
-                        "auto_search": self._supports_web_search(item),
-                        "auto_thinking": True,
-                        "capabilities": {},
-                        "puter_id": item.get("puterId"),
-                        "provider": item.get("provider"),
-                        "aliases": item.get("aliases", []),
-                    }
-                    models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+                    })
                 return models
 
     async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):

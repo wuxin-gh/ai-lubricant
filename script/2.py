@@ -1,24 +1,15 @@
-import asyncio
-from gemini_webapi import GeminiClient
-
-# Replace "COOKIE VALUE HERE" with your actual cookie values.
-# Leave Secure_1PSIDTS empty if it's not available for your account.
-Secure_1PSID = "g.a0009givo6TSniTq9hCDToQFpOOvwCdLp53Ug43g2voM79OVvjB2YpCkRlmnNNsKZLsKzbawUgACgYKAXASARcSFQHGX2Mi5M0M6QtReJixOTzQBbKwoxoVAUF8yKoqheeZBKqx2RIQuxmbvtbh0076"
-Secure_1PSIDTS = "sidts-CjcBhkeRd1comPY8k8RuYyFUB7r3j6nUa4hcp6SgFRApHbU1cfkqguKSYguhyQAqyQwWkfZkFW6FEAA"
+import requests
 
 
-async def main():
-    # If browser-cookie3 is installed, simply use `client = GeminiClient()`
-    client = GeminiClient(Secure_1PSID, Secure_1PSIDTS, proxy='http://194.164.194.118:12986')
-    await client.init(timeout=30, auto_close=False, close_delay=300, auto_refresh=True)
-    response = await client.generate_content("请介绍下自己", temporary=True)
-    print(response.text)
+headers={'Authorization': 'Bearer fe_oa_b8624e2a0ad66314ae4855d63566f6112c7d34fe88a9c191'}
 
-    print('-----------------------------')
+# data = {
+#   'model': 'gpt-3.5-turbo',
+#   'messages': [{ 'role': 'user', 'content': 'Hi' }]
+# }
+# r= requests.post("https://api.freemodel.dev/v1/chat/completions", json=data, headers=headers)
+# print(r.text)
+# print(r.headers)
 
-    models = client.list_models()
-    if models:
-        for model in models:
-            print(f"{model.display_name}: {model.model_name}")
-
-asyncio.run(main())
+r = requests.get('https://api.freemodel.dev/v1zdin/api/usage', headers=headers)
+print(r.text)

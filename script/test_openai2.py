@@ -13,8 +13,8 @@ from openai import OpenAI
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://aiapi.yjsnpitext1145141.top/v1"
-API_KEY = "sk-lp5xlqe24A8eO62in5jeJ56A7sakUV8F0mYcIJ8XATFeZRiA"  # 本地代理不需要真实key
+BASE_URL = "https://gw2.oops.asia/v1"
+API_KEY = "sk-653afd6eaa5d68bf28da728879c50a4dc8a53a24bb3030726ef56caffeab022d"  # 本地代理不需要真实key
 MODEL = "gpt-5.5"  # 根据实际可用模型调整
 # MODEL = "claude-opus-4-6"  # 根据实际可用模型调整
 

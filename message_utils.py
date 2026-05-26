@@ -280,10 +280,11 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
     # 构建 kwargs
     kwargs = {
-        "temperature": body.get("temperature", 0.7),
         "max_tokens": body.get("max_tokens", 4096),
         "tools": None,
     }
+    if body.get("temperature") is not None:
+        kwargs["temperature"] = body.get("temperature")
 
     # 转换 tools
     anthropic_tools = body.get("tools")
@@ -427,7 +428,8 @@ def derive_auto_thinking_from_mode(mode: str) -> bool:
 
 def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
     """将 OpenAI 格式响应转换为 Anthropic Messages API 格式"""
-    choice = openai_resp.get("choices", [{}])[0]
+    choice_list = openai_resp.get("choices") or [{}]
+    choice = choice_list[0]
     message = choice.get("message", {})
     content_str = message.get("content", "")
     thinking_str = message.get("reasoning_content", "")

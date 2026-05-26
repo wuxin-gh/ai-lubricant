@@ -12,8 +12,8 @@ from openai import OpenAI
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://dc.hhhl.cc/v1"
-API_KEY = "sk-free"  # 本地代理不需要真实key
+BASE_URL = "https://ai.hhhl.cc/v1"
+API_KEY = "sk-QjvYzKVLgcbuWTXLUOG583RS2gd0OUdy"
 MODEL = "gpt-5.5"  # 根据实际可用模型调整
 
 

@@ -12,7 +12,6 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
-from model_metadata import apply_model_metadata
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
@@ -81,7 +80,7 @@ class ZenmuxProvider(BaseProvider):
 
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None,
                  cookie: str = None, headers: dict = None, providers: list[str] = None,
-                 model_aliases: dict = None, model_whitelist: list[str] = None, **kwargs):
+                 **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         chars = string.ascii_lowercase + string.digits
         suffix = ''.join(random.choices(chars, k=10))
@@ -92,13 +91,9 @@ class ZenmuxProvider(BaseProvider):
         self.cookie = cookie
         self.extra_headers = headers or {}
         self.routing_providers = providers or []
-        self.config_aliases = model_aliases or {}
-        self.model_whitelist = model_whitelist or []
-        self._real_to_alias = {}
-        self._alias_to_real = {}
-        self._model_raw_data = {}      # alias -> 原始模型数据 (用于 chat/add 的 modelInfo)
-        self._model_providers = {}     # alias -> provider slug 列表 (如 ["deepseek"])
-        self._chat_id_cache = {}       # alias -> chatId (每次请求重新创建，但缓存以防万一)
+        self._model_raw_data: dict[str, dict] = {}      # real_id -> 原始模型数据 (用于 chat/add 的 modelInfo)
+        self._model_providers: dict[str, list[str]] = {}  # real_id -> provider slug 列表 (如 ["deepseek"])
+        self._chat_id_cache: dict[str, str] = {}       # real_id -> chatId
 
     def is_init(self) -> bool:
         return bool(self.token or self.cookie)
@@ -127,11 +122,7 @@ class ZenmuxProvider(BaseProvider):
         return 0
 
     def _get_alias(self, real_id: str) -> str:
-        """将真实模型ID映射为别名，优先级：配置文件 > 自动规则（去除 provider/ 前缀）"""
-        if real_id in self.config_aliases:
-            return self.config_aliases[real_id]
-        if '/' in real_id:
-            return real_id.split('/', 1)[1]
+        """保留方法签名以兼容旧调用：现在直接返回 real_id 本身。"""
         return real_id
 
     def is_chargeable(self, data):
@@ -163,8 +154,6 @@ class ZenmuxProvider(BaseProvider):
             'ctoken': self.ctoken
         }
 
-        self._real_to_alias = {}
-        self._alias_to_real = {}
         self._model_raw_data = {}
         self._model_providers = {}
 
@@ -175,59 +164,32 @@ class ZenmuxProvider(BaseProvider):
 
                 resp = json.loads(await response.text())
                 models = []
-                seen_aliases = set()
+                seen = set()
 
                 for item in resp['data']:
                     real_id = item.get("slug") or item.get("provider_model_name")
-                    if not real_id:
+                    if not real_id or real_id in seen:
                         continue
+                    seen.add(real_id)
 
-                    alias = self._get_alias(real_id)
-
-                    # 白名单过滤：白名单为空时不过滤，非空时只保留白名单内的模型
-
-                    if alias in seen_aliases:
-                        continue
-                    seen_aliases.add(alias)
-
-                    self._real_to_alias[real_id] = alias
-                    self._alias_to_real[alias] = real_id
-                    self._model_raw_data[alias] = item
-                    # 提取 provider slug (如 "deepseek")
+                    self._model_raw_data[real_id] = item
                     provider_slug = item.get("provider_slug")
                     if not provider_slug:
                         provider_slug = real_id.split('/')[0] if '/' in real_id else ''
-                    self._model_providers[alias] = [provider_slug] if provider_slug else []
-                    _model = {
-                        "id": alias,
-                        "alias": alias,
-                        "upstream_id": real_id,
-                        "name": item.get("name", alias),
+                    self._model_providers[real_id] = [provider_slug] if provider_slug else []
+                    models.append({
+                        "id": real_id,
+                        "name": item.get("name", real_id),
                         "owned_by": "zenmux",
                         "created": int(time.time()),
                         "object": "model",
-                        "max_tokens": item.get("context_length"),
-                        "max_context_tokens": item.get("context_length"),
-                        "function_calling": 'tools' in item.get('supported_parameters', ''),
-                        'auto_search': False,
-                        'auto_thinking': True,
-                        'capabilities': {},
-                        'icon_url': item.get('icon_url'),
-                        'input_modalities': item.get('input_modalities', ['text']),
-                        'output_modalities': item.get('output_modalities', ['text']),
                         "raw": item,
-                    }
-                    models.append(_model)
+                    })
                 return models
 
-    async def fetch_model_list(self) -> list[dict]:
-        models = await self.fetch_upstream_model_list()
-        models = self.apply_model_whitelist(models)
-        return [apply_model_metadata(self.PROVIDER_NAME, model) for model in models]
-
     def _resolve_model_id(self, model_id: str) -> str:
-        """将别名解析为真实模型ID"""
-        return self._alias_to_real.get(model_id, model_id)
+        """保留方法签名以兼容旧调用：现在直接返回 model_id 本身。"""
+        return model_id
 
     def _get_system_prompt(self, messages: list[dict]) -> str:
         """从消息列表中提取 system prompt"""

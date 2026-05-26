@@ -9,7 +9,6 @@ from fastapi import HTTPException
 from loguru import logger
 
 from providers.base import BaseProvider
-from model_metadata import apply_model_metadata
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
@@ -73,7 +72,7 @@ class JiekouProvider(BaseProvider):
         return 0
 
     # ==================== 模型列表 ====================
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         """获取模型列表"""
         if not self.token:
             return []
@@ -92,16 +91,13 @@ class JiekouProvider(BaseProvider):
                 for m in resp.get("models", []):
                     model_id = m.get("modelId")
                     if model_id and m.get("hasQuota"):
-                        model = {
+                        models.append({
                             "id": model_id,
                             "name": model_id,
                             "owned_by": "jiekou",
                             "created": int(time.time()),
                             "object": "model",
-                            "rpm_limit": m.get("rpmLimit", 3),
-                            "has_quota": m.get("hasQuota", True)
-                        }
-                        models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+                        })
                 return models
 
     # ==================== 聊天接口 ====================

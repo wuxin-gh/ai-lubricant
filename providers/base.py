@@ -33,6 +33,9 @@ class BaseProvider(ABC):
     PROVIDER_NAME: str = ""
     SUPPORTS_MULTI_MESSAGES: bool = False
     NEEDS_STREAM_TOOL_FALLBACK: bool = False
+    # 周期任务是否拉取该渠道的上游模型列表。非自定义渠道默认 True，
+    # 自定义渠道由 CustomProvider.__init__ 从配置读取（默认 False）。
+    auto_update_models: bool = True
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
@@ -150,40 +153,18 @@ class BaseProvider(ABC):
 
     # ==================== 模型列表 ====================
     @abstractmethod
-    async def fetch_model_list(self) -> list[dict]:
-        """获取模型列表，返回 [{"id": str, "name": str}] 格式"""
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        """拉上游 /models，返回 [{"id": upstream_id, "name": ..., "raw": ...}]，
+        不应用任何白名单或重命名 —— 那是上层 ModelClientPool / provider_models 表的职责。
+        """
         pass
 
-    async def fetch_upstream_model_list(self) -> list[dict]:
-        """Fetch the provider's full model list before whitelist filtering.
-
-        Providers with aliases or upstream/public id mappings should override this.
-        """
-        models = await self.fetch_model_list()
-        return [self._model_with_upstream_defaults(model) for model in models]
-
-    def _model_with_upstream_defaults(self, model: dict, upstream_id: str | None = None, raw: dict | None = None) -> dict:
+    def _model_with_upstream_defaults(self, model: dict, raw: dict | None = None) -> dict:
         item = dict(model)
-        public_id = item.get("id") or upstream_id
-        item["id"] = public_id
-        item.setdefault("name", item.get("display_name") or public_id)
-        item.setdefault("alias", public_id)
-        item.setdefault("upstream_id", upstream_id or public_id)
+        item.setdefault("name", item.get("display_name") or item.get("id"))
         if raw is not None:
             item["raw"] = raw
         return item
-
-    def apply_model_whitelist(self, models: list[dict]) -> list[dict]:
-        whitelist = getattr(self, "model_whitelist", None) or []
-        if not whitelist:
-            return models
-        allowed = set(whitelist)
-        return [
-            model for model in models
-            if model.get("id") in allowed
-            or model.get("alias") in allowed
-            or model.get("upstream_id") in allowed
-        ]
 
     # ==================== 聊天接口 ====================
     async def chat(
@@ -489,6 +470,101 @@ class BaseProvider(ABC):
         """
         pass
 
+    async def chat_anthropic(
+        self,
+        model_id: str,
+        messages: list[dict],
+        stream: bool = False,
+        **kwargs
+    ):
+        """统一 anthropic 出口。
+
+        - 同协议（provider 自身是 anthropic 协议且 kwargs 带有 _raw_anthropic_body）：
+          调用 ``_anthropic_passthrough_stream`` / ``_anthropic_passthrough_nonstream``，
+          上游 SSE/JSON 原样转发，保留全部字段（signature、cache_control、block 顺序、citations 等）。
+        - 跨协议（openai 上游）：复用 ``self.chat`` 后用 ``convert_stream_to_anthropic`` /
+          ``openai_to_anthropic_response`` 转换为 anthropic 格式。
+
+        Yield（stream=True）：
+            - ``{}`` 首个标记（用于 _chat_with_retry 记录 TTFT）
+            - anthropic SSE event 字符串
+            - 末尾 ``{"_passthrough_done": True, "usage": {...}, "message_id": "..."}``
+        Yield（stream=False）：
+            - 单个 ``{"_passthrough_anthropic": True, "body": {...}, "usage": {...}, "message_id": "..."}``
+        """
+        raw_body = kwargs.get("_raw_anthropic_body")
+        same_protocol = (
+            getattr(self, "protocol", None) == "anthropic"
+            and isinstance(raw_body, dict)
+            and raw_body.get("messages") is not None
+        )
+
+        if same_protocol:
+            passthrough_stream = getattr(self, "_anthropic_passthrough_stream", None)
+            passthrough_nonstream = getattr(self, "_anthropic_passthrough_nonstream", None)
+            if stream and passthrough_stream is not None:
+                async for chunk in passthrough_stream(model_id, raw_body, **kwargs):
+                    yield chunk
+                return
+            if not stream and passthrough_nonstream is not None:
+                result = await passthrough_nonstream(model_id, raw_body, **kwargs)
+                yield result
+                return
+
+        # 跨协议：openai 链路 + 转换
+        from message_utils import convert_stream_to_anthropic, openai_to_anthropic_response
+
+        if stream:
+            usage_capture: dict = {"value": None}
+            message_id_capture: dict = {"value": None}
+
+            async def _intercept_openai():
+                async for chunk in self.chat(model_id, messages, stream=True, **kwargs):
+                    if isinstance(chunk, dict):
+                        # 首个空 dict 标记会被 convert_stream_to_anthropic 当作 falsy 跳过，安全
+                        yield chunk
+                        continue
+                    if isinstance(chunk, str):
+                        try:
+                            for line in chunk.split("\n"):
+                                if not line.startswith("data:"):
+                                    continue
+                                line_data = line[5:].strip()
+                                if not line_data or line_data == "[DONE]":
+                                    continue
+                                obj = json.loads(line_data)
+                                if isinstance(obj, dict):
+                                    if obj.get("usage"):
+                                        usage_capture["value"] = obj["usage"]
+                                    if obj.get("id") and not message_id_capture["value"]:
+                                        message_id_capture["value"] = obj["id"]
+                        except Exception:
+                            pass
+                    yield chunk
+
+            first_emitted = False
+            async for anthropic_event in convert_stream_to_anthropic(_intercept_openai(), model_id):
+                if not first_emitted:
+                    first_emitted = True
+                    yield {}
+                yield anthropic_event
+
+            yield {
+                "_passthrough_done": True,
+                "usage": usage_capture["value"],
+                "message_id": message_id_capture["value"],
+            }
+        else:
+            result = await self._do_non_stream_chat(model_id, messages, **kwargs)
+            anthropic_body = openai_to_anthropic_response(result, model_id) if isinstance(result, dict) else result
+            usage = result.get("usage") if isinstance(result, dict) else None
+            yield {
+                "_passthrough_anthropic": True,
+                "body": anthropic_body,
+                "usage": usage,
+                "message_id": anthropic_body.get("id") if isinstance(anthropic_body, dict) else None,
+            }
+
     # ==================== 公用工具方法 ====================
     async def send_sse_request(
         self,
@@ -531,8 +607,10 @@ class BaseProvider(ABC):
                 proxy=self.proxy,
                 **kwargs
             ) as response:
+                headers_with_status = dict(response.headers)
+                headers_with_status[":status"] = str(response.status)
                 if on_headers:
-                    result = on_headers(response.headers)
+                    result = on_headers(headers_with_status)
                     if inspect.isawaitable(result):
                         await result
                 if response.status != 200:
@@ -588,7 +666,7 @@ class BaseProvider(ABC):
                     for choice in event["choices"]:
                         delta = choice.get("delta", {})
                         message = choice.get("message", {})
-                        content += delta.get("content", "")
+                        content += delta.get("content") or ""
                         thinking += (
                             delta.get("reasoning_content", "")
                             or delta.get("reasoning", "")

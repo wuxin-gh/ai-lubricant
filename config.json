@@ -1,0 +1,21 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8001
+  },
+  "postgres": {
+    "host": "10.31.2.56",
+    "port": 15432,
+    "user": "docmost",
+    "database": "model-api",
+    "password": "123456"
+  },
+  "redis": {
+    "prefix_key": "marsview",
+    "host": "10.31.2.56",
+    "port": 6479,
+    "db": 8,
+    "decode_responses": true,
+    "max_connections": 500
+  }
+}

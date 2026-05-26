@@ -19,8 +19,7 @@ from loguru import logger
 from urllib.parse import urlparse, parse_qs
 from fastapi import HTTPException
 from providers.base import BaseProvider
-from message_utils import generate_completion_id
-from model_metadata import apply_model_metadata
+from message_utils import generate_completion_id, MESSAGE_TAG_GUIDE
 from rd import JdbcClient
 
 user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
@@ -209,10 +208,6 @@ class EaiChatProvider(BaseProvider):
         logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
         return models
 
-    async def fetch_model_list(self) -> list[dict]:
-        models = await self.fetch_upstream_model_list()
-        return [apply_model_metadata(self.PROVIDER_NAME, model) for model in models]
-
     async def get_tenant_info(self):
         resp = await self.send_request("GET", "/ai/portal/v2/user/queryUserTenantInfo")
         return resp['data']['data'][0]['tenantId']
@@ -271,7 +266,6 @@ class EaiChatProvider(BaseProvider):
 
         logger.debug(f"[EaiChat] stream chat: model_id={model_id}, key_model={key_model}")
 
-        # 合并消息
         tools = kwargs.get('tools')
 
         data = {
@@ -400,7 +394,7 @@ class EaiChatProvider(BaseProvider):
                 dict(i, verify_id=str(uuid.uuid4()), ref=dict(type="file", file=[]))
                 for i in messages
             ],
-            "stream": False,
+            "stream": True,
             "client_retry": False,
             "web_search": kwargs.get('auto_search', False),
             "tenantId": self.tenant_id,

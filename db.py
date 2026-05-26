@@ -45,6 +45,7 @@ class PostgresClient:
         cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
         await cls.create_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
+        await cls.migrate_provider_models_from_legacy_columns()
         logger.info("postgres 连接成功")
 
     @classmethod
@@ -68,8 +69,6 @@ class PostgresClient:
                     name TEXT PRIMARY KEY,
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     rate_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    model_aliases JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb,
                     config JSONB NOT NULL DEFAULT '{}'::jsonb,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
@@ -110,6 +109,7 @@ class PostgresClient:
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
                     request_body JSONB,
                     router_request_body JSONB,
@@ -122,6 +122,7 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_request_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
@@ -143,6 +144,8 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key)")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS operation_logs (
                     id BIGSERIAL PRIMARY KEY,
@@ -158,6 +161,55 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_created_at ON operation_logs(created_at DESC)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_target ON operation_logs(target_type, target_name)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS model_metadata (
+                    model_id TEXT PRIMARY KEY,
+                    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            # 旧 schema 迁移：若 system_id 列还在，按"system_id 优先"合并并改名为 model_id
+            has_system_id = await conn.fetchval(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name='model_metadata' AND column_name='system_id'
+                """
+            )
+            if has_system_id:
+                async with conn.transaction():
+                    await conn.execute("ALTER TABLE model_metadata DROP CONSTRAINT IF EXISTS uq_model_metadata_system_id")
+                    await conn.execute("DROP INDEX IF EXISTS idx_model_metadata_system_id")
+                    # 若 row B 的 model_id 与某 row A 的非空 system_id 重名（A 才是 system 公开名）：删 B
+                    await conn.execute(
+                        """
+                        DELETE FROM model_metadata
+                        WHERE COALESCE(system_id,'') = ''
+                          AND model_id IN (
+                              SELECT system_id FROM model_metadata
+                              WHERE system_id IS NOT NULL AND system_id <> ''
+                          )
+                        """
+                    )
+                    # 把没有显式 system_id 的行的 system_id 设为自身 model_id
+                    await conn.execute(
+                        "UPDATE model_metadata SET system_id = model_id WHERE COALESCE(system_id,'') = ''"
+                    )
+                    await conn.execute("ALTER TABLE model_metadata DROP CONSTRAINT IF EXISTS model_metadata_pkey")
+                    await conn.execute("ALTER TABLE model_metadata DROP COLUMN model_id")
+                    await conn.execute("ALTER TABLE model_metadata RENAME COLUMN system_id TO model_id")
+                    await conn.execute("ALTER TABLE model_metadata ADD PRIMARY KEY (model_id)")
+            # 上一轮加过的 mapping 表合并到 model_metadata.system_id，删掉
+            await conn.execute("DROP TABLE IF EXISTS model_metadata_mappings")
+
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS provider_models (
+                    provider TEXT NOT NULL,
+                    upstream_model_id TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    PRIMARY KEY (provider, upstream_model_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
 
     @classmethod
     def _dumps(cls, data: Any) -> str:
@@ -220,11 +272,109 @@ class PostgresClient:
         return migrated
 
     @classmethod
+    async def migrate_provider_models_from_legacy_columns(cls) -> int:
+        """把 provider_configs 上历史的 model_aliases/model_whitelist + config.custom_models
+        迁移到新表 provider_models，然后删旧列。幂等：旧列已删 / 该 provider 已有行就跳过。
+        """
+        async with cls.pool.acquire() as conn:
+            has_alias_col = await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns WHERE table_name='provider_configs' AND column_name='model_aliases'"
+            )
+            has_whitelist_col = await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns WHERE table_name='provider_configs' AND column_name='model_whitelist'"
+            )
+            if not has_alias_col and not has_whitelist_col:
+                return 0
+
+            select_cols = ["name", "config"]
+            if has_alias_col:
+                select_cols.append("model_aliases")
+            if has_whitelist_col:
+                select_cols.append("model_whitelist")
+            rows = await conn.fetch(f"SELECT {', '.join(select_cols)} FROM provider_configs")
+            total = 0
+            for row in rows:
+                provider = row["name"]
+                existing = await conn.fetchval(
+                    "SELECT COUNT(*) FROM provider_models WHERE provider=$1", provider
+                )
+                cfg = json.loads(row["config"]) if isinstance(row["config"], str) else dict(row["config"] or {})
+
+                if existing == 0:
+                    aliases_raw = row["model_aliases"] if has_alias_col else {}
+                    aliases = json.loads(aliases_raw) if isinstance(aliases_raw, str) else dict(aliases_raw or {})
+                    whitelist_raw = row["model_whitelist"] if has_whitelist_col else []
+                    whitelist = json.loads(whitelist_raw) if isinstance(whitelist_raw, str) else list(whitelist_raw or [])
+                    custom_models = cfg.get("custom_models") or []
+
+                    rows_to_insert: list[tuple[str, str]] = []
+                    seen: set[str] = set()
+                    W = set(whitelist)
+
+                    for upstream, public in aliases.items():
+                        upstream_s = (upstream or "").strip()
+                        public_s = (public or "").strip() or upstream_s
+                        if not upstream_s:
+                            continue
+                        if W and public_s not in W and upstream_s not in W:
+                            continue
+                        if upstream_s in seen:
+                            continue
+                        seen.add(upstream_s)
+                        rows_to_insert.append((upstream_s, public_s))
+
+                    for w in W:
+                        w_s = (w or "").strip()
+                        if not w_s or w_s in seen:
+                            continue
+                        if w_s in aliases or w_s in aliases.values():
+                            continue
+                        seen.add(w_s)
+                        rows_to_insert.append((w_s, w_s))
+
+                    for m in custom_models:
+                        mid = ""
+                        if isinstance(m, dict):
+                            mid = (m.get("id") or "").strip()
+                        elif isinstance(m, str):
+                            mid = m.strip()
+                        if not mid or mid in seen:
+                            continue
+                        seen.add(mid)
+                        rows_to_insert.append((mid, (aliases.get(mid) or mid).strip()))
+
+                    for upstream, public in rows_to_insert:
+                        await conn.execute(
+                            """
+                            INSERT INTO provider_models(provider, upstream_model_id, model_id)
+                            VALUES($1, $2, $3)
+                            ON CONFLICT(provider, upstream_model_id) DO NOTHING
+                            """,
+                            provider, upstream, public,
+                        )
+                    total += len(rows_to_insert)
+
+                if "custom_models" in cfg:
+                    new_cfg = {k: v for k, v in cfg.items() if k != "custom_models"}
+                    await conn.execute(
+                        "UPDATE provider_configs SET config=$1::jsonb WHERE name=$2",
+                        cls._dumps(new_cfg), provider,
+                    )
+
+            if has_alias_col:
+                await conn.execute("ALTER TABLE provider_configs DROP COLUMN IF EXISTS model_aliases")
+            if has_whitelist_col:
+                await conn.execute("ALTER TABLE provider_configs DROP COLUMN IF EXISTS model_whitelist")
+            if total:
+                logger.info(f"已迁移 {total} 条 model_aliases/whitelist/custom_models 到 provider_models 表")
+            return total
+
+    @classmethod
     async def get_provider_config(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT enabled, rate_limit, model_aliases, model_whitelist, config
+                SELECT enabled, rate_limit, config
                 FROM provider_configs WHERE name=$1
                 """,
                 name,
@@ -241,8 +391,6 @@ class PostgresClient:
         base.update({
             "enabled": row["enabled"],
             "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
-            "model_aliases": json.loads(row["model_aliases"]) if isinstance(row["model_aliases"], str) else dict(row["model_aliases"]),
-            "model_whitelist": json.loads(row["model_whitelist"]) if isinstance(row["model_whitelist"], str) else list(row["model_whitelist"]),
         })
         return cls._merge_provider(base, accounts)
 
@@ -254,25 +402,23 @@ class PostgresClient:
     @classmethod
     async def _set_provider_config_conn(cls, conn, name: str, data: dict, delete_legacy: bool = False):
         base = cls._provider_base(data)
-        config = {k: v for k, v in base.items() if k not in ("enabled", "rate_limit", "model_aliases", "model_whitelist")}
+        config = {k: v for k, v in base.items() if k not in (
+            "enabled", "rate_limit", "model_aliases", "model_whitelist", "custom_models"
+        )}
         async with conn.transaction():
             await conn.execute(
                 """
-                INSERT INTO provider_configs(name, enabled, rate_limit, model_aliases, model_whitelist, config, updated_at)
-                VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, now())
+                INSERT INTO provider_configs(name, enabled, rate_limit, config, updated_at)
+                VALUES($1, $2, $3::jsonb, $4::jsonb, now())
                 ON CONFLICT(name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     rate_limit=EXCLUDED.rate_limit,
-                    model_aliases=EXCLUDED.model_aliases,
-                    model_whitelist=EXCLUDED.model_whitelist,
                     config=EXCLUDED.config,
                     updated_at=now()
                 """,
                 name,
                 bool(base.get("enabled", True)),
                 cls._dumps(base.get("rate_limit", {})),
-                cls._dumps(base.get("model_aliases", {})),
-                cls._dumps(base.get("model_whitelist", [])),
                 cls._dumps(config),
             )
             await conn.execute("DELETE FROM provider_accounts WHERE provider_name=$1", name)
@@ -346,7 +492,7 @@ class PostgresClient:
 
             rows = await conn.fetch(
                 """
-                SELECT name, enabled, rate_limit, model_aliases, model_whitelist, config
+                SELECT name, enabled, rate_limit, config
                 FROM provider_configs
                 ORDER BY name
                 """
@@ -357,8 +503,6 @@ class PostgresClient:
                 base.update({
                     "enabled": row["enabled"],
                     "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
-                    "model_aliases": json.loads(row["model_aliases"]) if isinstance(row["model_aliases"], str) else dict(row["model_aliases"]),
-                    "model_whitelist": json.loads(row["model_whitelist"]) if isinstance(row["model_whitelist"], str) else list(row["model_whitelist"]),
                 })
                 providers[row["name"]] = cls._merge_provider(base, await cls._fetch_provider_accounts(conn, row["name"]))
         return providers
@@ -378,18 +522,19 @@ class PostgresClient:
                 INSERT INTO request_logs(
                     request_id, parent_request_id, created_at, api_key, api_key_name, provider_name, account_username,
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path,
+                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path,
                     request_body, router_request_body, router_response_body, response_body,
                     request_headers, response_headers, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27
                 )
                 """,
                 data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"), int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
-                int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), cls._dumps(data.get("retry_path") or []),
+                int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
+                cls._dumps(data.get("retry_path") or []),
                 cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
@@ -433,7 +578,7 @@ class PostgresClient:
                 f"""
                 SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, retry_path, error
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path, error
                 FROM request_logs
                 {where_sql}
                 ORDER BY created_at DESC
@@ -516,6 +661,7 @@ class PostgresClient:
                 SELECT count(*) AS requests,
                        coalesce(sum(total_tokens),0) AS total_tokens,
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
+                       coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens,
                        coalesce(avg(duration_ms),0) AS avg_duration_ms,
                        coalesce(sum(prompt_tokens),0) AS prompt_tokens,
                        coalesce(sum(completion_tokens),0) AS completion_tokens,
@@ -592,6 +738,7 @@ class PostgresClient:
                 "prompt_tokens": int(summary["prompt_tokens"] or 0),
                 "completion_tokens": int(summary["completion_tokens"] or 0),
                 "cached_tokens": int(summary["cached_tokens"] or 0),
+                "cache_creation_tokens": int(summary["cache_creation_tokens"] or 0),
                 "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
                 "error_count": int(summary["error_count"] or 0),
                 "retry_count": int(summary["retry_count"] or 0),
@@ -611,7 +758,9 @@ class PostgresClient:
                 SELECT count(*) AS requests,
                        coalesce(sum(total_tokens),0) AS total_tokens,
                        coalesce(sum(prompt_tokens),0) AS prompt_tokens,
-                       coalesce(sum(completion_tokens),0) AS completion_tokens
+                       coalesce(sum(completion_tokens),0) AS completion_tokens,
+                       coalesce(sum(cached_tokens),0) AS cached_tokens,
+                       coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
                 WHERE api_key=$1 AND success=true
                 """,
@@ -621,6 +770,8 @@ class PostgresClient:
             "total_tokens": int(row["total_tokens"] or 0),
             "prompt_tokens": int(row["prompt_tokens"] or 0),
             "completion_tokens": int(row["completion_tokens"] or 0),
+            "cached_tokens": int(row["cached_tokens"] or 0),
+            "cache_creation_tokens": int(row["cache_creation_tokens"] or 0),
             "requests": int(row["requests"] or 0),
         }
 
@@ -648,7 +799,9 @@ class PostgresClient:
                        count(*) AS requests,
                        coalesce(sum(total_tokens),0) AS total_tokens,
                        coalesce(sum(prompt_tokens),0) AS prompt_tokens,
-                       coalesce(sum(completion_tokens),0) AS completion_tokens
+                       coalesce(sum(completion_tokens),0) AS completion_tokens,
+                       coalesce(sum(cached_tokens),0) AS cached_tokens,
+                       coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
                 WHERE success=true
                 GROUP BY coalesce(api_key_name, api_key, 'anonymous')
@@ -660,6 +813,8 @@ class PostgresClient:
                 "total_tokens": int(r["total_tokens"] or 0),
                 "prompt_tokens": int(r["prompt_tokens"] or 0),
                 "completion_tokens": int(r["completion_tokens"] or 0),
+                "cached_tokens": int(r["cached_tokens"] or 0),
+                "cache_creation_tokens": int(r["cache_creation_tokens"] or 0),
                 "requests": int(r["requests"] or 0),
             }
             for r in rows
@@ -689,32 +844,52 @@ class PostgresClient:
     @classmethod
     async def list_api_keys(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT id, key, name, rate_limit, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
-        return [{**dict(r), "rate_limit": json.loads(r["rate_limit"]) if isinstance(r["rate_limit"], str) else dict(r["rate_limit"] or {})} for r in rows]
+            rows = await conn.fetch("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
+        return [cls._api_key_row(r) for r in rows]
+
+    @classmethod
+    def _api_key_row(cls, row) -> dict:
+        if row is None:
+            return None
+        d = dict(row)
+        for fld in ("rate_limit",):
+            d[fld] = json.loads(d[fld]) if isinstance(d.get(fld), str) else dict(d.get(fld) or {})
+        for fld in ("provider_whitelist", "provider_blacklist"):
+            raw = d.get(fld)
+            d[fld] = json.loads(raw) if isinstance(raw, str) else list(raw or [])
+        return d
 
     @classmethod
     async def get_api_key_by_key(cls, key: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, key, name, rate_limit, disabled FROM api_keys WHERE key=$1", key)
-        return {**dict(row), "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"] or {})} if row else None
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled FROM api_keys WHERE key=$1", key)
+        return cls._api_key_row(row) if row else None
 
     @classmethod
     async def add_api_key(cls, data: dict) -> dict:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "INSERT INTO api_keys(key, name, rate_limit) VALUES($1, $2, $3::jsonb) RETURNING id, key, name, rate_limit, disabled",
-                f"sk-{secrets.token_urlsafe(32)}", data.get("name", ""), cls._dumps(data.get("rate_limit", {})),
+                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
+                f"sk-{secrets.token_urlsafe(32)}",
+                data.get("name", ""),
+                cls._dumps(data.get("rate_limit", {})),
+                cls._dumps(data.get("provider_whitelist", [])),
+                cls._dumps(data.get("provider_blacklist", [])),
             )
-        return {**dict(row), "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"] or {})}
+        return cls._api_key_row(row)
 
     @classmethod
     async def update_api_key(cls, key_id: int, data: dict) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE api_keys SET name=$1, rate_limit=$2::jsonb WHERE id=$3 RETURNING id, key, name, rate_limit, disabled",
-                data.get("name", ""), cls._dumps(data.get("rate_limit", {})), key_id,
+                "UPDATE api_keys SET name=$1, rate_limit=$2::jsonb, provider_whitelist=$3::jsonb, provider_blacklist=$4::jsonb WHERE id=$5 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
+                data.get("name", ""),
+                cls._dumps(data.get("rate_limit", {})),
+                cls._dumps(data.get("provider_whitelist", [])),
+                cls._dumps(data.get("provider_blacklist", [])),
+                key_id,
             )
-        return {**dict(row), "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"] or {})} if row else None
+        return cls._api_key_row(row) if row else None
 
     @classmethod
     async def delete_api_key(cls, key_id: int) -> bool:
@@ -726,10 +901,10 @@ class PostgresClient:
     async def toggle_api_key_disabled(cls, key_id: int, disabled: bool) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, disabled",
+                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
                 disabled, key_id,
             )
-        return {**dict(row), "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"] or {})} if row else None
+        return cls._api_key_row(row) if row else None
 
     # ==================== Operation Logs ====================
     @classmethod
@@ -741,6 +916,204 @@ class PostgresClient:
                 "INSERT INTO operation_logs(operator, action, target_type, target_name, old_data, new_data) VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb)",
                 operator, action, target_type, target_name,
                 cls._dumps(old_data or {}), cls._dumps(new_data or {}),
+            )
+
+    # ==================== Model Metadata ====================
+    MODEL_METADATA_DEFAULT_KEY = "model_metadata_default"
+
+    @classmethod
+    async def get_model_metadata_default(cls) -> dict:
+        if not cls.pool:
+            return {}
+        return await cls.get_config(cls.MODEL_METADATA_DEFAULT_KEY) or {}
+
+    @classmethod
+    async def set_model_metadata_default(cls, data: dict) -> None:
+        if not cls.pool:
+            return
+        await cls.set_config(cls.MODEL_METADATA_DEFAULT_KEY, data or {})
+
+    @classmethod
+    async def list_model_metadata(cls) -> list[dict]:
+        if not cls.pool:
+            return []
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT model_id, data FROM model_metadata ORDER BY model_id")
+        items = []
+        for row in rows:
+            data = json.loads(row["data"]) if isinstance(row["data"], str) else dict(row["data"] or {})
+            data["model_id"] = row["model_id"]
+            items.append(data)
+        return items
+
+    @classmethod
+    async def get_model_metadata(cls, model_id: str) -> dict | None:
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT model_id, data FROM model_metadata WHERE model_id=$1",
+                model_id,
+            )
+        if not row:
+            return None
+        data = json.loads(row["data"]) if isinstance(row["data"], str) else dict(row["data"] or {})
+        data["model_id"] = row["model_id"]
+        return data
+
+    @classmethod
+    async def upsert_model_metadata(cls, model_id: str, data: dict) -> None:
+        if not cls.pool:
+            return
+        payload = {k: v for k, v in (data or {}).items() if k not in ("model_id", "system_id")}
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO model_metadata(model_id, data, updated_at)
+                VALUES($1, $2::jsonb, now())
+                ON CONFLICT(model_id) DO UPDATE SET
+                    data=EXCLUDED.data,
+                    updated_at=now()
+                """,
+                model_id, cls._dumps(payload),
+            )
+
+    @classmethod
+    async def delete_model_metadata(cls, model_id: str) -> bool:
+        if not cls.pool:
+            return False
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_metadata WHERE model_id=$1", model_id)
+        return result.endswith("1")
+
+    @classmethod
+    async def bulk_upsert_model_metadata(cls, items: list[dict]) -> int:
+        """批量 upsert。items: [{model_id, ...data}]"""
+        if not cls.pool or not items:
+            return 0
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                for item in items:
+                    model_id = (item.get("model_id") or item.get("id") or "").strip()
+                    if not model_id:
+                        continue
+                    data = {k: v for k, v in item.items() if k not in ("model_id", "system_id")}
+                    await conn.execute(
+                        """
+                        INSERT INTO model_metadata(model_id, data, updated_at)
+                        VALUES($1, $2::jsonb, now())
+                        ON CONFLICT(model_id) DO UPDATE SET
+                            data=EXCLUDED.data,
+                            updated_at=now()
+                        """,
+                        model_id, cls._dumps(data),
+                    )
+        return len(items)
+
+    @classmethod
+    async def count_model_metadata(cls) -> int:
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchval("SELECT COUNT(*) FROM model_metadata")
+
+    # ==================== Provider Models ====================
+
+    @classmethod
+    async def list_provider_models(cls, provider: str | None = None) -> list[dict]:
+        if not cls.pool:
+            return []
+        async with cls.pool.acquire() as conn:
+            if provider is None:
+                rows = await conn.fetch(
+                    "SELECT provider, upstream_model_id, model_id FROM provider_models ORDER BY provider, upstream_model_id"
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT provider, upstream_model_id, model_id FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
+                    provider,
+                )
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def upsert_provider_model(cls, provider: str, upstream_model_id: str, model_id: str) -> None:
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO provider_models(provider, upstream_model_id, model_id)
+                VALUES($1, $2, $3)
+                ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id
+                """,
+                provider, upstream_model_id, model_id,
+            )
+
+    @classmethod
+    async def delete_provider_model(cls, provider: str, upstream_model_id: str) -> bool:
+        if not cls.pool:
+            return False
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM provider_models WHERE provider=$1 AND upstream_model_id=$2",
+                provider, upstream_model_id,
+            )
+        return result.endswith("1")
+
+    @classmethod
+    async def bulk_replace_provider_models(cls, provider: str, rows: list[tuple[str, str]]) -> int:
+        """事务内整覆盖某渠道的模型行。rows: [(upstream_model_id, model_id)]"""
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM provider_models WHERE provider=$1", provider)
+                for upstream_id, model_id in rows:
+                    upstream_id = (upstream_id or "").strip()
+                    model_id = (model_id or "").strip() or upstream_id
+                    if not upstream_id:
+                        continue
+                    await conn.execute(
+                        "INSERT INTO provider_models(provider, upstream_model_id, model_id) VALUES($1, $2, $3) ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id",
+                        provider, upstream_id, model_id,
+                    )
+        return len(rows)
+
+    @classmethod
+    async def count_provider_models(cls, provider: str) -> int:
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT COUNT(*) FROM provider_models WHERE provider=$1", provider
+            )
+
+    @classmethod
+    async def get_provider_synced_upstream_ids(cls, provider: str) -> set[str]:
+        """读出 provider_configs.config.synced_upstream_ids（记录已经被自动同步过的上游 id）。"""
+        if not cls.pool:
+            return set()
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchval("SELECT config FROM provider_configs WHERE name=$1", provider)
+        if row is None:
+            return set()
+        cfg = json.loads(row) if isinstance(row, str) else dict(row)
+        synced = cfg.get("synced_upstream_ids") or []
+        return {s for s in synced if isinstance(s, str) and s}
+
+    @classmethod
+    async def set_provider_synced_upstream_ids(cls, provider: str, ids: set[str]) -> None:
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchval("SELECT config FROM provider_configs WHERE name=$1", provider)
+            if row is None:
+                return
+            cfg = json.loads(row) if isinstance(row, str) else dict(row)
+            cfg["synced_upstream_ids"] = sorted(ids)
+            await conn.execute(
+                "UPDATE provider_configs SET config=$1::jsonb, updated_at=now() WHERE name=$2",
+                cls._dumps(cfg), provider,
             )
 
     # ==================== Data Cleanup ====================

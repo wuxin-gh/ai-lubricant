@@ -15,7 +15,6 @@ from loguru import logger
 
 from providers.base import BaseProvider
 from message_utils import generate_completion_id
-from model_metadata import apply_model_metadata
 from tool_utils import generate_tools_prompt
 
 
@@ -27,7 +26,7 @@ class TabbitProvider(BaseProvider):
 
     def __init__(self, username: str = "", password: str = "", proxy: str = None,
                  client_id: str = "", client_secret: str = "", refresh_token: str = "",
-                 model_aliases: dict = None, model_whitelist: list[str] = None, **kwargs):
+                 **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.client_id = client_id or "2dd8eb4c1ed9c344d173"
         self.client_secret = client_secret or "fa03b81f164397addeea1551265f2e1e21183ecc"
@@ -37,9 +36,6 @@ class TabbitProvider(BaseProvider):
         self._session_id = str(uuid.uuid4())
         self._device_id = str(uuid.uuid4())
         self._user_id = ""
-        self.model_aliases = model_aliases or {}
-        self.model_whitelist = model_whitelist or []
-        self._alias_to_real: dict[str, str] = {}
 
     @property
     def invitation_interval(self):
@@ -177,20 +173,6 @@ class TabbitProvider(BaseProvider):
 
     # ==================== 模型列表 ====================
 
-    def _resolve_model_id(self, model_id: str) -> str:
-        """将别名解析为真实模型ID（display_name）。
-
-        优先用 fetch_model_list 构建的 _alias_to_real，兜底反向查 model_aliases。
-        这样即使当前实例未调用过 fetch_model_list（model list 刷新只在一个实例上执行），
-        也能正确解析别名。
-        """
-        if model_id in self._alias_to_real:
-            return self._alias_to_real[model_id]
-        for display_name, alias in self.model_aliases.items():
-            if alias == model_id:
-                return display_name
-        return model_id
-
     async def fetch_upstream_model_list(self) -> list[dict]:
         await self.init_auth(True)
         if not self.access_token:
@@ -203,47 +185,25 @@ class TabbitProvider(BaseProvider):
                     raise HTTPException(status_code=resp.status, detail=await resp.text())
                 data = await resp.json()
 
-        self._alias_to_real = {}
         models = []
-        seen_aliases = set()
-
+        seen = set()
         for item in data.get("models", []):
             display_name = item.get("display_name", "")
-            if not display_name:
+            if not display_name or display_name in seen:
                 continue
-
-            # 别名映射：model_aliases[display_name] = alias，否则用 display_name 自身
-            alias = self.model_aliases.get(display_name, display_name)
-
-            # 白名单过滤
-            if alias in seen_aliases:
-                continue
-            seen_aliases.add(alias)
-
-            self._alias_to_real[alias] = display_name
-
-            model = {
-                "id": alias,
-                "alias": alias,
-                "upstream_id": display_name,
+            seen.add(display_name)
+            models.append({
+                "id": display_name,
                 "name": display_name,
                 "owned_by": "tabbit",
                 "created": int(time.time()),
                 "object": "model",
-                "auto_thinking": item.get("support_thinking", False),
-                "capabilities": {},
                 "raw": item,
-            }
-            models.append(model)
+            })
         logger.info(f"[Tabbit] 获取到 {len(models)} 个模型")
         return models
 
     # ==================== 聊天接口 ====================
-
-    async def fetch_model_list(self) -> list[dict]:
-        models = await self.fetch_upstream_model_list()
-        models = self.apply_model_whitelist(models)
-        return [apply_model_metadata(self.PROVIDER_NAME, model) for model in models]
 
     async def _create_chat_session(self) -> str:
         """通过 Next.js RSC 请求创建真实的聊天会话，获取 session_id"""
@@ -306,7 +266,7 @@ class TabbitProvider(BaseProvider):
         if not self.access_token or time.time() >= self._access_token_expires_at:
             await self.init_auth(True)
 
-        real_model_id = self._resolve_model_id(model_id)
+        real_model_id = model_id
 
         try:
             session_id = await self._create_chat_session()

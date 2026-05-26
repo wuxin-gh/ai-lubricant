@@ -58,13 +58,7 @@ class ModelScopeProvider(CustomProvider):
         )
 
     async def fetch_upstream_model_list(self) -> list[dict]:
-        """Fetch upstream data for admin inspection without changing public model scope."""
-        models = await self._fetch_models_from_api()
-        if models:
-            return models
-        if self.custom_models:
-            return self._normalize_models(self.custom_models)
-        return []
+        return await self._fetch_models_from_api()
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         payload = super()._build_openai_payload(model_id, messages, stream, **kwargs)
@@ -74,22 +68,6 @@ class ModelScopeProvider(CustomProvider):
                 existing["include_usage"] = True
             payload["stream_options"] = existing
         return payload
-
-    async def fetch_model_list(self) -> list[dict]:
-        configured = self._normalize_models(self.custom_models)
-        configured = self.apply_model_whitelist(configured)
-        return [self._apply_metadata_without_default_warning(m) for m in configured]
-
-    def _apply_metadata_without_default_warning(self, model: dict) -> dict:
-        from model_metadata import get_model_metadata
-
-        metadata, _ = get_model_metadata(model["id"])
-        for key, value in metadata.items():
-            if model.get(key) is None:
-                model[key] = value
-        if "multimodal" not in model and "input_modalities" in model:
-            model["multimodal"] = model["input_modalities"]
-        return model
 
     @staticmethod
     def _redis():

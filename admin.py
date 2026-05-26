@@ -125,10 +125,8 @@ async def _write_provider_config(name: str, data: dict):
 
 
 def _provider_extra(name: str, cfg: dict) -> dict:
-    aliases = cfg.get("model_aliases", {})
-    whitelist = cfg.get("model_whitelist", [])
     provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "enabled", "rate_limit")}
-    provider_extra.update({"model_aliases": aliases, "model_whitelist": whitelist, "provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
+    provider_extra.update({"provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
     return provider_extra
 
 
@@ -180,6 +178,7 @@ async def _require_admin(authorization: Optional[str] = Header(None)):
 
 
 async def _init_pool_and_refresh_models(pool):
+    await pool.restore_cooldowns()
     await pool.init_all()
     await ModelClientPool.refresh_models()
 
@@ -286,14 +285,58 @@ def _update_pool_rpm(provider_name: str, rpm: int):
             c.rpm_limit = rpm
 
 
-def _update_pool_extra(provider_name: str, model_aliases: dict, model_whitelist: list):
-    """热更新 pool 中所有 provider 的别名和白名单"""
+# 可热更新到 provider 实例的属性（不触发账号重建）
+_PROVIDER_HOT_ATTRS = {
+    "protocol": "protocol",
+    "base_url": "base_url",
+    "chat_path": "chat_path",
+    "models_path": "models_path",
+    "supports_stream": "supports_stream",
+    "auto_update_models": "auto_update_models",
+    "timeout": "timeout_seconds",
+    "client_preset": "client_preset",
+    "remark": "channel_remark",
+    "balance": "balance_config",
+}
+
+# 任一改动需要刷新一次模型列表的字段
+_MODEL_REFRESH_KEYS = {
+    "models_path", "auto_update_models",
+}
+
+
+def _hot_update_custom_provider(provider_name: str, cfg: dict, changed_keys: set[str]):
+    """自定义渠道配置变更——只更新现有 provider/AccountClient 字段，不重建账号池。
+
+    保留 RPM/TPM 滑动窗口、in_flight、冷却时间戳、auth 缓存、daily quota 等运行时状态。
+    """
     pool = ModelClientPool.get_provider_pool(provider_name)
-    if pool:
-        for c in pool.clients:
-            c.provider.model_aliases = model_aliases
-            c.provider.model_redirects = model_aliases
-            c.provider.model_whitelist = model_whitelist
+    if not pool:
+        return
+
+    rate_limit = cfg.get("rate_limit") or {}
+
+    rpm_changed = "rate_limit" in changed_keys
+    new_rpm = rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0))
+    new_tpm = rate_limit.get("tpm_per_account", 0)
+    new_concurrent = rate_limit.get("concurrent_per_account", 0)
+
+    for client in pool.clients:
+        provider = client.provider
+
+        # provider 实例属性 — 仅在对应字段实际出现在本次变更里时才覆盖
+        for cfg_key, attr_name in _PROVIDER_HOT_ATTRS.items():
+            if cfg_key in changed_keys:
+                setattr(provider, attr_name, cfg.get(cfg_key))
+
+        # AccountClient 限额 — 只改阈值，不动 _requests / _token_usages / _in_flight / _cooldown_until
+        if rpm_changed:
+            client.rpm_limit = int(new_rpm or 0)
+            client.tpm_limit = int(new_tpm or 0)
+            client.concurrent_limit = int(new_concurrent or 0)
+
+    if changed_keys & _MODEL_REFRESH_KEYS:
+        asyncio.create_task(ModelClientPool.refresh_models())
 
 
 # ==================== 认证 ====================
@@ -384,9 +427,22 @@ async def check_auth(token: str = Header(None, alias="Authorization")):
 
 # ==================== 页面 ====================
 
+_ADMIN_PAGE_FILE = Path(__file__).parent / "static" / "admin.html"
+
+
 @router.get("")
 async def admin_page():
-    return FileResponse(Path(__file__).parent / "static" / "admin.html")
+    return FileResponse(_ADMIN_PAGE_FILE)
+
+
+@router.get("/page/{name}", include_in_schema=False)
+async def admin_static_page(name: str):
+    return FileResponse(_ADMIN_PAGE_FILE)
+
+
+@router.get("/provider/{name}", include_in_schema=False)
+async def admin_provider_page(name: str):
+    return FileResponse(_ADMIN_PAGE_FILE)
 
 
 # ==================== 主配置 ====================
@@ -427,11 +483,10 @@ async def update_logging_config(level: str = "DEBUG", token: str = Header(None, 
 
 
 @router.put("/config/main/model-refresh")
-async def update_model_refresh(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
+async def update_model_refresh(interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
-    cfg.setdefault("model_refresh", {})["enabled"] = enabled
-    cfg["model_refresh"]["interval_minutes"] = interval_minutes
+    cfg.setdefault("model_refresh", {})["interval_minutes"] = interval_minutes
     _write_json(CONFIG_FILE, cfg)
     return {"ok": True}
 
@@ -490,6 +545,42 @@ async def update_retry_config(max_retries: int = 3, token: str = Header(None, al
     cfg.setdefault("retry", {})["max_retries"] = max_retries
     _write_json(CONFIG_FILE, cfg)
     return {"ok": True, "max_retries": max_retries}
+
+
+@router.put("/config/main/rate-limit")
+async def update_rate_limit_config(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    raw_codes = data.get("status_codes")
+    if isinstance(raw_codes, (int, str)):
+        raw_codes = [raw_codes]
+    elif not isinstance(raw_codes, list):
+        raw_codes = []
+    codes: list[int] = []
+    for item in raw_codes:
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= code <= 599 and code not in codes:
+            codes.append(code)
+    if not codes:
+        codes = [429]
+    try:
+        cooldown = int(data.get("cooldown_seconds", 60))
+    except (TypeError, ValueError):
+        cooldown = 60
+    cooldown = max(0, cooldown)
+    try:
+        exception_cooldown = int(data.get("exception_cooldown_seconds", 30))
+    except (TypeError, ValueError):
+        exception_cooldown = 30
+    exception_cooldown = max(0, exception_cooldown)
+    cfg = _read_json(CONFIG_FILE)
+    cfg["rate_limit"] = {"status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown}
+    _write_json(CONFIG_FILE, cfg)
+    from config import Config
+    Config.reload()
+    return {"ok": True, "status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown}
 
 
 @router.put("/config/main/system")
@@ -661,6 +752,17 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
         nested = [m for m in members if m in group_names]
         if nested:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 不能引用其他模型组: {', '.join(nested)}")
+        for fld in ("provider_whitelist", "provider_blacklist"):
+            raw = group.get(fld)
+            if raw is None:
+                continue
+            if not isinstance(raw, list):
+                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 必须是数组")
+            for p in raw:
+                if not isinstance(p, str) or not p.strip():
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 包含非法值")
+                if p.strip() not in provider_names:
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 中渠道 '{p}' 不存在")
         _normalize_key_scope(group, api_keys)
 
     for route in routes:
@@ -753,9 +855,13 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
     normalized_groups = {}
     for name, group in groups.items():
         scope = _normalize_key_scope(group, api_keys)
+        whitelist = [p.strip() for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p.strip()]
+        blacklist = [p.strip() for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p.strip()]
         normalized_groups[name.strip()] = {
             "enabled": group.get("enabled", True),
             "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
+            "provider_whitelist": whitelist,
+            "provider_blacklist": blacklist,
             **scope,
         }
 
@@ -797,8 +903,6 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
         "clear_conversation": cfg.get("clear_conversation", {}),
         "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
-        "model_aliases": cfg.get("model_aliases") or cfg.get("model_redirects") or {},
-        "model_whitelist": cfg.get("model_whitelist", []),
         "remark": cfg.get("remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
@@ -806,16 +910,14 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "base_url": cfg.get("base_url"),
         "chat_path": cfg.get("chat_path"),
         "models_path": cfg.get("models_path"),
-        "model_source": cfg.get("model_source"),
-        "custom_models": cfg.get("custom_models", []),
-        "model_redirects": cfg.get("model_redirects", {}),
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
         "supports_stream": cfg.get("supports_stream", True),
-        "auto_update_models": cfg.get("auto_update_models", True),
+        "auto_update_models": cfg.get("auto_update_models", False),
+        "timeout": cfg.get("timeout", 600),
         "health_check": cfg.get("health_check", {}),
         "balance": cfg.get("balance", {}),
-        "advanced_headers": cfg.get("advanced_headers", {}),
+        "client_preset": cfg.get("client_preset", "none"),
         "models": _provider_models(name),
     }
 
@@ -841,7 +943,13 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         now = time.time()
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
-        in_cooldown = now < client._cooldown_until
+        # 以 Redis TTL 为冷却剩余时间的权威；Redis 不可用或无数据则回退到内存值
+        cooldown_remaining = await RedisLimitBackend.get_account_cooldown_remaining(name, client.username)
+        if cooldown_remaining <= 0 and client._cooldown_until > now:
+            cooldown_remaining = int(client._cooldown_until - now)
+        elif cooldown_remaining > 0:
+            client._cooldown_until = now + cooldown_remaining
+        in_cooldown = cooldown_remaining > 0
 
         quota_snapshot = {}
         get_quota_snapshot = getattr(client.provider, "get_quota_snapshot", None)
@@ -890,7 +998,8 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "priority": client.priority,
             "weight": client.weight,
             "cooldown": in_cooldown,
-            "cooldown_remaining": int(client._cooldown_until - now) if in_cooldown else 0,
+            "cooldown_remaining": cooldown_remaining if in_cooldown else 0,
+            "cooldown_until": int(now + cooldown_remaining) if in_cooldown else 0,
             "daily_requests_remaining": daily_requests_remaining,
             "daily_requests_limit": daily_requests_limit,
             "model_daily_remaining": model_daily_remaining,
@@ -898,6 +1007,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "quota_source": quota_snapshot.get("quota_source"),
             "quota_updated_at": quota_snapshot.get("quota_updated_at", 0),
             "quota_redis_available": quota_snapshot.get("quota_redis_available"),
+            "_dimensions": dimensions,
         }
 
         provider = client.provider
@@ -1007,19 +1117,15 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         "base_url": data.get("base_url", ""),
         "chat_path": data.get("chat_path", ""),
         "models_path": data.get("models_path", "/v1/models"),
-        "model_source": data.get("model_source", "api"),
-        "custom_models": data.get("custom_models", []),
         "retry_count": data.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
         "supports_stream": data.get("supports_stream", True),
         "auto_update_models": data.get("auto_update_models", True),
-        "model_redirects": data.get("model_redirects", data.get("model_aliases", {})),
-        "model_aliases": data.get("model_aliases", {}),
-        "model_whitelist": data.get("model_whitelist", []),
+        "timeout": data.get("timeout", 600),
         "account_priority": data.get("account_priority", 0),
         "account_weight": data.get("account_weight", 0),
         "health_check": data.get("health_check", {"enabled": True, "interval_minutes": 30, "test_model": ""}),
         "balance": data.get("balance", {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30}),
-        "advanced_headers": data.get("advanced_headers", {}),
+        "client_preset": data.get("client_preset", "none"),
         "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
         "accounts": data.get("accounts", []),
     }
@@ -1079,28 +1185,60 @@ async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int
     return {"ok": True}
 
 
-@router.put("/providers/{name}/model-aliases")
-async def update_model_aliases(name: str, aliases: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    cfg = await _read_provider_config(name)
-    cfg["model_aliases"] = aliases
-    await _write_provider_config(name, cfg)
-    whitelist = cfg.get("model_whitelist", [])
-    _update_pool_extra(name, aliases, whitelist)
+@router.get("/providers/{name}/models")
+async def list_provider_models_endpoint(name: str, authorization: Optional[str] = Header(None)):
+    """读取该渠道在 provider_models 表中的全部行。"""
+    await _require_admin(authorization)
+    rows = await PostgresClient.list_provider_models(name)
+    return {"ok": True, "provider": name, "models": rows}
+
+
+@router.put("/providers/{name}/models")
+async def replace_provider_models_endpoint(name: str, data: dict, authorization: Optional[str] = Header(None)):
+    """事务整覆盖该渠道的模型行。
+
+    body: {"models": [{"upstream_model_id": str, "model_id": str}, ...]}
+    覆盖后立即触发 refresh_models() 重建内存表（不打上游）。
+    """
+    await _require_admin(authorization)
+    payload = data.get("models")
+    if not isinstance(payload, list):
+        raise HTTPException(status_code=400, detail="models 必须是数组")
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        upstream_id = (item.get("upstream_model_id") or "").strip()
+        if not upstream_id or upstream_id in seen:
+            continue
+        seen.add(upstream_id)
+        model_id = (item.get("model_id") or "").strip() or upstream_id
+        rows.append((upstream_id, model_id))
+    await PostgresClient.bulk_replace_provider_models(name, rows)
+    asyncio.create_task(ModelClientPool.refresh_models())
+    return {"ok": True, "count": len(rows)}
+
+
+@router.post("/providers/{name}/models")
+async def upsert_provider_model_endpoint(name: str, data: dict, authorization: Optional[str] = Header(None)):
+    """新增或重命名单行。body: {upstream_model_id, model_id?}"""
+    await _require_admin(authorization)
+    upstream_id = (data.get("upstream_model_id") or "").strip()
+    if not upstream_id:
+        raise HTTPException(status_code=400, detail="upstream_model_id 必填")
+    model_id = (data.get("model_id") or "").strip() or upstream_id
+    await PostgresClient.upsert_provider_model(name, upstream_id, model_id)
     asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True}
 
 
-@router.put("/providers/{name}/model-whitelist")
-async def update_model_whitelist(name: str, whitelist: list[str], token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    cfg = await _read_provider_config(name)
-    cfg["model_whitelist"] = whitelist
-    await _write_provider_config(name, cfg)
-    aliases = cfg.get("model_aliases", {})
-    _update_pool_extra(name, aliases, whitelist)
+@router.delete("/providers/{name}/models/{upstream_model_id:path}")
+async def delete_provider_model_endpoint(name: str, upstream_model_id: str, authorization: Optional[str] = Header(None)):
+    await _require_admin(authorization)
+    ok = await PostgresClient.delete_provider_model(name, upstream_model_id)
     asyncio.create_task(ModelClientPool.refresh_models())
-    return {"ok": True}
+    return {"ok": ok}
 
 
 @router.post("/providers/{name}/refresh-models")
@@ -1138,7 +1276,7 @@ async def health_check_provider(name: str, authorization: Optional[str] = Header
 
 @router.post("/fetch-models")
 async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Authorization")):
-    """从上游 API 获取模型列表"""
+    """从上游 API 临时拉取模型列表（创建自定义渠道向导用）。"""
     await _require_admin(token)
     base_url = (data.get("base_url") or "").rstrip("/")
     models_path = data.get("models_path", "/v1/models")
@@ -1176,16 +1314,24 @@ async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Aut
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
+    changed_keys: set[str] = set()
     for key in (
-        "remark", "protocol", "base_url", "chat_path", "models_path", "model_source",
-        "custom_models", "model_aliases", "model_redirects", "model_whitelist", "account_priority",
-        "account_weight", "supports_stream", "auto_update_models", "retry_count",
-        "health_check", "balance", "advanced_headers", "rate_limit"
+        "remark", "protocol", "base_url", "chat_path", "models_path",
+        "account_priority", "account_weight", "supports_stream", "auto_update_models",
+        "timeout", "retry_count", "health_check", "balance", "client_preset", "rate_limit"
     ):
         if key in data:
             cfg[key] = data[key]
+            changed_keys.add(key)
     await _write_provider_config(name, cfg)
-    await _load_provider_runtime(name, cfg)
+
+    # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池
+    # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态
+    if ModelClientPool.get_provider_pool(name):
+        _hot_update_custom_provider(name, cfg, changed_keys)
+    else:
+        # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
+        await _load_provider_runtime(name, cfg)
     return {"ok": True}
 
 
@@ -1301,6 +1447,10 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             "stream": stream,
             "request_body": test_request_body,
         }
+        upstream_headers: dict = {}
+        router_request_body: dict | None = None
+        router_response_body = None
+        first_token_ms: int | None = None
         try:
             if test_type == "balance" and hasattr(c.provider, "check_balance"):
                 ok, balance, error = await c.provider.check_balance()
@@ -1318,7 +1468,32 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 preview_full = False
                 usage_info: dict | None = None
                 final_text = ""
-                async for chunk in c.provider.chat(model, test_messages, stream=stream, max_tokens=8):
+
+                def _response_headers_callback(headers):
+                    upstream_headers.clear()
+                    if isinstance(headers, dict):
+                        upstream_headers.update(headers)
+                    status = (headers or {}).get(":status") if isinstance(headers, dict) else None
+                    if status:
+                        log_data["upstream_status"] = str(status)
+
+                def _router_request_body_callback(payload):
+                    nonlocal router_request_body
+                    router_request_body = payload
+
+                def _router_response_body_callback(payload):
+                    nonlocal router_response_body
+                    router_response_body = payload
+
+                chat_kwargs = {
+                    "max_tokens": 8,
+                    "response_headers_callback": _response_headers_callback,
+                    "router_request_body_callback": _router_request_body_callback,
+                    "router_response_body_callback": _router_response_body_callback,
+                }
+                async for chunk in c.provider.chat(model, test_messages, stream=stream, **chat_kwargs):
+                    if first_token_ms is None and chunk:
+                        first_token_ms = int((time.time() - start_time) * 1000)
                     if stream:
                         response_body["events"].append(chunk)
                         if not preview_full:
@@ -1357,11 +1532,25 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     result["usage"] = usage_info
                 results.append(result)
                 log_data.update({"success": True, "status": "ok", "response_body": response_body})
+                if upstream_headers:
+                    log_data["response_headers"] = dict(upstream_headers)
+                if router_request_body is not None:
+                    log_data["router_request_body"] = router_request_body
+                if router_response_body is not None:
+                    log_data["router_response_body"] = router_response_body
+                if first_token_ms is not None:
+                    log_data["first_token_ms"] = first_token_ms
                 if usage_info:
                     log_data["prompt_tokens"] = int(usage_info.get("prompt_tokens") or usage_info.get("input_tokens") or 0)
                     log_data["completion_tokens"] = int(usage_info.get("completion_tokens") or usage_info.get("output_tokens") or 0)
                     log_data["total_tokens"] = int(usage_info.get("total_tokens") or (log_data["prompt_tokens"] + log_data["completion_tokens"]))
                     log_data["cached_tokens"] = int(usage_info.get("cached_tokens") or (usage_info.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                    log_data["cache_creation_tokens"] = int(
+                        usage_info.get("cache_creation_tokens")
+                        or usage_info.get("cache_creation_input_tokens")
+                        or (usage_info.get("prompt_tokens_details") or {}).get("cache_creation_input_tokens")
+                        or 0
+                    )
                     try:
                         await ModelClientPool.record_token_usage(model, name, c.username, log_data["total_tokens"])
                     except Exception:
@@ -1381,6 +1570,14 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             log_data.update({"response_body": error_info, "error": error_info.get("error")})
         finally:
             log_data["duration_ms"] = int((time.time() - start_time) * 1000)
+            if upstream_headers and "response_headers" not in log_data:
+                log_data["response_headers"] = dict(upstream_headers)
+            if router_request_body is not None and "router_request_body" not in log_data:
+                log_data["router_request_body"] = router_request_body
+            if router_response_body is not None and "router_response_body" not in log_data:
+                log_data["router_response_body"] = router_response_body
+            if first_token_ms is not None and "first_token_ms" not in log_data:
+                log_data["first_token_ms"] = first_token_ms
             await PostgresClient.insert_request_log(log_data)
     return {"ok": True, "results": results}
 
@@ -1396,6 +1593,7 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
     daily_remaining = None
     daily_limit = None
     model_daily_remaining: dict = {}
+    model_daily_quota: dict = {}
     matched_provider: str | None = None
     for pool_name, pool in ModelClientPool._provider_pools.items():
         if provider_name and pool_name != provider_name:
@@ -1415,6 +1613,14 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
                                 daily_limit = dim.get("limit")
                                 break
                     model_daily_remaining = quota_snapshot.get("model_daily_remaining") or {}
+                    for dim in quota_snapshot.get("dimensions", []) or quota_snapshot.get("_dimensions", []) or []:
+                        dim_name = dim.get("name")
+                        if isinstance(dim_name, str) and dim_name.startswith("requests_daily_model:"):
+                            model_daily_quota[dim_name.split(":", 1)[1]] = {
+                                "limit": dim.get("limit"),
+                                "remaining": dim.get("remaining"),
+                                "used": dim.get("used"),
+                            }
                 matched_provider = pool_name
                 break
         if matched_provider:
@@ -1425,6 +1631,7 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
         "daily_remaining": daily_remaining,
         "daily_limit": daily_limit,
         "model_daily_remaining": model_daily_remaining,
+        "model_daily_quota": model_daily_quota,
         "provider_name": matched_provider,
     }
 
@@ -1451,6 +1658,18 @@ async def init_account(name: str, username: str, authorization: Optional[str] = 
                 c.auth_error = f"初始化异常: {e}"
                 raise HTTPException(status_code=500, detail=f"初始化失败: {e}")
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 未在运行池中")
+
+
+@router.post("/providers/{name}/accounts/{username}/clear-cooldown")
+async def clear_account_cooldown(name: str, username: str, token: str = Header(None, alias="Authorization")):
+    """清除账号冷却状态（解冻）"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    pool.clear_account_cooldown(username)
+    await _log_operation(token, "clear_cooldown", "account", username, {"provider": name}, None)
+    return {"ok": True, "username": username}
 
 
 # ==================== 代理池管理 ====================
@@ -1574,3 +1793,225 @@ async def get_stats(token: str = Header(None, alias="Authorization")):
         "models_count": len(ModelClientPool._models),
         "token_stats": await PostgresClient.token_stats(),
     }
+
+
+# ==================== 模型元数据 ====================
+
+import model_metadata as _mm
+
+
+_METADATA_FIELDS = (
+    "name", "owned_by", "object", "created",
+    "max_tokens", "max_context_tokens",
+    "input_modalities", "output_modalities", "multimodal",
+    "function_calling", "auto_search", "auto_thinking",
+    "capabilities", "icon_url",
+)
+
+
+def _clean_metadata_payload(data: dict) -> dict:
+    cleaned = {}
+    for key in _METADATA_FIELDS:
+        if key not in data:
+            continue
+        value = data[key]
+        if value is None:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+@router.get("/model-metadata")
+async def list_model_metadata(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    payload = await _mm.list_metadata_async()
+    models = list(payload.get("models") or [])
+    models.sort(key=lambda m: (m.get("model_id") or m.get("id") or ""))
+    return {
+        "default": payload.get("default") or {},
+        "models": models,
+    }
+
+
+@router.put("/model-metadata/default")
+async def update_model_metadata_default(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cleaned = _clean_metadata_payload(data)
+    new_default = await _mm.update_default_async(cleaned)
+    _mm.reapply_to_models(ModelClientPool._models)
+    await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
+    return {"ok": True, "default": new_default}
+
+
+@router.get("/model-metadata/openrouter/fetch")
+async def fetch_openrouter_catalog(token: str = Header(None, alias="Authorization")):
+    """拉取 OpenRouter 全量模型供前端挑选导入。"""
+    await _require_admin(token)
+    try:
+        raw = await _mm.fetch_openrouter_models()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"拉取 OpenRouter 失败: {e}")
+    items = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        if not rid:
+            continue
+        normalized = _mm.normalize_openrouter_model(row)
+        items.append({
+            "id": rid,
+            "name": row.get("name") or rid,
+            "context_length": row.get("context_length"),
+            "created": row.get("created"),
+            "description": (row.get("description") or "")[:300],
+            "normalized": normalized,
+        })
+    items.sort(key=lambda x: x["id"])
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@router.post("/model-metadata/openrouter/sync")
+async def sync_from_openrouter(data: dict, token: str = Header(None, alias="Authorization")):
+    """批量把 OpenRouter 选中的模型导入到本地元数据库。
+
+    Body:
+        targets: [{openrouter_id: str, model_id?: str}]
+                 或 [str]  # 直接给 openrouter_id 列表
+    """
+    await _require_admin(token)
+    targets_raw = data.get("targets") or []
+    targets = []
+    for entry in targets_raw:
+        if isinstance(entry, str):
+            targets.append({"openrouter_id": entry})
+        elif isinstance(entry, dict):
+            targets.append(entry)
+    if not targets:
+        raise HTTPException(status_code=400, detail="targets 不能为空")
+
+    try:
+        raw = await _mm.fetch_openrouter_models()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"拉取 OpenRouter 失败: {e}")
+    openrouter_index = {item.get("id"): item for item in raw if isinstance(item, dict) and item.get("id")}
+
+    items = []
+    results = []
+    for entry in targets:
+        openrouter_id = (entry.get("openrouter_id") or entry.get("id") or "").strip()
+        if not openrouter_id:
+            continue
+        source = openrouter_index.get(openrouter_id)
+        if not source:
+            results.append({"openrouter_id": openrouter_id, "ok": False, "error": "OpenRouter 未找到该模型"})
+            continue
+        normalized = _mm.normalize_openrouter_model(source)
+        model_id = (entry.get("model_id") or openrouter_id).strip()
+        item = dict(normalized)
+        item["model_id"] = model_id
+        items.append(item)
+        results.append({"openrouter_id": openrouter_id, "model_id": model_id, "ok": True})
+
+    imported = await _mm.bulk_import_async(items) if items else 0
+    _mm.reapply_to_models(ModelClientPool._models)
+    await _log_operation(token, "sync_model_metadata_openrouter", "model_metadata", "sync", None, {"imported": imported, "results": results})
+    return {"ok": True, "imported": imported, "results": results}
+
+
+@router.get("/model-metadata/modelsdev/fetch")
+async def fetch_modelsdev_catalog(token: str = Header(None, alias="Authorization")):
+    """拉取 models.dev 全量模型供前端挑选导入。"""
+    await _require_admin(token)
+    try:
+        raw = await _mm.fetch_modelsdev()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"拉取 models.dev 失败: {e}")
+    items = []
+    for entry in _mm.flatten_modelsdev(raw):
+        provider_key = entry["provider"]
+        mid = entry["id"]
+        src = entry["item"]
+        normalized = _mm.normalize_modelsdev_model(provider_key, src)
+        limit = src.get("limit") or {}
+        items.append({
+            "provider": provider_key,
+            "id": mid,
+            "name": src.get("name") or mid,
+            "family": src.get("family") or "",
+            "context_length": limit.get("context"),
+            "output_limit": limit.get("output"),
+            "release_date": src.get("release_date"),
+            "normalized": normalized,
+        })
+    items.sort(key=lambda x: (x["provider"], x["id"]))
+    providers = sorted({it["provider"] for it in items})
+    return {"ok": True, "count": len(items), "providers": providers, "items": items}
+
+
+@router.post("/model-metadata/modelsdev/sync")
+async def sync_from_modelsdev(data: dict, token: str = Header(None, alias="Authorization")):
+    """批量把 models.dev 选中的模型导入到本地元数据库。
+
+    Body:
+        targets: [{provider: str, source_id: str, model_id?: str}]
+    """
+    await _require_admin(token)
+    targets_raw = data.get("targets") or []
+    targets = [entry for entry in targets_raw if isinstance(entry, dict)]
+    if not targets:
+        raise HTTPException(status_code=400, detail="targets 不能为空")
+
+    try:
+        raw = await _mm.fetch_modelsdev()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"拉取 models.dev 失败: {e}")
+    index = {(e["provider"], e["id"]): e["item"] for e in _mm.flatten_modelsdev(raw)}
+
+    items = []
+    results = []
+    for entry in targets:
+        provider_key = (entry.get("provider") or "").strip()
+        source_id = (entry.get("source_id") or entry.get("id") or "").strip()
+        if not provider_key or not source_id:
+            continue
+        src = index.get((provider_key, source_id))
+        if not src:
+            results.append({"provider": provider_key, "source_id": source_id, "ok": False, "error": "models.dev 未找到该模型"})
+            continue
+        normalized = _mm.normalize_modelsdev_model(provider_key, src)
+        model_id = (entry.get("model_id") or source_id).strip()
+        item = dict(normalized)
+        item["model_id"] = model_id
+        items.append(item)
+        results.append({"provider": provider_key, "source_id": source_id, "model_id": model_id, "ok": True})
+
+    imported = await _mm.bulk_import_async(items) if items else 0
+    _mm.reapply_to_models(ModelClientPool._models)
+    await _log_operation(token, "sync_model_metadata_modelsdev", "model_metadata", "sync", None, {"imported": imported, "results": results})
+    return {"ok": True, "imported": imported, "results": results}
+
+
+@router.put("/model-metadata/{model_id}")
+async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    model_id = model_id.strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model_id 必填")
+    cleaned = _clean_metadata_payload(data)
+    merged = await _mm.upsert_metadata_async(model_id, cleaned)
+    _mm.reapply_to_models(ModelClientPool._models)
+    await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
+    return {"ok": True, "model": merged}
+
+
+@router.delete("/model-metadata/{model_id}")
+async def delete_model_metadata_entry(model_id: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    ok = await _mm.delete_metadata_async(model_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"模型 '{model_id}' 不存在")
+    # 删除显式配置后，已缓存的模型上仍保留旧的覆盖值 — 后台异步重新拉取上游列表恢复默认。
+    asyncio.create_task(ModelClientPool.refresh_models())
+    await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
+    return {"ok": True}

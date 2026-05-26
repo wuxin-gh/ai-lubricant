@@ -12,7 +12,6 @@ from loguru import logger
 from providers.base import BaseProvider
 from auto_tool import AutoTool
 from rd import JdbcClient
-from model_metadata import apply_model_metadata
 
 
 class XiaomiProvider(BaseProvider):
@@ -184,7 +183,7 @@ class XiaomiProvider(BaseProvider):
                         return 0
 
     # ==================== 模型列表 ====================
-    async def fetch_model_list(self) -> list[dict]:
+    async def fetch_upstream_model_list(self) -> list[dict]:
         """获取模型列表"""
         if not self.is_init():
             logger.warning(f"[Xiaomi.models] {self.username} missing xiaomichatbot_ph cookie")
@@ -201,32 +200,13 @@ class XiaomiProvider(BaseProvider):
                 models = []
                 for m in resp['data']['modelConfigListNg']:
                     model_id = m["model"]
-                    # 从 generation.maxTokens 获取最大输出 token
-                    generation = m.get("generation", {})
-                    max_tokens = generation.get("maxTokens")
-                    # 如果 API 没返回，使用默认值表
-                    if not max_tokens:
-                        max_tokens = self._get_max_tokens(model_id)
-                    multimodal = []
-                    if m.get('pageType') == 'chat':
-                        multimodal = ["text", "image", "video"]
-                    elif m.get('pageType') == 'tts':
-                        multimodal = ["video"]
-                    model = {
+                    models.append({
                         "id": model_id,
                         "name": m.get("name", model_id),
                         'owned_by': 'xiaomi',
                         "created": int(time.time()),
                         "object": "model",
-                        "max_tokens": max_tokens,
-                        "max_context_tokens": max_tokens,
-                        'auto_search': m.get('features', {}).get('webSearch', 0) == 1,
-                        'auto_thinking': m.get('features', {}).get('thinking', 0) == 1,
-                        'capabilities': {},
-                        'multimodal': multimodal,
-                        'function_calling': True,
-                    }
-                    models.append(apply_model_metadata(self.PROVIDER_NAME, model))
+                    })
                 return models
 
     # ==================== 聊天接口 ====================

@@ -112,6 +112,27 @@ class Config:
             return rate_limit if isinstance(rate_limit, dict) else {}
         return {"requests_per_minute": 60, "requests_per_day": 1000}
 
+    @classmethod
+    def get_api_key_provider_filter(cls, api_key: str | None) -> tuple[set[str], set[str]]:
+        """返回 (whitelist, blacklist)，空集合表示不限制。匿名/未知 key 返回 (set(), set())。"""
+        if not api_key:
+            return set(), set()
+        key_config = cls.get_api_key_config(api_key)
+        if not key_config:
+            return set(), set()
+        whitelist = {p for p in (key_config.get("provider_whitelist") or []) if isinstance(p, str) and p}
+        blacklist = {p for p in (key_config.get("provider_blacklist") or []) if isinstance(p, str) and p}
+        return whitelist, blacklist
+
+    @classmethod
+    def api_key_allows_provider(cls, api_key: str | None, provider: str) -> bool:
+        whitelist, blacklist = cls.get_api_key_provider_filter(api_key)
+        if whitelist and provider not in whitelist:
+            return False
+        if blacklist and provider in blacklist:
+            return False
+        return True
+
     # ==================== Model Routing ====================
     @classmethod
     def get_model_routes(cls) -> list[dict]:
@@ -139,6 +160,23 @@ class Config:
         group = cls.get_enabled_model_groups().get(model) or {}
         groups = cls.get_enabled_model_groups()
         return [m for m in group.get("models", []) if isinstance(m, str) and m and m not in groups]
+
+    @classmethod
+    def get_model_group_provider_filter(cls, model: str) -> tuple[set[str], set[str]]:
+        """返回 (whitelist, blacklist) 集合；空集合表示该方向不限制。"""
+        group = cls.get_enabled_model_groups().get(model) or {}
+        whitelist = {p for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p}
+        blacklist = {p for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p}
+        return whitelist, blacklist
+
+    @classmethod
+    def model_group_allows_provider(cls, model: str, provider: str) -> bool:
+        whitelist, blacklist = cls.get_model_group_provider_filter(model)
+        if whitelist and provider not in whitelist:
+            return False
+        if blacklist and provider in blacklist:
+            return False
+        return True
 
     @classmethod
     def _api_key_scope_matches(cls, scoped: dict, api_key: str | None = None, api_key_name: str | None = None) -> bool:
@@ -208,20 +246,71 @@ class Config:
         return int(cls._load().get("retry", {}).get("max_retries", 3) or 0)
 
     @classmethod
-    def get_provider_model_aliases(cls, provider: str) -> dict:
-        """获取提供商模型别名配置（配置文件固定映射）"""
-        provider_config = cls.get_providers().get(provider)
-        if provider_config:
-            return provider_config.get("model_aliases", {})
-        return {}
+    def get_provider_check_interval(cls, provider: str) -> int:
+        """渠道账号检测间隔（分钟）。custom 渠道取 health_check.interval_minutes，未设置则 30。"""
+        provider_config = cls.get_providers().get(provider) or {}
+        health = provider_config.get("health_check") or {}
+        raw = health.get("interval_minutes")
+        try:
+            minutes = int(raw) if raw is not None else 30
+        except (TypeError, ValueError):
+            minutes = 30
+        return max(1, minutes)
 
     @classmethod
-    def get_provider_model_whitelist(cls, provider: str) -> list[str]:
-        """获取提供商模型白名单"""
-        provider_config = cls.get_providers().get(provider)
-        if provider_config:
-            return provider_config.get("model_whitelist", [])
-        return []
+    def get_rate_limit_status_codes(cls, provider: str | None = None) -> list[int]:
+        """限频判定的 HTTP 状态码列表。优先使用渠道级配置，否则回退到全局；默认 [429]。"""
+        raw = None
+        if provider:
+            pcfg = cls.get_providers().get(provider) or {}
+            raw = (pcfg.get("rate_limit") or {}).get("status_codes")
+            if isinstance(raw, list) and not raw:
+                raw = None
+        if raw is None:
+            raw = cls._load().get("rate_limit", {}).get("status_codes")
+        if raw is None:
+            return [429]
+        if isinstance(raw, (int, str)):
+            raw = [raw]
+        codes: list[int] = []
+        for item in raw:
+            try:
+                code = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 100 <= code <= 599 and code not in codes:
+                codes.append(code)
+        return codes or [429]
+
+    @classmethod
+    def get_rate_limit_cooldown(cls, provider: str | None = None) -> int:
+        """触发限频后账号冷却秒数。优先渠道级，回退全局，默认 60。"""
+        raw = None
+        if provider:
+            pcfg = cls.get_providers().get(provider) or {}
+            raw = (pcfg.get("rate_limit") or {}).get("cooldown_seconds")
+        if raw is None:
+            raw = cls._load().get("rate_limit", {}).get("cooldown_seconds")
+        try:
+            seconds = int(raw) if raw is not None else 60
+        except (TypeError, ValueError):
+            seconds = 60
+        return max(0, seconds)
+
+    @classmethod
+    def get_exception_cooldown(cls, provider: str | None = None) -> int:
+        """非限频类异常的账号冷却秒数。优先渠道级 rate_limit.exception_cooldown_seconds，回退全局，默认 30。"""
+        raw = None
+        if provider:
+            pcfg = cls.get_providers().get(provider) or {}
+            raw = (pcfg.get("rate_limit") or {}).get("exception_cooldown_seconds")
+        if raw is None:
+            raw = cls._load().get("rate_limit", {}).get("exception_cooldown_seconds")
+        try:
+            seconds = int(raw) if raw is not None else 30
+        except (TypeError, ValueError):
+            seconds = 30
+        return max(0, seconds)
 
     @classmethod
     def is_provider_enabled(cls, provider: str) -> bool:
@@ -229,10 +318,6 @@ class Config:
         return provider_config.get("enabled", True) if provider_config else False
 
     # ==================== Model Refresh ====================
-    @classmethod
-    def model_refresh_enabled(cls) -> bool:
-        return cls._load().get("model_refresh", {}).get("enabled", False)
-
     @classmethod
     def model_refresh_interval(cls) -> int:
         return cls._load().get("model_refresh", {}).get("interval_minutes", 30)
