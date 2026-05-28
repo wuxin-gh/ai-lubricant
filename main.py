@@ -1037,6 +1037,7 @@ def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
     err_type, code, message = _parse_error_detail(getattr(error, "detail", ""))
     non_retryable_markers = (
         "unsupported parameter",
+        "context_too_large",
         "context_length_exceeded",
         "context length",
         "maximum context",

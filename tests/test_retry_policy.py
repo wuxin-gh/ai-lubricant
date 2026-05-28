@@ -51,6 +51,21 @@ def test_plain_unsupported_model_request_is_retryable():
     assert not main._is_non_retryable_upstream_error(error)
 
 
+def test_context_too_large_is_not_retryable():
+    error = HTTPException(
+        status_code=400,
+        detail={
+            "error": {
+                "message": "Your input exceeds the context window of this model. Please adjust your input and try again.",
+                "type": "invalid_request_error",
+                "code": "context_too_large",
+            }
+        },
+    )
+
+    assert main._is_non_retryable_upstream_error(error)
+
+
 def test_openai_to_responses_conversion_drops_metadata():
     payload = openai_messages_to_responses_payload(
         "test-model",
