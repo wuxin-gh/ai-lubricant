@@ -86,3 +86,62 @@ def test_build_channel_attempt_log_uses_attempt_request_id_and_parent_request_id
     assert log["response_headers"] == {":status": "429"}
     assert log["upstream_status"] == "429"
     assert log["error"] == "rate limited"
+
+
+def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
+
+    route_info = {
+        "provider": "p1",
+        "account": "a1",
+        "requested_model": "m1",
+        "routed_model": "m1",
+        "retry": 0,
+        "status": "success",
+    }
+
+    main._finalize_channel_attempt_log(
+        parent_request_id="req_parent",
+        route_info=route_info,
+        model="m1",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        attempt_start=100.0,
+        success=True,
+        status="ok",
+        response_body={"id": "resp"},
+        error="",
+        usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cached_tokens": 0, "cache_creation_tokens": 0},
+    )
+
+    assert len(scheduled) == 1
+    assert scheduled[0]["request_id"] == "req_parent_attempt_0"
+    assert scheduled[0]["success"] is True
+    assert route_info["request_id"] == "req_parent_attempt_0"
+
+
+def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
+
+    main._finalize_channel_attempt_log(
+        parent_request_id="req_parent",
+        route_info={"retry": 0, "status": "error"},
+        model="m1",
+        messages=[],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        attempt_start=100.0,
+        success=False,
+        status="error",
+        response_body={"error": "no provider"},
+        error="no provider",
+    )
+
+    assert scheduled == []

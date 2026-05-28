@@ -492,6 +492,45 @@ def _build_channel_attempt_log(
     return log_data
 
 
+def _finalize_channel_attempt_log(
+    *,
+    parent_request_id: str | None,
+    route_info: dict,
+    model: str,
+    messages: list,
+    stream: bool,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    attempt_start: float,
+    success: bool,
+    status: str,
+    response_body: dict | None,
+    error: str,
+    usage: dict | None = None,
+) -> None:
+    if not parent_request_id or not route_info.get("provider"):
+        return
+    log_data = _build_channel_attempt_log(
+        parent_request_id=parent_request_id,
+        route_info=route_info,
+        model=model,
+        messages=messages,
+        stream=stream,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        request_headers=request_headers,
+        start_time=attempt_start,
+        duration_ms=_duration_ms(attempt_start),
+        success=success,
+        status=status,
+        response_body=response_body,
+        error=error,
+        usage=usage,
+    )
+    _schedule_log_request(log_data)
+
+
 def _api_key_name(api_key: str | None) -> str:
     if not api_key:
         return ""
@@ -905,6 +944,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     request_id = f"req_{uuid.uuid4().hex[:12]}_{int(time.time()*1000)}"
     kwargs["request_id"] = request_id
+    kwargs["request_headers"] = request_headers
     start_time = time.time()
     stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **kwargs)
 
@@ -1145,6 +1185,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     tried_accounts = []
     retry_path = []
     last_error = None
+    parent_request_id = kwargs.get("request_id")
+    request_headers = kwargs.pop("request_headers", None)
 
     client = None
     account_client = None
@@ -1201,6 +1243,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["response_headers"] = dict(upstream_headers)
             route_info["status"] = "success"
             retry_path.append(route_info)
+            _finalize_channel_attempt_log(
+                parent_request_id=parent_request_id,
+                route_info=route_info,
+                model=model,
+                messages=messages,
+                stream=stream,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                attempt_start=attempt_start,
+                success=True,
+                status="ok",
+                response_body=route_info.get("router_response_body") or {},
+                error="",
+            )
             yield {"_retry_path": retry_path}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
@@ -1222,6 +1279,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error_code"] = e.code
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
+                _finalize_channel_attempt_log(
+                    parent_request_id=parent_request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=messages,
+                    stream=stream,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": error_text},
+                    error=error_text,
+                )
                 if client is not None:
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
@@ -1246,6 +1318,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error_code"] = e.code
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
+                _finalize_channel_attempt_log(
+                    parent_request_id=parent_request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=messages,
+                    stream=stream,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": error_text},
+                    error=error_text,
+                )
                 if client is not None:
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
@@ -1266,6 +1353,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["upstream_status"] = str(e.status_code)
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
+                _finalize_channel_attempt_log(
+                    parent_request_id=parent_request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=messages,
+                    stream=stream,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": e.detail},
+                    error=str(e.detail),
+                )
             else:
                 # acquisition 阶段就失败：补一条占位的 retry_path，避免重试链断档
                 retry_path.append({
@@ -1307,6 +1409,21 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error"] = error_text
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
+                _finalize_channel_attempt_log(
+                    parent_request_id=parent_request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=messages,
+                    stream=stream,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": error_text},
+                    error=error_text,
+                )
                 if client is not None:
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
@@ -1362,6 +1479,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     stream = body.get("stream", False)
     request_id = f"req_{uuid.uuid4().hex[:12]}_{int(time.time()*1000)}"
     full_kwargs["request_id"] = request_id
+    full_kwargs["request_headers"] = request_headers
     start_time = time.time()
     responses_stream = _chat_with_retry(
         model,
@@ -1592,6 +1710,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     request_id = f"req_{uuid.uuid4().hex[:12]}_{int(time.time()*1000)}"
     full_kwargs["request_id"] = request_id
+    full_kwargs["request_headers"] = request_headers
     start_time = time.time()
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
