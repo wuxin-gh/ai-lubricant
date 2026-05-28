@@ -531,7 +531,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT enabled, rate_limit, config
+                SELECT enabled, rate_limit, config, updated_at
                 FROM provider_configs WHERE name=$1
                 """,
                 name,
@@ -548,6 +548,7 @@ class PostgresClient:
         base.update({
             "enabled": row["enabled"],
             "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
+            "updated_at": row["updated_at"],
         })
         return cls._merge_provider(base, accounts)
 
@@ -650,7 +651,7 @@ class PostgresClient:
 
             rows = await conn.fetch(
                 """
-                SELECT name, enabled, rate_limit, config
+                SELECT name, enabled, rate_limit, config, updated_at
                 FROM provider_configs
                 ORDER BY name
                 """
@@ -661,6 +662,7 @@ class PostgresClient:
                 base.update({
                     "enabled": row["enabled"],
                     "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
+                    "updated_at": row["updated_at"],
                 })
                 providers[row["name"]] = cls._merge_provider(base, await cls._fetch_provider_accounts(conn, row["name"]))
         return providers

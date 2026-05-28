@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from functools import wraps
 from typing import Optional
@@ -175,6 +176,8 @@ def _find_duplicate_account_tokens(accounts: list[dict]) -> list[dict]:
 
 def _provider_updated_at_ts(cfg: dict) -> float:
     raw = cfg.get("updated_at_ts", cfg.get("updated_at", 0))
+    if isinstance(raw, datetime):
+        return raw.timestamp()
     try:
         return float(raw or 0)
     except (TypeError, ValueError):

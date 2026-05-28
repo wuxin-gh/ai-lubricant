@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 import admin
@@ -156,3 +157,19 @@ def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):
     )
 
     assert summary["updated_at_ts"] == 1710000000
+
+
+def test_provider_updated_at_ts_accepts_utc_datetime():
+    updated_at = datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc)
+
+    assert admin._provider_updated_at_ts({"updated_at": updated_at}) == updated_at.timestamp()
+
+
+def test_db_provider_config_list_query_selects_updated_at():
+    db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
+    start = db_source.index("async def list_provider_configs")
+    end = db_source.index("async def list_balance_methods", start)
+    list_provider_configs_source = db_source[start:end]
+
+    assert "FROM provider_configs" in list_provider_configs_source
+    assert "SELECT name, enabled, rate_limit, config, updated_at" in list_provider_configs_source
