@@ -75,4 +75,13 @@ def test_find_duplicate_account_tokens_groups_only_non_empty_duplicate_tokens():
 def test_duplicate_token_endpoint_is_registered_after_accounts_endpoint():
     routes = [getattr(route, "path", "") for route in admin.router.routes]
 
-    assert "/admin/providers/{name}/accounts/duplicate-tokens" in routes
+    duplicate_route = "/admin/providers/{name}/accounts/duplicate-tokens"
+    assert duplicate_route in routes
+    duplicate_index = routes.index(duplicate_route)
+    conflicting_dynamic_routes = [
+        index
+        for index, path in enumerate(routes)
+        if path.startswith("/admin/providers/{name}/accounts/{username}")
+    ]
+
+    assert all(duplicate_index < index for index in conflicting_dynamic_routes)
