@@ -103,3 +103,41 @@ def test_provider_base_response_does_not_expose_channel_retry_count():
     response = admin._provider_base_response("example", {"retry_count": 9})
 
     assert "retry_count" not in response
+
+
+def test_builtin_default_config_does_not_include_retry_count():
+    cfg = admin._builtin_provider_default_config("kimi-ai")
+
+    assert cfg is not None
+    assert "retry_count" not in cfg
+
+
+def test_create_custom_provider_source_does_not_write_retry_count():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("async def create_custom_provider")
+    end = source.index("async def list_custom_providers", start)
+
+    assert '"retry_count"' not in source[start:end]
+
+
+def test_update_custom_provider_source_does_not_accept_retry_count():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("async def update_custom_provider_config")
+    end = source.index("# ==================== 账号操作", start)
+
+    assert '"retry_count"' not in source[start:end]
+
+
+def test_channel_config_cards_do_not_render_retry_count():
+    html = admin_html()
+
+    assert "重试次数" not in function_body(html, "buildBuiltinChannelConfig")
+    assert "重试次数" not in function_body(html, "showCustomConfig")
+    assert "ccRetryCount" not in html
+
+
+def test_custom_channel_creation_no_longer_posts_retry_count():
+    html = admin_html()
+
+    assert "retry_count" not in function_body(html, "createCustomChannelFromPage")
+    assert "渠道未单独配置" not in html

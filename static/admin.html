@@ -1104,10 +1104,6 @@ function buildBuiltinChannelConfig(name, p, ctx) {
       <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:100%;margin-top:4px">
     </div>
     <div class="kv-col">
-      <span class="key">重试次数</span>
-      <span class="val">${p.retry_count ?? '-'}</span>
-    </div>
-    <div class="kv-col">
       <span class="key">流式支持</span>
       <span class="val">${p.supports_stream === false ? '否' : '是'}</span>
     </div>
@@ -2066,7 +2062,6 @@ async function showCustomConfig(name) {
     <div class="form-row">
       <div class="form-group"><label>账号默认优先级</label><input type="number" id="ccPriority" value="${cfg.account_priority ?? 100}"><div class="form-hint">数字越小越优先。</div></div>
       <div class="form-group"><label>账号默认权重</label><input type="number" id="ccWeight" value="${cfg.account_weight ?? 1}"></div>
-      <div class="form-group"><label>重试次数</label><input type="number" id="ccRetryCount" value="${cfg.retry_count ?? ''}" placeholder="留空使用全局"><div class="form-hint">单个请求最多换账号重试几次，留空走全局配置。</div></div>
     </div>
     <div class="section-title" style="margin-top:12px">检测配置</div>
     <div class="form-row">
@@ -2087,12 +2082,6 @@ async function showCustomConfig(name) {
       models_path: document.getElementById('ccModelsPath').value.trim(),
       account_priority: parseIntField('ccPriority', 100),
       account_weight: parseIntField('ccWeight', 1),
-      retry_count: (() => {
-        const v = (document.getElementById('ccRetryCount')?.value || '').trim();
-        if (v === '') return null;
-        const n = parseInt(v);
-        return Number.isFinite(n) && n >= 0 ? n : null;
-      })(),
       health_check: {
         enabled: document.getElementById('ccHealthEnabled').value === 'true',
         interval_minutes: parseIntField('ccHealthInterval', 30),
@@ -3550,7 +3539,7 @@ async function renderMainConfig() {
     </div></div>
     <div class="card"><div class="card-header"><h3>全局重试</h3></div><div class="card-body">
       <div class="kv-row"><span class="key">最大重试次数</span><input type="number" id="globalRetry" min="0" max="10" value="${retry.max_retries ?? 3}" style="width:80px"> 次</div>
-      <div class="form-hint">渠道未单独配置时使用该重试次数，范围 0-10。</div>
+      <div class="form-hint">所有渠道使用该全局重试次数，范围 0-10。</div>
       <button class="btn primary" style="margin-top:10px" onclick="saveMainRetry()">保存全局重试</button>
     </div></div>
   </div>`;
@@ -4698,7 +4687,6 @@ async function renderCustomCreatePage() {
           <div class="form-group"><label>权重</label><input type="number" id="ccWeight" value="0"></div>
         </div>
         <div class="section-title">高级配置</div>
-        <div class="form-group"><label>重试次数</label><input type="number" id="ccRetryCount" value="3"></div>
         <div class="form-group"><label>客户端伪装</label><select id="ccClientPreset"><option value="none" selected>不伪装</option><option value="claude-code">Claude Code</option><option value="codex-cli">Codex CLI</option><option value="cursor">Cursor</option><option value="cline">Cline</option><option value="roo-code">Roo Code</option><option value="gemini-cli">Gemini CLI</option></select><div class="form-hint">为出向请求注入对应客户端的 User-Agent 等标识。</div></div>
       </div>
       <!-- 右列：模型与账号 -->
@@ -4931,7 +4919,6 @@ function readCustomChannelForm(requireName=false) {
     supports_stream: document.getElementById('ccStream').value === 'true',
     auto_update_models: document.getElementById('ccAutoUpdateModels')?.value === 'true',
     timeout: parseInt(document.getElementById('ccTimeout')?.value) || 600,
-    retry_count: parseInt(document.getElementById('ccRetryCount')?.value) || 3,
     account_priority: parseInt(document.getElementById('ccPriority')?.value) || 0,
     account_weight: parseInt(document.getElementById('ccWeight')?.value) || 0,
     health_check: {

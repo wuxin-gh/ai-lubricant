@@ -124,7 +124,6 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "base_url": "https://kimi-ai.chat",
             "chat_path": "",
             "models_path": "",
-            "retry_count": config.Config._load().get("retry", {}).get("max_retries", 3),
             "supports_stream": True,
             "auto_update_models": False,
             "timeout": 600,
@@ -1475,7 +1474,6 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         "base_url": data.get("base_url", ""),
         "chat_path": data.get("chat_path", ""),
         "models_path": data.get("models_path", "/v1/models"),
-        "retry_count": data.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
         "supports_stream": data.get("supports_stream", True),
         "auto_update_models": data.get("auto_update_models", True),
         "timeout": data.get("timeout", 600),
@@ -1668,7 +1666,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
     for key in (
         "remark", "protocol", "base_url", "chat_path", "models_path",
         "account_priority", "account_weight", "supports_stream", "auto_update_models",
-        "timeout", "retry_count", "health_check", "balance", "client_preset", "rate_limit"
+        "timeout", "health_check", "balance", "client_preset", "rate_limit"
     ):
         if key in data:
             cfg[key] = data[key]
