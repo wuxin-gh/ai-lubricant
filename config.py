@@ -16,6 +16,8 @@ class Config:
     _config: dict = None
     _providers: dict = None
     _api_keys_cache: list[dict] = []
+    _model_routes: list[dict] | None = None
+    _model_groups: dict | None = None
 
     @classmethod
     def _load(cls) -> dict:
@@ -39,6 +41,7 @@ class Config:
             await CONFIG_STORE.init()
         cls.reload()
         await cls.refresh_api_keys_cache()
+        await cls.refresh_model_routing_cache()
 
     @classmethod
     async def refresh_api_keys_cache(cls):
@@ -50,9 +53,21 @@ class Config:
             cls._api_keys_cache = []
 
     @classmethod
+    async def refresh_model_routing_cache(cls):
+        try:
+            from db import PostgresClient
+            cls._model_routes = await PostgresClient.list_model_routes()
+            cls._model_groups = await PostgresClient.list_model_groups()
+        except Exception:
+            cls._model_routes = None
+            cls._model_groups = None
+
+    @classmethod
     async def reload_async(cls) -> dict:
         cls._config = None
         cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
         return await cls._load_async()
 
     @classmethod
@@ -136,11 +151,15 @@ class Config:
     # ==================== Model Routing ====================
     @classmethod
     def get_model_routes(cls) -> list[dict]:
+        if cls._model_routes is not None:
+            return cls._model_routes
         routes = cls._load().get("model_routes", {}).get("routes", [])
         return routes if isinstance(routes, list) else []
 
     @classmethod
     def get_model_groups(cls) -> dict:
+        if cls._model_groups is not None:
+            return cls._model_groups
         groups = cls._load().get("model_groups", {}).get("groups", {})
         return groups if isinstance(groups, dict) else {}
 

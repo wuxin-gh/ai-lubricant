@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from config import Config
 from db import PostgresClient
 
 
@@ -31,6 +32,10 @@ class FakeConn:
     async def fetchval(self, sql, *args):
         self.executed.append((sql, args))
         return self.fetchvals.pop(0) if self.fetchvals else None
+
+    async def fetchrow(self, sql, *args):
+        self.executed.append((sql, args))
+        return self.fetch_rows.pop(0) if self.fetch_rows else None
 
 
 class FakeAcquire:
@@ -79,24 +84,27 @@ async def test_create_tables_creates_model_route_and_group_tables(fake_conn):
 @pytest.mark.anyio
 async def test_migrate_model_routing_from_app_config_imports_legacy_routes_and_groups(monkeypatch):
     legacy = {
-        "model_routes": [
-            {
-                "id": "route-a",
-                "model": "claude-sonnet",
-                "entries": [{"provider": "anthropic", "account": "main"}],
-                "use_all_api_keys": False,
-                "api_key_ids": ["1"],
+        "model_routes": {
+            "routes": [
+                {
+                    "id": "route-a",
+                    "model": "claude-sonnet",
+                    "entries": [{"provider": "anthropic", "account": "main"}],
+                    "use_all_api_keys": False,
+                    "api_key_ids": ["1"],
+                }
+            ]
+        },
+        "model_groups": {
+            "groups": {
+                "fast": {
+                    "enabled": True,
+                    "remark": "快速模型",
+                    "models": ["claude-haiku"],
+                    "provider_whitelist": ["anthropic"],
+                }
             }
-        ],
-        "model_groups": [
-            {
-                "name": "fast",
-                "enabled": True,
-                "remark": "快速模型",
-                "models": ["claude-haiku"],
-                "provider_whitelist": ["anthropic"],
-            }
-        ],
+        },
     }
     conn = FakeConn(
         fetchvals=[0, 0],
@@ -114,3 +122,36 @@ async def test_migrate_model_routing_from_app_config_imports_legacy_routes_and_g
     assert json.loads(route_args[3]) == [{"provider": "anthropic", "account": "main"}]
     assert group_args[0] == "fast"
     assert group_args[2] == "快速模型"
+
+
+def test_model_route_row_decodes_json_fields():
+    row = FakeRecord(
+        id="route-a",
+        enabled=True,
+        model="claude-sonnet",
+        entries='[{"provider":"anthropic","account":"main"}]',
+        use_all_api_keys=False,
+        api_key_ids='["1"]',
+        api_key_names='["vip"]',
+    )
+
+    route = PostgresClient._model_route_row(row)
+
+    assert route == {
+        "id": "route-a",
+        "enabled": True,
+        "model": "claude-sonnet",
+        "entries": [{"provider": "anthropic", "account": "main"}],
+        "use_all_api_keys": False,
+        "api_key_ids": ["1"],
+        "api_key_names": ["vip"],
+    }
+
+
+def test_config_returns_database_model_routing_cache(monkeypatch):
+    Config._model_routes = [{"id": "route-a", "enabled": True, "model": "claude-sonnet", "entries": []}]
+    Config._model_groups = {"fast": {"enabled": True, "models": ["claude-haiku"]}}
+    monkeypatch.setattr(Config, "_load", lambda: {"model_routes": {"routes": []}, "model_groups": {"groups": {}}})
+
+    assert Config.get_model_routes() == [{"id": "route-a", "enabled": True, "model": "claude-sonnet", "entries": []}]
+    assert Config.get_model_groups() == {"fast": {"enabled": True, "models": ["claude-haiku"]}}

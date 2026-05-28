@@ -718,6 +718,134 @@ class PostgresClient:
         }
 
     @classmethod
+    def _model_route_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["entries"] = cls._loads_json(d.get("entries"), [])
+        d["api_key_ids"] = cls._loads_json(d.get("api_key_ids"), [])
+        d["api_key_names"] = cls._loads_json(d.get("api_key_names"), [])
+        return {k: d[k] for k in ("id", "enabled", "model", "entries", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    def _model_group_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        for field in ("models", "provider_whitelist", "provider_blacklist", "api_key_ids", "api_key_names"):
+            d[field] = cls._loads_json(d.get(field), [])
+        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    async def list_model_routes(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY updated_at DESC, id")
+        return [cls._model_route_row(row) for row in rows]
+
+    @classmethod
+    async def get_model_route(cls, route_id: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes WHERE id=$1", route_id)
+        return cls._model_route_row(row)
+
+    @classmethod
+    async def upsert_model_route(cls, data: dict, route_id: str | None = None) -> dict:
+        payload = dict(data or {})
+        if route_id:
+            payload["id"] = route_id
+        normalized = cls.normalize_model_route(payload)
+        if normalized is None:
+            raise ValueError("model route model and entries are required")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    model=EXCLUDED.model,
+                    entries=EXCLUDED.entries,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["id"],
+                normalized["enabled"],
+                normalized["model"],
+                cls._dumps(normalized["entries"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+        return cls._model_route_row(row)
+
+    @classmethod
+    async def delete_model_route(cls, route_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_routes WHERE id=$1", route_id)
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def list_model_groups(cls) -> dict[str, dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups ORDER BY updated_at DESC, name")
+        return {row["name"]: cls._model_group_row(row) for row in rows}
+
+    @classmethod
+    async def get_model_group(cls, name: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups WHERE name=$1", name)
+        return cls._model_group_row(row)
+
+    @classmethod
+    async def upsert_model_group(cls, name: str, data: dict) -> dict:
+        normalized = cls.normalize_model_group(name, data or {})
+        if normalized is None:
+            raise ValueError("model group name and models are required")
+        async with cls.pool.acquire() as conn:
+            if normalized["name"] != name:
+                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                ON CONFLICT(name) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    remark=EXCLUDED.remark,
+                    hidden_in_admin=EXCLUDED.hidden_in_admin,
+                    extra_cache=EXCLUDED.extra_cache,
+                    models=EXCLUDED.models,
+                    provider_whitelist=EXCLUDED.provider_whitelist,
+                    provider_blacklist=EXCLUDED.provider_blacklist,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["name"],
+                normalized["enabled"],
+                normalized["remark"],
+                normalized["hidden_in_admin"],
+                normalized["extra_cache"],
+                cls._dumps(normalized["models"]),
+                cls._dumps(normalized["provider_whitelist"]),
+                cls._dumps(normalized["provider_blacklist"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+        return cls._model_group_row(row)
+
+    @classmethod
+    async def delete_model_group(cls, name: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+        return int(result.split()[-1]) > 0
+
+    @classmethod
     async def migrate_model_routing_from_app_config(cls) -> dict:
         async with cls.pool.acquire() as conn:
             route_count = await conn.fetchval("SELECT COUNT(*) FROM model_routes")
