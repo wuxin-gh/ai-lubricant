@@ -1,0 +1,72 @@
+from pathlib import Path
+
+import admin
+
+
+ADMIN_HTML = Path(__file__).resolve().parents[1] / "static" / "admin.html"
+
+
+def admin_html() -> str:
+    return ADMIN_HTML.read_text(encoding="utf-8")
+
+
+def function_body(source: str, name: str) -> str:
+    marker = f"function {name}("
+    assert marker in source, f"Function {name} declaration not found"
+    start = source.index(marker)
+    brace = source.index("{", start)
+    depth = 0
+    quote = None
+    escaped = False
+    template_expr_depth = 0
+    for index in range(brace, len(source)):
+        char = source[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif quote == "`" and char == "$" and source[index + 1:index + 2] == "{":
+                template_expr_depth += 1
+            elif quote == "`" and char == "}" and template_expr_depth:
+                template_expr_depth -= 1
+            elif char == quote and not template_expr_depth:
+                quote = None
+            continue
+        if char in "'\"`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError(f"Function {name} body not found")
+
+
+def test_mask_secret_preserves_edges_without_exposing_full_token():
+    assert admin._mask_secret("sk-1234567890abcdef") == "sk-1...cdef"
+    assert admin._mask_secret("short") == "*****"
+
+
+def test_find_duplicate_account_tokens_groups_only_non_empty_duplicate_tokens():
+    accounts = [
+        {"username": "a", "token": "sk-same-token", "switch": True},
+        {"username": "b", "token": "sk-same-token", "switch": False},
+        {"username": "c", "token": "sk-unique-token", "switch": True},
+        {"username": "d", "token": "", "switch": True},
+        {"username": "e", "switch": True},
+    ]
+
+    duplicates = admin._find_duplicate_account_tokens(accounts)
+
+    assert duplicates == [
+        {
+            "token_masked": "sk-s...oken",
+            "count": 2,
+            "accounts": [
+                {"username": "a", "enabled": True},
+                {"username": "b", "enabled": False},
+            ],
+        }
+    ]

@@ -141,6 +141,39 @@ def _builtin_provider_default_config(name: str) -> dict | None:
     return dict(cfg) if cfg else None
 
 
+def _mask_secret(value: str) -> str:
+    text = str(value or "")
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}...{text[-4:]}"
+
+
+def _find_duplicate_account_tokens(accounts: list[dict]) -> list[dict]:
+    grouped: dict[str, list[dict]] = {}
+    for account in accounts or []:
+        token = (account.get("token") or "").strip()
+        if not token:
+            continue
+        grouped.setdefault(token, []).append(account)
+
+    duplicates = []
+    for token, token_accounts in grouped.items():
+        if len(token_accounts) < 2:
+            continue
+        duplicates.append({
+            "token_masked": _mask_secret(token),
+            "count": len(token_accounts),
+            "accounts": [
+                {
+                    "username": account.get("username") or "",
+                    "enabled": account.get("switch") is not False,
+                }
+                for account in token_accounts
+            ],
+        })
+    return duplicates
+
+
 async def _read_provider_config(name: str) -> dict:
     builtin_cfg = _builtin_provider_default_config(name)
     try:
