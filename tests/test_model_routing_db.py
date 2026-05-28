@@ -1,6 +1,10 @@
 import json
+import sys
+from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from db import PostgresClient
 
@@ -68,6 +72,7 @@ async def test_create_tables_creates_model_route_and_group_tables(fake_conn):
     assert "CREATE TABLE IF NOT EXISTS model_routes" in sql
     assert "CREATE TABLE IF NOT EXISTS model_groups" in sql
     assert "CREATE INDEX IF NOT EXISTS idx_model_routes_model" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_model_routes_enabled" in sql
     assert "CREATE INDEX IF NOT EXISTS idx_model_groups_enabled" in sql
 
 
