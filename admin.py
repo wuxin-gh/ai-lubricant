@@ -1296,6 +1296,14 @@ async def get_provider_accounts(name: str, token: str = Header(None, alias="Auth
     return await _provider_accounts_response(name, cfg)
 
 
+@router.get("/providers/{name}/accounts/duplicate-tokens")
+async def get_provider_duplicate_tokens(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    duplicates = _find_duplicate_account_tokens(cfg.get("accounts", []))
+    return {"ok": True, "duplicates": duplicates}
+
+
 def _apply_policy_to_runtime(provider_name: str, policy: dict):
     pool = ModelClientPool.get_provider_pool(provider_name)
     if not pool:
