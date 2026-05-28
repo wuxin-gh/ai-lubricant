@@ -85,3 +85,21 @@ def test_duplicate_token_endpoint_is_registered_after_accounts_endpoint():
     ]
 
     assert all(duplicate_index < index for index in conflicting_dynamic_routes)
+
+
+def test_provider_retry_count_endpoint_is_not_registered():
+    routes = [getattr(route, "path", "") for route in admin.router.routes]
+
+    assert "/admin/providers/{name}/retry-count" not in routes
+
+
+def test_provider_summary_response_does_not_expose_channel_retry_count():
+    response = admin._provider_summary_response("example", {"retry_count": 9})
+
+    assert "retry_count" not in response
+
+
+def test_provider_base_response_does_not_expose_channel_retry_count():
+    response = admin._provider_base_response("example", {"retry_count": 9})
+
+    assert "retry_count" not in response

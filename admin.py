@@ -1081,7 +1081,6 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "enabled": cfg.get("enabled", True),
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
         "clear_conversation": cfg.get("clear_conversation", {}),
-        "retry_count": cfg.get("retry_count", config.Config._load().get("retry", {}).get("max_retries", 3)),
         "remark": cfg.get("remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
@@ -1524,15 +1523,6 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             pool.add_accounts(cfg.get("accounts", []), _provider_rpm(cfg), _provider_extra(name, cfg))
             asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
-
-
-@router.put("/providers/{name}/retry-count")
-async def update_provider_retry_count(name: str, count: int = 3, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    cfg = await _read_provider_config(name)
-    cfg["retry_count"] = max(1, count)
-    await _write_provider_config(name, cfg)
-    return {"ok": True, "retry_count": cfg["retry_count"]}
 
 
 @router.put("/providers/{name}/clear-conversation")
