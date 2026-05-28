@@ -51,7 +51,7 @@ a{color:var(--blue);text-decoration:none}
 .topbar h1{font-size:16px;font-weight:600;color:var(--textH)}
 .topbar .sub{font-size:12px;color:var(--text2)}
 .content{flex:1;overflow-y:auto;padding:22px}
-.content-inner{max-width:1200px;margin:0 auto}
+.content-inner{max-width:1440px;margin:0 auto}
 
 /* ====== 卡片 ====== */
 .card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);margin-bottom:18px;overflow:hidden}
@@ -220,7 +220,22 @@ a{color:var(--blue);text-decoration:none}
 .account-card .a-meta .bar-fill.high{background:var(--red)}
 .account-card .a-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 
-/* kv row */
+/* ====== 渠道详情布局 ====== */
+.channel-detail-grid{display:grid;grid-template-columns:minmax(300px,.85fr) minmax(260px,.65fr) minmax(520px,1.35fr);gap:14px;width:100%;align-items:stretch;margin-bottom:14px}
+.channel-detail-grid>.card{min-width:0;height:100%;display:flex;flex-direction:column}
+.provider-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start;flex:1}
+.provider-summary-grid.single{display:flex;flex-direction:column}
+.limit-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start}
+.limit-summary-item{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:10px;min-width:0}
+.limit-summary-item .label{font-size:11px;color:var(--text2);margin-bottom:5px}
+.limit-summary-item .value{font-size:15px;font-weight:700;color:var(--textH);font-family:var(--fontM);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.limit-summary-item .hint{font-size:11px;color:var(--text2);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.policy-editor-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.policy-editor-grid .wide{grid-column:span 2}
+.policy-editor-grid .full{grid-column:1/-1}
+@media (max-width:1400px){.channel-detail-grid{grid-template-columns:1fr 1fr}.channel-detail-grid>.card:last-child{grid-column:1/-1}}
+@media (max-width:900px){.channel-detail-grid{grid-template-columns:1fr}.channel-detail-grid>.card:last-child{grid-column:auto}.policy-editor-grid{grid-template-columns:1fr}.policy-editor-grid .wide{grid-column:auto}}
+
 .kv-row{display:flex;align-items:center;gap:12px;padding:9px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
 .kv-col{display:flex;flex-direction:column;gap:6px;padding:12px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
 .kv-col .key{font-weight:600;color:var(--blue);margin-bottom:2px}
@@ -891,11 +906,10 @@ function getChannelViewType(p) {
 }
 
 function renderChannelLayout(name, p, viewType, ctx) {
-  return `<div style="margin-bottom:14px">
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:14px;width:100%;align-items:stretch">
-      <div style="display:flex;min-width:0">${renderChannelConfig(name, p, viewType, ctx)}</div>
-      <div style="display:flex;min-width:0">${renderModelConfig(name, p, viewType, ctx)}</div>
-    </div>
+  return `<div class="channel-detail-grid">
+    ${renderChannelConfig(name, p, viewType, ctx)}
+    ${renderLimitPolicyCard(name, ctx.limitPolicy, ctx.balanceMethods)}
+    ${renderModelConfig(name, p, viewType, ctx)}
   </div>`;
 }
 
@@ -1019,6 +1033,165 @@ function buildCustomChannelConfig(name, p, ctx) {
       <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
     </div>
   </div></div>`;
+}
+
+function buildLimitPolicyFromProvider(p) {
+  const rateLimit = p?.rate_limit || {};
+  return {
+    enabled: rateLimit.rate_limit_enabled !== false,
+    account_rpm: rateLimit.rpm_per_account ?? rateLimit.requests_per_minute_per_account ?? 0,
+    account_tpm: rateLimit.tpm_per_account ?? 0,
+    model_tpm: rateLimit.tpm_per_model ?? 0,
+    account_concurrent: rateLimit.concurrent_per_account ?? 0,
+    balance_enabled: p?.balance?.enabled === true,
+    balance_method_id: p?.balance?.balance_method_id ?? p?.balance?.method_id ?? '',
+    min_balance: p?.balance?.min_balance ?? p?.balance?.min_value ?? 0,
+    balance_cache_ttl_seconds: p?.balance?.balance_cache_ttl_seconds ?? p?.balance?.cache_ttl_seconds ?? 300,
+    cooldown_policy: buildCooldownPolicyFromRateLimit(rateLimit),
+  };
+}
+
+function buildCooldownPolicyFromRateLimit(rateLimit={}) {
+  const policy = Object.keys(rateLimit.cooldown_policy || {}).length ? rateLimit.cooldown_policy : {};
+  const codes = Array.isArray(rateLimit.status_codes) ? rateLimit.status_codes.filter(Boolean).join(',') : '';
+  if (codes) policy[codes] = String(rateLimit.cooldown_seconds ?? 60);
+  if (!Object.prototype.hasOwnProperty.call(policy, 'error')) policy.error = String(rateLimit.exception_cooldown_seconds ?? 30);
+  return policy;
+}
+
+function formatLimitValue(value) {
+  const n = Number(value || 0);
+  return n > 0 ? String(n) : '不限';
+}
+
+function summarizeCooldownPolicy(policy={}) {
+  const entries = Object.entries(policy && typeof policy === 'object' ? policy : {});
+  if (!entries.length) return '默认';
+  return entries.map(([codes, seconds]) => `${codes}:${seconds}s`).join(' · ');
+}
+
+function renderLimitSummaryItem(label, value, hint='') {
+  return `<div class="limit-summary-item"><div class="label">${label}</div><div class="value" title="${escAttr(value)}">${esc(value)}</div>${hint ? `<div class="hint">${esc(hint)}</div>` : ''}</div>`;
+}
+
+function renderLimitPolicyCard(name, policy, methods=[]) {
+  if (!policy) {
+    return `<div class="card"><div class="card-header"><h3>限制策略</h3></div><div class="card-body"><div class="empty">限制策略加载失败</div></div></div>`;
+  }
+  const balanceText = policy.balance_enabled === true ? '开启' : '关闭';
+  const cooldownText = summarizeCooldownPolicy(policy.cooldown_policy || {429:'60', error:'60'});
+  return `<div class="card"><div class="card-header"><h3>限制策略</h3><button class="btn sm" onclick="showLimitPolicy(${escAttr(JSON.stringify(name))})">编辑</button></div><div class="card-body">
+    <div class="limit-summary-grid">
+      ${renderLimitSummaryItem('策略状态', policy.enabled!==false?'启用':'关闭', '账号级调度')}
+      ${renderLimitSummaryItem('账号 RPM', formatLimitValue(policy.account_rpm), '0 表示不限')}
+      ${renderLimitSummaryItem('账号 TPM', formatLimitValue(policy.account_tpm), '0 表示不限')}
+      ${renderLimitSummaryItem('模型 TPM', formatLimitValue(policy.model_tpm), '0 表示不限')}
+      ${renderLimitSummaryItem('账号并发', formatLimitValue(policy.account_concurrent), '每账号并发')}
+      ${renderLimitSummaryItem('余额限制', balanceText, policy.balance_enabled === true ? '低余额停用' : '不检查余额')}
+      ${renderLimitSummaryItem('冷却策略', cooldownText, '-1 表示当天不可用')}
+    </div>
+  </div></div>`;
+}
+
+function renderCooldownRows(policy={}, ensureError=true) {
+  const normalized = policy && typeof policy === 'object' ? policy : {429:'60', error:'60'};
+  const entries = Object.entries(normalized);
+  if (ensureError && !entries.some(([k]) => String(k).toLowerCase() === 'error')) entries.push(['error', '60']);
+  return entries.map(([codes, seconds]) => `<tr class="cooldown-row">
+    <td style="padding:6px"><input class="cooldown-codes" value="${escAttr(codes)}" ${String(codes).toLowerCase()==='error'?'disabled':''} placeholder="429 或 500,502"></td>
+    <td style="padding:6px"><input type="number" class="cooldown-seconds" value="${escAttr(seconds)}" placeholder="60"></td>
+    <td style="padding:6px;white-space:nowrap">${String(codes).toLowerCase()==='error'?'<span class="tag">必需</span>':'<button class="btn sm danger" onclick="this.closest(\'tr\').remove()">删除</button>'}</td>
+  </tr>`).join('');
+}
+
+function addCooldownRow() {
+  const body = document.getElementById('lpCooldownRows');
+  if (!body) return;
+  body.insertAdjacentHTML('beforeend', renderCooldownRows({'429':'60'}, false));
+}
+
+function collectCooldownPolicy() {
+  const rows = Array.from(document.querySelectorAll('#lpCooldownRows .cooldown-row'));
+  const policy = {};
+  for (const row of rows) {
+    const codes = row.querySelector('.cooldown-codes').value.trim().toLowerCase();
+    const seconds = row.querySelector('.cooldown-seconds').value.trim();
+    if (!codes) continue;
+    policy[codes] = seconds || '0';
+  }
+  if (!Object.prototype.hasOwnProperty.call(policy, 'error')) policy.error = '60';
+  return policy;
+}
+
+function renderLimitPolicyEditor(policy, methods=[]) {
+  const currentMethod = String(policy.balance_method_id || '');
+  const methodList = methods || [];
+  const hasCurrentMethod = !currentMethod || methodList.some(m => String(m.id) === currentMethod);
+  const extraCurrentMethod = hasCurrentMethod ? '' : `<option value="${escAttr(currentMethod)}" selected>${esc(currentMethod)} (当前)</option>`;
+  const methodOptions = ['<option value="">不选择</option>', extraCurrentMethod].concat(methodList.map(m => `<option value="${escAttr(m.id)}" ${currentMethod===String(m.id)?'selected':''}>${esc(m.name)} (${esc(m.type)})</option>`)).join('');
+  const cooldownRows = renderCooldownRows(policy.cooldown_policy || {429:'60', error:'60'});
+  return `<div class="policy-editor-grid">
+    <div class="form-group"><label>启用策略</label><select id="lpEnabled"><option value="true" ${policy.enabled!==false?'selected':''}>启用</option><option value="false" ${policy.enabled===false?'selected':''}>关闭</option></select></div>
+    <div class="form-group"><label>账号 RPM</label><input type="number" id="lpRpm" value="${policy.account_rpm || 0}"></div>
+    <div class="form-group"><label>账号 TPM</label><input type="number" id="lpTpm" value="${policy.account_tpm || 0}"></div>
+    <div class="form-group"><label>模型 TPM</label><input type="number" id="lpModelTpm" value="${policy.model_tpm || 0}"></div>
+    <div class="form-group"><label>账号并发</label><input type="number" id="lpConcurrent" value="${policy.account_concurrent || 0}"></div>
+    <div class="form-group"><label>余额限制</label><select id="lpBalanceEnabled"><option value="false" ${policy.balance_enabled!==true?'selected':''}>关闭</option><option value="true" ${policy.balance_enabled===true?'selected':''}>开启</option></select></div>
+    <div class="form-group wide"><label>余额方式</label><select id="lpBalanceMethod" data-current="${escAttr(currentMethod)}">${methodOptions}</select><div class="form-hint">可在左侧“余额方式”页面维护。</div></div>
+    <div class="form-group"><label>最低余额 / remaining</label><input type="number" id="lpBalanceMin" value="${policy.min_balance ?? 0}"></div>
+    <div class="form-group"><label>Redis 缓存 TTL（秒）</label><input type="number" id="lpBalanceTtl" value="${policy.balance_cache_ttl_seconds || 300}"></div>
+    <div class="form-group full"><label>冷却策略</label><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="color:var(--text2);border-bottom:1px solid var(--border)"><th style="padding:6px;text-align:left">状态码组合</th><th style="padding:6px;text-align:left">冷却秒数</th><th style="padding:6px;text-align:left">操作</th></tr></thead><tbody id="lpCooldownRows">${cooldownRows}</tbody></table></div><button class="btn sm" style="margin-top:8px" onclick="addCooldownRow()">+ 添加状态码组</button><div class="form-hint">运行时使用全部状态码，并使用第一组非 error 冷却秒数；error 用于未命中状态码或异常；-1 表示当天不可用。</div></div>
+  </div>`;
+}
+
+function collectLimitPolicyEditorPayload() {
+  return {
+    enabled: document.getElementById('lpEnabled').value === 'true',
+    account_rpm: parseIntField('lpRpm', 0),
+    account_tpm: parseIntField('lpTpm', 0),
+    model_tpm: parseIntField('lpModelTpm', 0),
+    account_concurrent: parseIntField('lpConcurrent', 0),
+    balance_enabled: document.getElementById('lpBalanceEnabled').value === 'true',
+    balance_method_id: (document.getElementById('lpBalanceMethod').value || document.getElementById('lpBalanceMethod').dataset.current || null),
+    min_balance: parseFloat(document.getElementById('lpBalanceMin').value || '0'),
+    balance_cache_ttl_seconds: parseIntField('lpBalanceTtl', 300),
+    cooldown_policy: collectCooldownPolicy(),
+  };
+}
+
+async function saveLimitPolicyCard(name, refresh=true) {
+  const payload = collectLimitPolicyEditorPayload();
+  const cfg = await api(`/admin/config/providers/${name}`);
+  const cooldownEntries = Object.entries(payload.cooldown_policy || {}).filter(([codes]) => String(codes).toLowerCase() !== 'error');
+  const firstCooldown = cooldownEntries[0];
+  cfg.rate_limit = {
+    ...(cfg.rate_limit || {}),
+    rate_limit_enabled: payload.enabled,
+    rpm_per_account: payload.account_rpm,
+    tpm_per_account: payload.account_tpm,
+    tpm_per_model: payload.model_tpm,
+    concurrent_per_account: payload.account_concurrent,
+    cooldown_seconds: firstCooldown ? parseInt(firstCooldown[1]) || 0 : null,
+    exception_cooldown_seconds: parseInt(payload.cooldown_policy?.error) || 0,
+    status_codes: cooldownEntries.flatMap(([codes]) => String(codes).split(/[,，\s]+/).map(s => parseInt(s.trim())).filter(n => n >= 100 && n <= 599)),
+  };
+  cfg.balance = {
+    ...(cfg.balance || {}),
+    enabled: payload.balance_enabled,
+    balance_method_id: payload.balance_method_id,
+    balance_cache_ttl_seconds: payload.balance_cache_ttl_seconds,
+    min_balance: payload.min_balance,
+  };
+  await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+  toast('限制策略已保存', 'success');
+  if (refresh) await refreshProviderPage(name);
+}
+
+async function showLimitPolicy(name) {
+  const p = S.providers.find(x => x.name === name) || await loadProviderDetail(name);
+  const policy = buildLimitPolicyFromProvider(p);
+  const methods = [];
+  openModal(`限制策略 - ${esc(p?.remark || name)}`, renderLimitPolicyEditor(policy, methods), async () => saveLimitPolicyCard(name, true));
 }
 
 function renderModelConfig(name, p, viewType, ctx) {
@@ -1158,9 +1331,11 @@ async function renderProviderDetail(name) {
   const initFailed = enabledAccounts > 0 && okAccounts === 0;
   const statusBadge = initFailed ? '<span class="status-badge err">初始化失败</span>' : (p.enabled ? '<span class="status-badge ok">运行中</span>' : '<span class="status-badge warn">已禁用</span>');
   const viewType = getChannelViewType(p);
-  
-  // 渠道配置 + 模型管理 并排布局
-  html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge});
+  const limitPolicy = buildLimitPolicyFromProvider(p);
+  const balanceMethods = [];
+
+  // 渠道配置 + 限制策略 + 模型管理 并排布局
+  html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge, limitPolicy, balanceMethods});
 
   // 账号列表
   html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button></div></div><div class="card-body">
