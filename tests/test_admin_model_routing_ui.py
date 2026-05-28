@@ -82,8 +82,11 @@ def test_add_opens_editor_without_saving_and_delete_calls_delete_endpoint():
 def test_new_group_save_uses_post_path():
     html = admin_html()
     body = function_body(html, "openGroupDetail")
+    save_body = function_body(html, "saveModelGroupDetail")
 
+    assert "window._pendingModelGroup = nextGroup" in body
     assert "saveModelGroupDetail(isNew ? null : name)" in body
+    assert "const group = name ? window._modelGroups[name] : window._pendingModelGroup" in save_body
     assert "remark:" in body
     assert "hidden_in_admin:" in body
     assert "extra_cache:" in body

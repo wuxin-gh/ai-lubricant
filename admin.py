@@ -976,23 +976,27 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             **scope,
         })
 
+    existing_routes = await PostgresClient.list_model_routes()
+    existing_groups = await PostgresClient.list_model_groups()
+    existing_route_ids = {r.get("id") for r in existing_routes if r.get("id")}
+    existing_group_names = set(existing_groups.keys())
+
     normalized_groups = {}
     for name, group in groups.items():
         scope = _normalize_key_scope(group, api_keys)
         whitelist = [p.strip() for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p.strip()]
         blacklist = [p.strip() for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p.strip()]
+        existing_group = existing_groups.get(name.strip(), {})
         normalized_groups[name.strip()] = {
-            "enabled": group.get("enabled", True),
+            "enabled": group.get("enabled", existing_group.get("enabled", True)),
+            "remark": group.get("remark", existing_group.get("remark", "")),
+            "hidden_in_admin": group.get("hidden_in_admin", existing_group.get("hidden_in_admin", False)),
+            "extra_cache": group.get("extra_cache", existing_group.get("extra_cache", False)),
             "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
             "provider_whitelist": whitelist,
             "provider_blacklist": blacklist,
             **scope,
         }
-
-    existing_routes = await PostgresClient.list_model_routes()
-    existing_groups = await PostgresClient.list_model_groups()
-    existing_route_ids = {r.get("id") for r in existing_routes if r.get("id")}
-    existing_group_names = set(existing_groups.keys())
 
     for route in normalized_routes:
         await PostgresClient.upsert_model_route(route, route.get("id"))

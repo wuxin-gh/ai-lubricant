@@ -1691,6 +1691,7 @@ function openGroupDetail(name) {
     const whitelist = [...document.querySelectorAll('#whitelistTags .prov-tag')].map(el => el.dataset.name);
     const blacklist = [...document.querySelectorAll('#blacklistTags .prov-tag')].map(el => el.dataset.name);
     const nextGroup = {...group, name: nextName, enabled: document.getElementById('gdEnabled').value === 'true', remark: document.getElementById('gdRemark').value.trim(), hidden_in_admin: document.getElementById('gdHidden').checked, extra_cache: document.getElementById('gdExtraCache').checked, models: [...document.querySelectorAll('#groupModelBody .gm-model')].map(x => x.value.trim()).filter(Boolean), provider_whitelist: whitelist, provider_blacklist: blacklist, ...readApiKeyScope()};
+    window._pendingModelGroup = nextGroup;
     if (!isNew && nextName !== name) delete window._modelGroups[name];
     window._modelGroups[nextName] = nextGroup;
     await saveModelGroupDetail(isNew ? null : name);
@@ -1708,7 +1709,7 @@ async function toggleModelGroupEnabled(name, enabled) {
 }
 
 async function saveModelGroupDetail(name) {
-  const group = name ? window._modelGroups[name] : Object.values(window._modelGroups).find(g => g && g.name);
+  const group = name ? window._modelGroups[name] : window._pendingModelGroup;
   if (!group) throw new Error('模型组不存在');
   if (name) {
     if (!group.name) group.name = name;

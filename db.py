@@ -662,6 +662,20 @@ class PostgresClient:
         return cls._clean_string_list(value)
 
     @classmethod
+    def _to_bool(cls, value, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("false", "0", "no", "off", ""):
+                return False
+            if normalized in ("true", "1", "yes", "on"):
+                return True
+        return bool(value)
+
+    @classmethod
     def normalize_model_route(cls, route: dict) -> dict | None:
         if not isinstance(route, dict):
             return None
@@ -687,10 +701,10 @@ class PostgresClient:
         route_id = str(route.get("id") or "").strip() or secrets.token_hex(6)
         return {
             "id": route_id,
-            "enabled": bool(route.get("enabled", True)),
+            "enabled": cls._to_bool(route.get("enabled"), True),
             "model": model,
             "entries": entries,
-            "use_all_api_keys": bool(route.get("use_all_api_keys", True)),
+            "use_all_api_keys": cls._to_bool(route.get("use_all_api_keys"), True),
             "api_key_ids": cls._clean_key_ids(route.get("api_key_ids", [])),
             "api_key_names": cls._clean_string_list(route.get("api_key_names", [])),
         }
@@ -705,14 +719,14 @@ class PostgresClient:
             return None
         return {
             "name": group_name,
-            "enabled": bool(group.get("enabled", True)),
+            "enabled": cls._to_bool(group.get("enabled"), True),
             "remark": str(group.get("remark") or "").strip(),
-            "hidden_in_admin": bool(group.get("hidden_in_admin", False)),
-            "extra_cache": bool(group.get("extra_cache", False)),
+            "hidden_in_admin": cls._to_bool(group.get("hidden_in_admin"), False),
+            "extra_cache": cls._to_bool(group.get("extra_cache"), False),
             "models": models,
             "provider_whitelist": cls._clean_string_list(group.get("provider_whitelist", [])),
             "provider_blacklist": cls._clean_string_list(group.get("provider_blacklist", [])),
-            "use_all_api_keys": bool(group.get("use_all_api_keys", True)),
+            "use_all_api_keys": cls._to_bool(group.get("use_all_api_keys"), True),
             "api_key_ids": cls._clean_key_ids(group.get("api_key_ids", [])),
             "api_key_names": cls._clean_string_list(group.get("api_key_names", [])),
         }

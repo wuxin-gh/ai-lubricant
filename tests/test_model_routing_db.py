@@ -394,8 +394,81 @@ async def test_legacy_model_routing_put_writes_database(monkeypatch):
     assert log_calls[0][1:4] == ("create_model_route", "model_route", "route-a")
 
 
+def test_normalize_model_routing_string_booleans():
+    route = PostgresClient.normalize_model_route({
+        "model": "claude-sonnet",
+        "entries": [{"provider": "p"}],
+        "enabled": "false",
+        "use_all_api_keys": "false",
+        "api_key_ids": ["1"],
+    })
+    group = PostgresClient.normalize_model_group("fast", {
+        "models": ["claude-sonnet"],
+        "enabled": "false",
+        "hidden_in_admin": "false",
+        "extra_cache": "false",
+        "use_all_api_keys": "false",
+        "api_key_ids": ["1"],
+    })
+
+    assert route["enabled"] is False
+    assert route["use_all_api_keys"] is False
+    assert group["enabled"] is False
+    assert group["hidden_in_admin"] is False
+    assert group["extra_cache"] is False
+    assert group["use_all_api_keys"] is False
+
+
 @pytest.mark.anyio
-async def test_delete_model_group_endpoint_returns_404_when_missing(monkeypatch):
+async def test_legacy_model_routing_put_preserves_group_detail_fields(monkeypatch):
+    upserted_groups = []
+
+    async def fake_require_admin(authorization=None):
+        return "admin-token"
+
+    async def fake_list_api_keys():
+        return []
+
+    async def fake_list_routes():
+        return []
+
+    async def fake_list_groups():
+        return {"new-group": {"name": "new-group", "models": ["new"], "remark": "old remark", "hidden_in_admin": True, "extra_cache": True}}
+
+    async def fake_upsert_group(name, data):
+        upserted_groups.append((name, data))
+        return {**data, "name": name}
+
+    async def fake_refresh_cache():
+        return None
+
+    async def fake_refresh_models():
+        return None
+
+    async def fake_log_operation(*args):
+        return None
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {"p": {"accounts": []}})
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: {"p"})
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: {"new"})
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", fake_list_api_keys)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_routes", fake_list_routes)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_groups", fake_list_groups)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_route", lambda data, route_id=None: data)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_group", fake_upsert_group)
+    monkeypatch.setattr(admin.PostgresClient, "delete_model_route", lambda route_id: True)
+    monkeypatch.setattr(admin.PostgresClient, "delete_model_group", lambda name: True)
+    monkeypatch.setattr(admin.config.Config, "refresh_model_routing_cache", fake_refresh_cache)
+    monkeypatch.setattr(admin.ModelClientPool, "refresh_models", fake_refresh_models)
+    monkeypatch.setattr(admin, "_log_operation", fake_log_operation)
+
+    await admin.update_model_routing({"model_routes": {"routes": []}, "model_groups": {"groups": {"new-group": {"models": ["new"]}}}}, token="Bearer admin")
+
+    assert upserted_groups[0][1]["remark"] == "old remark"
+    assert upserted_groups[0][1]["hidden_in_admin"] is True
+    assert upserted_groups[0][1]["extra_cache"] is True
+
     async def fake_require_admin(authorization=None):
         return "admin-token"
 
