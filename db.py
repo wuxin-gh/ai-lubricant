@@ -874,7 +874,7 @@ class PostgresClient:
             total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
-                SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
+                SELECT id, request_id, parent_request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        jsonb_array_length(COALESCE(retry_path, '[]'::jsonb)) AS retry_count,
@@ -907,17 +907,32 @@ class PostgresClient:
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT *, extract(epoch from created_at) AS time FROM request_logs WHERE id=$1", log_id)
-        if not row:
-            return None
-        data = dict(row)
-        data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
-        data["request_body"] = cls._loads_json(data.get("request_body"), {})
-        data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
-        data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
-        data["response_body"] = cls._loads_json(data.get("response_body"), {})
-        data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
-        data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
-        return data
+            if not row:
+                return None
+            data = dict(row)
+            data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
+            data["request_body"] = cls._loads_json(data.get("request_body"), {})
+            data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
+            data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
+            data["response_body"] = cls._loads_json(data.get("response_body"), {})
+            data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
+            data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
+
+            request_ids = [
+                str(item.get("request_id"))
+                for item in data["retry_path"]
+                if isinstance(item, dict) and item.get("request_id")
+            ]
+            if request_ids:
+                rows = await conn.fetch(
+                    "SELECT id, request_id FROM request_logs WHERE request_id = ANY($1::text[])",
+                    request_ids,
+                )
+                id_by_request_id = {row["request_id"]: row["id"] for row in rows}
+                for item in data["retry_path"]:
+                    if isinstance(item, dict) and item.get("request_id") in id_by_request_id:
+                        item["log_id"] = id_by_request_id[item["request_id"]]
+            return data
 
     @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
