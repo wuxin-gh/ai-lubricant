@@ -850,7 +850,9 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             route_count = await conn.fetchval("SELECT COUNT(*) FROM model_routes")
             group_count = await conn.fetchval("SELECT COUNT(*) FROM model_groups")
-            if (route_count or 0) or (group_count or 0):
+            migrate_routes = (route_count or 0) == 0
+            migrate_groups = (group_count or 0) == 0
+            if not migrate_routes and not migrate_groups:
                 return {"routes": 0, "groups": 0}
 
             rows = await conn.fetch("SELECT data FROM app_config WHERE key='main'")
@@ -878,50 +880,52 @@ class PostgresClient:
                 groups_raw = {}
 
             migrated_routes = 0
-            for raw_route in routes_raw:
-                route = cls.normalize_model_route(raw_route)
-                if not route:
-                    continue
-                await conn.execute(
-                    """
-                    INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
-                    VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
-                    ON CONFLICT(id) DO NOTHING
-                    """,
-                    route["id"],
-                    route["enabled"],
-                    route["model"],
-                    cls._dumps(route["entries"]),
-                    route["use_all_api_keys"],
-                    cls._dumps(route["api_key_ids"]),
-                    cls._dumps(route["api_key_names"]),
-                )
-                migrated_routes += 1
+            if migrate_routes:
+                for raw_route in routes_raw:
+                    route = cls.normalize_model_route(raw_route)
+                    if not route:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        route["id"],
+                        route["enabled"],
+                        route["model"],
+                        cls._dumps(route["entries"]),
+                        route["use_all_api_keys"],
+                        cls._dumps(route["api_key_ids"]),
+                        cls._dumps(route["api_key_names"]),
+                    )
+                    migrated_routes += 1
 
             migrated_groups = 0
-            for raw_name, raw_group in groups_raw.items():
-                group = cls.normalize_model_group(raw_name, raw_group)
-                if not group:
-                    continue
-                await conn.execute(
-                    """
-                    INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
-                    VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
-                    ON CONFLICT(name) DO NOTHING
-                    """,
-                    group["name"],
-                    group["enabled"],
-                    group["remark"],
-                    group["hidden_in_admin"],
-                    group["extra_cache"],
-                    cls._dumps(group["models"]),
-                    cls._dumps(group["provider_whitelist"]),
-                    cls._dumps(group["provider_blacklist"]),
-                    group["use_all_api_keys"],
-                    cls._dumps(group["api_key_ids"]),
-                    cls._dumps(group["api_key_names"]),
-                )
-                migrated_groups += 1
+            if migrate_groups:
+                for raw_name, raw_group in groups_raw.items():
+                    group = cls.normalize_model_group(raw_name, raw_group)
+                    if not group:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                        ON CONFLICT(name) DO NOTHING
+                        """,
+                        group["name"],
+                        group["enabled"],
+                        group["remark"],
+                        group["hidden_in_admin"],
+                        group["extra_cache"],
+                        cls._dumps(group["models"]),
+                        cls._dumps(group["provider_whitelist"]),
+                        cls._dumps(group["provider_blacklist"]),
+                        group["use_all_api_keys"],
+                        cls._dumps(group["api_key_ids"]),
+                        cls._dumps(group["api_key_names"]),
+                    )
+                    migrated_groups += 1
 
         if migrated_routes or migrated_groups:
             logger.info(f"已迁移 {migrated_routes} 条模型路由、{migrated_groups} 个模型组到新表")

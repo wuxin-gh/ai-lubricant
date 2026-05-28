@@ -124,6 +124,63 @@ async def test_migrate_model_routing_from_app_config_imports_legacy_routes_and_g
     assert group_args[2] == "快速模型"
 
 
+@pytest.mark.anyio
+async def test_migrate_model_routing_imports_groups_when_routes_already_exist(monkeypatch):
+    legacy = {
+        "model_routes": {"routes": [{"id": "legacy-route", "model": "legacy", "entries": [{"provider": "p"}]}]},
+        "model_groups": {"groups": {"fast": {"models": ["claude-haiku"]}}},
+    }
+    conn = FakeConn(
+        fetchvals=[1, 0],
+        fetch_rows=[[FakeRecord({"data": legacy})]],
+    )
+    monkeypatch.setattr(PostgresClient, "pool", FakePool(conn))
+
+    result = await PostgresClient.migrate_model_routing_from_app_config()
+
+    assert result == {"routes": 0, "groups": 1}
+    sql = "\n".join(item[0] for item in conn.executed)
+    assert "INSERT INTO model_routes" not in sql
+    assert "INSERT INTO model_groups" in sql
+
+
+@pytest.mark.anyio
+async def test_migrate_model_routing_imports_routes_when_groups_already_exist(monkeypatch):
+    legacy = {
+        "model_routes": {"routes": [{"id": "legacy-route", "model": "legacy", "entries": [{"provider": "p"}]}]},
+        "model_groups": {"groups": {"fast": {"models": ["claude-haiku"]}}},
+    }
+    conn = FakeConn(
+        fetchvals=[0, 1],
+        fetch_rows=[[FakeRecord({"data": legacy})]],
+    )
+    monkeypatch.setattr(PostgresClient, "pool", FakePool(conn))
+
+    result = await PostgresClient.migrate_model_routing_from_app_config()
+
+    assert result == {"routes": 1, "groups": 0}
+    sql = "\n".join(item[0] for item in conn.executed)
+    assert "INSERT INTO model_routes" in sql
+    assert "INSERT INTO model_groups" not in sql
+
+
+def test_config_reload_clears_model_routing_cache(monkeypatch):
+    Config._config = {"old": True}
+    Config._providers = {"old": True}
+    Config._model_routes = [{"id": "stale"}]
+    Config._model_groups = {"stale": {}}
+    def fake_load():
+        Config._config = {"fresh": True}
+        return Config._config
+    monkeypatch.setattr(Config, "_load", fake_load)
+
+    assert Config.reload() == {"fresh": True}
+    assert Config._config == {"fresh": True}
+    assert Config._providers is None
+    assert Config._model_routes is None
+    assert Config._model_groups is None
+
+
 def test_model_route_row_decodes_json_fields():
     row = FakeRecord(
         id="route-a",

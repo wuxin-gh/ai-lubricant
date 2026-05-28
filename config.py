@@ -102,6 +102,8 @@ class Config:
         """重新加载配置"""
         cls._config = None
         cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
         return cls._load()
 
     # ==================== API Key ====================
