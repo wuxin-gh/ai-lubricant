@@ -79,17 +79,12 @@ def test_limit_policy_editor_modal_uses_dedicated_editor_renderer():
 def test_limit_policy_editor_persists_visible_fields_and_refreshes_summary():
     html = admin_html()
     card_body = function_body(html, "renderLimitPolicyCard")
-    builder_body = function_body(html, "buildLimitPolicyFromProvider")
     save_body = function_body(html, "saveLimitPolicyCard")
     modal_body = function_body(html, "showLimitPolicy")
     add_row_body = function_body(html, "addCooldownRow")
 
-    assert "enabled: rateLimit.rate_limit_enabled !== false" in builder_body
-    assert "rate_limit_enabled: payload.enabled" in save_body
-    assert "balance_method_id: payload.balance_method_id" in save_body
-    assert "balance_cache_ttl_seconds: payload.balance_cache_ttl_seconds" in save_body
-    assert "cooldownEntries.flatMap" in save_body
-    assert "cooldown_policy: payload.cooldown_policy" not in save_body
+    assert "/limit-policy" in save_body
+    assert "cooldown_policy: collectCooldownPolicy()" in save_body
     assert "saveLimitPolicyCard(name, true)" in modal_body
     assert "showLimitPolicy(${escAttr(JSON.stringify(name))})" in card_body
     assert "renderCooldownRows({'429':'60'}, false)" in add_row_body
