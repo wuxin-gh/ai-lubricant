@@ -699,7 +699,7 @@ class PostgresClient:
     def normalize_model_group(cls, name: str, group: dict) -> dict | None:
         if not isinstance(group, dict):
             return None
-        group_name = str(name or group.get("name") or "").strip()
+        group_name = str(group.get("name") or name or "").strip()
         models = cls._clean_string_list(group.get("models", []))
         if not group_name or not models:
             return None
@@ -819,8 +819,6 @@ class PostgresClient:
         if normalized is None:
             raise ValueError("model group name and models are required")
         async with cls.pool.acquire() as conn:
-            if normalized["name"] != name:
-                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
             row = await conn.fetchrow(
                 """
                 INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
@@ -851,6 +849,8 @@ class PostgresClient:
                 cls._dumps(normalized["api_key_ids"]),
                 cls._dumps(normalized["api_key_names"]),
             )
+            if normalized["name"] != name:
+                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
         result = cls._model_group_row(row)
         await cls._refresh_model_routing_cache()
         return result

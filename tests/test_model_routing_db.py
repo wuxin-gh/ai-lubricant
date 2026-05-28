@@ -1,4 +1,5 @@
 import asyncio
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -219,7 +220,142 @@ def test_config_returns_database_model_routing_cache(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_create_model_route_endpoint_refreshes_cache_and_logs(monkeypatch):
+async def test_upsert_model_group_renames_after_insert_succeeds(monkeypatch):
+    conn = FakeConn(fetch_rows=[FakeRecord({
+        "name": "new",
+        "enabled": True,
+        "remark": "",
+        "hidden_in_admin": False,
+        "extra_cache": False,
+        "models": '["m"]',
+        "provider_whitelist": "[]",
+        "provider_blacklist": "[]",
+        "use_all_api_keys": True,
+        "api_key_ids": "[]",
+        "api_key_names": "[]",
+    })])
+    monkeypatch.setattr(PostgresClient, "pool", FakePool(conn))
+    async def fake_refresh_cache():
+        return None
+
+    monkeypatch.setattr(PostgresClient, "_refresh_model_routing_cache", fake_refresh_cache)
+
+    await PostgresClient.upsert_model_group("old", {"name": "new", "models": ["m"]})
+
+    executed_sql = [sql for sql, _ in conn.executed]
+    insert_index = next(i for i, sql in enumerate(executed_sql) if "INSERT INTO model_groups" in sql)
+    delete_index = next(i for i, sql in enumerate(executed_sql) if "DELETE FROM model_groups" in sql)
+    assert insert_index < delete_index
+
+
+@pytest.mark.anyio
+async def test_create_model_route_rejects_invalid_provider(monkeypatch):
+    async def fake_require_admin(authorization=None):
+        return "admin-token"
+
+    async def fake_list_api_keys():
+        return []
+
+    async def fake_list_routes():
+        return []
+
+    async def fake_list_groups():
+        return {}
+
+    async def fail_upsert(*args):
+        raise AssertionError("invalid route should not be persisted")
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {})
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: set())
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: {"claude-sonnet"})
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", fake_list_api_keys)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_routes", fake_list_routes)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_groups", fake_list_groups)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_route", fail_upsert)
+
+    with pytest.raises(admin.HTTPException) as exc:
+        await admin.create_model_route({"model": "claude-sonnet", "entries": [{"provider": "missing"}]}, token="Bearer admin")
+
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_legacy_model_routing_put_writes_database(monkeypatch):
+    upserted_routes = []
+    upserted_groups = []
+    deleted_routes = []
+    deleted_groups = []
+
+    async def fake_require_admin(authorization=None):
+        return "admin-token"
+
+    async def fake_list_api_keys():
+        return []
+
+    async def fake_list_routes():
+        return [{"id": "old-route", "model": "old", "entries": [{"provider": "p"}]}]
+
+    async def fake_list_groups():
+        return {"old-group": {"name": "old-group", "models": ["old"]}}
+
+    async def fake_upsert_route(data, route_id=None):
+        upserted_routes.append((data, route_id))
+        return {**data, "id": route_id or data.get("id", "new-route")}
+
+    async def fake_upsert_group(name, data):
+        upserted_groups.append((name, data))
+        return {**data, "name": name}
+
+    async def fake_delete_route(route_id):
+        deleted_routes.append(route_id)
+        return True
+
+    async def fake_delete_group(name):
+        deleted_groups.append(name)
+        return True
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {"p": {"accounts": []}})
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: {"p"})
+    async def fake_read_main_async():
+        return {
+            "model_routes": {"routes": [{"id": "old-route", "model": "old", "entries": [{"provider": "p"}], "enabled": True}]},
+            "model_groups": {"groups": {"old-group": {"models": ["old"], "enabled": True}}},
+        }
+
+    monkeypatch.setattr(admin.CONFIG_STORE, "read_main_async", fake_read_main_async)
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: {"new", "old"})
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", fake_list_api_keys)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_routes", fake_list_routes)
+    monkeypatch.setattr(admin.PostgresClient, "list_model_groups", fake_list_groups)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_route", fake_upsert_route)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_group", fake_upsert_group)
+    monkeypatch.setattr(admin.PostgresClient, "delete_model_route", fake_delete_route)
+    monkeypatch.setattr(admin.PostgresClient, "delete_model_group", fake_delete_group)
+    async def fake_refresh_cache():
+        return None
+
+    async def fake_refresh_models():
+        return None
+
+    async def fake_log_operation(*args):
+        return None
+
+    monkeypatch.setattr(admin.config.Config, "refresh_model_routing_cache", fake_refresh_cache)
+    monkeypatch.setattr(admin.ModelClientPool, "refresh_models", fake_refresh_models)
+    monkeypatch.setattr(admin, "_log_operation", fake_log_operation)
+
+    response = await admin.update_model_routing({
+        "model_routes": {"routes": [{"id": "new-route", "model": "new", "entries": [{"provider": "p"}]}]},
+        "model_groups": {"groups": {"new-group": {"models": ["new"]}}},
+    }, token="Bearer admin")
+
+    assert response["ok"] is True
+    assert upserted_routes[0][1] == "new-route"
+    assert upserted_groups[0][0] == "new-group"
+    assert deleted_routes == ["old-route"]
+    assert deleted_groups == ["old-group"]
     upsert_calls = []
     refresh_calls = []
     log_calls = []
@@ -247,12 +383,12 @@ async def test_create_model_route_endpoint_refreshes_cache_and_logs(monkeypatch)
     monkeypatch.setattr(admin, "_log_operation", fake_log_operation)
     monkeypatch.setattr(admin.ModelClientPool, "refresh_models", fake_refresh_models)
 
-    response = await admin.create_model_route({"model": "claude-sonnet"}, token="Bearer admin")
+    response = await admin.create_model_route({"model": "claude-sonnet", "entries": [{"provider": "p"}]}, token="Bearer admin")
     await asyncio.sleep(0)
 
     assert response["ok"] is True
     assert response["model_route"]["id"] == "route-a"
-    assert upsert_calls == [({"model": "claude-sonnet"}, None)]
+    assert upsert_calls == [({"model": "claude-sonnet", "entries": [{"provider": "p"}]}, None)]
     assert refresh_calls == [True]
     assert pool_refresh_calls == [True]
     assert log_calls[0][1:4] == ("create_model_route", "model_route", "route-a")
