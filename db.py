@@ -911,6 +911,8 @@ class PostgresClient:
                 return None
             data = dict(row)
             data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
+            if not isinstance(data["retry_path"], list):
+                data["retry_path"] = []
             data["request_body"] = cls._loads_json(data.get("request_body"), {})
             data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
             data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
@@ -930,8 +932,10 @@ class PostgresClient:
                 )
                 id_by_request_id = {row["request_id"]: row["id"] for row in rows}
                 for item in data["retry_path"]:
-                    if isinstance(item, dict) and item.get("request_id") in id_by_request_id:
-                        item["log_id"] = id_by_request_id[item["request_id"]]
+                    if isinstance(item, dict):
+                        request_id = str(item.get("request_id"))
+                        if request_id in id_by_request_id:
+                            item["log_id"] = id_by_request_id[request_id]
             return data
 
     @classmethod

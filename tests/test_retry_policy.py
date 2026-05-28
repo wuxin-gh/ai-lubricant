@@ -1,6 +1,7 @@
 from fastapi import HTTPException
 
 import main
+from db import PostgresClient
 from message_utils import openai_messages_to_responses_payload
 
 
@@ -36,6 +37,73 @@ def test_openai_to_responses_conversion_drops_metadata():
     )
 
     assert "metadata" not in payload
+
+
+def test_get_request_log_detail_normalizes_scalar_retry_path(monkeypatch):
+    class FakeAcquire:
+        async def __aenter__(self):
+            class FakeConn:
+                async def fetchrow(self, *args):
+                    return {
+                        "id": 1,
+                        "request_id": "parent",
+                        "created_at": 0,
+                        "time": 0,
+                        "retry_path": 1,
+                    }
+
+                async def fetch(self, *args):
+                    raise AssertionError("scalar retry_path should not be enriched")
+
+            return FakeConn()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakePool:
+        def acquire(self):
+            return FakeAcquire()
+
+    monkeypatch.setattr(PostgresClient, "pool", FakePool())
+
+    import asyncio
+    detail = asyncio.run(PostgresClient.get_request_log_detail(1))
+
+    assert detail["retry_path"] == []
+
+
+def test_get_request_log_detail_enriches_numeric_request_ids(monkeypatch):
+    class FakeAcquire:
+        async def __aenter__(self):
+            class FakeConn:
+                async def fetchrow(self, *args):
+                    return {
+                        "id": 1,
+                        "request_id": "parent",
+                        "created_at": 0,
+                        "time": 0,
+                        "retry_path": [{"request_id": 123}],
+                    }
+
+                async def fetch(self, query, request_ids):
+                    assert request_ids == ["123"]
+                    return [{"id": 9, "request_id": "123"}]
+
+            return FakeConn()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakePool:
+        def acquire(self):
+            return FakeAcquire()
+
+    monkeypatch.setattr(PostgresClient, "pool", FakePool())
+
+    import asyncio
+    detail = asyncio.run(PostgresClient.get_request_log_detail(1))
+
+    assert detail["retry_path"] == [{"request_id": 123, "log_id": 9}]
 
 
 def test_channel_attempt_request_id_uses_parent_and_retry_index():
