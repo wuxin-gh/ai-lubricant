@@ -430,6 +430,68 @@ def _schedule_log_request(data: dict):
     asyncio.create_task(_log_request(data))
 
 
+def _channel_attempt_request_id(parent_request_id: str, retry_index: int) -> str:
+    return f"{parent_request_id}_attempt_{retry_index}"
+
+
+def _channel_attempt_endpoint(provider_name: str | None, username: str | None) -> str:
+    provider = provider_name or "unknown"
+    account = username or "unknown"
+    return f"channel://{provider}/{account}"
+
+
+def _build_channel_attempt_log(
+    *,
+    parent_request_id: str,
+    route_info: dict,
+    model: str,
+    messages: list,
+    stream: bool,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    start_time: float,
+    duration_ms: int,
+    success: bool,
+    status: str,
+    response_body: dict | None,
+    error: str,
+    usage: dict | None = None,
+) -> dict:
+    retry_index = int(route_info.get("retry") or 0)
+    attempt_request_id = _channel_attempt_request_id(parent_request_id, retry_index)
+    route_info["request_id"] = attempt_request_id
+    provider_name = route_info.get("provider")
+    username = route_info.get("account")
+    log_data = {
+        "request_id": attempt_request_id,
+        "parent_request_id": parent_request_id,
+        "created_at": start_time,
+        "api_key": api_key,
+        "api_key_name": api_key_name,
+        "provider_name": provider_name,
+        "account_username": username,
+        "model": model,
+        "endpoint": _channel_attempt_endpoint(provider_name, username),
+        "success": success,
+        "status": status,
+        "stream": stream,
+        "duration_ms": duration_ms,
+        "first_token_ms": route_info.get("ttft_ms"),
+        "retry_path": [dict(route_info)],
+        "request_body": {"model": model, "messages": messages, "stream": stream},
+        "router_request_body": route_info.get("router_request_body"),
+        "router_response_body": route_info.get("router_response_body"),
+        "response_body": response_body,
+        "request_headers": request_headers,
+        "response_headers": route_info.get("response_headers"),
+        "upstream_status": route_info.get("upstream_status"),
+        "error": error,
+    }
+    log_data.update(usage or _zero_usage())
+    return log_data
+
+
 def _api_key_name(api_key: str | None) -> str:
     if not api_key:
         return ""

@@ -36,3 +36,53 @@ def test_openai_to_responses_conversion_drops_metadata():
     )
 
     assert "metadata" not in payload
+
+
+def test_channel_attempt_request_id_uses_parent_and_retry_index():
+    assert main._channel_attempt_request_id("req_parent", 0) == "req_parent_attempt_0"
+    assert main._channel_attempt_request_id("req_parent", 2) == "req_parent_attempt_2"
+
+
+def test_build_channel_attempt_log_uses_attempt_request_id_and_parent_request_id():
+    route_info = {
+        "provider": "openai-compatible",
+        "account": "account-a",
+        "requested_model": "public-model",
+        "routed_model": "routed-model",
+        "retry": 1,
+        "router_request_body": {"model": "upstream-model", "messages": []},
+        "router_response_body": {"id": "resp_1"},
+        "response_headers": {":status": "429"},
+        "upstream_status": "429",
+        "error": "rate limited",
+    }
+
+    log = main._build_channel_attempt_log(
+        parent_request_id="req_parent",
+        route_info=route_info,
+        model="public-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        api_key="sk-test",
+        api_key_name="test-key",
+        request_headers={"x-test": "1"},
+        start_time=100.0,
+        duration_ms=234,
+        success=False,
+        status="error",
+        response_body={"error": "rate limited"},
+        error="rate limited",
+        usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0},
+    )
+
+    assert log["request_id"] == "req_parent_attempt_1"
+    assert log["parent_request_id"] == "req_parent"
+    assert log["provider_name"] == "openai-compatible"
+    assert log["account_username"] == "account-a"
+    assert log["endpoint"] == "channel://openai-compatible/account-a"
+    assert log["retry_path"] == [{**route_info, "request_id": "req_parent_attempt_1"}]
+    assert log["router_request_body"] == {"model": "upstream-model", "messages": []}
+    assert log["router_response_body"] == {"id": "resp_1"}
+    assert log["response_headers"] == {":status": "429"}
+    assert log["upstream_status"] == "429"
+    assert log["error"] == "rate limited"
