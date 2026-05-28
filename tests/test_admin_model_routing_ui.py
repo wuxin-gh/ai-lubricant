@@ -77,3 +77,13 @@ def test_add_opens_editor_without_saving_and_delete_calls_delete_endpoint():
     assert "api(" not in add_group_body
     assert "method:'DELETE'" in delete_route_body
     assert "method:'DELETE'" in delete_group_body
+
+
+def test_new_group_save_uses_post_path():
+    html = admin_html()
+    body = function_body(html, "openGroupDetail")
+
+    assert "saveModelGroupDetail(isNew ? null : name)" in body
+    assert "remark:" in body
+    assert "hidden_in_admin:" in body
+    assert "extra_cache:" in body
