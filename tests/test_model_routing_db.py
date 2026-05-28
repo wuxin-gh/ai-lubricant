@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import Config
 from db import PostgresClient
+import admin
 
 
 class FakeRecord(dict):
@@ -205,6 +207,8 @@ def test_model_route_row_decodes_json_fields():
     }
 
 
+
+
 def test_config_returns_database_model_routing_cache(monkeypatch):
     Config._model_routes = [{"id": "route-a", "enabled": True, "model": "claude-sonnet", "entries": []}]
     Config._model_groups = {"fast": {"enabled": True, "models": ["claude-haiku"]}}
@@ -212,3 +216,64 @@ def test_config_returns_database_model_routing_cache(monkeypatch):
 
     assert Config.get_model_routes() == [{"id": "route-a", "enabled": True, "model": "claude-sonnet", "entries": []}]
     assert Config.get_model_groups() == {"fast": {"enabled": True, "models": ["claude-haiku"]}}
+
+
+@pytest.mark.anyio
+async def test_create_model_route_endpoint_refreshes_cache_and_logs(monkeypatch):
+    upsert_calls = []
+    refresh_calls = []
+    log_calls = []
+    pool_refresh_calls = []
+
+    async def fake_require_admin(authorization=None):
+        return "admin-token"
+
+    async def fake_upsert(data, route_id=None):
+        upsert_calls.append((data, route_id))
+        return {"id": "route-a", "model": "claude-sonnet", "entries": []}
+
+    async def fake_refresh_cache():
+        refresh_calls.append(True)
+
+    async def fake_log_operation(*args):
+        log_calls.append(args)
+
+    async def fake_refresh_models():
+        pool_refresh_calls.append(True)
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.PostgresClient, "upsert_model_route", fake_upsert)
+    monkeypatch.setattr(admin.config.Config, "refresh_model_routing_cache", fake_refresh_cache)
+    monkeypatch.setattr(admin, "_log_operation", fake_log_operation)
+    monkeypatch.setattr(admin.ModelClientPool, "refresh_models", fake_refresh_models)
+
+    response = await admin.create_model_route({"model": "claude-sonnet"}, token="Bearer admin")
+    await asyncio.sleep(0)
+
+    assert response["ok"] is True
+    assert response["model_route"]["id"] == "route-a"
+    assert upsert_calls == [({"model": "claude-sonnet"}, None)]
+    assert refresh_calls == [True]
+    assert pool_refresh_calls == [True]
+    assert log_calls[0][1:4] == ("create_model_route", "model_route", "route-a")
+
+
+@pytest.mark.anyio
+async def test_delete_model_group_endpoint_returns_404_when_missing(monkeypatch):
+    async def fake_require_admin(authorization=None):
+        return "admin-token"
+
+    async def fake_get_group(name):
+        return None
+
+    async def fake_delete_group(name):
+        return False
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.PostgresClient, "get_model_group", fake_get_group)
+    monkeypatch.setattr(admin.PostgresClient, "delete_model_group", fake_delete_group)
+
+    with pytest.raises(admin.HTTPException) as exc:
+        await admin.delete_model_group("missing", token="Bearer admin")
+
+    assert exc.value.status_code == 404
