@@ -9,8 +9,8 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from message_utils import generate_completion_id
-from providers.base import BaseProvider
+from message_utils import generate_completion_id, openai_messages_to_responses_payload, responses_to_openai_response, responses_usage_to_openai_usage
+from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 
 
 class CustomProvider(BaseProvider):
@@ -100,6 +100,8 @@ class CustomProvider(BaseProvider):
         }
         if self.protocol == "anthropic":
             payload = self._openai_request_to_anthropic(payload)
+        elif self.protocol == "responses":
+            payload = openai_messages_to_responses_payload(model_id, [{"role": "user", "content": "hi"}], False, {"max_tokens": 1})
 
         async with self._make_session() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=payload, proxy=self.proxy) as response:
@@ -144,7 +146,7 @@ class CustomProvider(BaseProvider):
                         return False, balance, f"Insufficient balance: {balance} < {min_balance}"
                     return True, balance, ""
         except Exception as e:
-            return False, None, f"Balance check error: {e}"
+            return False, None, f"Balance check error: {format_aiohttp_error(e, url)}"
 
     async def _fetch_models_from_api(self) -> list[dict]:
         if not self.base_url:
@@ -157,8 +159,7 @@ class CustomProvider(BaseProvider):
                 async with session.get(models_url, headers=self._headers(), proxy=self.proxy) as response:
                     text = await response.text()
                     if response.status != 200:
-                        body_excerpt = text.strip().replace("\n", " ")[:300]
-                        err = f"GET {models_url} → HTTP {response.status}: {body_excerpt}"
+                        err = f"GET {models_url} → HTTP {response.status}"
                         self._last_fetch_models_error = err
                         logger.warning(
                             f"[Custom] fetch models failed: provider={self.PROVIDER_NAME} "
@@ -168,8 +169,7 @@ class CustomProvider(BaseProvider):
                     try:
                         data = json.loads(text)
                     except (json.JSONDecodeError, ValueError) as e:
-                        body_excerpt = text.strip().replace("\n", " ")[:300]
-                        err = f"GET {models_url} 返回非 JSON: {e}; body: {body_excerpt}"
+                        err = f"GET {models_url} 返回非 JSON: {type(e).__name__}; body_len={len(text)}"
                         self._last_fetch_models_error = err
                         logger.warning(
                             f"[Custom] fetch models invalid JSON: provider={self.PROVIDER_NAME} "
@@ -177,7 +177,7 @@ class CustomProvider(BaseProvider):
                         )
                         return []
         except Exception as e:
-            err = f"GET {models_url} 异常: {type(e).__name__}: {e}"
+            err = format_aiohttp_error(e, models_url)
             self._last_fetch_models_error = err
             logger.warning(
                 f"[Custom] fetch models exception: provider={self.PROVIDER_NAME} "
@@ -239,10 +239,48 @@ class CustomProvider(BaseProvider):
             async for chunk in self._anthropic_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
+        if self.protocol == "responses":
+            async for chunk in self._responses_stream_chat(model_id, messages, **kwargs):
+                yield chunk
+            return
 
         data = self._build_openai_payload(model_id, messages, True, **kwargs)
+        self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
-        started = False
+        completed = False
+        has_output = False
+        pending_usage = None
+        finish_reason = None
+
+        def _completion_tokens(usage: dict | None) -> int:
+            if not isinstance(usage, dict):
+                return 0
+            for key in ("completion_tokens", "output_tokens"):
+                value = usage.get(key)
+                if value is None:
+                    continue
+                try:
+                    return int(value or 0)
+                except (TypeError, ValueError):
+                    return 0
+            return 0
+
+        def _finish_reason(event_str: str) -> str | None:
+            try:
+                for line in event_str.strip().split("\n"):
+                    if not line.startswith("data:"):
+                        continue
+                    line_data = line[5:].strip()
+                    if not line_data or line_data == "[DONE]":
+                        continue
+                    obj = json.loads(line_data)
+                    for choice in obj.get("choices", []) or []:
+                        reason = choice.get("finish_reason")
+                        if reason:
+                            return str(reason)
+            except (AttributeError, json.JSONDecodeError, ValueError):
+                return None
+            return None
 
         async def _on_headers(headers):
             try:
@@ -255,22 +293,44 @@ class CustomProvider(BaseProvider):
                     raise
 
         async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
-            if not started:
-                started = True
-                yield {}
+            if self.is_sse_comment_only(event):
+                continue
             self._check_openai_sse_error(event)
+            reason = _finish_reason(event)
+            if reason:
+                finish_reason = reason
+            if self.openai_sse_completed(event):
+                completed = True
             content, thinking, tool_calls = self.parse_sse_data(event)
             if content or thinking or tool_calls:
+                has_output = True
                 yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
             usage = self.parse_sse_usage(event)
             if usage:
-                yield {"content": "", "thinking": "", "tool_calls": [], "usage": usage}
+                pending_usage = usage
+        if kwargs.get("stream_incomplete_error_enabled", True):
+            if not completed:
+                raise IncompleteStreamError("upstream stream ended before [DONE] or finish_reason")
+            if not has_output and finish_reason == "stop" and _completion_tokens(pending_usage) <= 0:
+                raise IncompleteStreamError("upstream stream completed with empty output and zero completion tokens")
+        if pending_usage:
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": pending_usage}
+
+    def _parse_json_response(self, text: str):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            logger.warning(f"[{self.PROVIDER_NAME}] 上游返回非 JSON: body_len={len(text)}, error={type(e).__name__}")
+            raise HTTPException(status_code=502, detail={"message": str(e), "text": text}) from e
 
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         if self.protocol == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
+        if self.protocol == "responses":
+            return await self._responses_non_stream_chat(model_id, messages, **kwargs)
 
         data = self._build_openai_payload(model_id, messages, False, **kwargs)
+        self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
             async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
@@ -285,10 +345,37 @@ class CustomProvider(BaseProvider):
                     await self.on_response_headers(dict(response.headers), model_id, kwargs)
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                body = json.loads(text)
+                body = self._parse_json_response(text)
                 if isinstance(body, dict) and body.get("error"):
                     self._raise_upstream_error(body["error"])
+                if self._is_empty_non_stream_response(body):
+                    raise EmptyNonStreamResponseError("upstream returned stop response with empty output")
                 return body
+
+    @staticmethod
+    def _is_empty_non_stream_response(body: dict) -> bool:
+        if not isinstance(body, dict):
+            return False
+        choices = body.get("choices") or []
+        if not choices:
+            return False
+        choice = choices[0] or {}
+        if choice.get("finish_reason") != "stop":
+            return False
+        message = choice.get("message") or {}
+        if message.get("content") or message.get("reasoning_content") or message.get("tool_calls"):
+            return False
+        usage = body.get("usage")
+        if not isinstance(usage, dict):
+            return True
+        for key in ("completion_tokens", "output_tokens"):
+            if usage.get(key) is None:
+                continue
+            try:
+                return int(usage.get(key) or 0) <= 0
+            except (TypeError, ValueError):
+                return False
+        return True
 
     def _build_anthropic_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         """构造发往 anthropic 上游的请求体。
@@ -390,7 +477,7 @@ class CustomProvider(BaseProvider):
                     await self.on_response_headers(dict(response.headers), model_id, kwargs)
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = json.loads(text)
+                resp = self._parse_json_response(text)
                 if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
                     self._raise_upstream_error(resp.get("error") or resp)
         upstream_usage = resp.get("usage") if isinstance(resp, dict) else {}
@@ -518,7 +605,7 @@ class CustomProvider(BaseProvider):
                     await self.on_response_headers(dict(response.headers), model_id, kwargs)
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = json.loads(text)
+                resp = self._parse_json_response(text)
                 if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
                     self._raise_upstream_error(resp.get("error") or resp)
 
@@ -551,6 +638,167 @@ class CustomProvider(BaseProvider):
         if isinstance(upstream_usage, dict):
             response["usage"] = self._anthropic_usage_to_openai(upstream_usage)
         return response
+
+    async def _responses_passthrough_stream(self, model_id: str, body: dict, **kwargs):
+        data = dict(body) if isinstance(body, dict) else {}
+        data["model"] = self._upstream_model_id(model_id)
+        data["stream"] = True
+        await self.record_router_request_body(data, kwargs)
+        cumulative_usage = {}
+        response_id = None
+        started = False
+
+        async def _on_headers(headers):
+            try:
+                await self.on_response_headers(dict(headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
+
+        async for event in self.send_sse_request(
+            "POST", self._chat_url(), self._headers(), json=data,
+            on_headers=_on_headers,
+            response_headers_callback=kwargs.get("response_headers_callback"),
+            router_response_body_callback=kwargs.get("router_response_body_callback"),
+        ):
+            if not started:
+                started = True
+                yield {}
+            event_type, payload = self.parse_sse_type(event)
+            if event_type == "error":
+                err = payload.get("error") if isinstance(payload, dict) else None
+                self._raise_upstream_error(err or payload)
+            if isinstance(payload, dict):
+                if payload.get("id") and not response_id:
+                    response_id = payload.get("id")
+                if payload.get("usage"):
+                    cumulative_usage = payload.get("usage") or cumulative_usage
+                if payload.get("error"):
+                    self._raise_upstream_error(payload.get("error"))
+            yield event
+        yield {
+            "_passthrough_done": True,
+            "usage": responses_usage_to_openai_usage(cumulative_usage),
+            "response_id": response_id,
+        }
+
+    async def _responses_passthrough_nonstream(self, model_id: str, body: dict, **kwargs) -> dict:
+        data = dict(body) if isinstance(body, dict) else {}
+        data["model"] = self._upstream_model_id(model_id)
+        data["stream"] = False
+        await self.record_router_request_body(data, kwargs)
+        async with self._make_session() as session:
+            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+                headers_with_status = dict(response.headers)
+                headers_with_status[":status"] = str(response.status)
+                await self.record_response_headers(headers_with_status, kwargs)
+                text = await response.text()
+                await self.record_router_response_body(text, kwargs)
+                if response.status != 200:
+                    raise HTTPException(status_code=response.status, detail=text)
+                try:
+                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                except Exception as e:
+                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+                resp = self._parse_json_response(text)
+                if isinstance(resp, dict) and resp.get("error"):
+                    self._raise_upstream_error(resp.get("error"))
+        upstream_usage = resp.get("usage") if isinstance(resp, dict) else {}
+        return {
+            "_passthrough_responses": True,
+            "body": resp,
+            "usage": responses_usage_to_openai_usage(upstream_usage),
+            "response_id": resp.get("id") if isinstance(resp, dict) else None,
+        }
+
+    async def _responses_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, True, kwargs)
+        await self.record_router_request_body(data, kwargs)
+        started = False
+        cumulative_usage = {}
+        tool_index_map = {}
+
+        async def _on_headers(headers):
+            try:
+                await self.on_response_headers(dict(headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
+
+        async for event in self.send_sse_request(
+            "POST", self._chat_url(), self._headers(), json=data,
+            on_headers=_on_headers,
+            response_headers_callback=kwargs.get("response_headers_callback"),
+            router_response_body_callback=kwargs.get("router_response_body_callback"),
+        ):
+            if not started:
+                started = True
+                yield {}
+            event_type, payload = self.parse_sse_type(event)
+            if event_type == "error":
+                err = payload.get("error") if isinstance(payload, dict) else None
+                self._raise_upstream_error(err or payload)
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("error"):
+                self._raise_upstream_error(payload.get("error"))
+            if event_type == "response.output_text.delta":
+                delta = payload.get("delta") or ""
+                if delta:
+                    yield {"content": delta, "thinking": "", "tool_calls": []}
+            elif event_type in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
+                delta = payload.get("delta") or ""
+                if delta:
+                    yield {"content": "", "thinking": delta, "tool_calls": []}
+            elif event_type == "response.output_item.added":
+                item = payload.get("item") or {}
+                if item.get("type") == "function_call":
+                    output_index = payload.get("output_index", len(tool_index_map))
+                    tool_idx = len(tool_index_map)
+                    tool_index_map[output_index] = tool_idx
+                    yield {"content": "", "thinking": "", "tool_calls": [{
+                        "index": tool_idx,
+                        "id": item.get("call_id") or item.get("id") or "",
+                        "type": "function",
+                        "function": {"name": item.get("name", ""), "arguments": ""},
+                    }]}
+            elif event_type == "response.function_call_arguments.delta":
+                output_index = payload.get("output_index")
+                tool_idx = tool_index_map.get(output_index, len(tool_index_map))
+                tool_index_map.setdefault(output_index, tool_idx)
+                delta = payload.get("delta") or ""
+                if delta:
+                    yield {"content": "", "thinking": "", "tool_calls": [{"index": tool_idx, "function": {"arguments": delta}}]}
+            elif event_type == "response.completed":
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
+                    cumulative_usage = usage
+        if cumulative_usage:
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": responses_usage_to_openai_usage(cumulative_usage)}
+
+    async def _responses_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, False, kwargs)
+        await self.record_router_request_body(data, kwargs)
+        async with self._make_session() as session:
+            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+                headers_with_status = dict(response.headers)
+                headers_with_status[":status"] = str(response.status)
+                await self.record_response_headers(headers_with_status, kwargs)
+                text = await response.text()
+                await self.record_router_response_body(text, kwargs)
+                if response.status != 200:
+                    raise HTTPException(status_code=response.status, detail=text)
+                try:
+                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                except Exception as e:
+                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+                resp = self._parse_json_response(text)
+                if isinstance(resp, dict) and resp.get("error"):
+                    self._raise_upstream_error(resp.get("error"))
+        return responses_to_openai_response(resp, model_id)
+
+    @staticmethod
+    def _validate_final_payload_context(model_id: str, payload: dict, kwargs: dict) -> None:
+        from providers.base import validate_upstream_context_budget
+        validate_upstream_context_budget(model_id, payload, kwargs.get("model_info") or {})
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         payload = {
@@ -688,13 +936,17 @@ class CustomProvider(BaseProvider):
     def _make_session(self) -> aiohttp.ClientSession:
         return aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=make_insecure_connector(),
         )
 
     def _chat_url(self) -> str:
         if self.chat_path:
             return self._url(self.chat_path)
-        return self._url("/v1/messages" if self.protocol == "anthropic" else "/v1/chat/completions")
+        if self.protocol == "anthropic":
+            return self._url("/v1/messages")
+        if self.protocol == "responses":
+            return self._url("/v1/responses")
+        return self._url("/v1/chat/completions")
 
     def _url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):

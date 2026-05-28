@@ -6,9 +6,8 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
-import asyncpg
 from loguru import logger
-
+import asyncpg
 
 DEFAULT_DB_CONFIG = {
     "host": "127.0.0.1",
@@ -46,6 +45,7 @@ class PostgresClient:
         await cls.create_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
+        await cls.migrate_limit_policies_from_provider_configs()
         logger.info("postgres 连接成功")
 
     @classmethod
@@ -210,6 +210,163 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
+
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS balance_methods (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    type TEXT NOT NULL DEFAULT 'json_path',
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    method TEXT NOT NULL DEFAULT 'GET',
+                    url TEXT NOT NULL DEFAULT '',
+                    headers JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    body JSONB,
+                    timeout_seconds INTEGER NOT NULL DEFAULT 20,
+                    parser JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    result_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    builtin BOOLEAN NOT NULL DEFAULT false,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_balance_methods_enabled ON balance_methods(enabled)")
+            await conn.execute("ALTER TABLE balance_methods ADD COLUMN IF NOT EXISTS builtin BOOLEAN NOT NULL DEFAULT false")
+            await cls._ensure_builtin_balance_methods(conn)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS provider_limit_policies (
+                    id BIGSERIAL PRIMARY KEY,
+                    provider_name TEXT NOT NULL REFERENCES provider_configs(name) ON DELETE CASCADE,
+                    name TEXT NOT NULL DEFAULT 'default',
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    account_rpm INTEGER NOT NULL DEFAULT 0,
+                    account_tpm INTEGER NOT NULL DEFAULT 0,
+                    model_tpm INTEGER NOT NULL DEFAULT 0,
+                    account_concurrent INTEGER NOT NULL DEFAULT 0,
+                    balance_enabled BOOLEAN NOT NULL DEFAULT false,
+                    balance_method_id BIGINT REFERENCES balance_methods(id) ON DELETE SET NULL,
+                    balance_min_value NUMERIC,
+                    balance_cache_ttl_seconds INTEGER NOT NULL DEFAULT 300,
+                    cooldown_policy JSONB NOT NULL DEFAULT '{"429":"60","error":"60"}'::jsonb,
+                    extra JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(provider_name, name)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_limit_policies_provider ON provider_limit_policies(provider_name)")
+
+    @classmethod
+    async def _ensure_builtin_balance_methods(cls, conn):
+        builtins = [
+            {
+                "name": "内置 /v1/usage",
+                "type": "usage",
+                "method": "GET",
+                "url": "{{base_url}}/v1/usage",
+                "parser": {},
+                "result_mapping": {},
+            },
+            {
+                "name": "内置 Billing Subscription",
+                "type": "subscription",
+                "method": "GET",
+                "url": "{{base_url}}/v1/dashboard/billing/subscription",
+                "parser": {},
+                "result_mapping": {},
+            },
+            {
+                "name": "内置通用 JSON Path",
+                "type": "json_path",
+                "method": "GET",
+                "url": "",
+                "parser": {"paths": {"balance": "balance", "remaining": "remaining", "is_valid": "isValid", "unit": "unit"}},
+                "result_mapping": {},
+            },
+        ]
+        for item in builtins:
+            await conn.execute(
+                """
+                INSERT INTO balance_methods(name, type, enabled, method, url, headers, body, timeout_seconds, parser, result_mapping, builtin, updated_at)
+                VALUES($1, $2, true, $3, $4, '{}'::jsonb, NULL, 20, $5::jsonb, $6::jsonb, true, now())
+                ON CONFLICT(name) DO UPDATE SET
+                    type=EXCLUDED.type,
+                    method=EXCLUDED.method,
+                    url=EXCLUDED.url,
+                    parser=EXCLUDED.parser,
+                    result_mapping=EXCLUDED.result_mapping,
+                    builtin=true,
+                    updated_at=now()
+                """,
+                item["name"], item["type"], item["method"], item["url"], cls._dumps(item["parser"]), cls._dumps(item["result_mapping"]),
+            )
+
+    @classmethod
+    async def migrate_limit_policies_from_provider_configs(cls) -> int:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT name, rate_limit, config FROM provider_configs ORDER BY name")
+            migrated = 0
+            for row in rows:
+                provider_name = row["name"]
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM provider_limit_policies WHERE provider_name=$1 AND name='default'",
+                    provider_name,
+                )
+                if exists:
+                    continue
+                rate_limit = cls._loads_json(row["rate_limit"], {}) or {}
+                provider_cfg = cls._loads_json(row["config"], {}) or {}
+                cooldown_policy = {"429": str(int(rate_limit.get("cooldown_seconds") or 60)), "error": str(int(rate_limit.get("exception_cooldown_seconds") or 60))}
+                for code in rate_limit.get("status_codes") or []:
+                    try:
+                        cooldown_policy[str(int(code))] = str(int(rate_limit.get("cooldown_seconds") or 60))
+                    except (TypeError, ValueError):
+                        continue
+                balance = provider_cfg.get("balance") if isinstance(provider_cfg.get("balance"), dict) else {}
+                balance_method_id = None
+                if balance and balance.get("enabled") and balance.get("url"):
+                    method_name = f"{provider_name} legacy balance"
+                    balance_method_id = await conn.fetchval(
+                        """
+                        INSERT INTO balance_methods(name, type, enabled, method, url, parser, result_mapping, updated_at)
+                        VALUES($1, 'json_path', true, $2, $3, $4::jsonb, $5::jsonb, now())
+                        ON CONFLICT(name) DO UPDATE SET
+                            method=EXCLUDED.method,
+                            url=EXCLUDED.url,
+                            parser=EXCLUDED.parser,
+                            result_mapping=EXCLUDED.result_mapping,
+                            updated_at=now()
+                        RETURNING id
+                        """,
+                        method_name,
+                        str(balance.get("method") or "GET").upper(),
+                        str(balance.get("url") or ""),
+                        cls._dumps({"paths": {"balance": balance.get("response_path") or "balance"}}),
+                        cls._dumps({}),
+                    )
+                await conn.execute(
+                    """
+                    INSERT INTO provider_limit_policies(
+                        provider_name, name, enabled, account_rpm, account_tpm, model_tpm, account_concurrent,
+                        balance_enabled, balance_method_id, balance_min_value, balance_cache_ttl_seconds,
+                        cooldown_policy, extra, updated_at
+                    ) VALUES($1, 'default', true, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, '{}'::jsonb, now())
+                    ON CONFLICT(provider_name, name) DO NOTHING
+                    """,
+                    provider_name,
+                    int(rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0)) or 0),
+                    int(rate_limit.get("tpm_per_account", 0) or 0),
+                    int(rate_limit.get("tpm_per_model", 0) or 0),
+                    int(rate_limit.get("concurrent_per_account", 0) or 0),
+                    bool(balance and balance.get("enabled")),
+                    balance_method_id,
+                    float(balance.get("min_balance", 0) or 0) if balance else None,
+                    int(balance.get("cache_ttl_seconds", 300) or 300) if balance else 300,
+                    cls._dumps(cooldown_policy),
+                )
+                migrated += 1
+        if migrated:
+            logger.info(f"已迁移 {migrated} 个 provider 限制策略")
+        return migrated
 
     @classmethod
     def _dumps(cls, data: Any) -> str:
@@ -452,6 +609,7 @@ class PostgresClient:
     async def delete_provider_config(cls, name: str):
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
+                await conn.execute("DELETE FROM provider_models WHERE provider=$1", name)
                 await conn.execute("DELETE FROM provider_configs WHERE name=$1", name)
                 await conn.execute("DELETE FROM app_config WHERE key=$1", f"provider:{name}")
 
@@ -506,6 +664,146 @@ class PostgresClient:
                 })
                 providers[row["name"]] = cls._merge_provider(base, await cls._fetch_provider_accounts(conn, row["name"]))
         return providers
+
+    @classmethod
+    def _row_to_balance_method(cls, row) -> dict | None:
+        if not row:
+            return None
+        data = dict(row)
+        data["headers"] = cls._loads_json(data.get("headers"), {}) or {}
+        data["body"] = cls._loads_json(data.get("body"), None)
+        data["parser"] = cls._loads_json(data.get("parser"), {}) or {}
+        data["result_mapping"] = cls._loads_json(data.get("result_mapping"), {}) or {}
+        data["builtin"] = bool(data.get("builtin"))
+        return data
+
+    @classmethod
+    async def list_balance_methods(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM balance_methods ORDER BY id")
+        return [cls._row_to_balance_method(row) for row in rows]
+
+    @classmethod
+    async def get_balance_method(cls, method_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM balance_methods WHERE id=$1", int(method_id))
+        return cls._row_to_balance_method(row)
+
+    @classmethod
+    async def upsert_balance_method(cls, data: dict) -> dict:
+        method_id = data.get("id")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO balance_methods(id, name, type, enabled, method, url, headers, body, timeout_seconds, parser, result_mapping, builtin, updated_at)
+                VALUES(COALESCE($1, nextval('balance_methods_id_seq'::regclass)), $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, now())
+                ON CONFLICT(id) DO UPDATE SET
+                    name=EXCLUDED.name,
+                    type=EXCLUDED.type,
+                    enabled=EXCLUDED.enabled,
+                    method=EXCLUDED.method,
+                    url=EXCLUDED.url,
+                    headers=EXCLUDED.headers,
+                    body=EXCLUDED.body,
+                    timeout_seconds=EXCLUDED.timeout_seconds,
+                    parser=EXCLUDED.parser,
+                    result_mapping=EXCLUDED.result_mapping,
+                    builtin=balance_methods.builtin OR EXCLUDED.builtin,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(method_id) if method_id else None,
+                str(data.get("name") or "").strip(),
+                str(data.get("type") or "json_path").strip(),
+                bool(data.get("enabled", True)),
+                str(data.get("method") or "GET").upper(),
+                str(data.get("url") or "").strip(),
+                cls._dumps(data.get("headers") or {}),
+                cls._dumps(data.get("body")) if data.get("body") is not None else None,
+                int(data.get("timeout_seconds") or 20),
+                cls._dumps(data.get("parser") or {}),
+                cls._dumps(data.get("result_mapping") or {}),
+                bool(data.get("builtin", False)),
+            )
+        return cls._row_to_balance_method(row)
+
+    @classmethod
+    async def delete_balance_method(cls, method_id: int):
+        async with cls.pool.acquire() as conn:
+            builtin = await conn.fetchval("SELECT builtin FROM balance_methods WHERE id=$1", int(method_id))
+            if builtin:
+                raise ValueError("内置余额方式不能删除")
+            used = await conn.fetchval("SELECT 1 FROM provider_limit_policies WHERE balance_method_id=$1 LIMIT 1", int(method_id))
+            if used:
+                raise ValueError("余额方式正在被策略引用，不能删除")
+            await conn.execute("DELETE FROM balance_methods WHERE id=$1", int(method_id))
+
+    @classmethod
+    def _row_to_limit_policy(cls, row) -> dict | None:
+        if not row:
+            return None
+        data = dict(row)
+        data["balance_min_value"] = float(data["balance_min_value"]) if data.get("balance_min_value") is not None else None
+        data["cooldown_policy"] = cls._loads_json(data.get("cooldown_policy"), {"429": "60", "error": "60"}) or {"429": "60", "error": "60"}
+        data["extra"] = cls._loads_json(data.get("extra"), {}) or {}
+        return data
+
+    @classmethod
+    async def get_provider_limit_policy(cls, provider_name: str, name: str = "default") -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM provider_limit_policies WHERE provider_name=$1 AND name=$2",
+                provider_name,
+                name,
+            )
+        return cls._row_to_limit_policy(row)
+
+    @classmethod
+    async def upsert_provider_limit_policy(cls, provider_name: str, data: dict) -> dict:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO provider_limit_policies(
+                    provider_name, name, enabled, account_rpm, account_tpm, model_tpm, account_concurrent,
+                    balance_enabled, balance_method_id, balance_min_value, balance_cache_ttl_seconds,
+                    cooldown_policy, extra, updated_at
+                ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, now())
+                ON CONFLICT(provider_name, name) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    account_rpm=EXCLUDED.account_rpm,
+                    account_tpm=EXCLUDED.account_tpm,
+                    model_tpm=EXCLUDED.model_tpm,
+                    account_concurrent=EXCLUDED.account_concurrent,
+                    balance_enabled=EXCLUDED.balance_enabled,
+                    balance_method_id=EXCLUDED.balance_method_id,
+                    balance_min_value=EXCLUDED.balance_min_value,
+                    balance_cache_ttl_seconds=EXCLUDED.balance_cache_ttl_seconds,
+                    cooldown_policy=EXCLUDED.cooldown_policy,
+                    extra=EXCLUDED.extra,
+                    updated_at=now()
+                RETURNING *
+                """,
+                provider_name,
+                str(data.get("name") or "default"),
+                bool(data.get("enabled", True)),
+                int(data.get("account_rpm") or 0),
+                int(data.get("account_tpm") or 0),
+                int(data.get("model_tpm") or 0),
+                int(data.get("account_concurrent") or 0),
+                bool(data.get("balance_enabled", False)),
+                int(data["balance_method_id"]) if data.get("balance_method_id") else None,
+                float(data["balance_min_value"]) if data.get("balance_min_value") is not None and data.get("balance_min_value") != "" else None,
+                int(data.get("balance_cache_ttl_seconds") or 300),
+                cls._dumps(data.get("cooldown_policy") or {"429": "60", "error": "60"}),
+                cls._dumps(data.get("extra") or {}),
+            )
+        return cls._row_to_limit_policy(row)
+
+    @classmethod
+    async def list_provider_limit_policies(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM provider_limit_policies ORDER BY provider_name, name")
+        return [cls._row_to_limit_policy(row) for row in rows]
 
     @classmethod
     async def insert_request_log(cls, data: dict):
@@ -578,7 +876,10 @@ class PostgresClient:
                 f"""
                 SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path, error
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                       jsonb_array_length(COALESCE(retry_path, '[]'::jsonb)) AS retry_count,
+                       error IS NOT NULL AND error <> '' AS has_error,
+                       CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
                 FROM request_logs
                 {where_sql}
                 ORDER BY created_at DESC
@@ -588,9 +889,7 @@ class PostgresClient:
             )
         result_rows = []
         for row in rows:
-            item = dict(row)
-            item["retry_path"] = cls._loads_json(item.get("retry_path"), [])
-            result_rows.append(item)
+            result_rows.append(dict(row))
         return {"total": total, "rows": result_rows}
 
     @staticmethod
@@ -623,6 +922,7 @@ class PostgresClient:
     @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
         grain = filters.get("grain") if filters.get("grain") in {"hour", "day", "week"} else "hour"
+        section = filters.get("section") or filters.get("metric") or "all"
         where = []
         args = []
 
@@ -657,98 +957,66 @@ class PostgresClient:
             ]
 
         async with cls.pool.acquire() as conn:
-            summary = await conn.fetchrow(f"""
-                SELECT count(*) AS requests,
-                       coalesce(sum(total_tokens),0) AS total_tokens,
-                       coalesce(sum(cached_tokens),0) AS cached_tokens,
-                       coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens,
-                       coalesce(avg(duration_ms),0) AS avg_duration_ms,
-                       coalesce(sum(prompt_tokens),0) AS prompt_tokens,
-                       coalesce(sum(completion_tokens),0) AS completion_tokens,
-                       coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END),0) AS error_count,
-                       coalesce(sum(greatest(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1, 0)),0) AS retry_count
-                FROM request_logs {where_sql}
-            """, *args)
-            by_provider = await conn.fetch(f"""
-                SELECT coalesce(provider_name,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
-                FROM request_logs {where_sql} GROUP BY coalesce(provider_name,'unknown') ORDER BY requests DESC LIMIT 20
-            """, *args)
-            by_model = await conn.fetch(f"""
-                SELECT coalesce(model,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
-                FROM request_logs {where_sql} GROUP BY coalesce(model,'unknown') ORDER BY requests DESC LIMIT 20
-            """, *args)
-            provider_tokens = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(sum(total_tokens),0) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
-            provider_calls = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, count(*) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
-            model_calls = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, count(*) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
-            model_tokens = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(sum(total_tokens),0) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
-            exceptions = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket,
-                       coalesce(provider_name,'unknown') AS name,
-                       coalesce(nullif(error,''), nullif(status,''), 'unknown') AS problem,
-                       count(*) AS value
-                FROM request_logs {exception_where_sql}
-                GROUP BY bucket, name, problem ORDER BY bucket, name, problem
-            """, *args)
-            provider_response = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(avg(duration_ms),0) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
-            model_response = await conn.fetch(f"""
-                SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(avg(duration_ms),0) AS value
-                FROM request_logs {where_sql}
-                GROUP BY bucket, name ORDER BY bucket, name
-            """, *args)
+            result = {"grain": grain}
+            if section in {"all", "summary"}:
+                summary = await conn.fetchrow(f"""
+                    SELECT count(*) AS requests,
+                           coalesce(sum(total_tokens),0) AS total_tokens,
+                           coalesce(sum(cached_tokens),0) AS cached_tokens,
+                           coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens,
+                           coalesce(avg(duration_ms),0) AS avg_duration_ms,
+                           coalesce(sum(prompt_tokens),0) AS prompt_tokens,
+                           coalesce(sum(completion_tokens),0) AS completion_tokens,
+                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END),0) AS error_count,
+                           coalesce(sum(greatest(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1, 0)),0) AS retry_count
+                    FROM request_logs {where_sql}
+                """, *args)
+                end_for_span = end_time or time.time()
+                start_for_span = start_time or (end_for_span - 3600)
+                span_minutes = max(1, (end_for_span - start_for_span) / 60)
+                requests = int(summary["requests"] or 0)
+                total_tokens = int(summary["total_tokens"] or 0)
+                result["summary"] = {
+                    "requests": requests,
+                    "total_tokens": total_tokens,
+                    "prompt_tokens": int(summary["prompt_tokens"] or 0),
+                    "completion_tokens": int(summary["completion_tokens"] or 0),
+                    "cached_tokens": int(summary["cached_tokens"] or 0),
+                    "cache_creation_tokens": int(summary["cache_creation_tokens"] or 0),
+                    "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
+                    "error_count": int(summary["error_count"] or 0),
+                    "retry_count": int(summary["retry_count"] or 0),
+                    "avg_prm": requests / span_minutes,
+                    "avg_tpm": total_tokens / span_minutes,
+                }
+            if section in {"all", "tables"}:
+                by_provider = await conn.fetch(f"""
+                    SELECT coalesce(provider_name,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
+                    FROM request_logs {where_sql} GROUP BY coalesce(provider_name,'unknown') ORDER BY requests DESC LIMIT 20
+                """, *args)
+                by_model = await conn.fetch(f"""
+                    SELECT coalesce(model,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
+                    FROM request_logs {where_sql} GROUP BY coalesce(model,'unknown') ORDER BY requests DESC LIMIT 20
+                """, *args)
+                result["by_provider"] = [dict(r) for r in by_provider]
+                result["by_model"] = [dict(r) for r in by_model]
 
-        end_for_span = end_time or time.time()
-        start_for_span = start_time or (end_for_span - 3600)
-        span_minutes = max(1, (end_for_span - start_for_span) / 60)
-        requests = int(summary["requests"] or 0)
-        total_tokens = int(summary["total_tokens"] or 0)
-        series = {
-            "provider_token_distribution": rows_to_series(provider_tokens),
-            "provider_call_distribution": rows_to_series(provider_calls),
-            "model_call_distribution": rows_to_series(model_calls),
-            "model_token_distribution": rows_to_series(model_tokens),
-            "exception_distribution": rows_to_series(exceptions),
-            "provider_response_average": rows_to_series(provider_response, float),
-            "model_response_average": rows_to_series(model_response, float),
-        }
-        return {
-            "grain": grain,
-            "summary": {
-                "requests": requests,
-                "total_tokens": total_tokens,
-                "prompt_tokens": int(summary["prompt_tokens"] or 0),
-                "completion_tokens": int(summary["completion_tokens"] or 0),
-                "cached_tokens": int(summary["cached_tokens"] or 0),
-                "cache_creation_tokens": int(summary["cache_creation_tokens"] or 0),
-                "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
-                "error_count": int(summary["error_count"] or 0),
-                "retry_count": int(summary["retry_count"] or 0),
-                "avg_prm": requests / span_minutes,
-                "avg_tpm": total_tokens / span_minutes,
-            },
-            "by_provider": [dict(r) for r in by_provider],
-            "by_model": [dict(r) for r in by_model],
-            "series": series,
-        }
+            series_queries = {
+                "provider_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "provider_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, count(*) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "model_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, count(*) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "model_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "exception_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(nullif(error,''), nullif(status,''), 'unknown') AS problem, count(*) AS value FROM request_logs {exception_where_sql} GROUP BY bucket, name, problem ORDER BY bucket, name, problem""", int),
+                "provider_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
+                "model_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
+            }
+            selected = series_queries.keys() if section == "all" else [section] if section in series_queries else []
+            if selected:
+                result["series"] = {}
+                for name in selected:
+                    sql, value_type = series_queries[name]
+                    result["series"][name] = rows_to_series(await conn.fetch(sql, *args), value_type)
+            return result
 
     @classmethod
     async def billing_usage(cls, api_key: str) -> dict:
@@ -789,6 +1057,12 @@ class PostgresClient:
                 limit,
             )
         return [dict(r) for r in rows]
+
+    @classmethod
+    async def total_successful_request_count(cls) -> int:
+        async with cls.pool.acquire() as conn:
+            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true")
+        return int(value or 0)
 
     @classmethod
     async def token_stats(cls) -> dict[str, dict]:
@@ -896,6 +1170,24 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM api_keys WHERE id=$1", key_id)
         return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def remove_provider_from_api_key_filters(cls, provider_name: str) -> int:
+        changed = 0
+        keys = await cls.list_api_keys()
+        for key in keys:
+            whitelist = [p for p in key.get("provider_whitelist", []) if p != provider_name]
+            blacklist = [p for p in key.get("provider_blacklist", []) if p != provider_name]
+            if whitelist == key.get("provider_whitelist", []) and blacklist == key.get("provider_blacklist", []):
+                continue
+            await cls.update_api_key(key["id"], {
+                "name": key.get("name", ""),
+                "rate_limit": key.get("rate_limit", {}),
+                "provider_whitelist": whitelist,
+                "provider_blacklist": blacklist,
+            })
+            changed += 1
+        return changed
 
     @classmethod
     async def toggle_api_key_disabled(cls, key_id: int, disabled: bool) -> dict | None:

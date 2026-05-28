@@ -6,9 +6,9 @@ from typing import Optional
 
 from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 
+
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
-
 
 class Config:
     """配置管理 - 静态类"""
@@ -162,6 +162,21 @@ class Config:
         return [m for m in group.get("models", []) if isinstance(m, str) and m and m not in groups]
 
     @classmethod
+    def get_model_group_remark(cls, model: str) -> str:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return str(group.get("remark") or group.get("display_name") or "").strip()
+
+    @classmethod
+    def model_group_hidden_in_admin(cls, model: str) -> bool:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return bool(group.get("hidden_in_admin") or group.get("extra_cache"))
+
+    @classmethod
+    def is_extra_cache_model_group(cls, model: str) -> bool:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return bool(group.get("extra_cache"))
+
+    @classmethod
     def get_model_group_provider_filter(cls, model: str) -> tuple[set[str], set[str]]:
         """返回 (whitelist, blacklist) 集合；空集合表示该方向不限制。"""
         group = cls.get_enabled_model_groups().get(model) or {}
@@ -237,6 +252,11 @@ class Config:
             rate_limit = provider_config.get("rate_limit", {})
             return rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 30))
         return 30
+
+    @classmethod
+    def stream_incomplete_error_enabled(cls) -> bool:
+        stream = cls._load().get("stream", {}) or {}
+        return stream.get("incomplete_error_enabled", True) is not False
 
     @classmethod
     def get_provider_retry_count(cls, provider: str) -> int:

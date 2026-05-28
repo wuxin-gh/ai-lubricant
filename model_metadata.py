@@ -178,6 +178,19 @@ def get_model_metadata(model_id: str) -> tuple[dict, bool]:
     return metadata, False
 
 
+def has_explicit_metadata(model_id: str) -> bool:
+    _ensure_cache_sync()
+    return bool(model_id and model_id in (_cache.get("models_by_id") or {}))
+
+
+def get_explicit_metadata(model_id: str) -> dict | None:
+    _ensure_cache_sync()
+    record = (_cache.get("models_by_id") or {}).get(model_id)
+    if not record:
+        return None
+    return dict(record)
+
+
 def apply_model_metadata(provider: str, model: dict) -> dict:
     metadata, is_default_model = get_model_metadata(model["id"])
     for key, value in metadata.items():
@@ -269,7 +282,7 @@ _OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 async def fetch_openrouter_models(timeout: float = 30.0) -> list[dict]:
     import aiohttp
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
         async with session.get(_OPENROUTER_MODELS_URL, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
             if resp.status != 200:
                 text = await resp.text()
@@ -317,7 +330,7 @@ async def fetch_modelsdev(timeout: float = 30.0) -> dict:
     """拉取 models.dev 全量 catalog，原样返回 {provider: {models: {id: item}, ...}}。"""
     import aiohttp
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
         async with session.get(_MODELSDEV_URL, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
             if resp.status != 200:
                 text = await resp.text()

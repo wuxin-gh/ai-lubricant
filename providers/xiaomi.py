@@ -7,9 +7,10 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 
 import aiohttp
+from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import BaseProvider
+from providers.base import BaseProvider, make_insecure_connector
 from auto_tool import AutoTool
 from rd import JdbcClient
 
@@ -34,6 +35,7 @@ class XiaomiProvider(BaseProvider):
 
     def _get_max_tokens(self, model_id: str) -> int:
         """根据模型获取默认 max_completion_tokens"""
+        model_id = self._upstream_model_id(model_id)
         # 精确匹配
         if model_id in self.MODEL_MAX_TOKENS:
             return self.MODEL_MAX_TOKENS[model_id]
@@ -45,6 +47,33 @@ class XiaomiProvider(BaseProvider):
         if "-tts" in model_id:
             return self.TTS_MAX_TOKENS
         return self.DEFAULT_MAX_TOKENS
+
+    @staticmethod
+    def _upstream_model_id(model_id: str) -> str:
+        return model_id[:-4] if model_id.endswith("-web") else model_id
+
+    @staticmethod
+    def _web_search_enabled(model_id: str, kwargs: dict) -> bool:
+        return model_id.endswith("-web") or kwargs.get('auto_search') is True
+
+    def _build_model_config(self, model_id: str, kwargs: dict) -> dict:
+        upstream_model_id = self._upstream_model_id(model_id)
+        config = {
+            "enableThinking": kwargs.get('thinking_enabled', False),
+            "webSearchStatus": "enabled" if self._web_search_enabled(model_id, kwargs) else "disabled",
+            "model": upstream_model_id,
+        }
+        if kwargs.get('temperature') is not None:
+            config["temperature"] = kwargs['temperature']
+        if kwargs.get('top_p') is not None:
+            config["topP"] = kwargs['top_p']
+        return config
+
+    @staticmethod
+    def _raise_sse_error(event_data: dict, conversation_id: str):
+        content = event_data.get("content") or event_data.get("message") or event_data.get("error") or json.dumps(event_data, ensure_ascii=False)
+        logger.warning(f"[Xiaomi.error] conv_id={conversation_id}, content={content[:200]!r}")
+        raise HTTPException(status_code=400, detail=content)
 
     DEFAULT_HEADERS = {
         'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -102,7 +131,7 @@ class XiaomiProvider(BaseProvider):
         url = f"{self.BASE_URL}/open-apis/user/mi/get"
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 if resp.get('code') != 0:
@@ -132,7 +161,7 @@ class XiaomiProvider(BaseProvider):
             }
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, params=params, json=data,
                                     headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -193,7 +222,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, params=params, headers=headers,
                                    proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -203,6 +232,14 @@ class XiaomiProvider(BaseProvider):
                     models.append({
                         "id": model_id,
                         "name": m.get("name", model_id),
+                        'owned_by': 'xiaomi',
+                        "created": int(time.time()),
+                        "object": "model",
+                    })
+                    web_model_id = f"{model_id}-web"
+                    models.append({
+                        "id": web_model_id,
+                        "name": f"{m.get('name', model_id)}-web",
                         'owned_by': 'xiaomi',
                         "created": int(time.time()),
                         "object": "model",
@@ -235,27 +272,18 @@ class XiaomiProvider(BaseProvider):
         logger.info(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, model={model_id}, "
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}, "
                     f"query_len={len(combined_content)}")
-        # DEBUG: 打印完整请求内容（调试工具调用问题）
-        logger.info(f"[Xiaomi.DEBUG.REQUEST] conv_id={conversation_id}, msg_id={request_msg_id}, "
-                    f"combined_content_len={len(combined_content)}, "
-                    f"content_head={combined_content[:500]!r}, "
-                    f"content_tail={combined_content[-500:]!r}")
-
         max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
+        model_config = self._build_model_config(model_id, kwargs)
+        model_config["max_completion_tokens"] = max_tokens
+        self.apply_common_payload_params(model_config, kwargs, {"stop": "stop_sequences", "top_p": "topP"})
         data = {
             "msgId": request_msg_id,
             "conversationId": conversation_id,
             "query": combined_content,
             "isEditedQuery": False,
-            "modelConfig": {
-                "enableThinking": kwargs.get('thinking_enabled', False),
-                "webSearchStatus": "disabled",
-                "model": model_id,
-                "max_completion_tokens": max_tokens
-            },
+            "modelConfig": model_config,
             "multiMedias": []
         }
-        self.apply_common_payload_params(data["modelConfig"], kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
@@ -271,8 +299,6 @@ class XiaomiProvider(BaseProvider):
             if chunk_count == 0:
                 yield {}
             chunk_count += 1
-            # DEBUG: 打印每个原始 SSE 消息（完整内容）
-            logger.info(f"[Xiaomi.DEBUG.RAW_SSE] conv_id={conversation_id}, chunk={chunk_count}, len={len(message)}, raw={message!r}")
             # 检测非 SSE 格式错误响应
             if message.strip().startswith("{"):
                 try:
@@ -285,13 +311,16 @@ class XiaomiProvider(BaseProvider):
 
             event_type, event_data = self.parse_sse_type(message)
 
+            if event_type == "error":
+                self._raise_sse_error(event_data, conversation_id)
+
             if event_type == "message":
                 content = event_data.get("content", "")
                 if not content:
                     continue
 
                 if "<tool" in content or "<function=" in content or "</function>" in content or "</tool_call>" in content:
-                    logger.info(f"[Xiaomi.DEBUG.TOOL_CHUNK] conv_id={conversation_id}, msg_id={request_msg_id}, chunk={chunk_count}, len={len(content)}, content={content!r}")
+                    logger.info(f"[Xiaomi.DEBUG.TOOL_CHUNK] conv_id={conversation_id}, msg_id={request_msg_id}, chunk={chunk_count}, len={len(content)}")
 
                 # 思考内容以 \u0000 分隔；\u0000 后可能紧跟正式内容/工具调用，不能整体当作 thinking
                 if "\u0000" in content:
@@ -357,20 +386,17 @@ class XiaomiProvider(BaseProvider):
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}")
 
         max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
+        model_config = self._build_model_config(model_id, kwargs)
+        model_config["max_completion_tokens"] = max_tokens
+        self.apply_common_payload_params(model_config, kwargs, {"stop": "stop_sequences", "top_p": "topP"})
         data = {
             "msgId": uuid.uuid4().hex,
             "conversationId": conversation_id,
             "query": combined_content,
             "isEditedQuery": False,
-            "modelConfig": {
-                "enableThinking": kwargs.get('thinking_enabled', False),
-                "webSearchStatus": "disabled",
-                "model": model_id,
-                "max_completion_tokens": max_tokens
-            },
+            "modelConfig": model_config,
             "multiMedias": []
         }
-        self.apply_common_payload_params(data["modelConfig"], kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/open-apis/bot/chat"
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
@@ -396,6 +422,9 @@ class XiaomiProvider(BaseProvider):
                     pass
 
             event_type, event_data = self.parse_sse_type(message)
+
+            if event_type == "error":
+                self._raise_sse_error(event_data, conversation_id)
 
             if event_type == "message":
                 content = event_data.get("content", "")
@@ -453,7 +482,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, params=params, json=data, headers=headers,
                                     proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -472,7 +501,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, params=params, json=data, headers=headers,
                                     proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -485,7 +514,7 @@ class XiaomiProvider(BaseProvider):
             params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
             headers = self._build_headers()
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
                 async with session.post(url, params=params, json=[conversation_id],
                                         headers=headers, proxy=self.proxy) as response:
                     resp = json.loads(await response.text())

@@ -8,7 +8,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import BaseProvider
+from providers.base import BaseProvider, make_insecure_connector
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
@@ -56,7 +56,7 @@ class JiekouProvider(BaseProvider):
 
             url = f"{self.API_URL}/v1/user/info"
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as response:
                     resp = json.loads(await response.text())
                     if resp.get('code') is not None:
@@ -84,7 +84,7 @@ class JiekouProvider(BaseProvider):
 
         url = f"{self.API_URL}/v1/free-trial/models"
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 models = []
@@ -147,7 +147,7 @@ class JiekouProvider(BaseProvider):
         tool_input_buffers = {}  # toolCallId -> 累积的 arguments 字符串
 
         # 使用 aiohttp 直接发送请求，检查状态码
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(
                 url, headers=headers, data=json.dumps(data, ensure_ascii=False),
@@ -187,7 +187,7 @@ class JiekouProvider(BaseProvider):
                                 event = json.loads(line_data)
                                 event_type = event.get("type", "")
 
-                                logger.debug(f"[Jiekou.sse] type={event_type}, data={event}")
+                                logger.debug(f"[Jiekou.sse] type={event_type}, keys={list(event.keys())}")
 
                                 if event_type == "error":
                                     # 处理错误事件，抛出 HTTPException
@@ -278,7 +278,7 @@ class JiekouProvider(BaseProvider):
                 if buffer:
                     decoded = buffer.decode('utf-8', errors='ignore')
                     if decoded.strip():
-                        logger.debug(f"[Jiekou._do_stream_chat] remaining buffer: {decoded[:200]}")
+                        logger.debug(f"[Jiekou._do_stream_chat] remaining buffer len={len(decoded)}")
 
         logger.info(f"[Jiekou._do_stream_chat] model={model_id}, content_len={len(full_content)}, thinking_len={len(full_thinking)}")
 

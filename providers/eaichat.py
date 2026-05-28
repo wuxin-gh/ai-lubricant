@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from loguru import logger
 from urllib.parse import urlparse, parse_qs
 from fastapi import HTTPException
-from providers.base import BaseProvider
+from providers.base import BaseProvider, make_insecure_connector
 from message_utils import generate_completion_id, MESSAGE_TAG_GUIDE
 from rd import JdbcClient
 
@@ -104,7 +104,7 @@ class EaiChatProvider(BaseProvider):
             await self.init_auth()
         url = f"{self.BASE_URL}{path}"
         headers = self._build_chat_headers(params, data)
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.request(method, url, headers=headers, params=params, proxy=self.proxy,
                                        json=data) as response:
                 resp_text = await response.text()
@@ -236,7 +236,7 @@ class EaiChatProvider(BaseProvider):
         headers.pop("Content-Type", None)
         headers["Origin"] = self.BASE_URL
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, data=form, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 try:
@@ -294,8 +294,6 @@ class EaiChatProvider(BaseProvider):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
-                logger.debug(f"[EaiChat] SSE raw: {message[:300]}")
-
                 if not message.strip():
                     continue
 
@@ -407,8 +405,6 @@ class EaiChatProvider(BaseProvider):
         send_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
         headers = self._build_chat_headers(data=send_data)
 
-        logger.debug(f"[EaiChat] non-stream request body: {send_data[:500]}")
-
         full_content = ""
         full_thinking = ""
         full_tool_calls = []
@@ -416,8 +412,6 @@ class EaiChatProvider(BaseProvider):
 
         try:
             async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
-                logger.debug(f"[EaiChat] non-stream SSE raw: {message[:300]}")
-
                 if not message.strip():
                     continue
 
@@ -429,7 +423,6 @@ class EaiChatProvider(BaseProvider):
                             f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
                         continue
                     except json.JSONDecodeError:
-                        logger.debug(message)
                         pass
 
                 event_type, event_data = self.parse_sse_type(message)
@@ -604,7 +597,7 @@ class EaiChatProvider(BaseProvider):
             'password': hashlib.sha256(self.password.encode('utf-8')).hexdigest(),
             'userAccount': self.username,
         }
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, json=data, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
@@ -651,7 +644,7 @@ class EaiChatProvider(BaseProvider):
         headers = self._build_chat_headers()
         headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
         url = self.BASE_URL + "/sso/login/v2/iam/ticketAuthorize"
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, proxy=self.proxy, data=data) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
@@ -670,7 +663,7 @@ class EaiChatProvider(BaseProvider):
     async def get_sys_info(self):
         headers = self._build_chat_headers()
         url = self.GWY_URL + "/server/eaiSysInfo"
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 return json.loads(self.decrypt_sysinfo(json.loads(resp_text)['data']))['sso']

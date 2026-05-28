@@ -3,7 +3,6 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Protocol
-
 from db import PostgresClient
 
 
