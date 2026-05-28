@@ -260,9 +260,6 @@ class Config:
 
     @classmethod
     def get_provider_retry_count(cls, provider: str) -> int:
-        provider_config = cls.get_providers().get(provider) or {}
-        if provider_config.get("retry_count") is not None:
-            return int(provider_config.get("retry_count") or 0)
         return int(cls._load().get("retry", {}).get("max_retries", 3) or 0)
 
     @classmethod

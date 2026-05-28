@@ -36,3 +36,29 @@ def test_openai_to_responses_conversion_drops_metadata():
     )
 
     assert "metadata" not in payload
+
+
+def test_provider_retry_count_uses_global_retry_even_when_provider_has_retry_count(monkeypatch):
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_providers",
+        classmethod(lambda cls: {"p1": {"retry_count": 9}}),
+    )
+    monkeypatch.setattr(
+        main.config.Config,
+        "_load",
+        classmethod(lambda cls: {"retry": {"max_retries": 2}}),
+    )
+
+    assert main.config.Config.get_provider_retry_count("p1") == 2
+
+
+def test_provider_retry_count_defaults_to_three_when_global_retry_missing(monkeypatch):
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_providers",
+        classmethod(lambda cls: {"p1": {"retry_count": 9}}),
+    )
+    monkeypatch.setattr(main.config.Config, "_load", classmethod(lambda cls: {}))
+
+    assert main.config.Config.get_provider_retry_count("p1") == 3
