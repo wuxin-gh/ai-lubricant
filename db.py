@@ -737,9 +737,18 @@ class PostgresClient:
         return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names")}
 
     @classmethod
+    async def _refresh_model_routing_cache(cls):
+        try:
+            import config
+            if hasattr(config.Config, "refresh_model_routing_cache"):
+                await config.Config.refresh_model_routing_cache()
+        except Exception:
+            return
+
+    @classmethod
     async def list_model_routes(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY updated_at DESC, id")
+            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY created_at ASC, id")
         return [cls._model_route_row(row) for row in rows]
 
     @classmethod
@@ -779,13 +788,18 @@ class PostgresClient:
                 cls._dumps(normalized["api_key_ids"]),
                 cls._dumps(normalized["api_key_names"]),
             )
-        return cls._model_route_row(row)
+        result = cls._model_route_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
 
     @classmethod
     async def delete_model_route(cls, route_id: str) -> bool:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM model_routes WHERE id=$1", route_id)
-        return int(result.split()[-1]) > 0
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
 
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
@@ -837,13 +851,18 @@ class PostgresClient:
                 cls._dumps(normalized["api_key_ids"]),
                 cls._dumps(normalized["api_key_names"]),
             )
-        return cls._model_group_row(row)
+        result = cls._model_group_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
 
     @classmethod
     async def delete_model_group(cls, name: str) -> bool:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
-        return int(result.split()[-1]) > 0
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
 
     @classmethod
     async def migrate_model_routing_from_app_config(cls) -> dict:
