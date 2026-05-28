@@ -173,6 +173,14 @@ def _find_duplicate_account_tokens(accounts: list[dict]) -> list[dict]:
     return duplicates
 
 
+def _provider_updated_at_ts(cfg: dict) -> float:
+    raw = cfg.get("updated_at_ts", cfg.get("updated_at", 0))
+    try:
+        return float(raw or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 async def _read_provider_config(name: str) -> dict:
     builtin_cfg = _builtin_provider_default_config(name)
     try:
@@ -1241,6 +1249,7 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
         "auth_account_count": sum(1 for c in clients if getattr(c.provider, "is_init", lambda: False)()),
         "cooldown_account_count": sum(1 for c in clients if now < getattr(c, "_cooldown_until", 0)),
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
+        "updated_at_ts": _provider_updated_at_ts(cfg),
         "models": _provider_models(name),
     }
 

@@ -141,3 +141,18 @@ def test_custom_channel_creation_no_longer_posts_retry_count():
 
     assert "retry_count" not in function_body(html, "createCustomChannelFromPage")
     assert "渠道未单独配置" not in html
+
+
+def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):
+    monkeypatch.setattr(admin, "_provider_models", lambda name: [])
+
+    summary = admin._provider_summary_response(
+        "p1",
+        {
+            "enabled": True,
+            "accounts": [],
+            "updated_at": 1710000000,
+        },
+    )
+
+    assert summary["updated_at_ts"] == 1710000000
