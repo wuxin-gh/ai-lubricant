@@ -1263,7 +1263,7 @@ function renderLimitPolicyEditor(policy, methods=[]) {
     <div class="form-group"><label>余额限制</label><select id="lpBalanceEnabled"><option value="false" ${policy.balance_enabled!==true?'selected':''}>关闭</option><option value="true" ${policy.balance_enabled===true?'selected':''}>开启</option></select></div>
     <div class="form-group wide"><label>余额方式</label><select id="lpBalanceMethod">${methodOptions}</select><div class="form-hint">可在左侧“余额方式”页面维护。</div></div>
     <div class="form-group"><label>最低余额 / remaining</label><input type="number" id="lpBalanceMin" value="${policy.balance_min_value ?? 0}"></div>
-    <div class="form-group"><label>Redis 缓存 TTL（秒）</label><input type="number" id="lpBalanceTtl" value="${policy.balance_cache_ttl_seconds || 300}"></div>
+    <div class="form-group"><label>余额检查缓存时间（秒）</label><input type="number" id="lpBalanceTtl" value="${policy.balance_cache_ttl_seconds || 300}"><div class="form-hint">缓存余额检查结果；未过期时不会重复查询余额，默认 300 秒。</div></div>
     <div class="form-group full"><label>冷却策略</label><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="color:var(--text2);border-bottom:1px solid var(--border)"><th style="padding:6px;text-align:left">状态码组合</th><th style="padding:6px;text-align:left">冷却秒数</th><th style="padding:6px;text-align:left">操作</th></tr></thead><tbody id="lpCooldownRows">${cooldownRows}</tbody></table></div><button class="btn sm" style="margin-top:8px" onclick="addCooldownRow()">+ 添加状态码组</button><div class="form-hint">状态码可写 429 或 500,502；error 不可删除，未命中状态码或异常时使用 error；-1 表示当天不可用。</div></div>
   </div>`;
 }

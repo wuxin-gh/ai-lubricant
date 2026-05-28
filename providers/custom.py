@@ -975,12 +975,16 @@ class CustomProvider(BaseProvider):
         """根据上游 error 体抛出 HTTPException。"""
         if isinstance(err, dict):
             code = err.get("code") or err.get("status") or err.get("status_code")
+            code_text = str(code or "").lower()
             try:
                 status = int(code) if code is not None else 0
             except (TypeError, ValueError):
                 status = 0
             if not (400 <= status < 600):
-                status = default_status
+                if "rate_limit" in code_text or "cooldown" in code_text:
+                    status = 429
+                else:
+                    status = default_status
             detail = err.get("message") or json.dumps(err, ensure_ascii=False)
         else:
             status = default_status

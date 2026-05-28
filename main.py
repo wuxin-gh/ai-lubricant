@@ -1034,10 +1034,8 @@ def _parse_error_detail(detail) -> tuple[str, str, str]:
 
 
 def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
-    status_code = getattr(error, "status_code", None)
     err_type, code, message = _parse_error_detail(getattr(error, "detail", ""))
-    markers = (
-        "invalid_request_error",
+    non_retryable_markers = (
         "unsupported parameter",
         "context_length_exceeded",
         "context length",
@@ -1051,9 +1049,7 @@ def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
         "invalid schema",
         "json schema",
     )
-    if any(marker in err_type or marker in code or marker in message for marker in markers):
-        return True
-    return status_code in {400, 404, 413, 422}
+    return any(marker in code or marker in message for marker in non_retryable_markers)
 
 
 def _attach_retry_path(error: Exception, retry_path: list[dict]):
