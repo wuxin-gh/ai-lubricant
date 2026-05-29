@@ -932,7 +932,6 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = await _read_json_async(CONFIG_FILE)
     provider_configs = config.Config.get_providers()
     providers = []
     for name in _provider_names():
@@ -944,13 +943,138 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
             "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
         })
     api_keys = await PostgresClient.list_api_keys()
+    routes = await PostgresClient.list_model_routes()
+    groups = await PostgresClient.list_model_groups()
     return {
-        "model_routes": {"routes": cfg.get("model_routes", {}).get("routes", [])},
-        "model_groups": {"groups": cfg.get("model_groups", {}).get("groups", {})},
+        "model_routes": {"routes": routes},
+        "model_groups": {"groups": groups},
         "providers": providers,
         "models": _routing_models_metadata(),
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
+
+
+async def _after_model_routing_write():
+    await config.Config.refresh_model_routing_cache()
+    asyncio.create_task(ModelClientPool.refresh_models())
+
+
+async def _validate_model_route_write(route: dict, route_id: str | None = None):
+    routes = [dict(r) for r in await PostgresClient.list_model_routes() if r.get("id") != route_id]
+    candidate = dict(route or {})
+    if route_id:
+        candidate["id"] = route_id
+    routes.append(candidate)
+    await _validate_model_routing(routes, await PostgresClient.list_model_groups())
+
+
+async def _validate_model_group_write(name: str, group: dict):
+    groups = dict(await PostgresClient.list_model_groups())
+    groups.pop(name, None)
+    candidate = dict(group or {})
+    candidate["name"] = candidate.get("name") or name
+    groups[candidate["name"]] = candidate
+    await _validate_model_routing(await PostgresClient.list_model_routes(), groups)
+
+
+@router.post("/model-routes")
+async def create_model_route(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    try:
+        await _validate_model_route_write(data, None)
+        route = await PostgresClient.upsert_model_route(data, None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "create_model_route", "model_route", route.get("id"), None, route)
+    return {"ok": True, "model_route": route}
+
+
+@router.put("/model-routes/{route_id}")
+async def update_model_route(route_id: str, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_route = await PostgresClient.get_model_route(route_id)
+    if not old_route:
+        raise HTTPException(status_code=404, detail="model route not found")
+    try:
+        await _validate_model_route_write(data, route_id)
+        route = await PostgresClient.upsert_model_route(data, route_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "update_model_route", "model_route", route_id, old_route, route)
+    return {"ok": True, "model_route": route}
+
+
+@router.delete("/model-routes/{route_id}")
+async def delete_model_route(route_id: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_route = await PostgresClient.get_model_route(route_id)
+    if not old_route:
+        raise HTTPException(status_code=404, detail="model route not found")
+    deleted = await PostgresClient.delete_model_route(route_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="model route not found")
+    await _after_model_routing_write()
+    await _log_operation(token, "delete_model_route", "model_route", route_id, old_route, None)
+    return {"ok": True}
+
+
+@router.post("/model-groups")
+async def create_model_group(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    name = (data or {}).get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="model group name required")
+    name = name.strip()
+    if await PostgresClient.get_model_group(name):
+        raise HTTPException(status_code=409, detail="model group already exists")
+    try:
+        await _validate_model_group_write(name, data)
+        group = await PostgresClient.upsert_model_group(name, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "create_model_group", "model_group", group.get("name", name), None, group)
+    return {"ok": True, "model_group": group}
+
+
+@router.put("/model-groups/{name}")
+async def update_model_group(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_group = await PostgresClient.get_model_group(name)
+    if not old_group:
+        raise HTTPException(status_code=404, detail="model group not found")
+    new_name = (data or {}).get("name", name)
+    if not isinstance(new_name, str) or not new_name.strip():
+        raise HTTPException(status_code=400, detail="model group name required")
+    new_name = new_name.strip()
+    if new_name != name and await PostgresClient.get_model_group(new_name):
+        raise HTTPException(status_code=409, detail="model group already exists")
+    payload = dict(data or {})
+    payload["name"] = new_name
+    try:
+        await _validate_model_group_write(name, payload)
+        group = await PostgresClient.upsert_model_group(name, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "update_model_group", "model_group", name, old_group, group)
+    return {"ok": True, "model_group": group}
+
+
+@router.delete("/model-groups/{name}")
+async def delete_model_group(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_group = await PostgresClient.get_model_group(name)
+    if not old_group:
+        raise HTTPException(status_code=404, detail="model group not found")
+    deleted = await PostgresClient.delete_model_group(name)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="model group not found")
+    await _after_model_routing_write()
+    await _log_operation(token, "delete_model_group", "model_group", name, old_group, None)
+    return {"ok": True}
 
 
 @router.put("/model-routing")
@@ -987,33 +1111,42 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             **scope,
         })
 
+    existing_routes = await PostgresClient.list_model_routes()
+    existing_groups = await PostgresClient.list_model_groups()
+    existing_route_ids = {r.get("id") for r in existing_routes if r.get("id")}
+    existing_group_names = set(existing_groups.keys())
+
     normalized_groups = {}
     for name, group in groups.items():
         scope = _normalize_key_scope(group, api_keys)
         whitelist = [p.strip() for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p.strip()]
         blacklist = [p.strip() for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p.strip()]
+        existing_group = existing_groups.get(name.strip(), {})
         normalized_groups[name.strip()] = {
-            "enabled": group.get("enabled", True),
-            "remark": (group.get("remark") or group.get("display_name") or "").strip() if isinstance(group.get("remark") or group.get("display_name") or "", str) else "",
-            "hidden_in_admin": bool(group.get("hidden_in_admin")),
-            "extra_cache": bool(group.get("extra_cache")),
+            "enabled": group.get("enabled", existing_group.get("enabled", True)),
+            "remark": group.get("remark", existing_group.get("remark", "")),
+            "hidden_in_admin": group.get("hidden_in_admin", existing_group.get("hidden_in_admin", False)),
+            "extra_cache": group.get("extra_cache", existing_group.get("extra_cache", False)),
             "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
             "provider_whitelist": whitelist,
             "provider_blacklist": blacklist,
             **scope,
         }
 
-    cfg = await _read_json_async(CONFIG_FILE)
-    old_data = {
-        "model_routes": cfg.get("model_routes", {}),
-        "model_groups": cfg.get("model_groups", {}),
-    }
-    cfg["model_routes"] = {"routes": normalized_routes}
-    cfg["model_groups"] = {"groups": normalized_groups}
-    await _write_json_async(CONFIG_FILE, cfg)
-    asyncio.create_task(ModelClientPool.refresh_models())
-    await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, {"model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]})
-    return {"ok": True, "model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]}
+    for route in normalized_routes:
+        await PostgresClient.upsert_model_route(route, route.get("id"))
+    for route_id in existing_route_ids - {r.get("id") for r in normalized_routes if r.get("id")}:
+        await PostgresClient.delete_model_route(route_id)
+    for name, group in normalized_groups.items():
+        await PostgresClient.upsert_model_group(name, {"name": name, **group})
+    for name in existing_group_names - set(normalized_groups.keys()):
+        await PostgresClient.delete_model_group(name)
+
+    await _after_model_routing_write()
+    old_data = {"model_routes": {"routes": existing_routes}, "model_groups": {"groups": existing_groups}}
+    new_data = {"model_routes": {"routes": normalized_routes}, "model_groups": {"groups": normalized_groups}}
+    await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, new_data)
+    return {"ok": True, **new_data}
 
 
 # ==================== Provider 查询接口 ====================

@@ -45,6 +45,7 @@ class PostgresClient:
         await cls.create_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
+        await cls.migrate_model_routing_from_app_config()
         await cls.migrate_limit_policies_from_provider_configs()
         logger.info("postgres 连接成功")
 
@@ -210,6 +211,40 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
+
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS model_routes (
+                    id TEXT PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    model TEXT NOT NULL DEFAULT '',
+                    entries JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    use_all_api_keys BOOLEAN NOT NULL DEFAULT true,
+                    api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_model ON model_routes(model)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_enabled ON model_routes(enabled)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS model_groups (
+                    name TEXT PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    remark TEXT NOT NULL DEFAULT '',
+                    hidden_in_admin BOOLEAN NOT NULL DEFAULT false,
+                    extra_cache BOOLEAN NOT NULL DEFAULT false,
+                    models JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    use_all_api_keys BOOLEAN NOT NULL DEFAULT true,
+                    api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_groups_enabled ON model_groups(enabled)")
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS balance_methods (
@@ -892,16 +927,341 @@ class PostgresClient:
             result_rows.append(dict(row))
         return {"total": total, "rows": result_rows}
 
-    @staticmethod
-    def _loads_json(value, default=None):
+    @classmethod
+    def _loads_json(cls, value, default=None):
         if value is None:
+            if isinstance(default, (dict, list)):
+                return default.copy()
             return default
         if isinstance(value, str):
             try:
                 return json.loads(value)
             except json.JSONDecodeError:
+                if isinstance(default, (dict, list)):
+                    return default.copy()
                 return default
+        if isinstance(value, (dict, list)):
+            return value.copy()
         return value
+
+    @classmethod
+    def _clean_string_list(cls, value) -> list[str]:
+        items = cls._loads_json(value, [])
+        if not isinstance(items, list):
+            return []
+        cleaned = []
+        for item in items:
+            text = str(item).strip() if item is not None else ""
+            if text and text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+    @classmethod
+    def _clean_key_ids(cls, value) -> list[str]:
+        return cls._clean_string_list(value)
+
+    @classmethod
+    def _to_bool(cls, value, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("false", "0", "no", "off", ""):
+                return False
+            if normalized in ("true", "1", "yes", "on"):
+                return True
+        return bool(value)
+
+    @classmethod
+    def normalize_model_route(cls, route: dict) -> dict | None:
+        if not isinstance(route, dict):
+            return None
+        entries_raw = cls._loads_json(route.get("entries"), [])
+        if not isinstance(entries_raw, list):
+            entries_raw = []
+        if not entries_raw:
+            provider = str(route.get("provider") or "").strip()
+            account = str(route.get("account") or route.get("username") or "").strip()
+            if provider or account:
+                entries_raw = [{"provider": provider, "account": account}]
+        entries = []
+        for entry in entries_raw:
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            account = str(entry.get("account") or entry.get("username") or "").strip()
+            if provider:
+                entries.append({"provider": provider, "account": account})
+        model = str(route.get("model") or "").strip()
+        if not model or not entries:
+            return None
+        route_id = str(route.get("id") or "").strip() or secrets.token_hex(6)
+        return {
+            "id": route_id,
+            "enabled": cls._to_bool(route.get("enabled"), True),
+            "model": model,
+            "entries": entries,
+            "use_all_api_keys": cls._to_bool(route.get("use_all_api_keys"), True),
+            "api_key_ids": cls._clean_key_ids(route.get("api_key_ids", [])),
+            "api_key_names": cls._clean_string_list(route.get("api_key_names", [])),
+        }
+
+    @classmethod
+    def normalize_model_group(cls, name: str, group: dict) -> dict | None:
+        if not isinstance(group, dict):
+            return None
+        group_name = str(group.get("name") or name or "").strip()
+        models = cls._clean_string_list(group.get("models", []))
+        if not group_name or not models:
+            return None
+        return {
+            "name": group_name,
+            "enabled": cls._to_bool(group.get("enabled"), True),
+            "remark": str(group.get("remark") or "").strip(),
+            "hidden_in_admin": cls._to_bool(group.get("hidden_in_admin"), False),
+            "extra_cache": cls._to_bool(group.get("extra_cache"), False),
+            "models": models,
+            "provider_whitelist": cls._clean_string_list(group.get("provider_whitelist", [])),
+            "provider_blacklist": cls._clean_string_list(group.get("provider_blacklist", [])),
+            "use_all_api_keys": cls._to_bool(group.get("use_all_api_keys"), True),
+            "api_key_ids": cls._clean_key_ids(group.get("api_key_ids", [])),
+            "api_key_names": cls._clean_string_list(group.get("api_key_names", [])),
+        }
+
+    @classmethod
+    def _model_route_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["entries"] = cls._loads_json(d.get("entries"), [])
+        d["api_key_ids"] = cls._loads_json(d.get("api_key_ids"), [])
+        d["api_key_names"] = cls._loads_json(d.get("api_key_names"), [])
+        return {k: d[k] for k in ("id", "enabled", "model", "entries", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    def _model_group_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        for field in ("models", "provider_whitelist", "provider_blacklist", "api_key_ids", "api_key_names"):
+            d[field] = cls._loads_json(d.get(field), [])
+        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    async def _refresh_model_routing_cache(cls):
+        try:
+            import config
+            if hasattr(config.Config, "refresh_model_routing_cache"):
+                await config.Config.refresh_model_routing_cache()
+        except Exception:
+            return
+
+    @classmethod
+    async def list_model_routes(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY created_at ASC, id")
+        return [cls._model_route_row(row) for row in rows]
+
+    @classmethod
+    async def get_model_route(cls, route_id: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes WHERE id=$1", route_id)
+        return cls._model_route_row(row)
+
+    @classmethod
+    async def upsert_model_route(cls, data: dict, route_id: str | None = None) -> dict:
+        payload = dict(data or {})
+        if route_id:
+            payload["id"] = route_id
+        normalized = cls.normalize_model_route(payload)
+        if normalized is None:
+            raise ValueError("model route model and entries are required")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    model=EXCLUDED.model,
+                    entries=EXCLUDED.entries,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["id"],
+                normalized["enabled"],
+                normalized["model"],
+                cls._dumps(normalized["entries"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+        result = cls._model_route_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
+
+    @classmethod
+    async def delete_model_route(cls, route_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_routes WHERE id=$1", route_id)
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
+
+    @classmethod
+    async def list_model_groups(cls) -> dict[str, dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups ORDER BY updated_at DESC, name")
+        return {row["name"]: cls._model_group_row(row) for row in rows}
+
+    @classmethod
+    async def get_model_group(cls, name: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups WHERE name=$1", name)
+        return cls._model_group_row(row)
+
+    @classmethod
+    async def upsert_model_group(cls, name: str, data: dict) -> dict:
+        normalized = cls.normalize_model_group(name, data or {})
+        if normalized is None:
+            raise ValueError("model group name and models are required")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                ON CONFLICT(name) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    remark=EXCLUDED.remark,
+                    hidden_in_admin=EXCLUDED.hidden_in_admin,
+                    extra_cache=EXCLUDED.extra_cache,
+                    models=EXCLUDED.models,
+                    provider_whitelist=EXCLUDED.provider_whitelist,
+                    provider_blacklist=EXCLUDED.provider_blacklist,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["name"],
+                normalized["enabled"],
+                normalized["remark"],
+                normalized["hidden_in_admin"],
+                normalized["extra_cache"],
+                cls._dumps(normalized["models"]),
+                cls._dumps(normalized["provider_whitelist"]),
+                cls._dumps(normalized["provider_blacklist"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+            if normalized["name"] != name:
+                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+        result = cls._model_group_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
+
+    @classmethod
+    async def delete_model_group(cls, name: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
+
+    @classmethod
+    async def migrate_model_routing_from_app_config(cls) -> dict:
+        async with cls.pool.acquire() as conn:
+            route_count = await conn.fetchval("SELECT COUNT(*) FROM model_routes")
+            group_count = await conn.fetchval("SELECT COUNT(*) FROM model_groups")
+            migrate_routes = (route_count or 0) == 0
+            migrate_groups = (group_count or 0) == 0
+            if not migrate_routes and not migrate_groups:
+                return {"routes": 0, "groups": 0}
+
+            rows = await conn.fetch("SELECT data FROM app_config WHERE key='main'")
+            if not rows:
+                return {"routes": 0, "groups": 0}
+            data = cls._loads_json(rows[0]["data"], {})
+            if not isinstance(data, dict):
+                return {"routes": 0, "groups": 0}
+
+            model_routes_data = data.get("model_routes", {})
+            if isinstance(model_routes_data, dict):
+                routes_raw = model_routes_data.get("routes", [])
+            elif isinstance(model_routes_data, list):
+                routes_raw = model_routes_data
+            else:
+                routes_raw = []
+            model_groups_data = data.get("model_groups", {})
+            if isinstance(model_groups_data, dict) and isinstance(model_groups_data.get("groups"), dict):
+                groups_raw = model_groups_data.get("groups", {})
+            elif isinstance(model_groups_data, dict):
+                groups_raw = model_groups_data
+            elif isinstance(model_groups_data, list):
+                groups_raw = {group.get("name"): group for group in model_groups_data if isinstance(group, dict)}
+            else:
+                groups_raw = {}
+
+            migrated_routes = 0
+            if migrate_routes:
+                for raw_route in routes_raw:
+                    route = cls.normalize_model_route(raw_route)
+                    if not route:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        route["id"],
+                        route["enabled"],
+                        route["model"],
+                        cls._dumps(route["entries"]),
+                        route["use_all_api_keys"],
+                        cls._dumps(route["api_key_ids"]),
+                        cls._dumps(route["api_key_names"]),
+                    )
+                    migrated_routes += 1
+
+            migrated_groups = 0
+            if migrate_groups:
+                for raw_name, raw_group in groups_raw.items():
+                    group = cls.normalize_model_group(raw_name, raw_group)
+                    if not group:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                        ON CONFLICT(name) DO NOTHING
+                        """,
+                        group["name"],
+                        group["enabled"],
+                        group["remark"],
+                        group["hidden_in_admin"],
+                        group["extra_cache"],
+                        cls._dumps(group["models"]),
+                        cls._dumps(group["provider_whitelist"]),
+                        cls._dumps(group["provider_blacklist"]),
+                        group["use_all_api_keys"],
+                        cls._dumps(group["api_key_ids"]),
+                        cls._dumps(group["api_key_names"]),
+                    )
+                    migrated_groups += 1
+
+        if migrated_routes or migrated_groups:
+            logger.info(f"已迁移 {migrated_routes} 条模型路由、{migrated_groups} 个模型组到新表")
+        return {"routes": migrated_routes, "groups": migrated_groups}
 
     @classmethod
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
