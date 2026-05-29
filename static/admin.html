@@ -2028,12 +2028,61 @@ function moveRouteEntry(btn, dir) {
   if (sibling) row.parentNode.insertBefore(dir < 0 ? row : sibling, dir < 0 ? sibling : row);
 }
 
+function providerSupportsModel(provider, model) {
+  if (!model) return false;
+  return (provider.models || []).some(m => channelModelId(m) === model);
+}
+
+function routeChannelRows(route) {
+  const providers = ((window._modelRoutingMeta || {}).providers || []);
+  const model = route.model || '';
+  const supportedProviders = providers.filter(p => providerSupportsModel(p, model));
+  const entries = Array.isArray(route.entries) ? route.entries : [];
+  const enabledNames = new Set(entries.map(e => e.provider).filter(Boolean));
+  const byName = new Map(supportedProviders.map(p => [p.name, p]));
+  const ordered = [];
+  entries.forEach(entry => {
+    const provider = byName.get(entry.provider);
+    if (provider && !ordered.some(p => p.name === provider.name)) ordered.push(provider);
+  });
+  supportedProviders.forEach(provider => {
+    if (!ordered.some(p => p.name === provider.name)) ordered.push(provider);
+  });
+  route.__defaultAllChannels = entries.length === 0;
+  return ordered.map((provider, index) => {
+    const enabled = route.__defaultAllChannels || enabledNames.has(provider.name);
+    const accountCount = (provider.accounts || []).length;
+    return `<tr class="route-channel-row" data-provider="${escAttr(provider.name)}" style="border-bottom:1px solid var(--border)">
+      <td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td>
+      <td style="padding:7px">${toggleHtml(enabled, `routeChannelEnabled_${index}`, 'on')}<input class="route-channel-enabled" type="hidden" value="${enabled ? 'true' : 'false'}"></td>
+      <td style="padding:7px;font-family:var(--fontM)">${esc(provider.name)}</td>
+      <td style="padding:7px;color:var(--text2)">账号 ${accountCount}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="empty">没有支持该模型的渠道</td></tr>';
+}
+
+function bindRouteChannelSwitches() {
+  document.querySelectorAll('#routeChannelBody .route-channel-row').forEach(row => {
+    const checkbox = row.querySelector('.switch input');
+    const hidden = row.querySelector('.route-channel-enabled');
+    if (checkbox && hidden) checkbox.onchange = () => { hidden.value = checkbox.checked ? 'true' : 'false'; };
+  });
+}
+
+function collectRouteChannelEntries() {
+  return [...document.querySelectorAll('#routeChannelBody .route-channel-row')]
+    .filter(row => row.querySelector('.route-channel-enabled')?.value === 'true')
+    .map(row => ({provider: row.dataset.provider, account: ''}))
+    .filter(entry => entry.provider);
+}
+
 function openRouteDetail(i) {
   const route = window._modelRoutes[i];
-  openModal('模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label><input id="rdModel" list="rdModelList" value="${escAttr(route.model || '')}" placeholder="输入或选择模型"><datalist id="rdModelList">${modelDatalistOptions()}</datalist></div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>渠道 / 账号顺序</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">渠道</th><th style="padding:7px">账号</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="routeEntryBody">${(route.entries || []).map(routeEntryRow).join('') || routeEntryRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('routeEntryBody').insertAdjacentHTML('beforeend', routeEntryRow())">+ 增加顺序项</button></div>`, async () => {
-    window._modelRoutes[i] = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: [...document.querySelectorAll('#routeEntryBody tr')].map(tr => ({provider: tr.querySelector('.re-provider').value.trim(), account: tr.querySelector('.re-account').value.trim()})).filter(e => e.provider), ...readApiKeyScope()};
+  openModal('模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label><input id="rdModel" list="rdModelList" value="${escAttr(route.model || '')}" placeholder="输入或选择模型"><datalist id="rdModelList">${modelDatalistOptions()}</datalist></div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div>`, async () => {
+    window._modelRoutes[i] = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     await saveModelRouting();
   });
+  setTimeout(bindRouteChannelSwitches, 0);
 }
 
 function refreshModelRoutingTables() {

@@ -275,3 +275,28 @@ def test_channel_sort_direction_only_applies_to_primary_comparison():
     assert "return sortDir === 'asc' ? primaryResult : -primaryResult;" in body
     assert "return String(a.name || '').localeCompare(String(b.name || ''));" in body
     assert "sortDir === 'asc' ? result : -result" not in body
+
+
+def test_route_detail_uses_supported_channel_switches_not_manual_entry_add_delete():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "routeChannelRows" in body
+    assert "支持该模型的渠道" in body
+    assert "+ 增加顺序项" not in body
+    assert "re-account" not in body
+
+
+def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enabled():
+    html = admin_html()
+
+    assert "function routeChannelRows(" in html
+    assert "function collectRouteChannelEntries(" in html
+    rows_body = function_body(html, "routeChannelRows")
+    collect_body = function_body(html, "collectRouteChannelEntries")
+
+    assert "supportedProviders" in rows_body
+    assert "route.entries" in rows_body
+    assert "route.__defaultAllChannels" in rows_body
+    assert "route-channel-enabled" in rows_body
+    assert "route-channel-row" in collect_body
