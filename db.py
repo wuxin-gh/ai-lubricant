@@ -548,7 +548,7 @@ class PostgresClient:
         base.update({
             "enabled": row["enabled"],
             "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
-            "updated_at": row["updated_at"],
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
         })
         return cls._merge_provider(base, accounts)
 
@@ -662,7 +662,7 @@ class PostgresClient:
                 base.update({
                     "enabled": row["enabled"],
                     "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
-                    "updated_at": row["updated_at"],
+                    "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
                 })
                 providers[row["name"]] = cls._merge_provider(base, await cls._fetch_provider_accounts(conn, row["name"]))
         return providers

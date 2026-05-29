@@ -178,6 +178,11 @@ def _provider_updated_at_ts(cfg: dict) -> float:
     raw = cfg.get("updated_at_ts", cfg.get("updated_at", 0))
     if isinstance(raw, datetime):
         return raw.timestamp()
+    if isinstance(raw, str):
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
     try:
         return float(raw or 0)
     except (TypeError, ValueError):

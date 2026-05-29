@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -163,6 +164,30 @@ def test_provider_updated_at_ts_accepts_utc_datetime():
     updated_at = datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc)
 
     assert admin._provider_updated_at_ts({"updated_at": updated_at}) == updated_at.timestamp()
+
+
+def test_provider_updated_at_ts_accepts_iso_string_timestamp():
+    updated_at = datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc)
+
+    assert admin._provider_updated_at_ts({"updated_at": updated_at.isoformat()}) == updated_at.timestamp()
+
+
+def test_db_provider_config_source_serializes_updated_at_before_returning_config():
+    db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
+    get_start = db_source.index("async def get_provider_config")
+    list_start = db_source.index("async def list_provider_configs")
+    list_end = db_source.index("async def list_balance_methods", list_start)
+
+    provider_config_source = db_source[get_start:list_end]
+
+    assert '"updated_at": row["updated_at"].isoformat()' in provider_config_source
+    assert '"updated_at": row["updated_at"],' not in provider_config_source
+
+
+def test_provider_config_with_iso_updated_at_is_json_serializable():
+    config = {"updated_at": datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc).isoformat()}
+
+    json.dumps(config)
 
 
 def test_db_provider_config_list_query_selects_updated_at():
