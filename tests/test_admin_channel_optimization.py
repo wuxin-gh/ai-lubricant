@@ -302,23 +302,28 @@ def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enab
     assert "route-channel-row" in collect_body
 
 
-def test_collect_route_entries_for_save_preserves_default_all_until_user_edits():
+def test_collect_route_entries_for_save_does_not_serialize_default_all_as_empty_entries():
     html = admin_html()
 
-    assert "function collectRouteEntriesForSave(" in html
-    body = function_body(html, "collectRouteEntriesForSave")
-
-    assert "route.__defaultAllChannels" in body
-    assert "dataset.userEdited" in body
-    assert "return []" in body
-    assert "collectRouteChannelEntries()" in body
+    if "function collectRouteEntriesForSave(" in html:
+        body = function_body(html, "collectRouteEntriesForSave")
+        assert "return []" not in body
+        assert "collectRouteChannelEntries()" in body
 
 
-def test_open_route_detail_saves_with_default_all_aware_collector():
+def test_open_route_detail_saves_displayed_enabled_channel_entries():
     html = admin_html()
     body = function_body(html, "openRouteDetail")
 
-    assert "collectRouteEntriesForSave(route)" in body
+    assert "entries: collectRouteChannelEntries()" in body or "entries: collectRouteEntriesForSave(route)" in body
+
+
+def test_open_route_detail_refreshes_supported_channels_on_model_change_not_input():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "modelInput.oninput" not in body
+    assert "modelInput.onchange = () => refreshRouteChannelBody(route)" in body
 
 
 def test_route_channel_switch_binding_uses_toggle_markup():

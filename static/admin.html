@@ -2097,23 +2097,16 @@ function collectRouteChannelEntries() {
     .filter(entry => entry.provider);
 }
 
-function collectRouteEntriesForSave(route) {
-  const body = document.getElementById('routeChannelBody');
-  if (route.__defaultAllChannels && body?.dataset.userEdited !== 'true') return [];
-  return collectRouteChannelEntries();
-}
-
 function openRouteDetail(i) {
   const route = window._modelRoutes[i];
   openModal('模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label><input id="rdModel" list="rdModelList" value="${escAttr(route.model || '')}" placeholder="输入或选择模型"><datalist id="rdModelList">${modelDatalistOptions()}</datalist></div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div>`, async () => {
-    window._modelRoutes[i] = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteEntriesForSave(route), ...readApiKeyScope()};
+    window._modelRoutes[i] = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     await saveModelRouting();
   });
   setTimeout(() => {
     const modelInput = document.getElementById('rdModel');
     if (modelInput) {
       modelInput.onchange = () => refreshRouteChannelBody(route);
-      modelInput.oninput = () => refreshRouteChannelBody(route);
     }
     bindRouteChannelSwitches();
   }, 0);
