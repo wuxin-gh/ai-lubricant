@@ -254,6 +254,11 @@ class Config:
                 return dict(route)
         return None
 
+    @classmethod
+    def get_tokenizer_rules(cls) -> list[dict]:
+        rules = cls._load().get("tokenizer", {}).get("rules", [])
+        return rules if isinstance(rules, list) else []
+
     # ==================== Providers ====================
     @classmethod
     def get_providers(cls) -> dict:
