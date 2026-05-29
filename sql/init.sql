@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS request_logs (
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
     retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
     request_body JSONB,
     router_request_body JSONB,
@@ -92,11 +93,15 @@ CREATE TABLE IF NOT EXISTS request_logs (
     response_body JSONB,
     request_headers JSONB,
     response_headers JSONB,
+    upstream_status TEXT,
     error TEXT
 );
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS parent_request_id TEXT;
@@ -109,6 +114,9 @@ ALTER TABLE request_logs
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS response_headers JSONB;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS upstream_status TEXT;
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS router_request_body JSONB;

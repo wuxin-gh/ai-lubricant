@@ -2453,12 +2453,12 @@ function renderRetryPathPanel(retryPath, currentLogId=null) {
     const model = x.routed_model || x.model || x.requested_model || '?';
     const requestId = x.request_id || '';
     const logId = x.log_id || null;
-    const ok = x.ok !== false && x.status !== 'error' && x.status !== 'empty_non_stream';
+    const ok = x.ok !== false && !['error', 'empty_non_stream', 'cancelled'].includes(x.status);
     const body = renderLogJson(x);
     const arrow = i > 0 ? '<span style="color:var(--text2);margin-right:6px">→</span>' : '';
     const requestIdHtml = requestId
-      ? (logId && logId !== currentLogId
-          ? `<button class="btn sm ghost" style="font-family:var(--fontM);font-size:11px;padding:1px 6px" onclick="event.stopPropagation();showRequestLogDetail(${logId})">${esc(requestId)}</button>`
+      ? (logId && String(logId) !== String(currentLogId)
+          ? `<button class="btn sm ghost" style="font-family:var(--fontM);font-size:11px;padding:1px 6px" onclick="event.stopPropagation();showRequestLogDetail('${escAttr(String(logId))}')">${esc(requestId)}</button>`
           : `<span class="tag" style="font-family:var(--fontM);font-size:11px">${esc(requestId)}</span>`)
       : '';
     const title = `${arrow}<span class="tag ${ok?'on':'err'}">${esc(ok ? '成功' : '失败')}</span>${requestIdHtml}<span>${esc(provider)} / ${esc(account)} / ${esc(model)}</span>`;
