@@ -637,6 +637,55 @@ async def update_main_config(data: dict, token: str = Header(None, alias="Author
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _clean_tokenizer_rules(data) -> list[dict]:
+    if not isinstance(data, list):
+        raise HTTPException(status_code=400, detail="tokenizer rules 必须是数组")
+    cleaned = []
+    for idx, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则必须是对象")
+        name = str(item.get("name") or f"rule-{idx + 1}").strip()
+        pattern = str(item.get("pattern") or "").strip()
+        if not pattern:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则缺少 pattern")
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则正则无效: {e}")
+        tokenizer_type = str(item.get("type") or "chars").strip().lower()
+        rule = {"name": name, "enabled": item.get("enabled") is not False, "pattern": pattern, "type": tokenizer_type}
+        if tokenizer_type == "tiktoken":
+            rule["encoding"] = str(item.get("encoding") or "cl100k_base").strip() or "cl100k_base"
+        elif tokenizer_type == "chars":
+            try:
+                chars_per_token = float(item.get("chars_per_token") or 2)
+            except (TypeError, ValueError):
+                chars_per_token = 2
+            rule["chars_per_token"] = chars_per_token if chars_per_token > 0 else 2
+        else:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则 type 只能是 chars 或 tiktoken")
+        cleaned.append(rule)
+    return cleaned
+
+
+@router.get("/config/main/tokenizer-rules")
+async def get_tokenizer_rules(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    rules = (cfg.get("tokenizer") or {}).get("rules") or []
+    return {"rules": rules if isinstance(rules, list) else []}
+
+
+@router.put("/config/main/tokenizer-rules")
+async def update_tokenizer_rules(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    rules = _clean_tokenizer_rules((data or {}).get("rules"))
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("tokenizer", {})["rules"] = rules
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "rules": rules}
+
+
 @router.put("/config/main/server")
 async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -980,7 +1029,6 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = await _read_json_async(CONFIG_FILE)
     provider_configs = config.Config.get_providers()
     providers = []
     for name in _provider_names():
@@ -992,13 +1040,138 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
             "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
         })
     api_keys = await PostgresClient.list_api_keys()
+    routes = await PostgresClient.list_model_routes()
+    groups = await PostgresClient.list_model_groups()
     return {
-        "model_routes": {"routes": cfg.get("model_routes", {}).get("routes", [])},
-        "model_groups": {"groups": cfg.get("model_groups", {}).get("groups", {})},
+        "model_routes": {"routes": routes},
+        "model_groups": {"groups": groups},
         "providers": providers,
         "models": _routing_models_metadata(),
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
+
+
+async def _after_model_routing_write():
+    await config.Config.refresh_model_routing_cache()
+    asyncio.create_task(ModelClientPool.refresh_models())
+
+
+async def _validate_model_route_write(route: dict, route_id: str | None = None):
+    routes = [dict(r) for r in await PostgresClient.list_model_routes() if r.get("id") != route_id]
+    candidate = dict(route or {})
+    if route_id:
+        candidate["id"] = route_id
+    routes.append(candidate)
+    await _validate_model_routing(routes, await PostgresClient.list_model_groups())
+
+
+async def _validate_model_group_write(name: str, group: dict):
+    groups = dict(await PostgresClient.list_model_groups())
+    groups.pop(name, None)
+    candidate = dict(group or {})
+    candidate["name"] = candidate.get("name") or name
+    groups[candidate["name"]] = candidate
+    await _validate_model_routing(await PostgresClient.list_model_routes(), groups)
+
+
+@router.post("/model-routes")
+async def create_model_route(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    try:
+        await _validate_model_route_write(data, None)
+        route = await PostgresClient.upsert_model_route(data, None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "create_model_route", "model_route", route.get("id"), None, route)
+    return {"ok": True, "model_route": route}
+
+
+@router.put("/model-routes/{route_id}")
+async def update_model_route(route_id: str, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_route = await PostgresClient.get_model_route(route_id)
+    if not old_route:
+        raise HTTPException(status_code=404, detail="model route not found")
+    try:
+        await _validate_model_route_write(data, route_id)
+        route = await PostgresClient.upsert_model_route(data, route_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "update_model_route", "model_route", route_id, old_route, route)
+    return {"ok": True, "model_route": route}
+
+
+@router.delete("/model-routes/{route_id}")
+async def delete_model_route(route_id: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_route = await PostgresClient.get_model_route(route_id)
+    if not old_route:
+        raise HTTPException(status_code=404, detail="model route not found")
+    deleted = await PostgresClient.delete_model_route(route_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="model route not found")
+    await _after_model_routing_write()
+    await _log_operation(token, "delete_model_route", "model_route", route_id, old_route, None)
+    return {"ok": True}
+
+
+@router.post("/model-groups")
+async def create_model_group(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    name = (data or {}).get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="model group name required")
+    name = name.strip()
+    if await PostgresClient.get_model_group(name):
+        raise HTTPException(status_code=409, detail="model group already exists")
+    try:
+        await _validate_model_group_write(name, data)
+        group = await PostgresClient.upsert_model_group(name, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "create_model_group", "model_group", group.get("name", name), None, group)
+    return {"ok": True, "model_group": group}
+
+
+@router.put("/model-groups/{name}")
+async def update_model_group(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_group = await PostgresClient.get_model_group(name)
+    if not old_group:
+        raise HTTPException(status_code=404, detail="model group not found")
+    new_name = (data or {}).get("name", name)
+    if not isinstance(new_name, str) or not new_name.strip():
+        raise HTTPException(status_code=400, detail="model group name required")
+    new_name = new_name.strip()
+    if new_name != name and await PostgresClient.get_model_group(new_name):
+        raise HTTPException(status_code=409, detail="model group already exists")
+    payload = dict(data or {})
+    payload["name"] = new_name
+    try:
+        await _validate_model_group_write(name, payload)
+        group = await PostgresClient.upsert_model_group(name, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await _after_model_routing_write()
+    await _log_operation(token, "update_model_group", "model_group", name, old_group, group)
+    return {"ok": True, "model_group": group}
+
+
+@router.delete("/model-groups/{name}")
+async def delete_model_group(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_group = await PostgresClient.get_model_group(name)
+    if not old_group:
+        raise HTTPException(status_code=404, detail="model group not found")
+    deleted = await PostgresClient.delete_model_group(name)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="model group not found")
+    await _after_model_routing_write()
+    await _log_operation(token, "delete_model_group", "model_group", name, old_group, None)
+    return {"ok": True}
 
 
 @router.put("/model-routing")
@@ -1035,33 +1208,42 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             **scope,
         })
 
+    existing_routes = await PostgresClient.list_model_routes()
+    existing_groups = await PostgresClient.list_model_groups()
+    existing_route_ids = {r.get("id") for r in existing_routes if r.get("id")}
+    existing_group_names = set(existing_groups.keys())
+
     normalized_groups = {}
     for name, group in groups.items():
         scope = _normalize_key_scope(group, api_keys)
         whitelist = [p.strip() for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p.strip()]
         blacklist = [p.strip() for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p.strip()]
+        existing_group = existing_groups.get(name.strip(), {})
         normalized_groups[name.strip()] = {
-            "enabled": group.get("enabled", True),
-            "remark": (group.get("remark") or group.get("display_name") or "").strip() if isinstance(group.get("remark") or group.get("display_name") or "", str) else "",
-            "hidden_in_admin": bool(group.get("hidden_in_admin")),
-            "extra_cache": bool(group.get("extra_cache")),
+            "enabled": group.get("enabled", existing_group.get("enabled", True)),
+            "remark": group.get("remark", existing_group.get("remark", "")),
+            "hidden_in_admin": group.get("hidden_in_admin", existing_group.get("hidden_in_admin", False)),
+            "extra_cache": group.get("extra_cache", existing_group.get("extra_cache", False)),
             "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
             "provider_whitelist": whitelist,
             "provider_blacklist": blacklist,
             **scope,
         }
 
-    cfg = await _read_json_async(CONFIG_FILE)
-    old_data = {
-        "model_routes": cfg.get("model_routes", {}),
-        "model_groups": cfg.get("model_groups", {}),
-    }
-    cfg["model_routes"] = {"routes": normalized_routes}
-    cfg["model_groups"] = {"groups": normalized_groups}
-    await _write_json_async(CONFIG_FILE, cfg)
-    asyncio.create_task(ModelClientPool.refresh_models())
-    await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, {"model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]})
-    return {"ok": True, "model_routes": cfg["model_routes"], "model_groups": cfg["model_groups"]}
+    for route in normalized_routes:
+        await PostgresClient.upsert_model_route(route, route.get("id"))
+    for route_id in existing_route_ids - {r.get("id") for r in normalized_routes if r.get("id")}:
+        await PostgresClient.delete_model_route(route_id)
+    for name, group in normalized_groups.items():
+        await PostgresClient.upsert_model_group(name, {"name": name, **group})
+    for name in existing_group_names - set(normalized_groups.keys()):
+        await PostgresClient.delete_model_group(name)
+
+    await _after_model_routing_write()
+    old_data = {"model_routes": {"routes": existing_routes}, "model_groups": {"groups": existing_groups}}
+    new_data = {"model_routes": {"routes": normalized_routes}, "model_groups": {"groups": normalized_groups}}
+    await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, new_data)
+    return {"ok": True, **new_data}
 
 
 # ==================== Provider 查询接口 ====================
@@ -1955,7 +2137,7 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
     可选 provider_name 用于精确指定渠道，避免同名 username 跨渠道首匹配命中错误的 provider。
     """
     await _require_admin(token)
-    usage = await PostgresClient.account_daily_usage(username)
+    usage = await PostgresClient.account_daily_usage(username, provider_name or None)
     daily_remaining = None
     daily_limit = None
     model_daily_remaining: dict = {}
@@ -2229,7 +2411,7 @@ def _model_market_payload(metadata_payload: dict) -> dict:
 @router.get("/model-metadata")
 async def list_model_metadata(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    payload = await _mm.list_metadata_async()
+    payload = await _mm.list_metadata_from_db_async()
     return _model_market_payload(payload)
 
 

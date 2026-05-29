@@ -92,3 +92,37 @@ def test_final_openai_payload_context_check_counts_converted_system_message():
     assert exc.value.status_code == 400
     assert exc.value.detail["error"]["code"] == "context_too_large"
     assert "messages" in exc.value.detail["error"]["param"]
+
+
+def test_tokenizer_builtin_chars_fallback():
+    assert main._estimate_request_part_tokens("unknown-model", "x" * 20) == 10
+
+
+def test_tokenizer_tiktoken_falls_back_to_chars_when_package_missing(monkeypatch):
+    monkeypatch.setattr(main.config.Config, "get_tokenizer_rules", lambda: [{
+        "name": "openai",
+        "enabled": True,
+        "pattern": "^gpt-",
+        "type": "tiktoken",
+        "encoding": "cl100k_base",
+    }])
+    real_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "tiktoken":
+            raise ImportError("missing tiktoken")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    assert main._estimate_request_part_tokens("gpt-test", "x" * 20) == 10
+
+
+def test_tokenizer_custom_rule_priority(monkeypatch):
+    monkeypatch.setattr(main.config.Config, "get_tokenizer_rules", lambda: [{
+        "name": "business gpt alias",
+        "enabled": True,
+        "pattern": "^gpt-5\\.5$",
+        "type": "chars",
+        "chars_per_token": 10,
+    }])
+    assert main._estimate_request_part_tokens("gpt-5.5", "x" * 100) == 10

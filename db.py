@@ -45,6 +45,7 @@ class PostgresClient:
         await cls.create_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
+        await cls.migrate_model_routing_from_app_config()
         await cls.migrate_limit_policies_from_provider_configs()
         logger.info("postgres 连接成功")
 
@@ -117,6 +118,7 @@ class PostgresClient:
                     response_body JSONB,
                     request_headers JSONB,
                     response_headers JSONB,
+                    upstream_status TEXT,
                     error TEXT
                 )
             """)
@@ -126,6 +128,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_request_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_status TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
@@ -210,6 +213,40 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
+
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS model_routes (
+                    id TEXT PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    model TEXT NOT NULL DEFAULT '',
+                    entries JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    use_all_api_keys BOOLEAN NOT NULL DEFAULT true,
+                    api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_model ON model_routes(model)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_enabled ON model_routes(enabled)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS model_groups (
+                    name TEXT PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    remark TEXT NOT NULL DEFAULT '',
+                    hidden_in_admin BOOLEAN NOT NULL DEFAULT false,
+                    extra_cache BOOLEAN NOT NULL DEFAULT false,
+                    models JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    use_all_api_keys BOOLEAN NOT NULL DEFAULT true,
+                    api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_groups_enabled ON model_groups(enabled)")
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS balance_methods (
@@ -824,9 +861,9 @@ class PostgresClient:
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
                     prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path,
                     request_body, router_request_body, router_response_body, response_body,
-                    request_headers, response_headers, error
+                    request_headers, response_headers, upstream_status, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28
                 )
                 """,
                 data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
@@ -841,7 +878,7 @@ class PostgresClient:
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
-                data.get("error"),
+                data.get("upstream_status"), data.get("error"),
             )
 
     @classmethod
@@ -876,8 +913,9 @@ class PostgresClient:
             total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
-                SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
+                SELECT id, request_id, parent_request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
+                       upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        jsonb_array_length(COALESCE(retry_path, '[]'::jsonb)) AS retry_count,
                        error IS NOT NULL AND error <> '' AS has_error,
@@ -894,32 +932,376 @@ class PostgresClient:
             result_rows.append(dict(row))
         return {"total": total, "rows": result_rows}
 
-    @staticmethod
-    def _loads_json(value, default=None):
+    @classmethod
+    def _loads_json(cls, value, default=None):
         if value is None:
+            if isinstance(default, (dict, list)):
+                return default.copy()
             return default
         if isinstance(value, str):
             try:
                 return json.loads(value)
             except json.JSONDecodeError:
+                if isinstance(default, (dict, list)):
+                    return default.copy()
                 return default
+        if isinstance(value, (dict, list)):
+            return value.copy()
         return value
+
+    @classmethod
+    def _clean_string_list(cls, value) -> list[str]:
+        items = cls._loads_json(value, [])
+        if not isinstance(items, list):
+            return []
+        cleaned = []
+        for item in items:
+            text = str(item).strip() if item is not None else ""
+            if text and text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+    @classmethod
+    def _clean_key_ids(cls, value) -> list[str]:
+        return cls._clean_string_list(value)
+
+    @classmethod
+    def _to_bool(cls, value, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("false", "0", "no", "off", ""):
+                return False
+            if normalized in ("true", "1", "yes", "on"):
+                return True
+        return bool(value)
+
+    @classmethod
+    def normalize_model_route(cls, route: dict) -> dict | None:
+        if not isinstance(route, dict):
+            return None
+        entries_raw = cls._loads_json(route.get("entries"), [])
+        if not isinstance(entries_raw, list):
+            entries_raw = []
+        if not entries_raw:
+            provider = str(route.get("provider") or "").strip()
+            account = str(route.get("account") or route.get("username") or "").strip()
+            if provider or account:
+                entries_raw = [{"provider": provider, "account": account}]
+        entries = []
+        for entry in entries_raw:
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            account = str(entry.get("account") or entry.get("username") or "").strip()
+            if provider:
+                entries.append({"provider": provider, "account": account})
+        model = str(route.get("model") or "").strip()
+        if not model or not entries:
+            return None
+        route_id = str(route.get("id") or "").strip() or secrets.token_hex(6)
+        return {
+            "id": route_id,
+            "enabled": cls._to_bool(route.get("enabled"), True),
+            "model": model,
+            "entries": entries,
+            "use_all_api_keys": cls._to_bool(route.get("use_all_api_keys"), True),
+            "api_key_ids": cls._clean_key_ids(route.get("api_key_ids", [])),
+            "api_key_names": cls._clean_string_list(route.get("api_key_names", [])),
+        }
+
+    @classmethod
+    def normalize_model_group(cls, name: str, group: dict) -> dict | None:
+        if not isinstance(group, dict):
+            return None
+        group_name = str(group.get("name") or name or "").strip()
+        models = cls._clean_string_list(group.get("models", []))
+        if not group_name or not models:
+            return None
+        return {
+            "name": group_name,
+            "enabled": cls._to_bool(group.get("enabled"), True),
+            "remark": str(group.get("remark") or "").strip(),
+            "hidden_in_admin": cls._to_bool(group.get("hidden_in_admin"), False),
+            "extra_cache": cls._to_bool(group.get("extra_cache"), False),
+            "models": models,
+            "provider_whitelist": cls._clean_string_list(group.get("provider_whitelist", [])),
+            "provider_blacklist": cls._clean_string_list(group.get("provider_blacklist", [])),
+            "use_all_api_keys": cls._to_bool(group.get("use_all_api_keys"), True),
+            "api_key_ids": cls._clean_key_ids(group.get("api_key_ids", [])),
+            "api_key_names": cls._clean_string_list(group.get("api_key_names", [])),
+        }
+
+    @classmethod
+    def _model_route_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["entries"] = cls._loads_json(d.get("entries"), [])
+        d["api_key_ids"] = cls._loads_json(d.get("api_key_ids"), [])
+        d["api_key_names"] = cls._loads_json(d.get("api_key_names"), [])
+        return {k: d[k] for k in ("id", "enabled", "model", "entries", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    def _model_group_row(cls, row) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        for field in ("models", "provider_whitelist", "provider_blacklist", "api_key_ids", "api_key_names"):
+            d[field] = cls._loads_json(d.get(field), [])
+        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names")}
+
+    @classmethod
+    async def _refresh_model_routing_cache(cls):
+        try:
+            import config
+            if hasattr(config.Config, "refresh_model_routing_cache"):
+                await config.Config.refresh_model_routing_cache()
+        except Exception:
+            return
+
+    @classmethod
+    async def list_model_routes(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY created_at ASC, id")
+        return [cls._model_route_row(row) for row in rows]
+
+    @classmethod
+    async def get_model_route(cls, route_id: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes WHERE id=$1", route_id)
+        return cls._model_route_row(row)
+
+    @classmethod
+    async def upsert_model_route(cls, data: dict, route_id: str | None = None) -> dict:
+        payload = dict(data or {})
+        if route_id:
+            payload["id"] = route_id
+        normalized = cls.normalize_model_route(payload)
+        if normalized is None:
+            raise ValueError("model route model and entries are required")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    model=EXCLUDED.model,
+                    entries=EXCLUDED.entries,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["id"],
+                normalized["enabled"],
+                normalized["model"],
+                cls._dumps(normalized["entries"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+        result = cls._model_route_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
+
+    @classmethod
+    async def delete_model_route(cls, route_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_routes WHERE id=$1", route_id)
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
+
+    @classmethod
+    async def list_model_groups(cls) -> dict[str, dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups ORDER BY updated_at DESC, name")
+        return {row["name"]: cls._model_group_row(row) for row in rows}
+
+    @classmethod
+    async def get_model_group(cls, name: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names FROM model_groups WHERE name=$1", name)
+        return cls._model_group_row(row)
+
+    @classmethod
+    async def upsert_model_group(cls, name: str, data: dict) -> dict:
+        normalized = cls.normalize_model_group(name, data or {})
+        if normalized is None:
+            raise ValueError("model group name and models are required")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                ON CONFLICT(name) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    remark=EXCLUDED.remark,
+                    hidden_in_admin=EXCLUDED.hidden_in_admin,
+                    extra_cache=EXCLUDED.extra_cache,
+                    models=EXCLUDED.models,
+                    provider_whitelist=EXCLUDED.provider_whitelist,
+                    provider_blacklist=EXCLUDED.provider_blacklist,
+                    use_all_api_keys=EXCLUDED.use_all_api_keys,
+                    api_key_ids=EXCLUDED.api_key_ids,
+                    api_key_names=EXCLUDED.api_key_names,
+                    updated_at=now()
+                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names
+                """,
+                normalized["name"],
+                normalized["enabled"],
+                normalized["remark"],
+                normalized["hidden_in_admin"],
+                normalized["extra_cache"],
+                cls._dumps(normalized["models"]),
+                cls._dumps(normalized["provider_whitelist"]),
+                cls._dumps(normalized["provider_blacklist"]),
+                normalized["use_all_api_keys"],
+                cls._dumps(normalized["api_key_ids"]),
+                cls._dumps(normalized["api_key_names"]),
+            )
+            if normalized["name"] != name:
+                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+        result = cls._model_group_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
+
+    @classmethod
+    async def delete_model_group(cls, name: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+        changed = int(result.split()[-1]) > 0
+        if changed:
+            await cls._refresh_model_routing_cache()
+        return changed
+
+    @classmethod
+    async def migrate_model_routing_from_app_config(cls) -> dict:
+        async with cls.pool.acquire() as conn:
+            route_count = await conn.fetchval("SELECT COUNT(*) FROM model_routes")
+            group_count = await conn.fetchval("SELECT COUNT(*) FROM model_groups")
+            migrate_routes = (route_count or 0) == 0
+            migrate_groups = (group_count or 0) == 0
+            if not migrate_routes and not migrate_groups:
+                return {"routes": 0, "groups": 0}
+
+            rows = await conn.fetch("SELECT data FROM app_config WHERE key='main'")
+            if not rows:
+                return {"routes": 0, "groups": 0}
+            data = cls._loads_json(rows[0]["data"], {})
+            if not isinstance(data, dict):
+                return {"routes": 0, "groups": 0}
+
+            model_routes_data = data.get("model_routes", {})
+            if isinstance(model_routes_data, dict):
+                routes_raw = model_routes_data.get("routes", [])
+            elif isinstance(model_routes_data, list):
+                routes_raw = model_routes_data
+            else:
+                routes_raw = []
+            model_groups_data = data.get("model_groups", {})
+            if isinstance(model_groups_data, dict) and isinstance(model_groups_data.get("groups"), dict):
+                groups_raw = model_groups_data.get("groups", {})
+            elif isinstance(model_groups_data, dict):
+                groups_raw = model_groups_data
+            elif isinstance(model_groups_data, list):
+                groups_raw = {group.get("name"): group for group in model_groups_data if isinstance(group, dict)}
+            else:
+                groups_raw = {}
+
+            migrated_routes = 0
+            if migrate_routes:
+                for raw_route in routes_raw:
+                    route = cls.normalize_model_route(raw_route)
+                    if not route:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        route["id"],
+                        route["enabled"],
+                        route["model"],
+                        cls._dumps(route["entries"]),
+                        route["use_all_api_keys"],
+                        cls._dumps(route["api_key_ids"]),
+                        cls._dumps(route["api_key_names"]),
+                    )
+                    migrated_routes += 1
+
+            migrated_groups = 0
+            if migrate_groups:
+                for raw_name, raw_group in groups_raw.items():
+                    group = cls.normalize_model_group(raw_name, raw_group)
+                    if not group:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, updated_at)
+                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, now())
+                        ON CONFLICT(name) DO NOTHING
+                        """,
+                        group["name"],
+                        group["enabled"],
+                        group["remark"],
+                        group["hidden_in_admin"],
+                        group["extra_cache"],
+                        cls._dumps(group["models"]),
+                        cls._dumps(group["provider_whitelist"]),
+                        cls._dumps(group["provider_blacklist"]),
+                        group["use_all_api_keys"],
+                        cls._dumps(group["api_key_ids"]),
+                        cls._dumps(group["api_key_names"]),
+                    )
+                    migrated_groups += 1
+
+        if migrated_routes or migrated_groups:
+            logger.info(f"已迁移 {migrated_routes} 条模型路由、{migrated_groups} 个模型组到新表")
+        return {"routes": migrated_routes, "groups": migrated_groups}
 
     @classmethod
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT *, extract(epoch from created_at) AS time FROM request_logs WHERE id=$1", log_id)
-        if not row:
-            return None
-        data = dict(row)
-        data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
-        data["request_body"] = cls._loads_json(data.get("request_body"), {})
-        data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
-        data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
-        data["response_body"] = cls._loads_json(data.get("response_body"), {})
-        data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
-        data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
-        return data
+            if not row:
+                return None
+            data = dict(row)
+            data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
+            if not isinstance(data["retry_path"], list):
+                data["retry_path"] = []
+            data["request_body"] = cls._loads_json(data.get("request_body"), {})
+            data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
+            data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
+            data["response_body"] = cls._loads_json(data.get("response_body"), {})
+            data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
+            data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
+
+            request_ids = [
+                str(item.get("request_id"))
+                for item in data["retry_path"]
+                if isinstance(item, dict) and item.get("request_id")
+            ]
+            if request_ids:
+                rows = await conn.fetch(
+                    "SELECT id, request_id FROM request_logs WHERE request_id = ANY($1::text[])",
+                    request_ids,
+                )
+                id_by_request_id = {row["request_id"]: row["id"] for row in rows}
+                for item in data["retry_path"]:
+                    if isinstance(item, dict):
+                        request_id = str(item.get("request_id"))
+                        if request_id in id_by_request_id:
+                            item["log_id"] = id_by_request_id[request_id]
+            return data
 
     @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
@@ -943,8 +1325,11 @@ class PostgresClient:
         add("api_key_name=${}", filters.get("api_key_name") or filters.get("api_key"))
         add("model=${}", filters.get("model"))
 
-        where_sql = " WHERE " + " AND ".join(where) if where else ""
-        exception_where_sql = (where_sql + " AND " if where_sql else " WHERE ") + "(success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200'))"
+        client_where = where + ["parent_request_id IS NULL"]
+        channel_where = where + ["parent_request_id IS NOT NULL"]
+        client_where_sql = " WHERE " + " AND ".join(client_where)
+        channel_where_sql = " WHERE " + " AND ".join(channel_where)
+        exception_where_sql = channel_where_sql + " AND (success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200'))"
         bucket_expr = f"extract(epoch from date_trunc('{grain}', created_at))"
 
         def rows_to_series(rows, value_type=int):
@@ -971,7 +1356,7 @@ class PostgresClient:
                            coalesce(sum(completion_tokens),0) AS completion_tokens,
                            coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END),0) AS error_count,
                            coalesce(sum(greatest(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1, 0)),0) AS retry_count
-                    FROM request_logs {where_sql}
+                    FROM request_logs {client_where_sql}
                 """, *args)
                 end_for_span = end_time or time.time()
                 start_for_span = start_time or (end_for_span - 3600)
@@ -994,23 +1379,23 @@ class PostgresClient:
             if section in {"all", "tables"}:
                 by_provider = await conn.fetch(f"""
                     SELECT coalesce(provider_name,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
-                    FROM request_logs {where_sql} GROUP BY coalesce(provider_name,'unknown') ORDER BY requests DESC LIMIT 20
+                    FROM request_logs {channel_where_sql} GROUP BY coalesce(provider_name,'unknown') ORDER BY requests DESC LIMIT 20
                 """, *args)
                 by_model = await conn.fetch(f"""
                     SELECT coalesce(model,'unknown') AS name, count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens
-                    FROM request_logs {where_sql} GROUP BY coalesce(model,'unknown') ORDER BY requests DESC LIMIT 20
+                    FROM request_logs {client_where_sql} GROUP BY coalesce(model,'unknown') ORDER BY requests DESC LIMIT 20
                 """, *args)
                 result["by_provider"] = [dict(r) for r in by_provider]
                 result["by_model"] = [dict(r) for r in by_model]
 
             series_queries = {
-                "provider_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
-                "provider_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, count(*) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
-                "model_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, count(*) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
-                "model_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "provider_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {channel_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "provider_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, count(*) AS value FROM request_logs {channel_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "model_call_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, count(*) AS value FROM request_logs {client_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
+                "model_token_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(sum(total_tokens),0) AS value FROM request_logs {client_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", int),
                 "exception_distribution": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(nullif(error,''), nullif(status,''), 'unknown') AS problem, count(*) AS value FROM request_logs {exception_where_sql} GROUP BY bucket, name, problem ORDER BY bucket, name, problem""", int),
-                "provider_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
-                "model_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
+                "provider_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(provider_name,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {channel_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
+                "model_response_average": (f"""SELECT {bucket_expr} AS bucket, coalesce(model,'unknown') AS name, coalesce(avg(duration_ms),0) AS value FROM request_logs {client_where_sql} GROUP BY bucket, name ORDER BY bucket, name""", float),
             }
             selected = series_queries.keys() if section == "all" else [section] if section in series_queries else []
             if selected:
@@ -1032,7 +1417,7 @@ class PostgresClient:
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
-                WHERE api_key=$1 AND success=true
+                WHERE api_key=$1 AND success=true AND parent_request_id IS NULL
                 """,
                 api_key,
             )
@@ -1053,6 +1438,7 @@ class PostgresClient:
                 SELECT extract(epoch from created_at) AS time, api_key, api_key_name, model, endpoint,
                        status, prompt_tokens, completion_tokens, total_tokens, duration_ms, error
                 FROM request_logs
+                WHERE parent_request_id IS NULL
                 ORDER BY created_at DESC
                 LIMIT $1
                 """,
@@ -1063,7 +1449,7 @@ class PostgresClient:
     @classmethod
     async def total_successful_request_count(cls) -> int:
         async with cls.pool.acquire() as conn:
-            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true")
+            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true AND parent_request_id IS NULL")
         return int(value or 0)
 
     @classmethod
@@ -1079,7 +1465,7 @@ class PostgresClient:
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
-                WHERE success=true
+                WHERE success=true AND parent_request_id IS NULL
                 GROUP BY coalesce(api_key_name, api_key, 'anonymous')
                 ORDER BY requests DESC
                 """
@@ -1097,22 +1483,25 @@ class PostgresClient:
         }
 
     @classmethod
-    async def account_daily_usage(cls, username: str, date: datetime | None = None) -> list[dict]:
+    async def account_daily_usage(cls, username: str, provider_name: str | None = None, date: datetime | None = None) -> list[dict]:
         day = date or datetime.now(timezone.utc)
         start = day.replace(hour=0, minute=0, second=0, microsecond=0)
         end = start + timedelta(days=1)
+        where = "account_username=$1 AND success=true AND parent_request_id IS NOT NULL AND created_at >= $2 AND created_at < $3"
+        args = [username, start, end]
+        if provider_name:
+            where += " AND provider_name=$4"
+            args.append(provider_name)
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT model, count(*) AS count
                 FROM request_logs
-                WHERE account_username=$1 AND success=true AND created_at >= $2 AND created_at < $3
+                WHERE {where}
                 GROUP BY model
                 ORDER BY model
                 """,
-                username,
-                start,
-                end,
+                *args,
             )
         return [{"model": r["model"], "count": int(r["count"] or 0)} for r in rows]
 

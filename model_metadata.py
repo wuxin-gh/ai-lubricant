@@ -239,6 +239,10 @@ def reapply_to_models(models: list[dict]) -> int:
 
 # ==================== 管理接口（异步） ====================
 
+async def list_metadata_from_db_async() -> dict:
+    return await _load_from_db()
+
+
 async def list_metadata_async() -> dict:
     payload = await _refresh_cache_async()
     return payload
