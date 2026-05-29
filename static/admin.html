@@ -1539,7 +1539,7 @@ async function renderProviderDetail(name) {
   html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge, limitPolicy, balanceMethods});
 
   // 账号列表
-  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button><button class="btn sm" onclick="showDuplicateTokens('${name}')">检测重复秘钥</button></div></div><div class="card-body">
+  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button><button class="btn sm" onclick="showDuplicateTokens(${escAttr(JSON.stringify(name))})">检测重复秘钥</button></div></div><div class="card-body">
     <div class="accounts-toolbar">
       <input class="search" placeholder="搜索用户名..." oninput="filterAccounts('${name}')" id="accountSearch">
       <button class="filter-btn ${S.filter==='all'?'active':''}" onclick="setFilter('${name}','all')">全部</button>

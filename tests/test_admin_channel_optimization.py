@@ -72,6 +72,12 @@ def test_find_duplicate_account_tokens_groups_only_non_empty_duplicate_tokens():
             ],
         }
     ]
+    assert all("token" not in group for group in duplicates)
+    assert all(
+        "token" not in account
+        for group in duplicates
+        for account in group["accounts"]
+    )
 
 
 def test_duplicate_token_endpoint_is_registered_after_accounts_endpoint():
@@ -93,7 +99,7 @@ def test_account_list_header_has_duplicate_token_button():
     html = admin_html()
 
     assert "检测重复秘钥" in html
-    assert "showDuplicateTokens(" in html
+    assert "showDuplicateTokens(${escAttr(JSON.stringify(name))})" in html
 
 
 def test_duplicate_token_modal_calls_backend_endpoint_and_handles_empty_state():
@@ -101,8 +107,10 @@ def test_duplicate_token_modal_calls_backend_endpoint_and_handles_empty_state():
     body = function_body(html, "showDuplicateTokens")
 
     assert "/accounts/duplicate-tokens" in body
+    assert "encodeURIComponent(name)" in body
     assert "未发现重复秘钥" in body
-    assert "token_masked" in body
+    assert "esc(group.token_masked || '')" in body
+    assert "esc(account.username || '-')" in body
 
 
 def test_provider_retry_count_endpoint_is_not_registered():
