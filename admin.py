@@ -2316,7 +2316,7 @@ def _model_market_payload(metadata_payload: dict) -> dict:
 @router.get("/model-metadata")
 async def list_model_metadata(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    payload = await _mm.list_metadata_async()
+    payload = await _mm.list_metadata_from_db_async()
     return _model_market_payload(payload)
 
 
