@@ -302,6 +302,25 @@ def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enab
     assert "route-channel-row" in collect_body
 
 
+def test_collect_route_entries_for_save_preserves_default_all_until_user_edits():
+    html = admin_html()
+
+    assert "function collectRouteEntriesForSave(" in html
+    body = function_body(html, "collectRouteEntriesForSave")
+
+    assert "route.__defaultAllChannels" in body
+    assert "dataset.userEdited" in body
+    assert "return []" in body
+    assert "collectRouteChannelEntries()" in body
+
+
+def test_open_route_detail_saves_with_default_all_aware_collector():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "collectRouteEntriesForSave(route)" in body
+
+
 def test_route_channel_switch_binding_uses_toggle_markup():
     html = admin_html()
     body = function_body(html, "bindRouteChannelSwitches")
