@@ -1,6 +1,7 @@
 """主应用"""
 import asyncio
 import json
+import re
 import sys
 import time
 import uuid
@@ -190,6 +191,59 @@ async def _record_api_key_usage(api_key: str | None, usage: dict) -> None:
         await RateLimiter.record_usage(api_key, usage.get("total_tokens", 0))
 
 
+def _context_budget_parts(body: dict) -> list[tuple[str, object]]:
+    parts = [("system", body.get("system")), ("tools", body.get("tools"))]
+    for idx, message in enumerate(body.get("messages") or []):
+        if isinstance(message, dict):
+            parts.append((f"messages[{idx}].content", message.get("content")))
+            if message.get("tool_calls"):
+                parts.append((f"messages[{idx}].tool_calls", message.get("tool_calls")))
+    return parts
+
+
+def _request_max_tokens(body: dict) -> int:
+    raw = body.get("max_tokens")
+    if raw in (None, ""):
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="max_tokens 必须是整数")
+    if value < 0:
+        raise HTTPException(status_code=400, detail="max_tokens 必须大于等于 0")
+    return value
+
+
+def _model_context_info(model: str) -> dict | None:
+    model_info = ModelClientPool.get_model_info(model)
+    if not config.Config.is_model_group(model):
+        return model_info
+    members = config.Config.get_model_group_models(model)
+    member_infos = [ModelClientPool.get_model_info(m) for m in members]
+    member_infos = [m for m in member_infos if m]
+    if not member_infos:
+        return model_info
+    result = dict(model_info or {})
+    max_tokens = [m.get("max_tokens") for m in member_infos if m.get("max_tokens")]
+    max_context_tokens = [m.get("max_context_tokens") for m in member_infos if m.get("max_context_tokens")]
+    if max_tokens:
+        result["max_tokens"] = min(max_tokens)
+    if max_context_tokens:
+        result["max_context_tokens"] = min(max_context_tokens)
+    return result
+
+
+def _validate_context_budget_for_parts(model: str, parts: list[tuple[str, object]], max_context_tokens: int, requested_max_tokens: int = 0):
+    part_tokens = {name: _estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
+    prompt_tokens = sum(part_tokens.values())
+    total_tokens = prompt_tokens + (requested_max_tokens or 0)
+    if max_context_tokens and total_tokens > max_context_tokens:
+        raise HTTPException(
+            status_code=400,
+            detail=f"context tokens ({total_tokens}) 超过模型上下文上限 ({max_context_tokens})",
+        )
+
+
 def _validate_chat_request(body: dict, api_key: str | None = None):
     """校验 chat 请求的 model、messages、max_tokens 参数，返回 (model, messages)"""
     model = body.get("model")
@@ -206,18 +260,19 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
     if config.Config.is_model_group(model) and not config.Config.model_group_allows_api_key(model, api_key, api_key_name):
         raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
 
-    requested_max_tokens = body.get("max_tokens")
-    if requested_max_tokens:
-        model_info = ModelClientPool.get_model_info(model)
-        if model_info:
-            model_max_tokens = model_info.get("max_tokens")
-            if model_max_tokens and requested_max_tokens > model_max_tokens:
-                logger.debug(body)
-                logger.warning(f"max_tokens 超限: model={model}, requested={requested_max_tokens}, model_max={model_max_tokens}")
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
-                )
+    requested_max_tokens = _request_max_tokens(body)
+    model_info = _model_context_info(model)
+    if model_info:
+        model_max_tokens = model_info.get("max_tokens")
+        if model_max_tokens and requested_max_tokens and requested_max_tokens > model_max_tokens:
+            logger.debug(body)
+            logger.warning(f"max_tokens 超限: model={model}, requested={requested_max_tokens}, model_max={model_max_tokens}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
+            )
+        max_context_tokens = model_info.get("max_context_tokens") or 0
+        _validate_context_budget_for_parts(model, _context_budget_parts(body), max_context_tokens, requested_max_tokens)
 
     return model, messages
 
@@ -321,10 +376,79 @@ def _upstream_status(retry_path: list[dict]) -> str | None:
     return str(status) if status else None
 
 
-def _estimate_tokens_from_text(text: str) -> int:
+_BUILTIN_TOKENIZER_RULES = [
+    {
+        "name": "OpenAI-like",
+        "enabled": True,
+        "pattern": r"^(gpt|o[134]|chatgpt)-",
+        "type": "tiktoken",
+        "encoding": "cl100k_base",
+    },
+]
+_DEFAULT_TOKENIZER_RULE = {"type": "chars", "chars_per_token": 2}
+
+
+def _tokenizer_rules() -> list[dict]:
+    custom_rules = config.Config.get_tokenizer_rules()
+    rules = custom_rules if isinstance(custom_rules, list) else []
+    return [*rules, *_BUILTIN_TOKENIZER_RULES]
+
+
+def _resolve_tokenizer_rule(model: str) -> dict:
+    model = model or ""
+    for rule in _tokenizer_rules():
+        if not isinstance(rule, dict) or rule.get("enabled") is False:
+            continue
+        pattern = str(rule.get("pattern") or "")
+        if not pattern:
+            continue
+        try:
+            if re.search(pattern, model):
+                return rule
+        except re.error as e:
+            logger.warning(f"tokenizer 规则正则无效: name={rule.get('name')}, pattern={pattern}, error={e}")
+            continue
+    return dict(_DEFAULT_TOKENIZER_RULE)
+
+
+def _estimate_chars_tokens(text: str, rule: dict) -> int:
+    try:
+        chars_per_token = float(rule.get("chars_per_token") or 2)
+    except (TypeError, ValueError):
+        chars_per_token = 2
+    if chars_per_token <= 0:
+        chars_per_token = 2
+    return max(1, int((len(text) + chars_per_token - 1) // chars_per_token))
+
+
+def _estimate_tiktoken_tokens(text: str, rule: dict) -> int | None:
+    try:
+        import tiktoken
+    except ImportError:
+        return None
+    encoding_name = str(rule.get("encoding") or "cl100k_base")
+    try:
+        encoding = tiktoken.get_encoding(encoding_name)
+    except Exception as e:
+        logger.warning(f"tiktoken encoding 不可用: encoding={encoding_name}, error={e}")
+        return None
+    return len(encoding.encode(text))
+
+
+def _estimate_request_part_tokens(model: str, value) -> int:
+    text = _content_to_text(value)
     if not text:
         return 0
-    return max(1, len(text) // 2)
+    rule = _resolve_tokenizer_rule(model)
+    if rule.get("type") == "tiktoken":
+        tokens = _estimate_tiktoken_tokens(text, rule)
+        if tokens is not None:
+            return max(1, tokens)
+    return _estimate_chars_tokens(text, rule)
+
+
+def _estimate_tokens_from_text(text: str) -> int:
+    return _estimate_request_part_tokens("", text)
 
 
 def _content_to_text(content) -> str:

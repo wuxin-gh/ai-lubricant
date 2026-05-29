@@ -3404,6 +3404,7 @@ async function renderModelMetadataPage() {
         <h3>模型元数据 <span class="meta" style="margin-left:6px">已配置 ${metaCount} · 在线 ${runtimeCount}${missingCount?` · <span style="color:#ef4444">缺元数据 ${missingCount}</span>`:''}</span></h3>
         <div style="display:flex;gap:8px;align-items:center">
           <input id="mmSearch" placeholder="搜索 model_id / name" style="width:240px" value="${escAttr(search)}" oninput="MM.search=this.value;renderModelMetadataDebounced()">
+          <button class="btn sm" onclick="showTokenizerRulesModal()">Tokenizer 规则</button>
           <button class="btn sm" onclick="showDefaultMetadataModal()">默认值</button>
           <button class="btn primary sm" onclick="showAddMetadataModal()">+ 手动新增</button>
         </div>
@@ -3442,6 +3443,30 @@ function renderModelMetadataDebounced() {
       ? `<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text2)">${search?'无匹配模型':'暂无模型'}</td></tr>`
       : filtered.map(m => _mmRow(m)).join('');
   }, 120);
+}
+
+async function showTokenizerRulesModal() {
+  const data = await api('/admin/config/main/tokenizer-rules');
+  const rules = data.rules || [];
+  const example = rules.length ? rules : [];
+  const placeholder = JSON.stringify([
+    {name:'业务 GPT 别名', enabled:true, pattern:'^gpt-5\\.5$', type:'chars', chars_per_token:2}
+  ], null, 2);
+  const html = `
+    <div class="form-hint" style="margin-bottom:8px">这里只保存自定义规则；内置默认规则不入库：OpenAI-like 使用 tiktoken:cl100k_base，最终兜底使用 chars:2。</div>
+    <textarea id="tokenizerRulesJson" rows="14" placeholder="${escAttr(placeholder)}" style="width:100%;font-family:var(--fontM);font-size:12px">${esc(JSON.stringify(example, null, 2))}</textarea>
+  `;
+  openModal('Tokenizer 规则', html, async () => {
+    let rules;
+    try { rules = JSON.parse(document.getElementById('tokenizerRulesJson').value || '[]'); }
+    catch(e) { throw new Error('Tokenizer 规则不是合法 JSON'); }
+    await api('/admin/config/main/tokenizer-rules', {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({rules})
+    });
+    toast('Tokenizer 规则已保存', 'success');
+  });
 }
 
 function _metadataFormHtml(model, opts={}) {

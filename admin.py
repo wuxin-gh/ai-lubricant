@@ -463,6 +463,55 @@ async def update_main_config(data: dict, token: str = Header(None, alias="Author
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _clean_tokenizer_rules(data) -> list[dict]:
+    if not isinstance(data, list):
+        raise HTTPException(status_code=400, detail="tokenizer rules 必须是数组")
+    cleaned = []
+    for idx, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则必须是对象")
+        name = str(item.get("name") or f"rule-{idx + 1}").strip()
+        pattern = str(item.get("pattern") or "").strip()
+        if not pattern:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则缺少 pattern")
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则正则无效: {e}")
+        tokenizer_type = str(item.get("type") or "chars").strip().lower()
+        rule = {"name": name, "enabled": item.get("enabled") is not False, "pattern": pattern, "type": tokenizer_type}
+        if tokenizer_type == "tiktoken":
+            rule["encoding"] = str(item.get("encoding") or "cl100k_base").strip() or "cl100k_base"
+        elif tokenizer_type == "chars":
+            try:
+                chars_per_token = float(item.get("chars_per_token") or 2)
+            except (TypeError, ValueError):
+                chars_per_token = 2
+            rule["chars_per_token"] = chars_per_token if chars_per_token > 0 else 2
+        else:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则 type 只能是 chars 或 tiktoken")
+        cleaned.append(rule)
+    return cleaned
+
+
+@router.get("/config/main/tokenizer-rules")
+async def get_tokenizer_rules(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    rules = (cfg.get("tokenizer") or {}).get("rules") or []
+    return {"rules": rules if isinstance(rules, list) else []}
+
+
+@router.put("/config/main/tokenizer-rules")
+async def update_tokenizer_rules(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    rules = _clean_tokenizer_rules((data or {}).get("rules"))
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("tokenizer", {})["rules"] = rules
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "rules": rules}
+
+
 @router.put("/config/main/server")
 async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
