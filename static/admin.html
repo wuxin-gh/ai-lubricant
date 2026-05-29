@@ -897,13 +897,20 @@ async function loadProviderNav(refresh=true) {
 }
 
 // ==================== 渠道页面 ====================
+function channelModelId(model) {
+  if (typeof model === 'string') return model;
+  if (!model || typeof model !== 'object') return '';
+  const value = model.id ?? model.model_id ?? model.name;
+  return typeof value === 'string' ? value : '';
+}
+
 function channelModelValues() {
-  return [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))].sort();
+  return [...new Set((S.providers || []).flatMap(p => (p.models || []).map(channelModelId).filter(Boolean)))].sort();
 }
 
 function channelHasModel(provider, model) {
   if (!model) return true;
-  return (provider.models || []).some(m => (m.id || m) === model);
+  return (provider.models || []).some(m => channelModelId(m) === model);
 }
 
 async function renderChannelsPage() {
@@ -956,7 +963,7 @@ function renderChannelCards() {
     return 'ok';
   };
   const sortValue = (p) => {
-    if (sortBy === 'name') return (p.remark || p.name || '').toLowerCase();
+    if (sortBy === 'name') return (p.name || '').toLowerCase();
     if (sortBy === 'account_count') return Number(p.account_count ?? ((p.enabled_account_count || 0) + (p.disabled_account_count || 0)));
     if (sortBy === 'enabled_account_count') return Number(p.enabled_account_count || 0);
     return Number(p.updated_at_ts || 0);
@@ -971,9 +978,9 @@ function renderChannelCards() {
   }).sort((a, b) => {
     const av = sortValue(a);
     const bv = sortValue(b);
-    let result = typeof av === 'string' || typeof bv === 'string' ? String(av).localeCompare(String(bv)) : av - bv;
-    if (result === 0) result = String(a.name || '').localeCompare(String(b.name || ''));
-    return sortDir === 'asc' ? result : -result;
+    const primaryResult = typeof av === 'string' || typeof bv === 'string' ? String(av).localeCompare(String(bv)) : av - bv;
+    if (primaryResult !== 0) return sortDir === 'asc' ? primaryResult : -primaryResult;
+    return String(a.name || '').localeCompare(String(b.name || ''));
   });
   const htmlRows = filteredProviders.map(p => {
     const authOk = p.auth_account_count || 0;

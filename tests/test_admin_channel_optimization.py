@@ -242,3 +242,36 @@ def test_channel_cards_filter_by_exact_model_and_sort_by_updated_at_default():
     assert "channelHasModel" in body
     assert "updated_at_ts" in body
     assert "没有支持该模型的渠道" in body
+
+
+def test_channel_name_sort_uses_provider_name_not_remark():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "(p.remark || p.name || '')" not in body
+    assert "if (sortBy === 'name') return (p.name || '').toLowerCase();" in body
+
+
+def test_channel_model_helpers_normalize_object_ids_and_ignore_non_strings():
+    html = admin_html()
+    model_id_body = function_body(html, "channelModelId")
+    values_body = function_body(html, "channelModelValues")
+    has_model_body = function_body(html, "channelHasModel")
+
+    assert "typeof model === 'string'" in model_id_body
+    assert "model.model_id" in model_id_body
+    assert "model.name" in model_id_body
+    assert "model.id" in model_id_body
+    assert "typeof value === 'string'" in model_id_body
+    assert "channelModelId" in values_body
+    assert "channelModelId" in has_model_body
+
+
+def test_channel_sort_direction_only_applies_to_primary_comparison():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "const primaryResult" in body
+    assert "return sortDir === 'asc' ? primaryResult : -primaryResult;" in body
+    assert "return String(a.name || '').localeCompare(String(b.name || ''));" in body
+    assert "sortDir === 'asc' ? result : -result" not in body
