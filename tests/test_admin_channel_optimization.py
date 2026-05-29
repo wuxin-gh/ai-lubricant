@@ -302,6 +302,36 @@ def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enab
     assert "route-channel-row" in collect_body
 
 
+def test_route_channel_rows_preserve_existing_account_in_dataset_and_overview():
+    html = admin_html()
+    rows_body = function_body(html, "routeChannelRows")
+    collect_body = function_body(html, "collectRouteChannelEntries")
+    detail_body = function_body(html, "openRouteDetail")
+
+    assert "accountByProvider" in rows_body
+    assert "data-account" in rows_body
+    assert "existingAccount" in rows_body
+    assert "指定账号" in rows_body
+    assert "dataset.account" in collect_body
+    assert "指定账号" in detail_body or "routeChannelRows(route)" in detail_body
+
+
+def test_save_model_routing_normalizes_and_validates_routes_before_post():
+    html = admin_html()
+    save_body = function_body(html, "saveModelRouting")
+    normalize_body = function_body(html, "normalizeRoutesForSave")
+    validate_body = function_body(html, "validateRoutesForSave")
+
+    assert "normalizeRoutesForSave" in save_body
+    assert "validateRoutesForSave" in save_body
+    assert "if (!validateRoutesForSave(routes)) return" in save_body
+    assert "routes" in save_body
+    assert "window._modelRoutes" in save_body
+    assert "filter(e => e && e.provider)" in normalize_body
+    assert "请先打开模型专用线路详情，选择模型并确认支持渠道后再保存" in validate_body
+    assert "api('/admin/model-routing'" in save_body
+
+
 def test_collect_route_entries_for_save_does_not_serialize_default_all_as_empty_entries():
     html = admin_html()
 
