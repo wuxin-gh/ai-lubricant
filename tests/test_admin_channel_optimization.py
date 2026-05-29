@@ -300,3 +300,11 @@ def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enab
     assert "route.__defaultAllChannels" in rows_body
     assert "route-channel-enabled" in rows_body
     assert "route-channel-row" in collect_body
+
+
+def test_route_channel_switch_binding_uses_toggle_markup():
+    html = admin_html()
+    body = function_body(html, "bindRouteChannelSwitches")
+
+    assert ".toggle input" in body
+    assert ".switch input" not in body

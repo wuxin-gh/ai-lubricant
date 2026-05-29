@@ -2063,7 +2063,7 @@ function routeChannelRows(route) {
 
 function bindRouteChannelSwitches() {
   document.querySelectorAll('#routeChannelBody .route-channel-row').forEach(row => {
-    const checkbox = row.querySelector('.switch input');
+    const checkbox = row.querySelector('.toggle input');
     const hidden = row.querySelector('.route-channel-enabled');
     if (checkbox && hidden) checkbox.onchange = () => { hidden.value = checkbox.checked ? 'true' : 'false'; };
   });
