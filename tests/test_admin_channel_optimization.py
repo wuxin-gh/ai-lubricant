@@ -222,3 +222,23 @@ def test_db_provider_config_list_query_selects_updated_at():
 
     assert "FROM provider_configs" in list_provider_configs_source
     assert "SELECT name, enabled, rate_limit, config, updated_at" in list_provider_configs_source
+
+
+def test_channels_page_has_sort_and_model_filter_controls():
+    html = admin_html()
+    body = function_body(html, "renderChannelsPage")
+
+    assert "channelSortBy" in body
+    assert "channelSortDir" in body
+    assert "channelModelFilter" in body
+    assert "全部模型" in body
+
+
+def test_channel_cards_filter_by_exact_model_and_sort_by_updated_at_default():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "modelFilter" in body
+    assert "channelHasModel" in body
+    assert "updated_at_ts" in body
+    assert "没有支持该模型的渠道" in body

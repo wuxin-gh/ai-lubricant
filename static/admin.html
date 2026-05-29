@@ -897,9 +897,20 @@ async function loadProviderNav(refresh=true) {
 }
 
 // ==================== 渠道页面 ====================
+function channelModelValues() {
+  return [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))].sort();
+}
+
+function channelHasModel(provider, model) {
+  if (!model) return true;
+  return (provider.models || []).some(m => (m.id || m) === model);
+}
+
 async function renderChannelsPage() {
   await loadProviders();
-  const f = S.channelFilters || {name:'',status:'',type:''};
+  const f = S.channelFilters || {name:'',status:'',type:'',model:'',sortBy:'updated_at',sortDir:'desc'};
+  S.channelFilters = f;
+  const modelOptions = channelModelValues().map(m => `<option value="${escAttr(m)}" ${f.model===m?'selected':''}>${esc(m)}</option>`).join('');
   document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>渠道 <span id="channelCount" class="meta" style="margin-left:6px;font-weight:400"></span></h3>
     <button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button>
   </div><div class="card-body">
@@ -911,6 +922,19 @@ async function renderChannelsPage() {
       <select id="channelTypeFilter" onchange="S.channelFilters.type=this.value;renderChannelCards()">
         <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option><option value="modelscope" ${f.type==='modelscope'?'selected':''}>ModelScope</option>
       </select>
+      <select id="channelModelFilter" onchange="S.channelFilters.model=this.value;renderChannelCards()">
+        <option value="">全部模型</option>${modelOptions}
+      </select>
+      <select id="channelSortBy" onchange="S.channelFilters.sortBy=this.value;renderChannelCards()">
+        <option value="updated_at" ${f.sortBy==='updated_at'?'selected':''}>按更新时间</option>
+        <option value="name" ${f.sortBy==='name'?'selected':''}>按渠道名称</option>
+        <option value="account_count" ${f.sortBy==='account_count'?'selected':''}>按账号总数</option>
+        <option value="enabled_account_count" ${f.sortBy==='enabled_account_count'?'selected':''}>按可用账号数</option>
+      </select>
+      <select id="channelSortDir" onchange="S.channelFilters.sortDir=this.value;renderChannelCards()">
+        <option value="desc" ${f.sortDir!=='asc'?'selected':''}>倒序</option>
+        <option value="asc" ${f.sortDir==='asc'?'selected':''}>升序</option>
+      </select>
     </div>
     <div id="channelCards" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
   </div></div>`;
@@ -918,22 +942,38 @@ async function renderChannelsPage() {
 }
 
 function renderChannelCards() {
-  const filters = S.channelFilters || {name:'',status:'',type:''};
+  const filters = S.channelFilters || {name:'',status:'',type:'',model:'',sortBy:'updated_at',sortDir:'desc'};
   const nameFilter = (filters.name || '').trim().toLowerCase();
   const statusFilter = filters.status || '';
   const typeFilter = filters.type || '';
+  const modelFilter = filters.model || '';
+  const sortBy = filters.sortBy || 'updated_at';
+  const sortDir = filters.sortDir === 'asc' ? 'asc' : 'desc';
   const statusOf = (p) => {
     if (!p.enabled) return 'disabled';
     if ((p.enabled_account_count || 0) > 0 && (p.auth_account_count || 0) === 0) return 'error';
     if ((p.cooldown_account_count || 0) > 0) return 'cooldown';
     return 'ok';
   };
+  const sortValue = (p) => {
+    if (sortBy === 'name') return (p.remark || p.name || '').toLowerCase();
+    if (sortBy === 'account_count') return Number(p.account_count ?? ((p.enabled_account_count || 0) + (p.disabled_account_count || 0)));
+    if (sortBy === 'enabled_account_count') return Number(p.enabled_account_count || 0);
+    return Number(p.updated_at_ts || 0);
+  };
   const filteredProviders = S.providers.filter(p => {
     const haystack = `${p.name || ''} ${p.remark || ''}`.toLowerCase();
     if (nameFilter && !haystack.includes(nameFilter)) return false;
     if (statusFilter && statusOf(p) !== statusFilter) return false;
     if (typeFilter && getChannelViewType(p) !== typeFilter) return false;
+    if (modelFilter && !channelHasModel(p, modelFilter)) return false;
     return true;
+  }).sort((a, b) => {
+    const av = sortValue(a);
+    const bv = sortValue(b);
+    let result = typeof av === 'string' || typeof bv === 'string' ? String(av).localeCompare(String(bv)) : av - bv;
+    if (result === 0) result = String(a.name || '').localeCompare(String(b.name || ''));
+    return sortDir === 'asc' ? result : -result;
   });
   const htmlRows = filteredProviders.map(p => {
     const authOk = p.auth_account_count || 0;
@@ -968,7 +1008,7 @@ function renderChannelCards() {
   const countEl = document.getElementById('channelCount');
   if (countEl) countEl.textContent = `${filteredProviders.length}/${S.providers.length}`;
   const cardsEl = document.getElementById('channelCards');
-  if (cardsEl) cardsEl.innerHTML = htmlRows || '<div class="empty">无匹配渠道</div>';
+  if (cardsEl) cardsEl.innerHTML = htmlRows || `<div class="empty">${modelFilter ? '没有支持该模型的渠道' : '无匹配渠道'}</div>`;
 }
 
 async function deleteProviderChannel(name) {
