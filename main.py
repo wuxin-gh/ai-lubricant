@@ -259,21 +259,6 @@ async def openai_validation_exception_handler(_request: Request, exc: RequestVal
     )
 
 
-def _request_part_to_text(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _estimate_request_part_tokens(value) -> int:
-    text = _request_part_to_text(value)
-    if not text:
-        return 0
-    return max(1, len(text) // 2)
-
-
 def _chat_context_parts(body: dict) -> list[tuple[str, object]]:
     return [
         ("system", body.get("system")),
@@ -346,7 +331,7 @@ def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict,
     else:
         parts = _chat_context_parts(body)
 
-    part_tokens = {name: _estimate_request_part_tokens(value) for name, value in parts if value is not None}
+    part_tokens = {name: _estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
     input_tokens = sum(part_tokens.values())
     output_tokens = _requested_output_tokens(body, model_info)
     total_tokens = input_tokens + output_tokens
@@ -376,16 +361,6 @@ async def _record_api_key_usage(api_key: str | None, usage: dict) -> None:
         await RateLimiter.record_usage(api_key, usage.get("total_tokens", 0))
 
 
-def _context_budget_parts(body: dict) -> list[tuple[str, object]]:
-    parts = [("system", body.get("system")), ("tools", body.get("tools"))]
-    for idx, message in enumerate(body.get("messages") or []):
-        if isinstance(message, dict):
-            parts.append((f"messages[{idx}].content", message.get("content")))
-            if message.get("tool_calls"):
-                parts.append((f"messages[{idx}].tool_calls", message.get("tool_calls")))
-    return parts
-
-
 def _request_max_tokens(body: dict) -> int:
     raw = body.get("max_tokens")
     if raw in (None, ""):
@@ -397,36 +372,6 @@ def _request_max_tokens(body: dict) -> int:
     if value < 0:
         raise HTTPException(status_code=400, detail="max_tokens 必须大于等于 0")
     return value
-
-
-def _model_context_info(model: str) -> dict | None:
-    model_info = ModelClientPool.get_model_info(model)
-    if not config.Config.is_model_group(model):
-        return model_info
-    members = config.Config.get_model_group_models(model)
-    member_infos = [ModelClientPool.get_model_info(m) for m in members]
-    member_infos = [m for m in member_infos if m]
-    if not member_infos:
-        return model_info
-    result = dict(model_info or {})
-    max_tokens = [m.get("max_tokens") for m in member_infos if m.get("max_tokens")]
-    max_context_tokens = [m.get("max_context_tokens") for m in member_infos if m.get("max_context_tokens")]
-    if max_tokens:
-        result["max_tokens"] = min(max_tokens)
-    if max_context_tokens:
-        result["max_context_tokens"] = min(max_context_tokens)
-    return result
-
-
-def _validate_context_budget_for_parts(model: str, parts: list[tuple[str, object]], max_context_tokens: int, requested_max_tokens: int = 0):
-    part_tokens = {name: _estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
-    prompt_tokens = sum(part_tokens.values())
-    total_tokens = prompt_tokens + (requested_max_tokens or 0)
-    if max_context_tokens and total_tokens > max_context_tokens:
-        raise HTTPException(
-            status_code=400,
-            detail=f"context tokens ({total_tokens}) 超过模型上下文上限 ({max_context_tokens})",
-        )
 
 
 def _validate_chat_request(body: dict, api_key: str | None = None):
@@ -736,8 +681,16 @@ def _estimate_tiktoken_tokens(text: str, rule: dict) -> int | None:
     return len(encoding.encode(text))
 
 
+def _request_part_to_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def _estimate_request_part_tokens(model: str, value) -> int:
-    text = _content_to_text(value)
+    text = _request_part_to_text(value)
     if not text:
         return 0
     rule = _resolve_tokenizer_rule(model)
@@ -1573,7 +1526,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     if pool:
                         pool.mark_account_exception(username, reason=error_text)
                 logger.warning(f"[重试调度._chat_with_retry] 账号 {username} 遇到异常，切换账号重试 (attempt={retry_count + 1}/{total_attempts}): {error_text}")
-                logger.debug(f"[重试调度._chat_with_retry] 异常堆栈:\n{traceback.format_exc()}")
+                logger.warning(f"[重试调度._chat_with_retry] 异常堆栈:\n{traceback.format_exc()}")
             continue
         finally:
             if account_client is not None:
