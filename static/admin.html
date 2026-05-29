@@ -2065,20 +2065,28 @@ function refreshRouteChannelBody(route) {
   const body = document.getElementById('routeChannelBody');
   const modelInput = document.getElementById('rdModel');
   if (!body || !modelInput) return;
+  const userEdited = body.dataset.userEdited === 'true';
+  const entries = route.__defaultAllChannels && !userEdited ? [] : collectRouteChannelEntries();
   const draft = {
     ...route,
     model: modelInput.value.trim(),
-    entries: collectRouteChannelEntries(),
+    entries,
   };
   body.innerHTML = routeChannelRows(draft);
+  if (userEdited) body.dataset.userEdited = 'true';
+  else delete body.dataset.userEdited;
   bindRouteChannelSwitches();
 }
 
 function bindRouteChannelSwitches() {
+  const body = document.getElementById('routeChannelBody');
   document.querySelectorAll('#routeChannelBody .route-channel-row').forEach(row => {
     const checkbox = row.querySelector('.toggle input');
     const hidden = row.querySelector('.route-channel-enabled');
-    if (checkbox && hidden) checkbox.onchange = () => { hidden.value = checkbox.checked ? 'true' : 'false'; };
+    if (checkbox && hidden) checkbox.onchange = () => {
+      if (body) body.dataset.userEdited = 'true';
+      hidden.value = checkbox.checked ? 'true' : 'false';
+    };
   });
 }
 

@@ -310,6 +310,23 @@ def test_route_channel_switch_binding_uses_toggle_markup():
     assert ".switch input" not in body
 
 
+def test_route_channel_switch_binding_tracks_explicit_user_edits():
+    html = admin_html()
+    body = function_body(html, "bindRouteChannelSwitches")
+
+    assert "dataset.userEdited" in body
+
+
+def test_refresh_route_channel_body_preserves_default_all_until_user_edits():
+    html = admin_html()
+    body = function_body(html, "refreshRouteChannelBody")
+
+    assert "route.__defaultAllChannels" in body
+    assert "dataset.userEdited" in body
+    assert "entries" in body
+    assert "[]" in body
+
+
 def test_open_route_detail_refreshes_supported_channels_when_model_changes():
     html = admin_html()
     body = function_body(html, "openRouteDetail")
