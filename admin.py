@@ -2042,7 +2042,7 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
     可选 provider_name 用于精确指定渠道，避免同名 username 跨渠道首匹配命中错误的 provider。
     """
     await _require_admin(token)
-    usage = await PostgresClient.account_daily_usage(username)
+    usage = await PostgresClient.account_daily_usage(username, provider_name or None)
     daily_remaining = None
     daily_limit = None
     model_daily_remaining: dict = {}
