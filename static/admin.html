@@ -1539,7 +1539,7 @@ async function renderProviderDetail(name) {
   html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge, limitPolicy, balanceMethods});
 
   // 账号列表
-  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button></div></div><div class="card-body">
+  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button><button class="btn sm" onclick="showDuplicateTokens('${name}')">检测重复秘钥</button></div></div><div class="card-body">
     <div class="accounts-toolbar">
       <input class="search" placeholder="搜索用户名..." oninput="filterAccounts('${name}')" id="accountSearch">
       <button class="filter-btn ${S.filter==='all'?'active':''}" onclick="setFilter('${name}','all')">全部</button>
@@ -1656,6 +1656,30 @@ function setFilter(name, filter) {
 
 function filterAccounts(name) {
   renderAccountList(name);
+}
+
+async function showDuplicateTokens(name) {
+  try {
+    const result = await api(`/admin/providers/${encodeURIComponent(name)}/accounts/duplicate-tokens`);
+    const duplicates = result.duplicates || [];
+    const html = duplicates.length ? duplicates.map(group => `
+      <div class="account-card" style="align-items:flex-start">
+        <div class="a-left">
+          <div class="avatar warn">!</div>
+          <div class="a-info">
+            <div class="a-name">${esc(group.token_masked || '')}</div>
+            <div class="a-meta"><span>重复 ${group.count || 0} 个账号</span></div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+              ${(group.accounts || []).map(account => `<span class="tag ${account.enabled ? 'on' : 'off'}">${esc(account.username || '-')} · ${account.enabled ? '启用' : '停用'}</span>`).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    `).join('') : '<div class="empty">未发现重复秘钥</div>';
+    openModal('重复秘钥检测', html, null);
+  } catch (e) {
+    openModal('重复秘钥检测', `<div class="empty">检测失败：${esc(e.message || String(e))}</div>`, null);
+  }
 }
 
 async function showAccountDailyUsage(username, modelQuota, event, providerName='') {

@@ -89,6 +89,22 @@ def test_duplicate_token_endpoint_is_registered_after_accounts_endpoint():
     assert all(duplicate_index < index for index in conflicting_dynamic_routes)
 
 
+def test_account_list_header_has_duplicate_token_button():
+    html = admin_html()
+
+    assert "检测重复秘钥" in html
+    assert "showDuplicateTokens(" in html
+
+
+def test_duplicate_token_modal_calls_backend_endpoint_and_handles_empty_state():
+    html = admin_html()
+    body = function_body(html, "showDuplicateTokens")
+
+    assert "/accounts/duplicate-tokens" in body
+    assert "未发现重复秘钥" in body
+    assert "token_masked" in body
+
+
 def test_provider_retry_count_endpoint_is_not_registered():
     routes = [getattr(route, "path", "") for route in admin.router.routes]
 
