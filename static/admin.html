@@ -2061,6 +2061,19 @@ function routeChannelRows(route) {
   }).join('') || '<tr><td colspan="4" class="empty">没有支持该模型的渠道</td></tr>';
 }
 
+function refreshRouteChannelBody(route) {
+  const body = document.getElementById('routeChannelBody');
+  const modelInput = document.getElementById('rdModel');
+  if (!body || !modelInput) return;
+  const draft = {
+    ...route,
+    model: modelInput.value.trim(),
+    entries: collectRouteChannelEntries(),
+  };
+  body.innerHTML = routeChannelRows(draft);
+  bindRouteChannelSwitches();
+}
+
 function bindRouteChannelSwitches() {
   document.querySelectorAll('#routeChannelBody .route-channel-row').forEach(row => {
     const checkbox = row.querySelector('.toggle input');
@@ -2082,7 +2095,14 @@ function openRouteDetail(i) {
     window._modelRoutes[i] = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     await saveModelRouting();
   });
-  setTimeout(bindRouteChannelSwitches, 0);
+  setTimeout(() => {
+    const modelInput = document.getElementById('rdModel');
+    if (modelInput) {
+      modelInput.onchange = () => refreshRouteChannelBody(route);
+      modelInput.oninput = () => refreshRouteChannelBody(route);
+    }
+    bindRouteChannelSwitches();
+  }, 0);
 }
 
 function refreshModelRoutingTables() {

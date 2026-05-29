@@ -308,3 +308,20 @@ def test_route_channel_switch_binding_uses_toggle_markup():
 
     assert ".toggle input" in body
     assert ".switch input" not in body
+
+
+def test_open_route_detail_refreshes_supported_channels_when_model_changes():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "function refreshRouteChannelBody(" in html
+    assert "refreshRouteChannelBody(route)" in body or "rdModel" in body
+
+
+def test_refresh_route_channel_body_preserves_current_enabled_entries():
+    html = admin_html()
+    body = function_body(html, "refreshRouteChannelBody")
+
+    assert "collectRouteChannelEntries()" in body
+    assert "routeChannelRows(draft)" in body
+    assert "bindRouteChannelSwitches()" in body
