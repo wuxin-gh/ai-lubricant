@@ -1053,6 +1053,7 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
 
 async def _after_model_routing_write():
     await config.Config.refresh_model_routing_cache()
+    _mm.rebuild_group_metadata_cache()
     asyncio.create_task(ModelClientPool.refresh_models())
 
 

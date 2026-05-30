@@ -56,13 +56,55 @@ def _index_models(models: list[dict]) -> dict:
     return by_id
 
 
+def _build_groups_index(by_id: dict, default: dict) -> dict:
+    """把每个启用的模型组合成一条"特殊模型"元数据，与正常模型(models_by_id)分开存放。
+
+    取值规则：组内 max_tokens 最小、且本身已配置显式元数据的成员，用它的整条记录作为模型组元数据。
+    没有任何已配置元数据的成员时，模型组没有元数据（视为不存在）。
+    """
+    try:
+        import config
+        group_names = list(config.Config.get_enabled_model_groups().keys())
+    except Exception:
+        return {}
+    try:
+        default_max = int(default.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        default_max = 0
+    groups_by_id: dict = {}
+    for name in group_names:
+        best_record = None
+        best_max = None
+        for member in config.Config.get_model_group_models(name):
+            record = by_id.get(member)
+            if not record:
+                continue
+            try:
+                eff = int(record.get("max_tokens") or default_max or 0)
+            except (TypeError, ValueError):
+                eff = default_max
+            if best_record is None or eff < best_max:
+                best_record = record
+                best_max = eff
+        if best_record is not None:
+            groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
+    return groups_by_id
+
+
 def _apply_payload_to_cache(payload: dict) -> None:
     global _cache, _cache_loaded_at
     default = {**FALLBACK_DEFAULT_MODEL_METADATA, **(payload.get("default") or {})}
     models = payload.get("models") or []
     by_id = _index_models(models)
-    _cache = {"default": default, "models_by_id": by_id}
+    groups_by_id = _build_groups_index(by_id, default)
+    _cache = {"default": default, "models_by_id": by_id, "groups_by_id": groups_by_id}
     _cache_loaded_at = time.time()
+
+
+def rebuild_group_metadata_cache() -> None:
+    """模型组配置变更后，仅重建特殊模型元数据缓存。"""
+    _ensure_cache_sync()
+    _cache["groups_by_id"] = _build_groups_index(_cache.get("models_by_id") or {}, _cache.get("default") or {})
 
 
 async def _load_from_db() -> dict:
@@ -165,12 +207,12 @@ def get_default_metadata() -> dict:
 
 
 def get_model_metadata(model_id: str) -> tuple[dict, bool]:
-    """返回 (metadata, is_default_only)。按 model_id 命中。"""
+    """返回 (metadata, is_default_only)。按 model_id 命中；模型组命中合成的特殊记录。"""
     _ensure_cache_sync()
     metadata = dict(FALLBACK_DEFAULT_MODEL_METADATA)
     metadata.update(_cache.get("default") or {})
     by_id = _cache.get("models_by_id") or {}
-    record = by_id.get(model_id)
+    record = by_id.get(model_id) or (_cache.get("groups_by_id") or {}).get(model_id)
     if not record:
         return metadata, True
     record_copy = {k: v for k, v in record.items() if k not in ("model_id",)}
@@ -180,12 +222,14 @@ def get_model_metadata(model_id: str) -> tuple[dict, bool]:
 
 def has_explicit_metadata(model_id: str) -> bool:
     _ensure_cache_sync()
-    return bool(model_id and model_id in (_cache.get("models_by_id") or {}))
+    if not model_id:
+        return False
+    return model_id in (_cache.get("models_by_id") or {}) or model_id in (_cache.get("groups_by_id") or {})
 
 
 def get_explicit_metadata(model_id: str) -> dict | None:
     _ensure_cache_sync()
-    record = (_cache.get("models_by_id") or {}).get(model_id)
+    record = (_cache.get("models_by_id") or {}).get(model_id) or (_cache.get("groups_by_id") or {}).get(model_id)
     if not record:
         return None
     return dict(record)

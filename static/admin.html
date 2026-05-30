@@ -4,18 +4,28 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Model API - 管理后台</title>
+<link rel="stylesheet" href="/static/vendor/litepicker/litepicker.css">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{
-  --bg:#0b0e14;--bg2:#131720;--bg3:#1a1f2b;--border:#252b36;
-  --text:#aab2c0;--text2:#697180;--textH:#e2e7f0;
-  --blue:#4d8cf7;--green:#26b752;--red:#e5484d;--yellow:#e8a828;
-  --radius:7px;--radiusL:10px;--font:system-ui,-apple-system,sans-serif;
+  --bg:#0f172a;--bg2:#111827;--bg3:#1f2937;--border:#334155;
+  --text:#cbd5e1;--text2:#94a3b8;--textH:#f8fafc;
+  --blue:#60a5fa;--green:#34d399;--red:#fb7185;--yellow:#fbbf24;
+  --radius:7px;--radiusL:12px;--font:system-ui,-apple-system,sans-serif;
   --fontM:'JetBrains Mono','Cascadia Code',Consolas,monospace;
+  --surface:rgba(17,24,39,.92);--surface2:rgba(31,41,55,.82);--shadow:0 18px 45px rgba(0,0,0,.24);--tint:rgba(96,165,250,.12);--hover:rgba(255,255,255,.06);
 }
-body{font-family:var(--font);background:var(--bg);color:var(--text);height:100vh;overflow:hidden}
-body.light{--bg:#f5f7fb;--bg2:#ffffff;--bg3:#eef2f7;--border:#d9e1ec;--text:#4b5563;--text2:#6b7280;--textH:#111827}
+body{font-family:var(--font);background:var(--bg);color:var(--text);height:100vh;overflow:hidden;font-size:13px;line-height:1.45}
+body.theme-midnight{--bg:#0b0e14;--bg2:#131720;--bg3:#1a1f2b;--border:#252b36;--text:#aab2c0;--text2:#697180;--textH:#e2e7f0;--blue:#4d8cf7;--green:#26b752;--red:#e5484d;--yellow:#e8a828;--surface:rgba(19,23,32,.92);--surface2:rgba(26,31,43,.78);--shadow:0 16px 42px rgba(0,0,0,.28);--tint:rgba(77,140,247,.12);--hover:rgba(255,255,255,.06)}
+body.theme-slate{--bg:#0f172a;--bg2:#111827;--bg3:#1f2937;--border:#334155;--text:#cbd5e1;--text2:#94a3b8;--textH:#f8fafc;--blue:#60a5fa;--green:#34d399;--red:#fb7185;--yellow:#fbbf24;--surface:rgba(17,24,39,.92);--surface2:rgba(31,41,55,.82);--shadow:0 18px 45px rgba(0,0,0,.24);--tint:rgba(96,165,250,.12);--hover:rgba(255,255,255,.06)}
+body.theme-light{--bg:#ffffff;--bg2:#ffffff;--bg3:#f8fafc;--border:#e2e8f0;--text:#475569;--text2:#64748b;--textH:#0f172a;--blue:#2563eb;--green:#059669;--red:#dc2626;--yellow:#d97706;--surface:#ffffff;--surface2:#f8fafc;--shadow:0 10px 24px rgba(15,23,42,.06);--tint:rgba(37,99,235,.08);--hover:#f1f5f9}
+body.theme-emerald{--bg:#071412;--bg2:#0d1f1b;--bg3:#16332c;--border:#24534a;--text:#b8d7cf;--text2:#72a39a;--textH:#ecfffa;--blue:#2dd4bf;--green:#34d399;--red:#fb7185;--yellow:#facc15;--surface:rgba(13,31,27,.94);--surface2:rgba(22,51,44,.82);--shadow:0 18px 45px rgba(0,0,0,.28);--tint:rgba(45,212,191,.12);--hover:rgba(255,255,255,.06)}
+body.light{--bg:#f6f8fb;--bg2:#ffffff;--bg3:#eef3f8;--border:#d8e1ec;--text:#475569;--text2:#64748b;--textH:#0f172a}
 a{color:var(--blue);text-decoration:none}
+*::-webkit-scrollbar{width:9px;height:9px}
+*::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+*::-webkit-scrollbar-track{background:transparent}
+*{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 
 /* ====== 登录页 ====== */
 .login-wrap{display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg)}
@@ -31,13 +41,14 @@ a{color:var(--blue);text-decoration:none}
 
 /* ====== 主布局 ====== */
 .layout{display:flex;height:100vh}
-.sidebar{width:210px;background:var(--bg2);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0}
-.sidebar .brand{padding:14px 16px;font-size:14px;font-weight:700;color:var(--textH);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px}
-.sidebar .brand .dot{width:8px;height:8px;border-radius:50%;background:var(--blue)}
-.sidebar .nav{flex:1;overflow-y:auto;padding:10px 0}
-.sidebar .nav-item{display:flex;align-items:center;gap:9px;padding:9px 16px;font-size:13px;color:var(--text);cursor:pointer;transition:all .12s;border-left:3px solid transparent}
-.sidebar .nav-item:hover{color:var(--textH);background:rgba(255,255,255,.03)}
-.sidebar .nav-item.active{color:var(--blue);background:rgba(77,140,247,.08);border-left-color:var(--blue);font-weight:500}
+.sidebar{width:220px;background:linear-gradient(180deg,rgba(19,23,32,.98),rgba(11,14,20,.98));border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0}
+body.theme-light .sidebar{background:#ffffff}
+.sidebar .brand{padding:16px;font-size:14px;font-weight:800;color:var(--textH);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:9px;letter-spacing:.2px}
+.sidebar .brand .dot{width:9px;height:9px;border-radius:50%;background:var(--blue);box-shadow:0 0 14px rgba(77,140,247,.75)}
+.sidebar .nav{flex:1;overflow-y:auto;padding:10px 8px}
+.sidebar .nav-item{display:flex;align-items:center;gap:9px;padding:9px 10px;font-size:13px;color:var(--text);cursor:pointer;transition:all .12s;border-left:3px solid transparent;border-radius:8px}
+.sidebar .nav-item:hover{color:var(--textH);background:var(--hover)}
+.sidebar .nav-item.active{color:var(--blue);background:var(--tint);border-left-color:var(--blue);font-weight:700}
 .sidebar .nav-item svg{width:16px;height:16px;flex-shrink:0;opacity:.7}
 .sidebar .nav-item.active svg{opacity:1}
 .sidebar .footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text2)}
@@ -45,28 +56,32 @@ a{color:var(--blue);text-decoration:none}
 .sidebar .footer span:hover{color:var(--textH)}
 
 .main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0}
-.topbar{padding:11px 22px;background:var(--bg2);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:16px;flex-shrink:0}
+.topbar{padding:13px 24px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:16px;flex-shrink:0;backdrop-filter:blur(10px)}
+body.theme-light .topbar{background:#ffffff}
 .topbar .left{display:flex;align-items:center;gap:12px;min-width:0}
-.topbar h1{font-size:16px;font-weight:600;color:var(--textH);white-space:nowrap}
+.topbar h1{font-size:17px;font-weight:750;color:var(--textH);white-space:nowrap;letter-spacing:.1px}
 .topbar .sub{font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .topbar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-.content{flex:1;overflow-y:auto;padding:22px}
-.content-inner{max-width:1440px;margin:0 auto}
+.content{flex:1;overflow-y:auto;padding:24px;background:radial-gradient(circle at top right,rgba(77,140,247,.06),transparent 34%),var(--bg)}
+body.theme-light .content{background:#ffffff}
+.content-inner{max-width:1480px;margin:0 auto}
 
 /* ====== 卡片 ====== */
-.card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);margin-bottom:18px;overflow:hidden}
-.card-header{padding:12px 18px;background:var(--bg3);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}
-.card-header h3{font-size:14px;font-weight:600;color:var(--textH)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radiusL);margin-bottom:18px;overflow:visible;box-shadow:var(--shadow)}
+body.theme-light .card{background:var(--surface);box-shadow:var(--shadow)}
+.card-header{padding:13px 18px;background:linear-gradient(180deg,var(--surface2),rgba(31,41,55,.62));border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}
+body.theme-light .card-header{background:linear-gradient(180deg,#f8fafc,#eef3f8)}
+.card-header h3{font-size:14px;font-weight:700;color:var(--textH);letter-spacing:.1px}
 .card-header .meta{font-size:12px;color:var(--text2)}
 .card-body{padding:18px}
 
 /* ====== 模型广场筛选 chip ====== */
 .mm-chip{display:inline-flex;align-items:center;padding:8px 14px;margin:0;border:1px solid var(--border);border-radius:999px;background:var(--bg3);color:var(--textH);font-size:12px;line-height:1.35;cursor:pointer;transition:all .12s;font-weight:500;white-space:nowrap}
-.mm-chip:hover{background:var(--border);color:var(--textH)}
+.mm-chip:hover{background:var(--hover);color:var(--textH)}
 .mm-chip.active{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600;box-shadow:0 0 0 1px rgba(77,140,247,.25)}
-body.light .mm-chip{background:#fff;color:#111}
-body.light .mm-chip:hover{background:#eef2f7;color:#111}
-body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color:#fff}
+body.theme-light .mm-chip{background:#ffffff;color:var(--textH)}
+body.theme-light .mm-chip:hover{background:var(--hover);color:var(--textH)}
+body.theme-light .mm-chip.active{background:var(--blue);border-color:var(--blue);color:#fff}
 .mm-filter-card{position:sticky;top:0;display:flex;flex-direction:column;height:calc(100vh - 112px);margin-bottom:0}
 .mm-filter-card .card-body{overflow-y:auto;min-height:0;flex:1}
 .mm-provider-filter{display:flex;flex-direction:column;min-height:0;flex:1}
@@ -96,23 +111,24 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .toggle.on input:checked+.slider{background:var(--green)}
 
 /* ====== 按钮 ====== */
-.btn{padding:7px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg3);color:var(--text);font-size:12.5px;cursor:pointer;transition:all .12s;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
-.btn:hover{background:var(--border);color:var(--textH)}
-.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
-.btn.primary:hover{opacity:.88}
-.btn.danger{background:transparent;border-color:var(--red);color:var(--red)}
-.btn.danger:hover{background:var(--red);color:#fff}
-.btn.ghost{background:transparent;border:none;padding:5px 8px;color:var(--text2)}
+.btn{padding:7px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg3);color:var(--text);font-size:12.5px;font-weight:600;cursor:pointer;transition:all .12s;white-space:nowrap;display:inline-flex;align-items:center;gap:5px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset}
+.btn:hover{background:var(--hover);color:var(--textH);transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(180deg,#5b97ff,var(--blue));border-color:var(--blue);color:#fff;box-shadow:0 8px 18px rgba(77,140,247,.22)}
+.btn.primary:hover{opacity:.92}
+.btn.danger{background:transparent;border-color:rgba(229,72,77,.65);color:var(--red)}
+.btn.danger:hover{background:rgba(229,72,77,.14);color:#ff6b70}
+.btn.ghost{background:transparent;border:none;padding:5px 8px;color:var(--text2);box-shadow:none}
 .btn.ghost:hover{color:var(--textH);background:rgba(255,255,255,.05)}
-.btn.sm{padding:4px 10px;font-size:11.5px}
-.btn:disabled{opacity:.35;cursor:default}
+.btn.sm{padding:5px 10px;font-size:11.5px}
+.btn.xs{padding:2px 6px;font-size:10.5px}
+.btn:disabled{opacity:.35;cursor:default;transform:none}
 
 /* ====== 标签 ====== */
-.tag{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:500}
-.tag.on{background:rgba(38,183,82,.15);color:var(--green)}
-.tag.off{background:rgba(105,113,128,.12);color:var(--text2)}
-.tag.warn{background:rgba(232,168,40,.15);color:var(--yellow)}
-.tag.err{background:rgba(229,72,77,.12);color:var(--red)}
+.tag{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:650;border:1px solid transparent}
+.tag.on{background:rgba(38,183,82,.14);border-color:rgba(38,183,82,.22);color:var(--green)}
+.tag.off{background:rgba(105,113,128,.12);border-color:rgba(105,113,128,.2);color:var(--text2)}
+.tag.warn{background:rgba(232,168,40,.14);border-color:rgba(232,168,40,.22);color:var(--yellow)}
+.tag.err{background:rgba(229,72,77,.12);border-color:rgba(229,72,77,.22);color:var(--red)}
 .tag .dot-sm{width:6px;height:6px;border-radius:50%}
 .tag .dot-sm.green{background:var(--green)}
 .tag .dot-sm.red{background:var(--red)}
@@ -120,7 +136,7 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .tag .dot-sm.gray{background:var(--text2)}
 
 /* ====== 模型标签 ====== */
-.model-tag{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;font-size:11px;background:rgba(77,140,247,.12);color:var(--blue);margin:2px;border:1px solid rgba(77,140,247,.2)}
+.model-tag{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:11px;background:rgba(77,140,247,.1);color:#8fb5ff;margin:2px;border:1px solid rgba(77,140,247,.2)}
 .model-tag .sub{font-size:10px;color:var(--text2);background:rgba(105,113,128,.12);border-radius:8px;padding:1px 5px}
 /* ====== 状态徽章 ====== */
 .status-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:12px;font-size:11px;font-weight:600}
@@ -147,26 +163,28 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .json-tree .collapsible.expanded::before{transform:rotate(90deg)}
 .json-tree .nested{margin-left:16px;border-left:1px solid var(--border);padding-left:8px;display:none}
 .json-tree .nested.expanded{display:block}
-.log-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:8px;overflow:hidden}
-.log-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;cursor:pointer;user-select:none;background:rgba(105,113,128,.08)}
+.log-card{background:rgba(11,14,20,.7);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:10px;overflow:hidden}
+.log-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;cursor:pointer;user-select:none;background:rgba(105,113,128,.08)}
 .log-card-head:hover{background:rgba(105,113,128,.14)}
 .log-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
 .log-card-preview{color:var(--text2);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;text-align:left}
-.log-card-body{display:none;padding:10px;border-top:1px solid var(--border);overflow-x:auto}
+.log-card-body{display:none;padding:12px;border-top:1px solid var(--border);overflow-x:auto}
 .log-card-body.expanded{display:block}
-.log-content-block{background:rgba(105,113,128,.08);border:1px solid rgba(255,255,255,.04);border-radius:var(--radius);padding:8px;margin-bottom:8px}
+.log-content-block{background:rgba(105,113,128,.08);border:1px solid rgba(255,255,255,.05);border-radius:var(--radius);padding:10px;margin-bottom:8px}
 .log-content-title{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 /* ====== 渠道卡片 ====== */
-.provider-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:16px;transition:all .15s;position:relative}
-.provider-card:hover{border-color:var(--blue);box-shadow:0 4px 20px rgba(0,0,0,.3)}
+.provider-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:16px;transition:all .15s;position:relative;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+.provider-card:hover{border-color:var(--border);box-shadow:0 12px 28px rgba(0,0,0,.12);transform:translateY(-1px)}
 .provider-card .card-top{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px;gap:12px}
 .provider-card .card-title{font-size:14px;font-weight:600;color:var(--textH);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .provider-card .card-meta{font-size:12px;color:var(--text2);margin-top:4px}
 .provider-card .card-models{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px;max-height:58px;overflow:hidden}
 .provider-card .card-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .provider-card .model-meta-tag{font-size:10px;padding:1px 6px;border-radius:8px;background:rgba(105,113,128,.12);color:var(--text2)}
-.channel-filters{display:grid;grid-template-columns:1fr 160px 160px;gap:10px;margin-bottom:14px}
+.channel-filters{display:grid;grid-template-columns:minmax(220px,1.4fr) repeat(5,minmax(140px,1fr));gap:10px;margin-bottom:14px;align-items:center}
 .channel-filters input,.channel-filters select{padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none}
+@media (max-width:1180px){.channel-filters{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:760px){.channel-filters{grid-template-columns:1fr}}
 /* ====== 模型路由卡片仪表盘 ====== */
 .routing-dashboard{display:flex;flex-direction:column;gap:18px}
 .routing-hero{background:linear-gradient(135deg,rgba(77,140,247,.16),rgba(38,183,82,.08));border:1px solid var(--border);border-radius:var(--radiusL);padding:18px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
@@ -177,8 +195,8 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .routing-section-head h3{font-size:15px;color:var(--textH);font-weight:700}
 .routing-section-head .meta{font-size:12px;color:var(--text2)}
 .routing-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}
-.routing-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:15px;display:flex;flex-direction:column;gap:10px;min-height:190px;transition:all .15s}
-.routing-card:hover{border-color:var(--blue);box-shadow:0 4px 20px rgba(0,0,0,.24)}
+.routing-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:15px;display:flex;flex-direction:column;gap:10px;min-height:190px;transition:all .15s;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+.routing-card:hover{border-color:var(--border);box-shadow:0 12px 28px rgba(0,0,0,.12);transform:translateY(-1px)}
 .routing-card-title{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:14px;font-weight:700;color:var(--textH)}
 .routing-card-title .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--fontM)}
 .routing-card-sub{font-size:12px;color:var(--text2);line-height:1.45;min-height:18px}
@@ -213,28 +231,54 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .chart-pie .legend-item{display:flex;align-items:center;gap:6px}
 .chart-pie .legend-color{width:10px;height:10px;border-radius:2px}
 /* ====== 弹窗 ====== */
-.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;display:flex;align-items:center;justify-content:center;animation:fadeIn .15s}
-.modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);width:800px;max-height:88vh;overflow-y:auto;box-shadow:0 12px 44px rgba(0,0,0,.6);animation:scaleIn .15s}
-.modal-header{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:var(--bg2);z-index:2}
-.modal-header h3{font-size:15px;font-weight:600;color:var(--textH)}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:100;display:flex;align-items:center;justify-content:center;animation:fadeIn .15s;padding:18px}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);width:min(920px,calc(100vw - 36px));max-height:88vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,.62);animation:scaleIn .15s}
+.modal-header{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:rgba(19,23,32,.96);backdrop-filter:blur(8px);z-index:2}
+body.theme-light .modal-header{background:rgba(255,255,255,.96)}
+.modal-header h3{font-size:15px;font-weight:700;color:var(--textH)}
 .modal-header .close{background:none;border:none;color:var(--text2);font-size:22px;cursor:pointer;padding:0 4px;line-height:1}
 .modal-header .close:hover{color:var(--textH)}
 .modal-body{padding:20px}
-.modal-footer{padding:14px 20px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;position:sticky;bottom:0;background:var(--bg2)}
+.modal-footer{padding:14px 20px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;position:sticky;bottom:0;background:rgba(19,23,32,.96);backdrop-filter:blur(8px)}
+body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 @keyframes scaleIn{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}
 
 /* ====== 表单 ====== */
-.form-group{margin-bottom:14px}
-.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:5px;font-weight:500}
-.form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s}
-.form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue)}
+.form-group{margin-bottom:14px;min-width:0}
+.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:6px;font-weight:600}
+.form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s,background .12s}
+.form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.12)}
 .form-group textarea{resize:vertical;min-height:90px;font-family:var(--fontM);font-size:12px;line-height:1.5}
-.form-row{display:flex;gap:10px}
+.form-row{display:flex;gap:12px;align-items:flex-start}
 .form-row .form-group{flex:1}
-.form-hint{font-size:11px;color:var(--text2);margin-top:3px}
+.form-hint{font-size:11px;color:var(--text2);margin-top:4px;line-height:1.45}
+@media (max-width:760px){.form-row{flex-direction:column;gap:0}.form-row .form-group{width:100%}}
 
+/* ====== 搜索下拉（searchSelect） ====== */
+.ss{position:relative}
+.ss-val{display:none!important}
+.ss-box{position:relative}
+.ss-input{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s}
+.ss-input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.12)}
+.ss-clearable .ss-input{padding-right:28px}
+.ss-clear{position:absolute;right:7px;top:50%;transform:translateY(-50%);width:17px;height:17px;display:flex;align-items:center;justify-content:center;border:0;border-radius:50%;font-size:13px;line-height:1;color:var(--text2);cursor:pointer;background:var(--bg3);padding:0}
+.ss-clear:hover{color:var(--textH);background:var(--border)}
+.ss-panel{position:fixed;display:none;z-index:300;max-height:240px;overflow-y:auto;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 14px 34px rgba(0,0,0,.52);padding:4px;overscroll-behavior:contain}
+.ss-panel::-webkit-scrollbar{width:8px}.ss-panel::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}.ss-panel::-webkit-scrollbar-track{background:transparent}
+.ss-option{padding:8px 10px;border-radius:5px;font-size:13px;color:var(--text);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ss-option:hover,.ss-option.active{background:var(--hover);color:var(--textH)}
+.ss-option.hidden{display:none}
+.ss-empty{padding:8px 10px;font-size:12px;color:var(--text2)}
+
+.theme-menu{position:relative}
+.theme-pop{display:none;position:absolute;right:0;top:calc(100% + 8px);z-index:320;width:180px;padding:6px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);box-shadow:var(--shadow)}
+.theme-menu.open .theme-pop{display:block}
+.theme-option{width:100%;display:flex;align-items:center;gap:8px;padding:8px 9px;border:0;border-radius:var(--radius);background:transparent;color:var(--text);font-size:12px;cursor:pointer;text-align:left}
+.theme-option:hover,.theme-option.active{background:var(--hover);color:var(--textH)}
+.theme-dot{width:13px;height:13px;border-radius:50%;border:1px solid var(--border)}
+.theme-dot.midnight{background:#0b0e14}.theme-dot.slate{background:#0f172a}.theme-dot.light{background:#f6f8fb}.theme-dot.emerald{background:#071412}
 /* ====== Toast ====== */
 .toast{position:fixed;top:18px;right:18px;z-index:200;padding:10px 18px;border-radius:var(--radius);font-size:13px;font-weight:500;animation:slideIn .25s ease;box-shadow:0 4px 20px rgba(0,0,0,.5);border:1px solid}
 .toast.success{background:rgba(38,183,82,.1);border-color:rgba(38,183,82,.3);color:var(--green)}
@@ -242,8 +286,8 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 @keyframes slideIn{from{transform:translateX(120%);opacity:0}to{transform:translateX(0);opacity:1}}
 
 /* ====== 统计卡片 ====== */
-.stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
-.stat-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:18px;text-align:center}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
+.stat-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);padding:18px;text-align:center;box-shadow:0 8px 22px rgba(0,0,0,.12)}
 .stat-card .num{font-size:30px;font-weight:800;color:var(--textH);letter-spacing:-1px}
 .stat-card .label{font-size:12px;color:var(--text2);margin-top:6px}
 
@@ -262,7 +306,7 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .admin-split-layout>div{display:flex;min-width:0}
 .provider-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start;flex:1}
 .provider-summary-grid.single{display:flex;flex-direction:column}
-.limit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.limit-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
 .limit-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:12px;min-width:0}
 .limit-card .label{font-size:11px;color:var(--text2);margin-bottom:5px}
 .limit-card .value{font-size:18px;font-weight:700;color:var(--textH);font-family:var(--fontM);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -278,8 +322,8 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .accounts-toolbar .filter-btn:hover{background:var(--border)}
 .accounts-toolbar .filter-btn.active{background:var(--blue);border-color:var(--blue);color:#fff}
 
-.account-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:13px 16px;margin-bottom:8px;display:flex;align-items:center;gap:14px;transition:all .15s}
-.account-card:hover{border-color:var(--text2)}
+.account-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radiusL);padding:13px 16px;margin-bottom:9px;display:flex;align-items:center;gap:14px;transition:all .15s}
+.account-card:hover{border-color:var(--border);background:var(--hover)}
 .account-card .a-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
 .account-card .avatar{width:34px;height:34px;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fff;flex-shrink:0}
 .account-card .avatar.ok{background:rgba(38,183,82,.18);color:var(--green)}
@@ -298,8 +342,8 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .account-card .a-meta .bar-fill.high{background:var(--red)}
 .account-card .a-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 
-.tm-grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
-.tm-panel{border:1px solid var(--border);border-radius:var(--radiusL);background:var(--bg);padding:14px;min-width:0}
+.tm-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,360px);gap:16px;align-items:start}
+.tm-panel{border:1px solid var(--border);border-radius:var(--radiusL);background:var(--bg);padding:14px;min-width:0;box-shadow:inset 0 1px 0 rgba(255,255,255,.02)}
 .tm-chat{display:flex;flex-direction:column;height:560px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--bg);overflow:hidden}
 .tm-history{flex:1;display:flex;flex-direction:column;gap:10px;overflow:auto;padding:16px}
 .tm-msg{max-width:82%;border:1px solid var(--border);border-radius:14px;background:var(--bg2);padding:10px 12px;align-self:flex-start}
@@ -320,25 +364,95 @@ body.light .mm-chip.active{background:var(--blue);border-color:var(--blue);color
 .usage-model-tags{display:flex;flex-wrap:wrap;gap:8px}
 .usage-model-tag{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:6px 10px;border:1px solid rgba(77,140,247,.22);border-radius:999px;background:rgba(77,140,247,.1);color:var(--blue);font-family:var(--fontM);font-size:11px}
 .usage-model-tag .sub{color:var(--text2);font-family:var(--font);font-size:10px}
+body.theme-light .model-tag,body.theme-light .usage-model-tag{background:#f8fafc;color:var(--textH);border-color:var(--border)}
+body.theme-light .routing-hero{background:#ffffff}
+body.theme-light .routing-chip{background:#f8fafc;border-color:var(--border);color:var(--text)}
+body.theme-light .tm-msg.assistant{background:#ffffff;border-color:var(--border)}
+body.theme-light .dd-series-toggle.checked{background:#f8fafc}
+body.theme-light .accounts-toolbar .filter-btn.active{background:var(--blue);color:#fff}
+@media (max-width:1100px){.tm-grid{grid-template-columns:1fr}.tm-chat{height:520px}}
+@media (max-width:760px){.content{padding:14px}.card-body{padding:14px}.modal-body{padding:16px}.modal-footer{padding:12px 16px}.accounts-toolbar{align-items:stretch}.accounts-toolbar .search{min-width:100%}}
 /* kv row */
-.kv-row{display:flex;align-items:center;gap:12px;padding:9px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
+.kv-row{display:flex;align-items:center;gap:12px;padding:10px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.045)}
 .kv-col{display:flex;flex-direction:column;gap:6px;padding:12px 0;font-size:13px;border-bottom:1px solid rgba(255,255,255,.03)}
 .kv-col .key{font-weight:600;color:var(--blue);margin-bottom:2px}
 .kv-col .val{color:var(--textH)}
 .kv-row:last-child{border-bottom:none}
 .kv-row .key{width:180px;color:var(--text);flex-shrink:0}
 .kv-row .val{color:var(--textH);flex:1}
-.kv-row input,.kv-row select{padding:5px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--textH);font-size:12px;outline:none;width:200px}
-.kv-row input:focus,.kv-row select:focus{border-color:var(--blue)}
+.kv-row input,.kv-row select{padding:6px 9px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:12px;outline:none;width:200px}
+.kv-row input:focus,.kv-row select:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.1)}
 
-.section-title{font-size:12px;color:var(--text2);text-transform:uppercase;letter-spacing:.5px;margin:16px 0 8px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+.section-title{font-size:12px;color:var(--text2);text-transform:uppercase;letter-spacing:.6px;margin:18px 0 10px;padding-bottom:8px;border-bottom:1px solid var(--border);font-weight:700}
 
 .tag-row{display:flex;flex-wrap:wrap;gap:5px}
 .tag-row .tag-item{display:flex;align-items:center;gap:4px;padding:3px 9px;background:var(--bg3);border:1px solid var(--border);border-radius:4px;font-size:11px;color:var(--text);font-family:var(--fontM)}
 .tag-row .tag-item .remove{cursor:pointer;color:var(--text2);font-weight:bold;font-size:13px}
 .tag-row .tag-item .remove:hover{color:var(--red)}
 
-.empty{text-align:center;padding:40px;color:var(--text2);font-size:13px}
+.empty{text-align:center;padding:40px;color:var(--text2);font-size:13px;border:1px dashed var(--border);border-radius:var(--radiusL);background:rgba(105,113,128,.06)}
+/* ====== 第三方组件：flatpickr ====== */
+.date-input{cursor:pointer;background:var(--bg)!important;padding-left:34px!important;background-image:linear-gradient(transparent,transparent),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%2364748b' stroke-width='1.8' viewBox='0 0 24 24'%3E%3Crect x='3' y='4' width='18' height='18' rx='3'/%3E%3Cpath d='M8 2v4M16 2v4M3 10h18'/%3E%3C/svg%3E")!important;background-repeat:no-repeat!important;background-position:10px center!important}
+.time-range-filter{position:relative;flex:0 0 340px;margin-bottom:0}
+.time-range-trigger{width:100%;justify-content:space-between;text-align:left;padding:8px 11px!important;font-family:var(--font);font-size:13px!important;line-height:1.2!important}
+.time-range-summary{color:var(--textH)}
+.time-range-panel{font-family:var(--font);font-size:13px;position:absolute;z-index:200;top:calc(100% + 8px);left:0;width:min(720px,calc(100vw - 48px));display:grid;grid-template-columns:210px minmax(260px,1fr);gap:14px;padding:14px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface);box-shadow:var(--shadow)}
+.time-range-panel .btn{font-family:inherit}
+.time-range-panel.hidden{display:none}
+.time-range-panel-title{font-size:12px;font-weight:700;color:var(--textH);margin-bottom:8px}
+.time-range-panel .time-shortcuts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;align-items:stretch}
+.time-range-panel .time-shortcuts .btn{padding:8px 10px;font-size:12px;line-height:1;text-align:center}
+.time-range-fields{display:grid;grid-template-columns:repeat(2,minmax(170px,1fr));gap:10px}
+.time-range-fields .form-group{min-width:0;margin-bottom:0}
+.time-range-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+.time-range-error{grid-column:1/-1;min-height:16px;color:var(--red);font-size:12px;line-height:1.35;margin-top:2px}
+.time-range-error:empty{display:none}
+@media(max-width:760px){.time-range-filter{width:100%;flex-basis:100%}.time-range-filter>.btn.primary{width:100%}.time-range-panel{position:fixed;left:12px;right:12px;top:80px;width:auto;grid-template-columns:1fr}.time-range-fields{grid-template-columns:1fr}}
+.flatpickr-calendar{background:#fff!important;border:1px solid #e2e8f0!important;border-radius:14px!important;box-shadow:0 18px 50px rgba(15,23,42,.16)!important;color:#334155!important;font-family:var(--font)!important;padding:10px!important;overflow:hidden!important}
+body:not(.theme-light) .flatpickr-calendar{background:var(--bg2)!important;border-color:var(--border)!important;color:var(--text)!important;box-shadow:var(--shadow)!important}
+.flatpickr-calendar.arrowTop:before,.flatpickr-calendar.arrowTop:after,.flatpickr-calendar.arrowBottom:before,.flatpickr-calendar.arrowBottom:after{display:none!important}
+.flatpickr-months{background:transparent!important;margin-bottom:8px!important}
+.flatpickr-months .flatpickr-month{height:38px!important;color:var(--textH)!important;fill:var(--textH)!important;background:transparent!important}
+body.theme-light .flatpickr-months .flatpickr-month{color:#0f172a!important;fill:#0f172a!important}
+.flatpickr-current-month{padding-top:6px!important;font-size:14px!important;font-weight:700!important}
+.flatpickr-current-month .flatpickr-monthDropdown-months,.flatpickr-current-month input.cur-year{height:28px!important;border-radius:8px!important;color:inherit!important;background:transparent!important;font-weight:700!important}
+.flatpickr-current-month .flatpickr-monthDropdown-months:hover,.flatpickr-current-month input.cur-year:hover{background:#f1f5f9!important}
+body:not(.theme-light) .flatpickr-current-month .flatpickr-monthDropdown-months:hover,body:not(.theme-light) .flatpickr-current-month input.cur-year:hover{background:var(--hover)!important}
+.flatpickr-weekdays{background:transparent!important;border-top:1px solid #f1f5f9!important;padding-top:8px!important}
+body:not(.theme-light) .flatpickr-weekdays{border-top-color:var(--border)!important}
+.flatpickr-weekday{color:#94a3b8!important;font-size:11px!important;font-weight:700!important}
+.flatpickr-days{padding-top:4px!important}
+.flatpickr-day{color:#334155!important;border:0!important;border-radius:9px!important;font-weight:600!important;margin:1px!important;max-width:37px!important;height:34px!important;line-height:34px!important}
+body:not(.theme-light) .flatpickr-day{color:var(--text)!important}
+.flatpickr-day:hover{background:#f1f5f9!important;color:#0f172a!important}
+body:not(.theme-light) .flatpickr-day:hover{background:var(--hover)!important;color:var(--textH)!important}
+.flatpickr-day.today{box-shadow:inset 0 0 0 1px var(--blue)!important;color:var(--blue)!important;background:transparent!important}
+.flatpickr-day.selected,.flatpickr-day.startRange,.flatpickr-day.endRange{background:var(--blue)!important;color:#fff!important;box-shadow:0 8px 18px rgba(37,99,235,.22)!important}
+.flatpickr-day.inRange{background:#eff6ff!important;color:#1e40af!important;box-shadow:none!important}
+body:not(.theme-light) .flatpickr-day.inRange{background:var(--tint)!important;color:var(--textH)!important}
+.flatpickr-day.flatpickr-disabled,.flatpickr-day.prevMonthDay,.flatpickr-day.nextMonthDay{color:#cbd5e1!important;opacity:1!important}
+body:not(.theme-light) .flatpickr-day.flatpickr-disabled,body:not(.theme-light) .flatpickr-day.prevMonthDay,body:not(.theme-light) .flatpickr-day.nextMonthDay{color:var(--text2)!important;opacity:.55!important}
+.flatpickr-time{margin-top:10px!important;border-top:1px solid #f1f5f9!important;padding-top:8px!important}
+body:not(.theme-light) .flatpickr-time{border-top-color:var(--border)!important}
+.flatpickr-time input,.flatpickr-time .flatpickr-am-pm{color:#0f172a!important;background:#f8fafc!important;border-radius:8px!important;font-weight:700!important}
+body:not(.theme-light) .flatpickr-time input,body:not(.theme-light) .flatpickr-time .flatpickr-am-pm{color:var(--textH)!important;background:var(--bg)!important}
+.flatpickr-time input:hover,.flatpickr-time .flatpickr-am-pm:hover{background:#eef2ff!important}
+body:not(.theme-light) .flatpickr-time input:hover,body:not(.theme-light) .flatpickr-time .flatpickr-am-pm:hover{background:var(--hover)!important}
+.flatpickr-prev-month,.flatpickr-next-month{top:12px!important;border-radius:9px!important;fill:#64748b!important;color:#64748b!important}
+.flatpickr-prev-month:hover,.flatpickr-next-month:hover{background:#f1f5f9!important}
+.flatpickr-prev-month:hover svg,.flatpickr-next-month:hover svg{fill:var(--blue)!important}
+.numInputWrapper span{border:0!important}
+.numInputWrapper span:hover{background:transparent!important}
+/* ====== 组件化增强 ====== */
+.table-modern{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;border:1px solid var(--border);border-radius:var(--radiusL)}
+.table-modern th{padding:10px 12px;text-align:left;background:var(--surface2);color:var(--text2);font-size:12px;font-weight:700;border-bottom:1px solid var(--border)}
+.table-modern td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.045);color:var(--text)}
+.table-modern tr:last-child td{border-bottom:0}
+.table-modern tr:hover td{background:var(--hover)}
+.toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-start;justify-content:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:12px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface)}
+.toolbar-query-btn{align-self:flex-end;margin-left:auto}
+.metric-card{background:linear-gradient(180deg,var(--surface),var(--bg2));border:1px solid var(--border);border-radius:var(--radiusL);padding:14px;box-shadow:0 8px 22px rgba(0,0,0,.12)}
+.soft-panel{background:rgba(105,113,128,.07);border:1px solid rgba(105,113,128,.16);border-radius:var(--radiusL);padding:12px}
 th,td{text-align:center;vertical-align:middle}
 .table-left{text-align:left}
 .table-actions{display:flex;justify-content:center;align-items:center;gap:6px}
@@ -419,6 +533,7 @@ th,td{text-align:center;vertical-align:middle}
       </div>
     </div>
     <div class="footer">
+      <span onclick="window.open('/project-docs', '_blank')">文档</span>
       <span onclick="showChangePwd()">修改密码</span>
       <span onclick="doLogout()">退出</span>
     </div>
@@ -427,9 +542,14 @@ th,td{text-align:center;vertical-align:middle}
   <div class="main">
     <div class="topbar">
       <div class="left"><h1 id="pageTitle">仪表盘</h1><span class="sub" id="pageSub"></span></div>
-      <div style="display:flex;align-items:center;gap:10px">
-        <button class="btn ghost" onclick="window.open('/project-docs', '_blank')" title="查看项目文档">文档</button><button class="btn ghost" onclick="toggleTheme()" title="切换主题">🎨 主题</button><button class="btn ghost" onclick="navTo(S.page)" title="刷新当前页面">🔄 刷新</button>
-        <div id="topActions"></div>
+      <div class="theme-menu" id="themeMenu">
+        <button class="btn ghost" onclick="toggleThemeMenu(event)" title="切换主题">🎨 主题</button>
+        <div class="theme-pop" id="themePop">
+          <button class="theme-option" data-theme="midnight" onclick="setTheme('midnight')"><span class="theme-dot midnight"></span>深夜黑</button>
+          <button class="theme-option" data-theme="slate" onclick="setTheme('slate')"><span class="theme-dot slate"></span>蓝灰深色</button>
+          <button class="theme-option" data-theme="emerald" onclick="setTheme('emerald')"><span class="theme-dot emerald"></span>墨绿控制台</button>
+          <button class="theme-option" data-theme="light" onclick="setTheme('light')"><span class="theme-dot light"></span>明亮浅色</button>
+        </div>
       </div>
     </div>
     <div class="content" id="content"></div>
@@ -439,6 +559,8 @@ th,td{text-align:center;vertical-align:middle}
 <div id="modalContainer"></div>
 <div id="toastContainer"></div>
 
+<script src="/static/vendor/flatpickr/flatpickr.min.js"></script>
+<script src="/static/vendor/flatpickr/zh.js"></script>
 <script>
 // ==================== 工具函数 ====================
 const $ = (s, p=document) => p.querySelector(s);
@@ -665,14 +787,28 @@ async function refreshProviderAccounts(name) {
 }
 
 function applyTheme(){
-  const theme=localStorage.getItem('adminTheme')||'dark';
-  document.body.classList.toggle('light', theme==='light');
+  const theme = localStorage.getItem('adminTheme') || 'light';
+  document.body.classList.remove('light','theme-midnight','theme-slate','theme-light','theme-emerald');
+  document.body.classList.add('theme-' + theme);
+  document.body.classList.toggle('light', theme === 'light');
+  $$('.theme-option').forEach(btn => btn.classList.toggle('active', btn.dataset.theme === theme));
 }
-function toggleTheme(){
-  const next=document.body.classList.contains('light')?'dark':'light';
-  localStorage.setItem('adminTheme', next);
+function setTheme(theme){
+  localStorage.setItem('adminTheme', theme);
+  document.getElementById('themeMenu')?.classList.remove('open');
   applyTheme();
-  toast('已切换到'+(next==='light'?'浅色':'深色')+'主题','success');
+  const names = {midnight:'深夜黑', slate:'蓝灰深色', emerald:'墨绿控制台', light:'明亮浅色'};
+  toast('已切换到' + (names[theme] || theme) + '主题', 'success');
+}
+function toggleThemeMenu(e){
+  e?.stopPropagation();
+  document.getElementById('themeMenu')?.classList.toggle('open');
+}
+document.addEventListener('click', e => { if (!e.target.closest?.('#themeMenu')) document.getElementById('themeMenu')?.classList.remove('open'); });
+function toggleTheme(){
+  const seq = ['light','slate','midnight','emerald'];
+  const cur = localStorage.getItem('adminTheme') || 'light';
+  setTheme(seq[(seq.indexOf(cur) + 1) % seq.length]);
 }
 applyTheme();
 
@@ -740,6 +876,229 @@ function openModal(title, bodyHtml, onSave) {
   };
 }
 function closeModal() { document.getElementById('modalContainer').innerHTML = ''; }
+
+// ==================== 搜索下拉 SearchSelect ====================
+// 本地组件：hidden input 保存真实值；可见输入负责显示/筛选；浮层独立挂到 body，鼠标悬停/滚动不受 blur 影响。
+function ssNormOptions(options) {
+  return (options || []).map(o => (o && typeof o === 'object')
+    ? {value: String(o.value), label: String(o.label != null ? o.label : o.value)}
+    : {value: String(o), label: String(o)}).filter(o => o.value !== '');
+}
+function ssEnsureLayer() {
+  let layer = document.getElementById('ssLayer');
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.id = 'ssLayer';
+    document.body.appendChild(layer);
+  }
+  return layer;
+}
+function ssId() { return 'ss_' + Math.random().toString(36).slice(2, 10); }
+function searchSelectHtml({id, value='', label='', placeholder='', options=[], mode='single', kind='', container='', style='', valueClass='', onChange='', clearable=false}) {
+  const norm = ssNormOptions(options);
+  let display = label;
+  if (!display && value !== '') {
+    const found = norm.find(o => o.value === value);
+    display = found ? found.label : value;
+  }
+  const optionNodes = norm.map(o => `<div class="ss-option" role="option" data-val="${escAttr(o.value)}" data-label="${escAttr(o.label)}">${esc(o.label)}</div>`).join('');
+  const clearBtn = clearable ? `<button type="button" class="ss-clear" title="清除" aria-label="清除" style="display:${value!==''?'flex':'none'}">×</button>` : '';
+  const hiddenClass = ('ss-val ' + (valueClass || '')).trim();
+  return `<div class="ss${clearable?' ss-clearable':''}" data-mode="${mode}" data-kind="${escAttr(kind)}" data-container="${escAttr(container)}" data-value="${escAttr(value)}" data-label="${escAttr(display)}"${onChange?` data-onchange="${escAttr(onChange)}"`:''}${style?` style="${escAttr(style)}"`:''}>`
+    + `<input type="hidden" id="${id}" class="${escAttr(hiddenClass)}" value="${escAttr(value)}">`
+    + `<div class="ss-box"><input class="ss-input" autocomplete="off" placeholder="${escAttr(placeholder)}" value="${escAttr(display)}" aria-autocomplete="list" aria-expanded="false">${clearBtn}</div>`
+    + `<template class="ss-options">${optionNodes}<div class="ss-empty" style="display:none">无匹配项</div></template></div>`;
+}
+function ssPanel(ss) {
+  ss.dataset.ssId ||= ssId();
+  const layer = ssEnsureLayer();
+  let panel = layer.querySelector(`.ss-panel[data-owner="${ss.dataset.ssId}"]`);
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.className = 'ss-panel';
+    panel.dataset.owner = ss.dataset.ssId;
+    panel.setAttribute('role', 'listbox');
+    panel.innerHTML = ss.querySelector('.ss-options')?.innerHTML || '';
+    layer.appendChild(panel);
+  }
+  return panel;
+}
+function ssPosition(ss) {
+  const input = ss.querySelector('.ss-input');
+  const panel = ssPanel(ss);
+  const rect = input.getBoundingClientRect();
+  const vh = window.innerHeight || document.documentElement.clientHeight;
+  const below = vh - rect.bottom;
+  const openUp = below < 240 && rect.top > below;
+  panel.classList.toggle('above', openUp);
+  panel.style.left = rect.left + 'px';
+  panel.style.width = rect.width + 'px';
+  panel.style.display = 'block';
+  if (openUp) { panel.style.top = 'auto'; panel.style.bottom = (vh - rect.top + 6) + 'px'; }
+  else { panel.style.bottom = 'auto'; panel.style.top = (rect.bottom + 6) + 'px'; }
+}
+function ssVisibleOptions(panel) { return [...panel.querySelectorAll('.ss-option:not(.hidden)')]; }
+function ssApplyFilter(ss, query) {
+  const panel = ssPanel(ss);
+  const q = (query || '').trim().toLowerCase();
+  let visible = 0;
+  panel.querySelectorAll('.ss-option').forEach(opt => {
+    const match = !q || opt.dataset.label.toLowerCase().includes(q) || opt.dataset.val.toLowerCase().includes(q);
+    opt.classList.toggle('hidden', !match);
+    if (match) visible++;
+  });
+  const empty = panel.querySelector('.ss-empty');
+  if (empty) empty.style.display = visible ? 'none' : 'block';
+}
+function ssSetActive(ss, opt) {
+  const panel = ssPanel(ss);
+  panel.querySelectorAll('.ss-option.active').forEach(x => x.classList.remove('active'));
+  if (opt) { opt.classList.add('active'); opt.scrollIntoView({block:'nearest'}); }
+}
+function ssOpen(ss, filter='') {
+  $$('.ss.open').filter(x => x !== ss).forEach(ssClose);
+  ss.classList.add('open');
+  ss.querySelector('.ss-input').setAttribute('aria-expanded', 'true');
+  ssApplyFilter(ss, filter);
+  ssSetActive(ss, null);
+  ssPosition(ss);
+}
+function ssClose(ss) {
+  ss.classList.remove('open');
+  ss.querySelector('.ss-input')?.setAttribute('aria-expanded', 'false');
+  const panel = ss.dataset.ssId ? document.querySelector(`.ss-panel[data-owner="${ss.dataset.ssId}"]`) : null;
+  if (panel) panel.style.display = 'none';
+}
+function ssSetValue(ss, value, label) {
+  const hidden = ss.querySelector('.ss-val');
+  const input = ss.querySelector('.ss-input');
+  hidden.value = value;
+  input.value = label;
+  ss.dataset.value = value;
+  ss.dataset.label = label;
+  const clear = ss.querySelector('.ss-clear');
+  if (clear) clear.style.display = value !== '' ? 'flex' : 'none';
+}
+function ssFireChange(ss) {
+  const hidden = ss.querySelector('.ss-val');
+  const code = ss.dataset.onchange;
+  if (code) {
+    try { new Function(code).call(hidden); } catch (err) { console.error('ss onChange error', err); }
+  }
+  hidden.dispatchEvent(new Event('change', {bubbles:true}));
+}
+function ssCommit(ss, value, label) {
+  if (!ss) return;
+  if (ss.dataset.mode === 'tag') {
+    const hidden = ss.querySelector('.ss-val');
+    hidden.value = value;
+    addProviderTag(ss.dataset.kind, ss.dataset.container, hidden.id);
+    hidden.value = '';
+    ss.querySelector('.ss-input').value = '';
+    ssApplyFilter(ss, '');
+    ssSetActive(ss, null);
+    ss.querySelector('.ss-input').focus();
+    return;
+  }
+  ssSetValue(ss, value, label != null ? label : value);
+  ssClose(ss);
+  ssFireChange(ss);
+}
+function ssClear(ss) {
+  ssSetValue(ss, '', '');
+  ssClose(ss);
+  ssFireChange(ss);
+  ss.querySelector('.ss-input').focus();
+}
+function ssHandleBlur(ss) {
+  if (ss.dataset.pointer === '1') return;
+  const input = ss.querySelector('.ss-input');
+  const cur = input.value.trim();
+  if (ss.dataset.mode === 'tag') { input.value = ''; return; }
+  if (cur === '') {
+    if (ss.dataset.value !== '') { ssSetValue(ss, '', ''); ssFireChange(ss); }
+    ssClose(ss);
+    return;
+  }
+  const match = [...ssPanel(ss).querySelectorAll('.ss-option')].find(o => o.dataset.label === cur || o.dataset.val === cur);
+  if (match) { ssSetValue(ss, match.dataset.val, match.dataset.label); ssFireChange(ss); }
+  else input.value = ss.dataset.label || '';
+  ssClose(ss);
+}
+function ssOwnerFromPanel(panel) { return document.querySelector(`.ss[data-ss-id="${panel.dataset.owner}"]`); }
+function ssWire() {
+  if (window._ssWired) return;
+  window._ssWired = true;
+  document.addEventListener('focusin', e => {
+    const input = e.target.closest?.('.ss-input');
+    if (!input) return;
+    const ss = input.closest('.ss');
+    ss.dataset.ssId ||= ssId();
+    ssOpen(ss, '');
+    input.select();
+  });
+  document.addEventListener('input', e => {
+    const input = e.target.closest?.('.ss-input');
+    if (!input) return;
+    ssOpen(input.closest('.ss'), input.value);
+  });
+  document.addEventListener('keydown', e => {
+    const input = e.target.closest?.('.ss-input');
+    if (!input) return;
+    const ss = input.closest('.ss');
+    const panel = ssPanel(ss);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!ss.classList.contains('open')) { ssOpen(ss, input.value); return; }
+      const visible = ssVisibleOptions(panel);
+      if (!visible.length) return;
+      let idx = visible.findIndex(o => o.classList.contains('active'));
+      idx = e.key === 'ArrowDown' ? Math.min(visible.length - 1, idx + 1) : Math.max(0, idx - 1);
+      ssSetActive(ss, visible[idx < 0 ? 0 : idx]);
+    } else if (e.key === 'Enter') {
+      const visible = ssVisibleOptions(panel);
+      const active = panel.querySelector('.ss-option.active') || (visible.length === 1 ? visible[0] : null);
+      if (active) { e.preventDefault(); ssCommit(ss, active.dataset.val, active.dataset.label); }
+    } else if (e.key === 'Escape') {
+      ssClose(ss);
+    }
+  });
+  document.addEventListener('focusout', e => {
+    const input = e.target.closest?.('.ss-input');
+    if (!input) return;
+    const ss = input.closest('.ss');
+    setTimeout(() => ssHandleBlur(ss), 0);
+  });
+  document.addEventListener('mousedown', e => {
+    const clear = e.target.closest?.('.ss-clear');
+    if (clear) { e.preventDefault(); ssClear(clear.closest('.ss')); return; }
+    const panel = e.target.closest?.('.ss-panel');
+    if (panel) {
+      const ss = ssOwnerFromPanel(panel);
+      if (ss) ss.dataset.pointer = '1';
+      const opt = e.target.closest('.ss-option');
+      if (opt && ss) { e.preventDefault(); ssCommit(ss, opt.dataset.val, opt.dataset.label); delete ss.dataset.pointer; }
+      return;
+    }
+    if (!e.target.closest?.('.ss')) $$('.ss.open').forEach(ssClose);
+  });
+  document.addEventListener('mouseup', e => {
+    const panel = e.target.closest?.('.ss-panel');
+    if (panel) { const ss = ssOwnerFromPanel(panel); if (ss) { delete ss.dataset.pointer; ss.querySelector('.ss-input')?.focus(); } }
+  });
+  document.addEventListener('mouseover', e => {
+    const opt = e.target.closest?.('.ss-option');
+    if (!opt) return;
+    const ss = ssOwnerFromPanel(opt.closest('.ss-panel'));
+    if (ss) ssSetActive(ss, opt);
+  });
+  window.addEventListener('resize', () => $$('.ss.open').forEach(ssPosition));
+  window.addEventListener('scroll', e => {
+    if (e.target.closest?.('.ss-panel')) return;
+    $$('.ss.open').forEach(ssPosition);
+  }, true);
+}
+ssWire();
 
 // ==================== 开关 html ====================
 function toggleHtml(checked, id, cls='') {
@@ -893,7 +1252,6 @@ function navTo(page, opts={}) {
   const [t,s] = titles[page]||[page,''];
   document.getElementById('pageTitle').textContent = t;
   document.getElementById('pageSub').textContent = s;
-  document.getElementById('topActions').innerHTML = '';
   switch(page) {
     case 'dashboard': renderDashboard(); break;
     case 'main-config': renderMainConfig(); break;
@@ -939,11 +1297,12 @@ async function renderChannelsPage() {
   await loadProviders();
   const f = S.channelFilters || {name:'',status:'',type:'',model:'',sortBy:'updated_at',sortDir:'desc'};
   S.channelFilters = f;
-  const modelOptions = channelModelValues().map(m => `<option value="${escAttr(m)}" ${f.model===m?'selected':''}>${esc(m)}</option>`).join('');
+  const modelValues = channelModelValues();
   document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>渠道 <span id="channelCount" class="meta" style="margin-left:6px;font-weight:400"></span></h3>
     <button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button>
   </div><div class="card-body">
-    <div class="channel-filters">
+    <div class="toolbar-panel">
+      <div class="channel-filters">
       <input id="channelNameFilter" placeholder="按名字/备注筛选" value="${escAttr(f.name || '')}" oninput="S.channelFilters.name=this.value;renderChannelCards()">
       <select id="channelStatusFilter" onchange="S.channelFilters.status=this.value;renderChannelCards()">
         <option value="">全部状态</option><option value="ok" ${f.status==='ok'?'selected':''}>正常</option><option value="cooldown" ${f.status==='cooldown'?'selected':''}>冷却</option><option value="error" ${f.status==='error'?'selected':''}>异常</option><option value="disabled" ${f.status==='disabled'?'selected':''}>禁用</option>
@@ -951,9 +1310,7 @@ async function renderChannelsPage() {
       <select id="channelTypeFilter" onchange="S.channelFilters.type=this.value;renderChannelCards()">
         <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option><option value="modelscope" ${f.type==='modelscope'?'selected':''}>ModelScope</option>
       </select>
-      <select id="channelModelFilter" onchange="S.channelFilters.model=this.value;renderChannelCards()">
-        <option value="">全部模型</option>${modelOptions}
-      </select>
+      ${searchSelectHtml({id:'channelModelFilter', value:f.model||'', placeholder:'全部模型', options:modelValues, clearable:true, onChange:'S.channelFilters.model=this.value;renderChannelCards()'})}
       <select id="channelSortBy" onchange="S.channelFilters.sortBy=this.value;renderChannelCards()">
         <option value="updated_at" ${f.sortBy==='updated_at'?'selected':''}>按更新时间</option>
         <option value="name" ${f.sortBy==='name'?'selected':''}>按渠道名称</option>
@@ -964,6 +1321,7 @@ async function renderChannelsPage() {
         <option value="desc" ${f.sortDir!=='asc'?'selected':''}>倒序</option>
         <option value="asc" ${f.sortDir==='asc'?'selected':''}>升序</option>
       </select>
+      </div>
     </div>
     <div id="channelCards" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
   </div></div>`;
@@ -1410,14 +1768,14 @@ function collectBalanceMethodForm(id=null) {
 
 async function renderBalanceMethodsPage() {
   const methods = await api('/admin/balance-methods');
-  document.getElementById('topActions').innerHTML = '<button class="btn primary sm" onclick="showBalanceMethodEditor()">+ 新增余额方式</button>';
-  document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>余额方式</h3><span class="meta">${methods.length} 个</span></div><div class="card-body" style="overflow-x:auto">
-    <table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="border-bottom:1px solid var(--border);color:var(--text2)"><th style="padding:8px;text-align:left">名称</th><th style="padding:8px;text-align:left">类型</th><th style="padding:8px;text-align:left">URL</th><th style="padding:8px;text-align:left">状态</th><th style="padding:8px;text-align:left">操作</th></tr></thead><tbody>
+  document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>余额方式</h3><button class="btn primary sm" onclick="showBalanceMethodEditor()">+ 新增余额方式</button></div><div class="card-body" style="overflow-x:auto">
+    <div class="form-hint" style="margin-bottom:12px">共 ${methods.length} 个余额查询方式；内置方式仅支持测试。</div>
+    <table class="table-modern"><thead><tr><th>名称</th><th>类型</th><th>URL</th><th>状态</th><th>操作</th></tr></thead><tbody>
     ${methods.map(m => {
       const actions = m.builtin
         ? `<button class="btn sm" onclick="showBalanceMethodTest(${m.id})">测试</button> <span class="tag" style="color:var(--text2)">内置不可删除</span>`
         : `<button class="btn sm" onclick='showBalanceMethodEditor(${JSON.stringify(m).replace(/'/g,"&#39;")})'>编辑</button> <button class="btn sm" onclick="showBalanceMethodTest(${m.id})">测试</button> <button class="btn sm danger" onclick="deleteBalanceMethod(${m.id})">删除</button>`;
-      return `<tr style="border-bottom:1px solid rgba(255,255,255,.04)"><td style="padding:8px">${esc(m.name)}${m.builtin?' <span class="tag on">内置</span>':''}</td><td style="padding:8px;font-family:var(--fontM)">${esc(m.type)}</td><td style="padding:8px;font-family:var(--fontM);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.url || '')}</td><td style="padding:8px">${m.enabled?'<span class="tag on">启用</span>':'<span class="tag off">关闭</span>'}</td><td style="padding:8px;white-space:nowrap">${actions}</td></tr>`;
+      return `<tr><td>${esc(m.name)}${m.builtin?' <span class="tag on">内置</span>':''}</td><td style="font-family:var(--fontM)">${esc(m.type)}</td><td style="font-family:var(--fontM);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.url || '')}</td><td>${m.enabled?'<span class="tag on">启用</span>':'<span class="tag off">关闭</span>'}</td><td style="white-space:nowrap">${actions}</td></tr>`;
     }).join('') || '<tr><td colspan="5" class="empty">暂无余额方式</td></tr>'}
     </tbody></table></div></div>`;
 }
@@ -1581,9 +1939,6 @@ async function renderProviderDetail(name) {
 
   document.getElementById('pageTitle').textContent = `渠道: ${name}`;
   document.getElementById('pageSub').textContent = p.custom_channel ? `自定义渠道 · 共 ${p.accounts.length} 个账号` : `共 ${p.accounts.length} 个账号`;
-  document.getElementById('topActions').innerHTML = `
-    <button class="btn sm" onclick="checkAllAccounts('${name}')">🔍 检查账号状态</button>
-  `;
 
   let limitPolicy = null;
   let balanceMethods = [];
@@ -1608,7 +1963,7 @@ async function renderProviderDetail(name) {
   html += renderChannelLayout(name, p, viewType, {okAccounts, enabledAccounts, initFailed, statusBadge, limitPolicy, balanceMethods});
 
   // 账号列表
-  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button><button class="btn sm" onclick="showDuplicateTokens(${escAttr(JSON.stringify(name))})">检测重复秘钥</button></div></div><div class="card-body">
+  html += `<div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px;align-items:center"><span class="meta" id="accountCount">${p.accounts.length} 个</span><button class="btn sm" onclick="checkAllAccounts('${name}')">🔍 检查账号状态</button><button class="btn sm" onclick="refreshAccountList('${name}')">🔄 刷新</button><button class="btn primary sm" onclick="showAddAccount('${name}')">+ 添加账号</button><button class="btn sm" onclick="showTestAccounts('${name}')">模型测试</button><button class="btn sm" onclick="showDuplicateTokens(${escAttr(JSON.stringify(name))})">检测重复秘钥</button></div></div><div class="card-body">
     <div class="accounts-toolbar">
       <input class="search" placeholder="搜索用户名..." oninput="filterAccounts('${name}')" id="accountSearch">
       <button class="filter-btn ${S.filter==='all'?'active':''}" onclick="setFilter('${name}','all')">全部</button>
@@ -1971,7 +2326,6 @@ function parseAliasLines(id) {
 async function renderModelRoutingPage() {
   const pageTitle = '模型路由 / 分组';
   const saveModeLabel = '独立保存';
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderModelRoutingPage()">刷新</button>';
   const data = await api('/admin/model-routing');
   window._modelRoutingMeta = data;
   window._modelRoutes = (data.model_routes?.routes || []).map(r => ({...r, entries: Array.isArray(r.entries) ? r.entries : [{provider:r.provider||'', account:r.account||r.username||''}]}));
@@ -2026,30 +2380,14 @@ function renderModelRoutingDashboard(pageTitle='模型路由 / 分组', saveMode
   const routeCards = routes.map(routeCardHtml).join('') || '<div class="routing-empty">暂无模型专用线路，点击新增线路开始配置。</div>';
   const groupCards = Object.entries(groups).map(([name, group]) => groupCardHtml(name, group)).join('') || '<div class="routing-empty">暂无模型组，点击新增模型组开始配置。</div>';
   document.getElementById('content').innerHTML = `<div class="routing-dashboard">
-    <div class="routing-hero"><div><h2 style="color:var(--textH);font-size:20px;margin-bottom:6px">${esc(pageTitle)}</h2><div class="routing-card-sub">每张卡片${esc(saveModeLabel)}，编辑详情或切换启用状态后仅提交当前项目。</div></div><div style="display:flex;gap:10px;flex-wrap:wrap"><div class="routing-stat"><div class="num">${routes.length}</div><div class="label">专用线路</div></div><div class="routing-stat"><div class="num">${enabledRoutes}</div><div class="label">启用线路</div></div><div class="routing-stat"><div class="num">${Object.keys(groups).length}</div><div class="label">模型组</div></div><div class="routing-stat"><div class="num">${enabledGroups}</div><div class="label">启用分组</div></div></div></div>
+    <div class="routing-hero"><div><h2 style="color:var(--textH);font-size:20px;margin-bottom:6px">${esc(pageTitle)}</h2><div class="routing-card-sub">每张卡片${esc(saveModeLabel)}，编辑详情或切换启用状态后仅提交当前项目。</div></div><div style="display:flex;gap:10px;flex-wrap:wrap"><div class="metric-card routing-stat"><div class="num">${routes.length}</div><div class="label">专用线路</div></div><div class="metric-card routing-stat"><div class="num">${enabledRoutes}</div><div class="label">启用线路</div></div><div class="metric-card routing-stat"><div class="num">${Object.keys(groups).length}</div><div class="label">模型组</div></div><div class="metric-card routing-stat"><div class="num">${enabledGroups}</div><div class="label">启用分组</div></div></div></div>
     <section><div class="routing-section-head"><div><h3>模型专用线路</h3><div class="meta">按请求模型匹配上游渠道顺序</div></div><button class="btn sm" onclick="addModelRouteRow()">+ 增加线路</button></div><div class="routing-card-grid">${routeCards}</div></section>
     <section><div class="routing-section-head"><div><h3>模型组</h3><div class="meta">为多个模型配置统一范围与渠道过滤</div></div><button class="btn sm" onclick="addModelGroupRow()">+ 增加模型组</button></div><div class="routing-card-grid">${groupCards}</div></section>
   </div>`;
 }
 
-function modelOptions(value='') {
-  const ids = ((window._modelRoutingMeta || {}).models || []).map(m => m.id).filter(Boolean);
-  return [''].concat(ids).map(m => `<option value="${escAttr(m)}" ${m===value?'selected':''}>${esc(m || '请选择模型')}</option>`).join('');
-}
-
-function modelDatalistOptions() {
-  const ids = ((window._modelRoutingMeta || {}).models || []).map(m => m.id).filter(Boolean);
-  return ids.map(m => `<option value="${escAttr(m)}">`).join('');
-}
-
-function providerDatalistOptions() {
-  const providers = ((window._modelRoutingMeta || {}).providers || []);
-  return providers.map(p => `<option value="${escAttr(p.name)}">`).join('');
-}
-
-function accountDatalistOptions(provider='') {
-  const accounts = ((window._modelRoutingMeta || {}).providers || []).find(p => p.name === provider)?.accounts || [];
-  return accounts.map(a => `<option value="${escAttr(a)}">`).join('');
+function modelOptionList() {
+  return ((window._modelRoutingMeta || {}).models || []).map(m => m.id).filter(Boolean);
 }
 
 function apiKeyScopeHtml(item) {
@@ -2062,20 +2400,6 @@ function apiKeyScopeHtml(item) {
 function readApiKeyScope() {
   const useAll = document.getElementById('scopeAll').checked;
   return {use_all_api_keys: useAll, api_key_ids: useAll ? [] : [...document.getElementById('scopeKeys').selectedOptions].map(o => o.value)};
-}
-
-function routeEntryRow(entry={}) {
-  const provider = entry.provider || '';
-  const account = entry.account || '';
-  const uid = 're_' + Math.random().toString(36).slice(2, 9);
-  return `<tr style="border-bottom:1px solid var(--border)" data-uid="${uid}"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px"><input class="re-provider" list="reProviderList_${uid}" value="${escAttr(provider)}" placeholder="输入或选择渠道" oninput="refreshEntryAccounts(this)"><datalist id="reProviderList_${uid}">${providerDatalistOptions()}</datalist></td><td style="padding:7px"><input class="re-account" list="reAccountList_${uid}" value="${escAttr(account)}" placeholder="任意账号"><datalist id="reAccountList_${uid}">${accountDatalistOptions(provider)}</datalist></td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
-}
-
-function refreshEntryAccounts(sel) {
-  const row = sel.closest('tr');
-  const uid = row.dataset.uid;
-  const list = row.querySelector(`#reAccountList_${uid}`) || row.querySelector('datalist[id^="reAccountList_"]');
-  if (list) list.innerHTML = accountDatalistOptions(sel.value);
 }
 
 function moveRouteEntry(btn, dir) {
@@ -2162,7 +2486,7 @@ function collectRouteChannelEntries() {
 function openRouteDetail(i) {
   const isNew = i === null || i === undefined;
   const route = isNew ? {enabled:true, model:'', entries:[], use_all_api_keys:true, api_key_ids:[]} : window._modelRoutes[i];
-  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label><input id="rdModel" list="rdModelList" value="${escAttr(route.model || '')}" placeholder="输入或选择模型"><datalist id="rdModelList">${modelDatalistOptions()}</datalist></div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div>`, async () => {
+  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label>${searchSelectHtml({id:'rdModel', value:route.model||'', placeholder:'输入或选择模型', options:modelOptionList()})}</div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div>`, async () => {
     const nextRoute = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     if (isNew) window._modelRoutes.push(nextRoute); else window._modelRoutes[i] = nextRoute;
     await saveModelRouteDetail(isNew ? window._modelRoutes.length - 1 : i);
@@ -2206,7 +2530,7 @@ async function deleteModelRoute(i) {
 }
 
 function groupModelRow(model='') {
-  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px"><select class="gm-model">${modelOptions(model)}</select></td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
+  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px">${searchSelectHtml({id:'gm_' + Math.random().toString(36).slice(2, 9), value:model, placeholder:'选择模型', options:modelOptionList(), valueClass:'gm-model', clearable:true})}</td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
 }
 
 function openGroupDetail(name) {
@@ -2215,7 +2539,7 @@ function openGroupDetail(name) {
   const providerOptions = ((window._modelRoutingMeta || {}).providers || []).map(p => p.name);
   const whitelistTags = (group.provider_whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blacklistTags = (group.provider_blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
-  openModal(isNew ? '新增模型组' : '模型组详情', `<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}"></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map(groupModelRow).join('') || groupModelRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('groupModelBody').insertAdjacentHTML('beforeend', groupModelRow())">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div><input id="wlInput" list="wlProviderList" placeholder="输入或选择渠道" style="margin-top:4px" onkeydown="if(event.key==='Enter'){event.preventDefault();addProviderTag('wl','whitelistTags','wlInput')}"><datalist id="wlProviderList">${providerOptions.map(p => `<option value="${escAttr(p)}">`).join('')}</datalist><button class="btn sm" style="margin-top:4px" onclick="addProviderTag('wl','whitelistTags','wlInput')">添加</button></div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div><input id="blInput" list="blProviderList" placeholder="输入或选择渠道" style="margin-top:4px" onkeydown="if(event.key==='Enter'){event.preventDefault();addProviderTag('bl','blacklistTags','blInput')}"><datalist id="blProviderList">${providerOptions.map(p => `<option value="${escAttr(p)}">`).join('')}</datalist><button class="btn sm" style="margin-top:4px" onclick="addProviderTag('bl','blacklistTags','blInput')">添加</button></div></div>`, async () => {
+  openModal(isNew ? '新增模型组' : '模型组详情', `<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}"></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map(groupModelRow).join('') || groupModelRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('groupModelBody').insertAdjacentHTML('beforeend', groupModelRow())">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
     const nextName = document.getElementById('gdName').value.trim();
     if (!nextName) throw new Error('模型组名称不能为空');
     const whitelist = [...document.querySelectorAll('#whitelistTags .prov-tag')].map(el => el.dataset.name);
@@ -2356,63 +2680,265 @@ async function showCustomConfig(name) {
 function formatDateTimeLocal(ts) {
   const d = new Date(ts * 1000);
   const pad = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function timeRangeFilterHtml({prefix, startLabel='开始时间', endLabel='结束时间'}) {
+  const startId = `${prefix}Start`;
+  const endId = `${prefix}End`;
+  const errorId = `${prefix}TimeError`;
+  const summaryId = `${prefix}TimeSummary`;
+  const panelId = `${prefix}TimePanel`;
+  return `<div class="form-group time-range-filter" data-time-prefix="${escAttr(prefix)}">
+    <label>时间范围</label>
+    <button type="button" class="btn ghost time-range-trigger" onclick="toggleTimeRangePanel('${escAttr(prefix)}')">
+      <span class="time-range-summary" id="${escAttr(summaryId)}">请选择时间范围</span>
+      <span>▾</span>
+    </button>
+    <div class="time-range-panel hidden" id="${escAttr(panelId)}">
+      <div>
+        <div class="time-range-panel-title">快捷选择</div>
+        <div class="time-shortcuts">
+          <button type="button" class="btn ghost" data-range="1h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','1h')">近1小时</button>
+          <button type="button" class="btn ghost" data-range="2h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','2h')">近2小时</button>
+          <button type="button" class="btn ghost" data-range="3h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','3h')">近3小时</button>
+          <button type="button" class="btn ghost" data-range="6h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','6h')">近6小时</button>
+          <button type="button" class="btn ghost" data-range="12h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','12h')">近12小时</button>
+          <button type="button" class="btn ghost" data-range="24h" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','24h')">近24小时</button>
+          <button type="button" class="btn ghost" data-range="today" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','today')">今天</button>
+          <button type="button" class="btn ghost" data-range="yesterday" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','yesterday')">昨天</button>
+          <button type="button" class="btn ghost" data-range="default" onclick="applyTimeRangeShortcut('${escAttr(prefix)}','default')">恢复默认</button>
+        </div>
+      </div>
+      <div>
+        <div class="time-range-panel-title">自定义范围</div>
+        <div class="time-range-fields">
+          <div class="form-group"><label>${esc(startLabel)}</label><input class="date-input" id="${escAttr(startId)}" placeholder="选择开始时间"></div>
+          <div class="form-group"><label>${esc(endLabel)}</label><input class="date-input" id="${escAttr(endId)}" placeholder="选择结束时间"></div>
+        </div>
+        <div class="time-range-error" id="${escAttr(errorId)}"></div>
+        <div class="time-range-actions">
+          <button type="button" class="btn ghost" onclick="cancelTimeRange('${escAttr(prefix)}')">取消</button>
+          <button type="button" class="btn primary" onclick="confirmTimeRange('${escAttr(prefix)}')">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+function initDateTimePicker(id, options={}) {
+  const el = document.getElementById(id);
+  if (!el || typeof flatpickr === 'undefined') return null;
+  if (el._flatpickr) el._flatpickr.destroy();
+  return flatpickr(el, {
+    enableTime: true,
+    time_24hr: true,
+    minuteIncrement: 1,
+    dateFormat: 'Y-m-d H:i',
+    locale: flatpickr.l10ns?.zh || 'zh',
+    allowInput: true,
+    disableMobile: true,
+    ...options,
+  });
+}
+function initDateTimePickers(...ids) { ids.forEach(id => initDateTimePicker(id)); }
+
+function defaultTimeRange() {
+  const now = Math.floor(Date.now()/1000);
+  return {start: now - 86400, end: now + 7200};
+}
+
+function timeRangeInputIds(prefix) {
+  return {startId: `${prefix}Start`, endId: `${prefix}End`, errorId: `${prefix}TimeError`, summaryId: `${prefix}TimeSummary`, panelId: `${prefix}TimePanel`};
+}
+
+function setTimeRangeError(prefix, message='') {
+  const el = document.getElementById(timeRangeInputIds(prefix).errorId);
+  if (el) el.textContent = message;
+}
+
+function setTimeRangeInputs(prefix, range) {
+  const {startId, endId} = timeRangeInputIds(prefix);
+  const startEl = document.getElementById(startId);
+  const endEl = document.getElementById(endId);
+  const startValue = formatDateTimeLocal(range.start);
+  const endValue = formatDateTimeLocal(range.end);
+  if (startEl?._flatpickr) startEl._flatpickr.setDate(startValue, false, 'Y-m-d H:i');
+  else if (startEl) startEl.value = startValue;
+  if (endEl?._flatpickr) endEl._flatpickr.setDate(endValue, false, 'Y-m-d H:i');
+  else if (endEl) endEl.value = endValue;
+  setTimeRangeError(prefix, '');
+  syncTimeRangeLimits(prefix);
+}
+
+function syncTimeRangeLimits(prefix) {
+  const {startId, endId} = timeRangeInputIds(prefix);
+  const startEl = document.getElementById(startId);
+  const endEl = document.getElementById(endId);
+  const startDate = startEl?.value ? new Date(startEl.value) : null;
+  const endDate = endEl?.value ? new Date(endEl.value) : null;
+  if (endEl?._flatpickr) endEl._flatpickr.set('minDate', startDate && !Number.isNaN(startDate.getTime()) ? startDate : null);
+  if (startEl?._flatpickr) startEl._flatpickr.set('maxDate', endDate && !Number.isNaN(endDate.getTime()) ? endDate : null);
+}
+
+function updateTimeRangeSummary(prefix, range) {
+  const el = document.getElementById(timeRangeInputIds(prefix).summaryId);
+  if (el) el.textContent = `${formatDateTimeLocal(range.start)} ~ ${formatDateTimeLocal(range.end)}`;
+}
+
+function timeRangeCurrentRange(prefix) {
+  return window._timeRangeDrafts?.[prefix] || window[`_${prefix}TimeRange`] || defaultTimeRange();
+}
+
+function showTimeRangePanel(prefix) {
+  const panel = document.getElementById(timeRangeInputIds(prefix).panelId);
+  if (panel) panel.classList.remove('hidden');
+}
+
+function hideTimeRangePanel(prefix) {
+  const panel = document.getElementById(timeRangeInputIds(prefix).panelId);
+  if (panel) panel.classList.add('hidden');
+}
+
+function openTimeRangePanel(prefix) {
+  const range = timeRangeCurrentRange(prefix);
+  window._timeRangeDrafts ||= {};
+  window._timeRangeDrafts[prefix] = {...range};
+  setTimeRangeInputs(prefix, range);
+  updateTimeRangeSummary(prefix, range);
+  setTimeRangeError(prefix, '');
+  showTimeRangePanel(prefix);
+}
+
+function toggleTimeRangePanel(prefix) {
+  const panel = document.getElementById(timeRangeInputIds(prefix).panelId);
+  if (!panel) return;
+  if (panel.classList.contains('hidden')) openTimeRangePanel(prefix);
+  else hideTimeRangePanel(prefix);
+}
+
+function closeTimeRangePanel(prefix) {
+  hideTimeRangePanel(prefix);
+}
+
+function applyTimeRangeShortcut(prefix, shortcut) {
+  const range = rangeForShortcut(shortcut);
+  window._timeRangeDrafts ||= {};
+  window._timeRangeDrafts[prefix] = range;
+  setTimeRangeInputs(prefix, range);
+  updateTimeRangeSummary(prefix, range);
+  setTimeRangeError(prefix, '');
+}
+
+function readTimeRangeFilter(prefix) {
+  const {startId, endId} = timeRangeInputIds(prefix);
+  const startInput = document.getElementById(startId)?.value;
+  const endInput = document.getElementById(endId)?.value;
+  const startDate = startInput ? new Date(startInput) : null;
+  const endDate = endInput ? new Date(endInput) : null;
+  const start = startDate ? Math.floor(startDate.getTime()/1000) : null;
+  const end = endDate ? Math.floor(endDate.getTime()/1000) : null;
+  if (start === null || end === null || Number.isNaN(start) || Number.isNaN(end)) {
+    setTimeRangeError(prefix, '请选择有效时间');
+    return null;
+  }
+  if (start > end) {
+    setTimeRangeError(prefix, '开始时间不能晚于结束时间');
+    return null;
+  }
+  setTimeRangeError(prefix, '');
+  return {start, end};
+}
+
+function confirmTimeRange(prefix) {
+  const range = readTimeRangeFilter(prefix);
+  if (!range) return;
+  window._timeRangeDrafts ||= {};
+  window._timeRangeDrafts[prefix] = range;
+  if (prefix === 'rl') window._rlTimeRange = range;
+  if (prefix === 'dd') window._ddTimeRange = range;
+  updateTimeRangeSummary(prefix, range);
+  hideTimeRangePanel(prefix);
+}
+
+function cancelTimeRange(prefix) {
+  const range = timeRangeCurrentRange(prefix);
+  setTimeRangeInputs(prefix, range);
+  updateTimeRangeSummary(prefix, range);
+  setTimeRangeError(prefix, '');
+  hideTimeRangePanel(prefix);
+}
+
+function initTimeRangeFilter(prefix, range) {
+  const {startId, endId} = timeRangeInputIds(prefix);
+  initDateTimePicker(startId, {onChange: () => { setTimeRangeError(prefix, ''); syncTimeRangeLimits(prefix); }});
+  initDateTimePicker(endId, {onChange: () => { setTimeRangeError(prefix, ''); syncTimeRangeLimits(prefix); }});
+  window._timeRangeDrafts ||= {};
+  if (range) {
+    window._timeRangeDrafts[prefix] = {...range};
+    setTimeRangeInputs(prefix, range);
+    updateTimeRangeSummary(prefix, range);
+  }
+  syncTimeRangeLimits(prefix);
+}
+
+function rangeForShortcut(shortcut) {
+  const nowDate = new Date();
+  const now = Math.floor(nowDate.getTime()/1000);
+  if (shortcut === '1h') return {start: now - 3600, end: now};
+  if (shortcut === '2h') return {start: now - 2 * 3600, end: now};
+  if (shortcut === '3h') return {start: now - 3 * 3600, end: now};
+  if (shortcut === '6h') return {start: now - 6 * 3600, end: now};
+  if (shortcut === '12h') return {start: now - 12 * 3600, end: now};
+  if (shortcut === '24h') return {start: now - 86400, end: now};
+  if (shortcut === 'today') {
+    const start = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), 0, 0, 0);
+    return {start: Math.floor(start.getTime()/1000), end: now};
+  }
+  if (shortcut === 'yesterday') {
+    const start = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1, 0, 0, 0);
+    const end = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1, 23, 59, 0);
+    return {start: Math.floor(start.getTime()/1000), end: Math.floor(end.getTime()/1000)};
+  }
+  return defaultTimeRange();
 }
 
 function requestLogFilterOptions() {
   const providers = [...new Set((S.providers || []).map(p => p.name).filter(Boolean))];
   const models = [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))];
-  return {
-    providerOptions: providers.map(p => `<option value="${escAttr(p)}"></option>`).join(''),
-    modelOptions: models.map(m => `<option value="${escAttr(m)}"></option>`).join(''),
-  };
-}
-
-function dashboardSelectOptions(values, current, allLabel) {
-  return `<option value="">${allLabel}</option>` + values.map(v => `<option value="${escAttr(v)}" ${v===current?'selected':''}>${esc(v)}</option>`).join('');
+  return {providers, models};
 }
 
 function requestLogFilterHtml(provider='', model='', success='') {
-  const {providerOptions, modelOptions} = requestLogFilterOptions();
+  const {providers, models} = requestLogFilterOptions();
   return `<div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
-    <div class="form-row">
-      <div class="form-group"><label>开始时间</label><input type="datetime-local" id="rlStart"></div>
-      <div class="form-group"><label>结束时间</label><input type="datetime-local" id="rlEnd"></div>
-      <div class="form-group"><label>渠道</label><input id="rlProvider" list="rlProviderOptions" value="${escAttr(provider)}" placeholder="输入或选择渠道"><datalist id="rlProviderOptions">${providerOptions}</datalist></div>
-      <div class="form-group"><label>模型</label><input id="rlModel" list="rlModelOptions" value="${escAttr(model)}" placeholder="输入或选择模型"><datalist id="rlModelOptions">${modelOptions}</datalist></div>
-      <div class="form-group"><label>状态</label><select id="rlSuccess"><option value="">全部</option><option value="true" ${success==='true'?'selected':''}>成功</option><option value="false" ${success==='false'?'selected':''}>失败</option></select></div>
-    </div><button class="btn primary" onclick="renderRequestLogsPage(1)">查询</button>
+    <div class="toolbar-panel">
+      ${timeRangeFilterHtml({prefix:'rl'})}
+      <div class="form-row" style="flex:1;margin-bottom:0">
+        <div class="form-group"><label>渠道</label>${searchSelectHtml({id:'rlProvider', value:provider, placeholder:'输入或选择渠道', options:providers})}</div>
+        <div class="form-group"><label>模型</label>${searchSelectHtml({id:'rlModel', value:model, placeholder:'输入或选择模型', options:models})}</div>
+        <div class="form-group"><label>状态</label><select id="rlSuccess"><option value="">全部</option><option value="true" ${success==='true'?'selected':''}>成功</option><option value="false" ${success==='false'?'selected':''}>失败</option></select></div>
+      </div>
+      <button type="button" class="btn primary toolbar-query-btn" onclick="renderRequestLogsPage(1)">查询</button>
+    </div>
   </div></div>`;
 }
 
 function renderRequestLogsShell() {
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20, true)">查询</button>';
-  const now = Math.floor(Date.now()/1000);
-  window._rlTimeRange = {start: now - 86400, end: now + 7200};
-  const start = window._rlTimeRange.start;
-  const end = window._rlTimeRange.end;
+  window._rlTimeRange = defaultTimeRange();
   document.getElementById('content').innerHTML = requestLogFilterHtml() + '<div class="card"><div class="card-body"><div class="empty">设置筛选条件后点击查询加载请求日志</div></div></div>';
-  document.getElementById('rlStart').value = formatDateTimeLocal(start);
-  document.getElementById('rlEnd').value = formatDateTimeLocal(end);
+  initTimeRangeFilter('rl', window._rlTimeRange);
   renderRequestLogsPage(1, window._rlPageSize || 20);
 }
 
 async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
   window._rlPage = page;
   window._rlPageSize = pageSize;
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderRequestLogsPage(window._rlPage||1, window._rlPageSize||20, true)">刷新</button>';
   if (!window._rlTimeRange || refreshLatest) {
-    const now = Math.floor(Date.now()/1000);
-    window._rlTimeRange = {start: now - 86400, end: now + 7200};
-    const startEl = document.getElementById('rlStart');
-    const endEl = document.getElementById('rlEnd');
-    if (startEl) startEl.value = formatDateTimeLocal(window._rlTimeRange.start);
-    if (endEl) endEl.value = formatDateTimeLocal(window._rlTimeRange.end);
+    window._rlTimeRange = defaultTimeRange();
+    initTimeRangeFilter('rl', window._rlTimeRange);
   }
-  const startInput = document.getElementById('rlStart')?.value;
-  const endInput = document.getElementById('rlEnd')?.value;
-  const start = startInput ? Math.floor(new Date(startInput).getTime()/1000) : window._rlTimeRange.start;
-  const end = endInput ? Math.floor(new Date(endInput).getTime()/1000) : window._rlTimeRange.end;
+  const range = readTimeRangeFilter('rl');
+  if (!range) return;
+  const {start, end} = range;
   window._rlTimeRange = {start, end};
   const provider = document.getElementById('rlProvider')?.value.trim() || '';
   const model = document.getElementById('rlModel')?.value.trim() || '';
@@ -2527,6 +3053,7 @@ async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
   </div></div></div>`;
   document.getElementById('rlStart').value = formatDateTimeLocal(start);
   document.getElementById('rlEnd').value = formatDateTimeLocal(end);
+  initTimeRangeFilter('rl', window._rlTimeRange);
 }
 
 function renderJsonTree(obj, key='', level=0) {
@@ -2972,15 +3499,16 @@ function formatDashboardChartValue(value, decimals = 0) {
 }
 
 async function renderDataDashboardPage(forceRefresh = true) {
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderDataDashboardPage(true)">刷新</button>';
-  if (!window._ddTimeRange) {
-    const now = Math.floor(Date.now()/1000);
-    window._ddTimeRange = {start: now - 24*3600, end: now + 2*3600};
+  if (!window._ddTimeRange) window._ddTimeRange = defaultTimeRange();
+  let range = readTimeRangeFilter('dd');
+  if (!range) {
+    const hasInputs = document.getElementById('ddStart') && document.getElementById('ddEnd');
+    if (hasInputs) {
+      if (!range) return;
+    }
+    range = window._ddTimeRange;
   }
-  const startInput = document.getElementById('ddStart')?.value;
-  const endInput = document.getElementById('ddEnd')?.value;
-  const start = startInput ? Math.floor(new Date(startInput).getTime()/1000) : window._ddTimeRange.start;
-  const end = endInput ? Math.floor(new Date(endInput).getTime()/1000) : window._ddTimeRange.end;
+  const {start, end} = range;
   window._ddTimeRange = {start, end};
   const grain = document.getElementById('ddGrain')?.value || 'hour';
   const provider = document.getElementById('ddProvider')?.value.trim() || '';
@@ -2993,17 +3521,18 @@ async function renderDataDashboardPage(forceRefresh = true) {
   const modelValues = [...new Set((S.providers || []).flatMap(p => (p.models || []).map(m => m.id || m).filter(Boolean)))].sort();
   document.getElementById('content').innerHTML = `
     <div class="card"><div class="card-header"><h3>筛选</h3></div><div class="card-body">
-      <div class="form-row">
-        <div class="form-group"><label>开始时间</label><input type="datetime-local" id="ddStart"></div>
-        <div class="form-group"><label>结束时间</label><input type="datetime-local" id="ddEnd"></div>
-        <div class="form-group"><label>时间颗粒</label><select id="ddGrain"><option value="hour">小时</option><option value="day">天</option><option value="week">周</option></select></div>
-        <div class="form-group"><label>渠道</label><select id="ddProvider">${dashboardSelectOptions(providerValues, provider, '全部渠道')}</select></div>
-        <div class="form-group"><label>模型</label><select id="ddModel">${dashboardSelectOptions(modelValues, model, '全部模型')}</select></div>
-      </div><button class="btn primary" onclick="renderDataDashboardPage(true)">查询</button>
+      <div class="toolbar-panel">
+        ${timeRangeFilterHtml({prefix:'dd'})}
+        <div class="form-row" style="flex:1;margin-bottom:0">
+          <div class="form-group"><label>时间颗粒</label><select id="ddGrain"><option value="hour">小时</option><option value="day">天</option><option value="week">周</option></select></div>
+          <div class="form-group"><label>渠道</label>${searchSelectHtml({id:'ddProvider', value:provider, placeholder:'全部渠道', options:providerValues, clearable:true})}</div>
+          <div class="form-group"><label>模型</label>${searchSelectHtml({id:'ddModel', value:model, placeholder:'全部模型', options:modelValues, clearable:true})}</div>
+        </div>
+        <button type="button" class="btn primary toolbar-query-btn" onclick="renderDataDashboardPage(true)">查询</button>
+      </div>
     </div></div>
     <div id="ddDashboardBody" class="card"><div class="card-body"><div class="empty">正在加载数据看板...</div></div></div>`;
-  document.getElementById('ddStart').value = formatDateTimeLocal(start);
-  document.getElementById('ddEnd').value = formatDateTimeLocal(end);
+  initTimeRangeFilter('dd', window._ddTimeRange);
   document.getElementById('ddGrain').value = grain;
   if (forceRefresh || !window._ddCache || window._ddCache.key !== cacheKey) {
     window._ddCache = {key: cacheKey, data: await api('/admin/dashboard-stats?' + qs.toString()), filters: {start, end, grain, provider, model}};
@@ -3841,7 +4370,6 @@ async function renderMainConfig() {
 
 async function renderProxyPoolPage() {
   const proxies = await api('/admin/config/proxies');
-  document.getElementById('topActions').innerHTML = '';
 
   let rows = '';
   if (proxies.length === 0) {
@@ -4168,7 +4696,6 @@ async function renderModelMetadataPage() {
   const availableCount = unified.filter(x => x._hasMeta && x._runtime).length;
   const noRouteCount = unified.filter(x => !x._runtime).length;
 
-  document.getElementById('topActions').innerHTML = '';
 
   document.getElementById('content').innerHTML = `
     <div style="display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:stretch;min-height:calc(100vh - 112px)">
@@ -4722,20 +5249,15 @@ function apiKeyProviderScopeForm(whitelist = [], blacklist = []) {
   const allProviders = (S.providers || []).map(p => p.name).filter(Boolean);
   const wlTags = (whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blTags = (blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
-  const opts = allProviders.map(p => `<option value="${escAttr(p)}">`).join('');
   return `<div class="section-title" style="margin-top:12px">可使用渠道</div>
     <div class="form-row">
       <div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">留空不限，设置后仅允许这些渠道</span></label>
         <div id="akWhitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${wlTags}</div>
-        <input id="akWlInput" list="akWlList" placeholder="输入或选择渠道" style="margin-top:4px" onkeydown="if(event.key==='Enter'){event.preventDefault();addProviderTag('wl','akWhitelistTags','akWlInput')}">
-        <datalist id="akWlList">${opts}</datalist>
-        <button class="btn sm" style="margin-top:4px" onclick="addProviderTag('wl','akWhitelistTags','akWlInput')">添加</button>
+        ${searchSelectHtml({id:'akWlInput', placeholder:'输入或选择渠道', options:allProviders, mode:'tag', kind:'wl', container:'akWhitelistTags', style:'margin-top:4px'})}
       </div>
       <div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后这些渠道被禁止</span></label>
         <div id="akBlacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blTags}</div>
-        <input id="akBlInput" list="akBlList" placeholder="输入或选择渠道" style="margin-top:4px" onkeydown="if(event.key==='Enter'){event.preventDefault();addProviderTag('bl','akBlacklistTags','akBlInput')}">
-        <datalist id="akBlList">${opts}</datalist>
-        <button class="btn sm" style="margin-top:4px" onclick="addProviderTag('bl','akBlacklistTags','akBlInput')">添加</button>
+        ${searchSelectHtml({id:'akBlInput', placeholder:'输入或选择渠道', options:allProviders, mode:'tag', kind:'bl', container:'akBlacklistTags', style:'margin-top:4px'})}
       </div>
     </div>`;
 }
@@ -4766,7 +5288,6 @@ async function renderApiKeys() {
   const usageMap = {};
   usageData.forEach(u => { usageMap[u.key] = u.usage; });
 
-  document.getElementById('topActions').innerHTML = '';
 
   let html = `<div class="card"><div class="card-header"><h3>API Key 验证</h3>
     <div style="display:flex;align-items:center;gap:8px">
@@ -4945,7 +5466,6 @@ let _ccFetchedModels = [];
 let _ccCustomModels = [];
 
 async function renderCustomCreatePage() {
-  document.getElementById('topActions').innerHTML = '';
   const proxies = await api('/admin/config/proxies');
   const proxyOpts = proxies.map(p => `<option value="${p.url.replace(/"/g,'&quot;')}">${p.name.replace(/</g,'&lt;')} — ${p.url.replace(/</g,'&lt;')}</option>`).join('');
   _ccAccounts = [];
@@ -5278,19 +5798,18 @@ async function createCustomChannelFromPage() {
 }
 
 async function renderTestModelPage() {
-  document.getElementById('topActions').innerHTML = '';
   const [modelsRes, ak] = await Promise.all([api('/v1/models'), api('/admin/config/api-keys')]);
   const models = (modelsRes.data || []).map(m => m.id).filter(Boolean).sort();
-  const modelOpts = models.map(m => `<option value="${escAttr(m)}">${esc(m)}</option>`).join('');
-  const keyOpts = (ak.keys||[]).filter(k=>!k.disabled).map(k=>`<option value="${escAttr(k.key)}">${esc(k.name||k.key.slice(0,12))}</option>`).join('');
+  const modelOptions = models;
+  const keyOptions = (ak.keys||[]).filter(k=>!k.disabled).map(k=>({value:k.key, label:k.name||k.key.slice(0,12)}));
   window._tmMessages = [{role:'user', content:'请介绍下自己'}];
   document.getElementById('content').innerHTML = `
     <div class="card"><div class="card-header"><h3>模型测试</h3><span class="meta">以聊天窗口形式测试多轮、流式、工具调用与图片参数</span></div><div class="card-body">
-      <div class="tm-panel" style="margin-bottom:14px">
-        <div class="form-row">
-          <div class="form-group"><label>模型</label><select id="tmModel" onchange="tmRenderHistory()"><option value="">选择模型...</option>${modelOpts}</select></div>
-          <div class="form-group"><label>API Key</label><select id="tmApiKey"><option value="">选择 API Key...</option>${keyOpts}</select></div>
-          <div class="form-group"><label>测试类型</label><select id="tmType" onchange="tmRenderHistory()"><option value="chat">多轮对话</option><option value="stream">流式补全</option><option value="tool">工具调用</option><option value="image">图片生成参数</option></select></div>
+      <div class="toolbar-panel" style="margin-bottom:14px">
+        <div class="form-row" style="flex:1;margin-bottom:0">
+          <div class="form-group"><label>模型</label>${searchSelectHtml({id:'tmModel', placeholder:'选择模型...', options:modelOptions, clearable:true, onChange:'tmRenderHistory()'})}</div>
+          <div class="form-group"><label>API Key</label>${searchSelectHtml({id:'tmApiKey', placeholder:'选择 API Key...', options:keyOptions, clearable:true})}</div>
+          <div class="form-group"><label>测试类型</label>${searchSelectHtml({id:'tmType', value:'chat', options:[{value:'chat',label:'多轮对话'},{value:'stream',label:'流式补全'},{value:'tool',label:'工具调用'},{value:'image',label:'图片生成参数'}], onChange:'tmRenderHistory()'})}</div>
         </div>
       </div>
       <div class="tm-grid">
@@ -5304,7 +5823,7 @@ async function renderTestModelPage() {
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end"><button class="btn" onclick="tmAddMessage()">加入对话</button><button class="btn" onclick="tmClearMessages()">清空</button><button class="btn primary" onclick="runTestModel()">发送测试</button></div>
           </div>
         </div>
-        <div class="tm-panel">
+        <div class="soft-panel">
           <div class="section-title" style="margin-top:0">扩展能力</div>
           <div class="form-group"><label>文件上传</label><input type="file" id="tmFile"><div class="form-hint">将文件名和大小附加到下一条消息。</div></div>
           <div class="form-group"><label>图片生成 Prompt</label><textarea id="tmImagePrompt" rows="4" placeholder="例如：赛博朋克城市夜景"></textarea></div>
@@ -5370,7 +5889,6 @@ async function runTestModel() {
 }
 
 async function renderUsageGuidePage() {
-  document.getElementById('topActions').innerHTML = '<button class="btn sm" onclick="renderUsageGuidePage()">刷新模型</button>';
   let models = [];
   try {
     const res = await api('/v1/models');
