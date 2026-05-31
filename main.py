@@ -419,9 +419,10 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
 
 async def _log_request(data: dict):
     try:
-        await PostgresClient.insert_request_log(data)
+        return await PostgresClient.insert_request_log(data)
     except Exception as e:
         logger.warning(f"写入请求日志失败: {e}")
+        return None
 
 
 def _schedule_log_request(data: dict):
@@ -490,7 +491,7 @@ def _build_channel_attempt_log(
     return log_data
 
 
-def _finalize_channel_attempt_log(
+async def _finalize_channel_attempt_log(
     *,
     parent_request_id: str | None,
     route_info: dict,
@@ -526,7 +527,10 @@ def _finalize_channel_attempt_log(
         error=error,
         usage=usage,
     )
-    _schedule_log_request(log_data)
+    if route_info.get("log_id"):
+        await PostgresClient.update_request_log(route_info["log_id"], log_data)
+    else:
+        _schedule_log_request(log_data)
 
 
 def _api_key_name(api_key: str | None) -> str:
@@ -1352,6 +1356,23 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
+            pending_log = _build_channel_attempt_log(
+                parent_request_id=parent_request_id,
+                route_info=route_info,
+                model=model,
+                messages=messages,
+                stream=stream,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                start_time=attempt_start,
+                duration_ms=0,
+                success=False,
+                status="requesting",
+                response_body=None,
+                error="",
+            )
+            route_info["log_id"] = await _log_request(pending_log)
             chat_callable = getattr(client, chat_method)
             public_model_id = route_info.get("routed_model") or model
             upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
@@ -1378,7 +1399,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             route_info["status"] = "success"
             retry_path.append(route_info)
             attempt_logged = True
-            _finalize_channel_attempt_log(
+            await _finalize_channel_attempt_log(
                 parent_request_id=parent_request_id,
                 route_info=route_info,
                 model=model,
@@ -1416,7 +1437,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
                 attempt_logged = True
-                _finalize_channel_attempt_log(
+                await _finalize_channel_attempt_log(
                     parent_request_id=parent_request_id,
                     route_info=route_info,
                     model=model,
@@ -1456,7 +1477,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
                 attempt_logged = True
-                _finalize_channel_attempt_log(
+                await _finalize_channel_attempt_log(
                     parent_request_id=parent_request_id,
                     route_info=route_info,
                     model=model,
@@ -1492,7 +1513,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
                 attempt_logged = True
-                _finalize_channel_attempt_log(
+                await _finalize_channel_attempt_log(
                     parent_request_id=parent_request_id,
                     route_info=route_info,
                     model=model,
@@ -1549,7 +1570,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 if route_info and route_info not in retry_path:
                     retry_path.append(route_info)
                 attempt_logged = True
-                _finalize_channel_attempt_log(
+                await _finalize_channel_attempt_log(
                     parent_request_id=parent_request_id,
                     route_info=route_info,
                     model=model,
@@ -1586,7 +1607,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                         retry_path.append(route_info)
                     setattr(stream_gen, "_retry_path", retry_path)
                     cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
-                    _finalize_channel_attempt_log(
+                    await _finalize_channel_attempt_log(
                         parent_request_id=parent_request_id,
                         route_info=route_info,
                         model=model,

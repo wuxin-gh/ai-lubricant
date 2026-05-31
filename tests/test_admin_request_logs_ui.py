@@ -42,6 +42,29 @@ def function_body(source: str, name: str) -> str:
     raise AssertionError(f"Function {name} body not found")
 
 
+def test_request_log_ui_layout_and_theme_regressions():
+    source = admin_html()
+    render_body = function_body(source, "renderRequestLogsPage")
+    detail_body = function_body(source, "showRequestLogDetail")
+    channels_body = function_body(source, "renderChannelCards")
+    retry_body = function_body(source, "renderRetryPathPanel")
+
+    assert 'sidebar-tools-row' in source
+    assert 'theme-menu footer-theme-menu' in source
+    assert 'toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-end' in source
+    assert 'body.theme-light .log-block{background:#fff;color:var(--textH)}' in source
+    assert 'class="log-block"' in source
+    assert 'token-main-row' in render_body
+    assert 'token-cache-row' in render_body
+    assert 'card-title ${titleCls}' in channels_body
+    assert "titleCls = status === 'ok' ? 'ok' : 'err'" in channels_body
+    assert "disabledHint = status === 'disabled'" in channels_body
+    assert "status === 'error' ? ''" in channels_body
+    assert "retryPathHtml ?" in detail_body and "retryPathList.length > 1" in detail_body
+    assert "showRequestLogDetail" in retry_body
+    assert "${esc(provider)} / ${esc(account)} / ${esc(model)}" in retry_body
+
+
 def test_request_logs_table_hides_request_id_columns_and_parent_request_text():
     body = function_body(admin_html(), "renderRequestLogsPage")
 

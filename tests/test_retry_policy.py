@@ -5,6 +5,13 @@ from db import PostgresClient
 from message_utils import openai_messages_to_responses_payload
 
 
+def test_query_request_logs_defaults_to_channel_attempt_rows():
+    source = open("db.py", encoding="utf-8").read()
+    body = source[source.index("async def query_request_logs"):source.index("    @classmethod", source.index("async def query_request_logs") + 1)]
+
+    assert 'parent_request_id IS NOT NULL' in body
+
+
 def test_invalid_request_error_is_not_retryable_or_cooldownable():
     error = HTTPException(
         status_code=400,
@@ -176,6 +183,79 @@ def test_channel_attempt_request_id_uses_parent_and_retry_index():
     assert main._channel_attempt_request_id("req_parent", 2) == "req_parent_attempt_2"
 
 
+def test_build_channel_attempt_log_uses_pending_status_for_new_attempt():
+    route_info = {"provider": "p1", "account": "a1", "retry": 0}
+
+    log = main._build_channel_attempt_log(
+        parent_request_id="req_parent",
+        route_info=route_info,
+        model="m1",
+        messages=[],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        start_time=100.0,
+        duration_ms=0,
+        success=False,
+        status="requesting",
+        response_body=None,
+        error="",
+    )
+
+    assert log["status"] == "requesting"
+    assert log["success"] is False
+    assert log["duration_ms"] == 0
+    assert log["response_body"] is None
+
+
+def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
+    import asyncio
+
+    updates = []
+    inserts = []
+
+    async def fake_update(log_id, data):
+        updates.append((log_id, data))
+
+    monkeypatch.setattr(main.PostgresClient, "update_request_log", fake_update)
+    monkeypatch.setattr(main, "_schedule_log_request", inserts.append)
+
+    route_info = {
+        "provider": "p1",
+        "account": "a1",
+        "requested_model": "m1",
+        "routed_model": "m1",
+        "retry": 0,
+        "request_id": "req_parent_attempt_0",
+        "log_id": 42,
+    }
+
+    asyncio.run(main._finalize_channel_attempt_log(
+        parent_request_id="req_parent",
+        route_info=route_info,
+        model="m1",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        attempt_start=100.0,
+        success=True,
+        status="ok",
+        response_body={"id": "resp"},
+        error="",
+        usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cached_tokens": 0, "cache_creation_tokens": 0},
+    ))
+
+    assert inserts == []
+    assert len(updates) == 1
+    assert updates[0][0] == 42
+    assert updates[0][1]["status"] == "ok"
+    assert updates[0][1]["success"] is True
+    assert updates[0][1]["response_body"] == {"id": "resp"}
+
+
 def test_build_channel_attempt_log_uses_attempt_request_id_and_parent_request_id():
     route_info = {
         "provider": "openai-compatible",
@@ -222,6 +302,8 @@ def test_build_channel_attempt_log_uses_attempt_request_id_and_parent_request_id
 
 
 def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
+    import asyncio
+
     scheduled = []
     monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
 
@@ -234,7 +316,7 @@ def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
         "status": "success",
     }
 
-    main._finalize_channel_attempt_log(
+    asyncio.run(main._finalize_channel_attempt_log(
         parent_request_id="req_parent",
         route_info=route_info,
         model="m1",
@@ -249,7 +331,7 @@ def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
         response_body={"id": "resp"},
         error="",
         usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cached_tokens": 0, "cache_creation_tokens": 0},
-    )
+    ))
 
     assert len(scheduled) == 1
     assert scheduled[0]["request_id"] == "req_parent_attempt_0"
@@ -258,10 +340,12 @@ def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
 
 
 def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
+    import asyncio
+
     scheduled = []
     monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
 
-    main._finalize_channel_attempt_log(
+    asyncio.run(main._finalize_channel_attempt_log(
         parent_request_id="req_parent",
         route_info={"retry": 0, "status": "error"},
         model="m1",
@@ -275,6 +359,6 @@ def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
         status="error",
         response_body={"error": "no provider"},
         error="no provider",
-    )
+    ))
 
     assert scheduled == []

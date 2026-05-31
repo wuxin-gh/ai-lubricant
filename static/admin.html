@@ -51,7 +51,8 @@ body.theme-light .sidebar{background:#ffffff}
 .sidebar .nav-item.active{color:var(--blue);background:var(--tint);border-left-color:var(--blue);font-weight:700}
 .sidebar .nav-item svg{width:16px;height:16px;flex-shrink:0;opacity:.7}
 .sidebar .nav-item.active svg{opacity:1}
-.sidebar .footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text2)}
+.sidebar .footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;flex-direction:column;align-items:stretch;gap:8px;font-size:12px;color:var(--text2)}
+.sidebar .footer .sidebar-tools-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .sidebar .footer span{cursor:pointer;transition:color .12s}
 .sidebar .footer span:hover{color:var(--textH)}
 
@@ -177,6 +178,8 @@ body.theme-light .mm-chip.active{background:var(--blue);border-color:var(--blue)
 .provider-card:hover{border-color:var(--border);box-shadow:0 12px 28px rgba(0,0,0,.12);transform:translateY(-1px)}
 .provider-card .card-top{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px;gap:12px}
 .provider-card .card-title{font-size:14px;font-weight:600;color:var(--textH);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.provider-card .card-title.ok{color:var(--green)}
+.provider-card .card-title.err{color:var(--red)}
 .provider-card .card-meta{font-size:12px;color:var(--text2);margin-top:4px}
 .provider-card .card-models{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px;max-height:58px;overflow:hidden}
 .provider-card .card-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
@@ -273,6 +276,9 @@ body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 .ss-empty{padding:8px 10px;font-size:12px;color:var(--text2)}
 
 .theme-menu{position:relative}
+.footer-theme-menu .btn{padding:0;color:var(--text2);font-size:12px}
+.footer-theme-menu .btn:hover{background:transparent;color:var(--textH);transform:none}
+.footer-theme-menu .theme-pop{left:0;right:auto;bottom:calc(100% + 8px);top:auto;z-index:2000}
 .theme-pop{display:none;position:absolute;right:0;top:calc(100% + 8px);z-index:320;width:180px;padding:6px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);box-shadow:var(--shadow)}
 .theme-menu.open .theme-pop{display:block}
 .theme-option{width:100%;display:flex;align-items:center;gap:8px;padding:8px 9px;border:0;border-radius:var(--radius);background:transparent;color:var(--text);font-size:12px;cursor:pointer;text-align:left}
@@ -449,8 +455,10 @@ body:not(.theme-light) .flatpickr-time input:hover,body:not(.theme-light) .flatp
 .table-modern td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.045);color:var(--text)}
 .table-modern tr:last-child td{border-bottom:0}
 .table-modern tr:hover td{background:var(--hover)}
-.toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-start;justify-content:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:12px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface)}
+.toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:12px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface)}
 .toolbar-query-btn{align-self:flex-end;margin-left:auto}
+.log-block{background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto}
+body.theme-light .log-block{background:#fff;color:var(--textH)}
 .metric-card{background:linear-gradient(180deg,var(--surface),var(--bg2));border:1px solid var(--border);border-radius:var(--radiusL);padding:14px;box-shadow:0 8px 22px rgba(0,0,0,.12)}
 .soft-panel{background:rgba(105,113,128,.07);border:1px solid rgba(105,113,128,.16);border-radius:var(--radiusL);padding:12px}
 th,td{text-align:center;vertical-align:middle}
@@ -533,24 +541,28 @@ th,td{text-align:center;vertical-align:middle}
       </div>
     </div>
     <div class="footer">
-      <span onclick="window.open('/project-docs', '_blank')">文档</span>
-      <span onclick="showChangePwd()">修改密码</span>
-      <span onclick="doLogout()">退出</span>
+      <div class="sidebar-tools-row">
+        <span onclick="window.open('/project-docs', '_blank')">文档</span>
+        <div class="theme-menu footer-theme-menu" id="themeMenu">
+          <button class="btn ghost" onclick="toggleThemeMenu(event)" title="切换主题">主题</button>
+          <div class="theme-pop" id="themePop">
+            <button class="theme-option" data-theme="midnight" onclick="setTheme('midnight')"><span class="theme-dot midnight"></span>深夜黑</button>
+            <button class="theme-option" data-theme="slate" onclick="setTheme('slate')"><span class="theme-dot slate"></span>蓝灰深色</button>
+            <button class="theme-option" data-theme="emerald" onclick="setTheme('emerald')"><span class="theme-dot emerald"></span>墨绿控制台</button>
+            <button class="theme-option" data-theme="light" onclick="setTheme('light')"><span class="theme-dot light"></span>明亮浅色</button>
+          </div>
+        </div>
+      </div>
+      <div class="sidebar-tools-row">
+        <span onclick="showChangePwd()">修改密码</span>
+        <span onclick="doLogout()">退出</span>
+      </div>
     </div>
   </div>
 
   <div class="main">
     <div class="topbar">
       <div class="left"><h1 id="pageTitle">仪表盘</h1><span class="sub" id="pageSub"></span></div>
-      <div class="theme-menu" id="themeMenu">
-        <button class="btn ghost" onclick="toggleThemeMenu(event)" title="切换主题">🎨 主题</button>
-        <div class="theme-pop" id="themePop">
-          <button class="theme-option" data-theme="midnight" onclick="setTheme('midnight')"><span class="theme-dot midnight"></span>深夜黑</button>
-          <button class="theme-option" data-theme="slate" onclick="setTheme('slate')"><span class="theme-dot slate"></span>蓝灰深色</button>
-          <button class="theme-option" data-theme="emerald" onclick="setTheme('emerald')"><span class="theme-dot emerald"></span>墨绿控制台</button>
-          <button class="theme-option" data-theme="light" onclick="setTheme('light')"><span class="theme-dot light"></span>明亮浅色</button>
-        </div>
-      </div>
     </div>
     <div class="content" id="content"></div>
   </div>
@@ -1369,11 +1381,13 @@ function renderChannelCards() {
     const off = p.disabled_account_count || 0;
     const modelCount = (p.models || []).length;
     const status = statusOf(p);
+    const titleCls = status === 'ok' ? 'ok' : 'err';
+    const disabledHint = status === 'disabled' ? '<span style="font-size:11px;color:var(--red);font-weight:500;margin-left:6px">已禁用</span>' : status === 'error' ? '' : '';
     const statusBadge = status === 'disabled' ? '<span class="tag off">禁用</span>' : status === 'error' ? '<span class="tag err">异常</span>' : status === 'cooldown' ? '<span class="tag warn">冷却</span>' : '<span class="tag on">正常</span>';
     return `<div class="provider-card">
       <div class="card-top">
         <div style="min-width:0">
-          <div class="card-title">${esc(p.remark || p.name)}</div>
+          <div class="card-title ${titleCls}">${esc(p.remark || p.name)}${disabledHint}</div>
           <div class="card-meta">${p.remark ? esc(p.name) + ' · ' : ''}${providerTypeLabel(p)}</div>
         </div>
         <div class="card-actions">
@@ -3058,11 +3072,15 @@ async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
   const mkTokenCell = (r) => {
     const total = (r.prompt_tokens||0) + (r.completion_tokens||0) + (r.cached_tokens||0) + (r.cache_creation_tokens||0);
     if (!total) return '<span style="color:var(--text2);font-size:11px">-</span>';
-    return `<div style="display:flex;gap:4px;align-items:center;justify-content:center;flex-wrap:wrap">
-      <span class="tag on" style="font-size:10px;padding:1px 5px">入 ${r.prompt_tokens||0}</span>
-      <span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(77,140,247,.15);color:var(--blue)">出 ${r.completion_tokens||0}</span>
-      ${(r.cached_tokens||0)>0?'<span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(105,113,128,.15);color:var(--text2)">缓存读 '+r.cached_tokens+'</span>':''}
-      ${(r.cache_creation_tokens||0)>0?'<span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(255,165,0,.15);color:#f39c12">写 '+r.cache_creation_tokens+'</span>':''}
+    return `<div style="display:flex;flex-direction:column;gap:3px;align-items:center">
+      <div class="token-main-row" style="display:flex;gap:4px;align-items:center;justify-content:center;flex-wrap:wrap">
+        <span class="tag on" style="font-size:10px;padding:1px 5px">入 ${r.prompt_tokens||0}</span>
+        <span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(77,140,247,.15);color:var(--blue)">出 ${r.completion_tokens||0}</span>
+      </div>
+      <div class="token-cache-row" style="display:flex;gap:4px;align-items:center;justify-content:center;flex-wrap:wrap">
+        ${(r.cached_tokens||0)>0?'<span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(105,113,128,.15);color:var(--text2)">缓存读 '+r.cached_tokens+'</span>':''}
+        ${(r.cache_creation_tokens||0)>0?'<span class="tag" style="font-size:10px;padding:1px 5px;background:rgba(255,165,0,.15);color:#f39c12">写 '+r.cache_creation_tokens+'</span>':''}
+      </div>
     </div>`;
   };
   const mkStatusCell = (r) => {
@@ -3176,14 +3194,14 @@ function renderLogSection(title, html, copyText=null) {
   const labelInner = copyBtn
     ? `<span style="display:flex;align-items:center;justify-content:space-between"><span>${esc(title)}</span>${copyBtn}</span>`
     : esc(title);
-  return `<div class="form-group"><label>${labelInner}</label><div style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${html || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>`;
+  return `<div class="form-group"><label>${labelInner}</label><div class="log-block">${html || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>`;
 }
 function renderScrollableLogSection(title, html, maxHeight='320px', copyText=null) {
   const copyBtn = _copyBtnHtml(copyText);
   const labelInner = copyBtn
     ? `<span style="display:flex;align-items:center;justify-content:space-between"><span>${esc(title)}</span>${copyBtn}</span>`
     : esc(title);
-  return `<div class="form-group"><label>${labelInner}</label><div style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow:auto;max-height:${maxHeight}">${html || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>`;
+  return `<div class="form-group"><label>${labelInner}</label><div class="log-block" style="overflow:auto;max-height:${maxHeight}">${html || '<span style="color:var(--text2);font-size:12px">无</span>'}</div></div>`;
 }
 function renderCollapsibleLogSection(title, html, open=false, copyText=null) {
   const id = 'logsec_' + Math.random().toString(36).slice(2);
@@ -3193,7 +3211,7 @@ function renderCollapsibleLogSection(title, html, open=false, copyText=null) {
     <label style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="document.getElementById('${id}')?.classList.toggle('expanded')">
       <span>${esc(title)}</span><span style="display:inline-flex;align-items:center;gap:6px"><span class="tag" style="font-size:11px;padding:1px 6px">展开/收起</span>${copyBtn}</span>
     </label>
-    <div id="${id}" class="nested ${open?'expanded':''}" style="background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto">${body}</div>
+    <div id="${id}" class="nested ${open?'expanded':''} log-block">${body}</div>
   </div>`;
 }
 function toCopyText(value) {
@@ -3512,7 +3530,7 @@ async function showRequestLogDetail(id) {
   const respHeaders = parseLogJsonValue(r.response_headers, {});
   const retryPath = parseLogJsonValue(r.retry_path, []);
   const retryPathList = Array.isArray(retryPath) ? retryPath : [];
-  const retryPathHtml = renderRetryPathPanel(retryPathList, id);
+  const retryPathHtml = retryPathList.length > 1 ? renderRetryPathPanel(retryPathList, id) : '';
   const duration = ((r.duration_ms||0)/1000).toFixed(2);
   const ttft = r.first_token_ms ? ((r.first_token_ms)/1000).toFixed(2) : '-';
   const messagesHtml = renderLogMessages(req.messages);
@@ -3543,7 +3561,7 @@ async function showRequestLogDetail(id) {
     ${statusCodeHtml}
     <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}</span></div>
   </div>
-  ${renderCollapsibleLogSection('重试路径', retryPathHtml, false, toCopyText(retryPath))}
+  ${retryPathHtml ? renderCollapsibleLogSection('重试路径', retryPathHtml, false, toCopyText(retryPath)) : ''}
   ${renderCollapsibleLogSection('请求参数', renderLogJson(req), false, toCopyText(r.request_body))}
   ${renderScrollableLogSection('消息体', messagesHtml, '360px', toCopyText(req.messages))}
   ${renderScrollableLogSection('请求工具定义', clientToolsHtml, '360px', toCopyText(req.tools))}

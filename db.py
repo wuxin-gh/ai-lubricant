@@ -854,7 +854,7 @@ class PostgresClient:
         elif created_at is None:
             created_at = datetime.now(timezone.utc)
         async with cls.pool.acquire() as conn:
-            await conn.execute(
+            row = await conn.fetchrow(
                 """
                 INSERT INTO request_logs(
                     request_id, parent_request_id, created_at, api_key, api_key_name, provider_name, account_username,
@@ -865,6 +865,7 @@ class PostgresClient:
                 ) VALUES(
                     $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28
                 )
+                RETURNING id
                 """,
                 data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
@@ -879,6 +880,52 @@ class PostgresClient:
                 cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
                 data.get("upstream_status"), data.get("error"),
+            )
+            return row["id"] if row else None
+
+    @classmethod
+    async def update_request_log(cls, log_id: int, data: dict):
+        if not cls.pool or not log_id:
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE request_logs SET
+                    success=$2,
+                    status=$3,
+                    duration_ms=$4,
+                    first_token_ms=$5,
+                    prompt_tokens=$6,
+                    completion_tokens=$7,
+                    total_tokens=$8,
+                    cached_tokens=$9,
+                    cache_creation_tokens=$10,
+                    retry_path=$11::jsonb,
+                    router_request_body=$12::jsonb,
+                    router_response_body=$13::jsonb,
+                    response_body=$14::jsonb,
+                    response_headers=$15::jsonb,
+                    upstream_status=$16,
+                    error=$17
+                WHERE id=$1
+                """,
+                log_id,
+                bool(data.get("success")),
+                data.get("status"),
+                int(data.get("duration_ms") or 0),
+                data.get("first_token_ms"),
+                int(data.get("prompt_tokens") or 0),
+                int(data.get("completion_tokens") or 0),
+                int(data.get("total_tokens") or 0),
+                int(data.get("cached_tokens") or 0),
+                int(data.get("cache_creation_tokens") or 0),
+                cls._dumps(data.get("retry_path") or []),
+                cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
+                cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
+                cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
+                cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
+                data.get("upstream_status"),
+                data.get("error"),
             )
 
     @classmethod
@@ -905,6 +952,7 @@ class PostgresClient:
             add("created_at >= to_timestamp(${})", filters["start_time"])
         if filters.get("end_time"):
             add("created_at <= to_timestamp(${})", filters["end_time"])
+        where.append("parent_request_id IS NOT NULL")
 
         where_sql = " WHERE " + " AND ".join(where) if where else ""
         count_args = args.copy()
