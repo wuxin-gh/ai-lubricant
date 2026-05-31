@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model API 文档</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f7f7f4;
+      --panel: #ffffff;
+      --text: #202124;
+      --muted: #626760;
+      --line: #d9ddd4;
+      --accent: #176b5b;
+      --accent-soft: #e4f1ee;
+      --code: #f1f3ef;
+      --shadow: 0 8px 28px rgba(32, 33, 36, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(247, 247, 244, 0.95);
+      border-bottom: 1px solid var(--line);
+      backdrop-filter: blur(8px);
+    }
+    .bar {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 14px 18px 10px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 22px;
+      line-height: 1.25;
+      letter-spacing: 0;
+    }
+    nav {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    main {
+      max-width: 1180px;
+      margin: 18px auto 40px;
+      padding: 0 18px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    aside {
+      position: sticky;
+      top: 92px;
+      max-height: calc(100vh - 110px);
+      overflow: auto;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 8px;
+      padding: 12px;
+      box-shadow: var(--shadow);
+    }
+    aside a {
+      display: block;
+      color: var(--muted);
+      text-decoration: none;
+      padding: 6px 8px;
+      border-radius: 5px;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+    aside a:hover {
+      background: var(--code);
+      color: var(--text);
+    }
+    .side-title {
+      margin: 8px 0 6px;
+      padding: 0 8px;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .doc-link.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .side-divider {
+      border-top: 1px solid var(--line);
+      margin: 12px 0;
+    }
+    article {
+      min-width: 0;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 8px;
+      padding: 26px;
+      box-shadow: var(--shadow);
+    }
+    article h1, article h2, article h3 {
+      line-height: 1.25;
+      letter-spacing: 0;
+    }
+    article h1 {
+      font-size: 30px;
+      margin: 0 0 18px;
+    }
+    article h2 {
+      font-size: 22px;
+      margin: 28px 0 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    article h3 {
+      font-size: 17px;
+      margin: 20px 0 8px;
+    }
+    article p, article li {
+      line-height: 1.68;
+    }
+    article a {
+      color: var(--accent);
+    }
+    code {
+      background: var(--code);
+      border-radius: 4px;
+      padding: 2px 5px;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 0.92em;
+    }
+    pre {
+      overflow: auto;
+      background: var(--code);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      line-height: 1.45;
+    }
+    pre code {
+      padding: 0;
+      background: transparent;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 20px;
+      font-size: 14px;
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 9px 10px;
+      vertical-align: top;
+    }
+    th {
+      background: var(--code);
+      text-align: left;
+    }
+    blockquote {
+      margin: 16px 0;
+      padding: 1px 14px;
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--muted);
+    }
+    .status {
+      color: var(--muted);
+      font-size: 14px;
+      margin: 0 0 12px;
+    }
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      aside {
+        position: static;
+        max-height: 240px;
+      }
+      article { padding: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <h1>Model API 文档</h1>
+      <nav id="tabs"></nav>
+    </div>
+  </header>
+  <main>
+    <p class="status" id="status">正在加载 Markdown...</p>
+    <div class="layout">
+      <aside id="toc"></aside>
+      <article id="content"></article>
+    </div>
+  </main>
+
+  <script>
+    const docGroups = [
+      {
+        title: "入口",
+        docs: [
+          { id: "platform", title: "平台说明", path: "../docs/platform.md", fallback: "/project-docs/raw/platform.md" },
+          { id: "docs-home", title: "文档入口", path: "../docs/README.md", fallback: "/project-docs/raw/README.md" },
+          { id: "architecture", title: "系统架构", path: "../docs/architecture.md", fallback: "/project-docs/raw/architecture.md" },
+          { id: "issues", title: "统一问题清单", path: "../docs/issues.md", fallback: "/project-docs/raw/issues.md" },
+          { id: "improvements", title: "完善建议", path: "../docs/improvements.md", fallback: "/project-docs/raw/improvements.md" }
+        ]
+      },
+      {
+        title: "系统模块",
+        docs: [
+          { id: "modules-index", title: "模块索引", path: "../docs/modules/README.md", fallback: "/project-docs/raw/modules/README.md" },
+          { id: "module-main", title: "公共 API", path: "../docs/modules/main-app.md", fallback: "/project-docs/raw/modules/main-app.md" },
+          { id: "module-admin", title: "管理端", path: "../docs/modules/admin.md", fallback: "/project-docs/raw/modules/admin.md" },
+          { id: "module-providers", title: "Provider 层", path: "../docs/modules/providers-layer.md", fallback: "/project-docs/raw/modules/providers-layer.md" },
+          { id: "module-routing", title: "路由限流", path: "../docs/modules/routing-rate-limit.md", fallback: "/project-docs/raw/modules/routing-rate-limit.md" },
+          { id: "module-config", title: "配置系统", path: "../docs/modules/config-storage.md", fallback: "/project-docs/raw/modules/config-storage.md" },
+          { id: "module-db", title: "数据库", path: "../docs/modules/database.md", fallback: "/project-docs/raw/modules/database.md" },
+          { id: "module-redis", title: "Redis", path: "../docs/modules/redis-runtime.md", fallback: "/project-docs/raw/modules/redis-runtime.md" },
+          { id: "module-protocol", title: "协议工具", path: "../docs/modules/protocol-tools.md", fallback: "/project-docs/raw/modules/protocol-tools.md" },
+          { id: "module-metadata", title: "模型元数据", path: "../docs/modules/model-metadata.md", fallback: "/project-docs/raw/modules/model-metadata.md" },
+          { id: "module-static", title: "静态脚本", path: "../docs/modules/static-scripts.md", fallback: "/project-docs/raw/modules/static-scripts.md" }
+        ]
+      },
+      {
+        title: "渠道",
+        docs: [
+          { id: "providers-index", title: "渠道索引", path: "../docs/providers/README.md", fallback: "/project-docs/raw/providers/README.md" },
+          { id: "provider-base", title: "BaseProvider", path: "../docs/providers/base.md", fallback: "/project-docs/raw/providers/base.md" },
+          { id: "provider-qwen", title: "Qwen", path: "../docs/providers/qwen.md", fallback: "/project-docs/raw/providers/qwen.md" },
+          { id: "provider-xiaomi", title: "Xiaomi", path: "../docs/providers/xiaomi.md", fallback: "/project-docs/raw/providers/xiaomi.md" },
+          { id: "provider-eaichat", title: "EaiChat", path: "../docs/providers/eaichat.md", fallback: "/project-docs/raw/providers/eaichat.md" },
+          { id: "provider-jiekou", title: "Jiekou", path: "../docs/providers/jiekou.md", fallback: "/project-docs/raw/providers/jiekou.md" },
+          { id: "provider-zenmux", title: "Zenmux", path: "../docs/providers/zenmux.md", fallback: "/project-docs/raw/providers/zenmux.md" },
+          { id: "provider-puter", title: "Puter", path: "../docs/providers/puter.md", fallback: "/project-docs/raw/providers/puter.md" },
+          { id: "provider-gemini", title: "Gemini", path: "../docs/providers/gemini.md", fallback: "/project-docs/raw/providers/gemini.md" },
+          { id: "provider-tabbit", title: "Tabbit", path: "../docs/providers/tabbit.md", fallback: "/project-docs/raw/providers/tabbit.md" },
+          { id: "provider-custom", title: "Custom", path: "../docs/providers/custom.md", fallback: "/project-docs/raw/providers/custom.md" },
+          { id: "provider-modelscope", title: "ModelScope", path: "../docs/providers/modelscope.md", fallback: "/project-docs/raw/providers/modelscope.md" }
+        ]
+      },
+      {
+        title: "指南",
+        docs: [
+          { id: "guides-index", title: "指南索引", path: "../docs/guides/README.md", fallback: "/project-docs/raw/guides/README.md" },
+          { id: "new-chat-handoff", title: "新对话交接", path: "../docs/guides/new-chat-handoff.md", fallback: "/project-docs/raw/guides/new-chat-handoff.md" },
+          { id: "prompt", title: "提示词规范", path: "../docs/codex-prompt.md", fallback: "/project-docs/raw/codex-prompt.md" },
+          { id: "plans", title: "计划目录", path: "../plans/README.md", fallback: "/project-docs/raw/plans/README.md" }
+        ]
+      }
+    ];
+    const docs = docGroups.flatMap(group => group.docs.map(doc => ({ ...doc, group: group.title })));
+    const docsById = new Map();
+    const docsByRawPath = new Map();
+
+    const tabs = document.getElementById("tabs");
+    const content = document.getElementById("content");
+    const toc = document.getElementById("toc");
+    const statusEl = document.getElementById("status");
+    let activeDoc = null;
+
+    function normalizePath(path) {
+      const hashIndex = path.indexOf("#");
+      const cleanPath = hashIndex >= 0 ? path.slice(0, hashIndex) : path;
+      const parts = [];
+      for (const part of cleanPath.split("/")) {
+        if (!part || part === ".") continue;
+        if (part === "..") parts.pop();
+        else parts.push(part);
+      }
+      return parts.join("/");
+    }
+
+    function rawPathFromDoc(doc) {
+      return decodeURIComponent((doc.fallback || "")
+        .replace(/^\/project-docs\/raw\//, "")
+        .replace(/^\/+/, ""));
+    }
+
+    for (const doc of docs) {
+      docsById.set(doc.id, doc);
+      docsByRawPath.set(normalizePath(rawPathFromDoc(doc)), doc);
+    }
+
+    for (const group of docGroups) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = group.title;
+      btn.dataset.group = group.title;
+      btn.addEventListener("click", () => loadDoc(group.docs[0]));
+      tabs.appendChild(btn);
+    }
+
+    function escapeHtml(text) {
+      return text
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function slugify(text) {
+      return text.toLowerCase()
+        .replace(/`/g, "")
+        .replace(/[^\w\u4e00-\u9fa5 -]/g, "")
+        .trim()
+        .replace(/\s+/g, "-") || `section-${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function resolveDocLink(href) {
+      if (!href || /^(https?:|mailto:|tel:|#)/i.test(href)) {
+        return { href, docId: "" };
+      }
+
+      const [pathPart, anchor = ""] = href.split("#");
+      if (!pathPart.toLowerCase().endsWith(".md")) {
+        return { href, docId: "" };
+      }
+
+      const currentRaw = activeDoc ? rawPathFromDoc(activeDoc) : "README.md";
+      const currentDir = currentRaw.includes("/") ? currentRaw.slice(0, currentRaw.lastIndexOf("/")) : "";
+      let targetRaw;
+      if (pathPart.startsWith("/project-docs/raw/")) {
+        targetRaw = pathPart.replace(/^\/project-docs\/raw\//, "");
+      } else if (pathPart.startsWith("../docs/")) {
+        targetRaw = pathPart.replace(/^\.\.\/docs\//, "");
+      } else if (pathPart.startsWith("../plans/")) {
+        targetRaw = pathPart.replace(/^\.\.\//, "");
+      } else {
+        targetRaw = normalizePath(`${currentDir}/${pathPart}`);
+      }
+
+      targetRaw = normalizePath(targetRaw);
+      const targetDoc = docsByRawPath.get(targetRaw);
+      if (!targetDoc) {
+        return { href: activeDoc ? `${activeDoc.fallback}` : href, docId: "" };
+      }
+      return {
+        href: `#${targetDoc.id}${anchor ? `-${anchor}` : ""}`,
+        docId: targetDoc.id,
+      };
+    }
+
+    function inline(text) {
+      let out = escapeHtml(text);
+      out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label, href) => {
+        const resolved = resolveDocLink(href.trim());
+        const docAttr = resolved.docId ? ` data-doc-id="${resolved.docId}"` : "";
+        return `<a href="${escapeHtml(resolved.href)}"${docAttr}>${label}</a>`;
+      });
+      return out;
+    }
+
+    function renderMarkdown(md) {
+      const lines = md.replace(/\r\n/g, "\n").split("\n");
+      const html = [];
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) {
+          i++;
+          continue;
+        }
+
+        const fence = line.match(/^```(\w*)\s*$/);
+        if (fence) {
+          const lang = fence[1] || "";
+          i++;
+          const block = [];
+          while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+            block.push(lines[i]);
+            i++;
+          }
+          i++;
+          html.push(`<pre><code class="language-${escapeHtml(lang)}">${escapeHtml(block.join("\n"))}</code></pre>`);
+          continue;
+        }
+
+        const heading = line.match(/^(#{1,6})\s+(.+)$/);
+        if (heading) {
+          const level = heading[1].length;
+          const text = heading[2].trim();
+          const id = slugify(text);
+          html.push(`<h${level} id="${id}">${inline(text)}</h${level}>`);
+          i++;
+          continue;
+        }
+
+        if (/^\|.+\|\s*$/.test(line) && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1])) {
+          const header = line.split("|").slice(1, -1).map(x => x.trim());
+          i += 2;
+          const rows = [];
+          while (i < lines.length && /^\|.+\|\s*$/.test(lines[i])) {
+            rows.push(lines[i].split("|").slice(1, -1).map(x => x.trim()));
+            i++;
+          }
+          html.push("<table><thead><tr>" + header.map(x => `<th>${inline(x)}</th>`).join("") + "</tr></thead><tbody>" +
+            rows.map(row => "<tr>" + row.map(x => `<td>${inline(x)}</td>`).join("") + "</tr>").join("") +
+            "</tbody></table>");
+          continue;
+        }
+
+        if (/^[-*]\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+            items.push(lines[i].replace(/^[-*]\s+/, ""));
+            i++;
+          }
+          html.push("<ul>" + items.map(x => `<li>${inline(x)}</li>`).join("") + "</ul>");
+          continue;
+        }
+
+        if (/^\d+\.\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+            items.push(lines[i].replace(/^\d+\.\s+/, ""));
+            i++;
+          }
+          html.push("<ol>" + items.map(x => `<li>${inline(x)}</li>`).join("") + "</ol>");
+          continue;
+        }
+
+        if (/^>\s?/.test(line)) {
+          const quote = [];
+          while (i < lines.length && /^>\s?/.test(lines[i])) {
+            quote.push(lines[i].replace(/^>\s?/, ""));
+            i++;
+          }
+          html.push(`<blockquote>${quote.map(inline).join("<br>")}</blockquote>`);
+          continue;
+        }
+
+        const para = [line.trim()];
+        i++;
+        while (i < lines.length && lines[i].trim() && !/^(#{1,6})\s+/.test(lines[i]) && !/^[-*]\s+/.test(lines[i]) && !/^\d+\.\s+/.test(lines[i]) && !/^```/.test(lines[i]) && !/^\|.+\|\s*$/.test(lines[i])) {
+          para.push(lines[i].trim());
+          i++;
+        }
+        html.push(`<p>${inline(para.join(" "))}</p>`);
+      }
+      return html.join("\n");
+    }
+
+    function buildSideNav(currentDoc) {
+      toc.innerHTML = "";
+      const group = docGroups.find(g => g.title === currentDoc.group) || docGroups[0];
+      const docTitle = document.createElement("div");
+      docTitle.className = "side-title";
+      docTitle.textContent = group.title;
+      toc.appendChild(docTitle);
+      for (const doc of group.docs) {
+        const a = document.createElement("a");
+        a.href = `#${doc.id}`;
+        a.textContent = doc.title;
+        a.className = "doc-link";
+        a.classList.toggle("active", doc.id === currentDoc.id);
+        a.addEventListener("click", (event) => {
+          event.preventDefault();
+          loadDoc(doc);
+        });
+        toc.appendChild(a);
+      }
+      const divider = document.createElement("div");
+      divider.className = "side-divider";
+      toc.appendChild(divider);
+      const sectionTitle = document.createElement("div");
+      sectionTitle.className = "side-title";
+      sectionTitle.textContent = "本文目录";
+      toc.appendChild(sectionTitle);
+      const headings = content.querySelectorAll("h1, h2, h3");
+      for (const h of headings) {
+        const a = document.createElement("a");
+        a.href = `#${h.id}`;
+        a.textContent = h.textContent;
+        a.style.paddingLeft = h.tagName === "H3" ? "18px" : h.tagName === "H2" ? "10px" : "4px";
+        toc.appendChild(a);
+      }
+    }
+
+    async function fetchText(doc) {
+      const urls = [doc.fallback, doc.path];
+      let lastError = null;
+      for (const url of urls) {
+        try {
+          const res = await fetch(url, { cache: "no-store" });
+          if (res.ok) return await res.text();
+          lastError = new Error(`${url}: HTTP ${res.status}`);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      throw lastError || new Error("Unable to load document");
+    }
+
+    async function loadDoc(doc) {
+      activeDoc = doc;
+      for (const btn of tabs.querySelectorAll("button")) {
+        btn.classList.toggle("active", btn.dataset.group === doc.group);
+      }
+      statusEl.textContent = `正在加载${doc.title}...`;
+      try {
+        const md = await fetchText(doc);
+        content.innerHTML = renderMarkdown(md);
+        for (const link of content.querySelectorAll("a[data-doc-id]")) {
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+            const target = docsById.get(link.dataset.docId);
+            if (target) loadDoc(target);
+          });
+        }
+        buildSideNav(doc);
+        statusEl.textContent = `${doc.title}已加载`;
+        location.hash = doc.id;
+      } catch (err) {
+        content.innerHTML = `<p>文档加载失败：${escapeHtml(String(err.message || err))}</p>`;
+        toc.innerHTML = "";
+        statusEl.textContent = "加载失败";
+      }
+    }
+
+    const initial = docs.find(d => location.hash.slice(1) === d.id) || docs[0];
+    loadDoc(initial);
+  </script>
+</body>
+</html>

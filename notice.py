@@ -15,7 +15,7 @@ class NoticeUtil:
     @classmethod
     async def send_request(cls, body, channel_id):
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
                 async with session.post(
                         f"{config.notice_url}/message/wuxin_123/{channel_id}",
                         json=body,

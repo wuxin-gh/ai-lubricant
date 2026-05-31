@@ -1,0 +1,398 @@
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import admin
+
+
+ADMIN_HTML = Path(__file__).resolve().parents[1] / "static" / "admin.html"
+
+
+def admin_html() -> str:
+    return ADMIN_HTML.read_text(encoding="utf-8")
+
+
+def function_body(source: str, name: str) -> str:
+    marker = f"function {name}("
+    assert marker in source, f"Function {name} declaration not found"
+    start = source.index(marker)
+    brace = source.index("{", start)
+    depth = 0
+    quote = None
+    escaped = False
+    template_expr_depth = 0
+    for index in range(brace, len(source)):
+        char = source[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif quote == "`" and char == "$" and source[index + 1:index + 2] == "{":
+                template_expr_depth += 1
+            elif quote == "`" and char == "}" and template_expr_depth:
+                template_expr_depth -= 1
+            elif char == quote and not template_expr_depth:
+                quote = None
+            continue
+        if char in "'\"`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError(f"Function {name} body not found")
+
+
+def test_mask_secret_preserves_edges_without_exposing_full_token():
+    assert admin._mask_secret("sk-1234567890abcdef") == "sk-1...cdef"
+    assert admin._mask_secret("short") == "*****"
+
+
+def test_find_duplicate_account_tokens_groups_only_non_empty_duplicate_tokens():
+    accounts = [
+        {"username": "a", "token": "sk-same-token", "switch": True},
+        {"username": "b", "token": "sk-same-token", "switch": False},
+        {"username": "c", "token": "sk-unique-token", "switch": True},
+        {"username": "d", "token": "", "switch": True},
+        {"username": "e", "switch": True},
+    ]
+
+    duplicates = admin._find_duplicate_account_tokens(accounts)
+
+    assert duplicates == [
+        {
+            "token_masked": "sk-s...oken",
+            "count": 2,
+            "accounts": [
+                {"username": "a", "enabled": True},
+                {"username": "b", "enabled": False},
+            ],
+        }
+    ]
+    assert all("token" not in group for group in duplicates)
+    assert all(
+        "token" not in account
+        for group in duplicates
+        for account in group["accounts"]
+    )
+
+
+def test_duplicate_token_endpoint_is_registered_after_accounts_endpoint():
+    routes = [getattr(route, "path", "") for route in admin.router.routes]
+
+    duplicate_route = "/admin/providers/{name}/accounts/duplicate-tokens"
+    assert duplicate_route in routes
+    duplicate_index = routes.index(duplicate_route)
+    conflicting_dynamic_routes = [
+        index
+        for index, path in enumerate(routes)
+        if path.startswith("/admin/providers/{name}/accounts/{username}")
+    ]
+
+    assert all(duplicate_index < index for index in conflicting_dynamic_routes)
+
+
+def test_account_list_header_has_duplicate_token_button():
+    html = admin_html()
+
+    assert "检测重复秘钥" in html
+    assert "showDuplicateTokens(${escAttr(JSON.stringify(name))})" in html
+
+
+def test_duplicate_token_modal_calls_backend_endpoint_and_handles_empty_state():
+    html = admin_html()
+    body = function_body(html, "showDuplicateTokens")
+
+    assert "/accounts/duplicate-tokens" in body
+    assert "encodeURIComponent(name)" in body
+    assert "未发现重复秘钥" in body
+    assert "esc(group.token_masked || '')" in body
+    assert "esc(account.username || '-')" in body
+
+
+def test_provider_retry_count_endpoint_is_not_registered():
+    routes = [getattr(route, "path", "") for route in admin.router.routes]
+
+    assert "/admin/providers/{name}/retry-count" not in routes
+
+
+def test_provider_summary_response_does_not_expose_channel_retry_count():
+    response = admin._provider_summary_response("example", {"retry_count": 9})
+
+    assert "retry_count" not in response
+
+
+def test_provider_base_response_does_not_expose_channel_retry_count():
+    response = admin._provider_base_response("example", {"retry_count": 9})
+
+    assert "retry_count" not in response
+
+
+def test_builtin_default_config_does_not_include_retry_count():
+    cfg = admin._builtin_provider_default_config("kimi-ai")
+
+    assert cfg is not None
+    assert "retry_count" not in cfg
+
+
+def test_create_custom_provider_source_does_not_write_retry_count():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("async def create_custom_provider")
+    end = source.index("async def list_custom_providers", start)
+
+    assert '"retry_count"' not in source[start:end]
+
+
+def test_update_custom_provider_source_does_not_accept_retry_count():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("async def update_custom_provider_config")
+    end = source.index("# ==================== 账号操作", start)
+
+    assert '"retry_count"' not in source[start:end]
+
+
+def test_channel_config_cards_do_not_render_retry_count():
+    html = admin_html()
+
+    assert "重试次数" not in function_body(html, "buildBuiltinChannelConfig")
+    assert "重试次数" not in function_body(html, "showCustomConfig")
+    assert "ccRetryCount" not in html
+
+
+def test_custom_channel_creation_no_longer_posts_retry_count():
+    html = admin_html()
+
+    assert "retry_count" not in function_body(html, "createCustomChannelFromPage")
+    assert "渠道未单独配置" not in html
+
+
+def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):
+    monkeypatch.setattr(admin, "_provider_models", lambda name: [])
+
+    summary = admin._provider_summary_response(
+        "p1",
+        {
+            "enabled": True,
+            "accounts": [],
+            "updated_at": 1710000000,
+        },
+    )
+
+    assert summary["updated_at_ts"] == 1710000000
+
+
+def test_provider_updated_at_ts_accepts_utc_datetime():
+    updated_at = datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc)
+
+    assert admin._provider_updated_at_ts({"updated_at": updated_at}) == updated_at.timestamp()
+
+
+def test_provider_updated_at_ts_accepts_iso_string_timestamp():
+    updated_at = datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc)
+
+    assert admin._provider_updated_at_ts({"updated_at": updated_at.isoformat()}) == updated_at.timestamp()
+
+
+def test_db_provider_config_source_serializes_updated_at_before_returning_config():
+    db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
+    get_start = db_source.index("async def get_provider_config")
+    list_start = db_source.index("async def list_provider_configs")
+    list_end = db_source.index("async def list_balance_methods", list_start)
+
+    provider_config_source = db_source[get_start:list_end]
+
+    assert '"updated_at": row["updated_at"].isoformat()' in provider_config_source
+    assert '"updated_at": row["updated_at"],' not in provider_config_source
+
+
+def test_provider_config_with_iso_updated_at_is_json_serializable():
+    config = {"updated_at": datetime(2024, 3, 9, 16, 0, 0, tzinfo=timezone.utc).isoformat()}
+
+    json.dumps(config)
+
+
+def test_db_provider_config_list_query_selects_updated_at():
+    db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
+    start = db_source.index("async def list_provider_configs")
+    end = db_source.index("async def list_balance_methods", start)
+    list_provider_configs_source = db_source[start:end]
+
+    assert "FROM provider_configs" in list_provider_configs_source
+    assert "SELECT name, enabled, rate_limit, config, updated_at" in list_provider_configs_source
+
+
+def test_channels_page_has_sort_and_model_filter_controls():
+    html = admin_html()
+    body = function_body(html, "renderChannelsPage")
+
+    assert "channelSortBy" in body
+    assert "channelSortDir" in body
+    assert "channelModelFilter" in body
+    assert "全部模型" in body
+
+
+def test_channel_cards_filter_by_exact_model_and_sort_by_updated_at_default():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "modelFilter" in body
+    assert "channelHasModel" in body
+    assert "updated_at_ts" in body
+    assert "没有支持该模型的渠道" in body
+
+
+def test_channel_name_sort_uses_provider_name_not_remark():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "(p.remark || p.name || '')" not in body
+    assert "if (sortBy === 'name') return (p.name || '').toLowerCase();" in body
+
+
+def test_channel_model_helpers_normalize_object_ids_and_ignore_non_strings():
+    html = admin_html()
+    model_id_body = function_body(html, "channelModelId")
+    values_body = function_body(html, "channelModelValues")
+    has_model_body = function_body(html, "channelHasModel")
+
+    assert "typeof model === 'string'" in model_id_body
+    assert "model.model_id" in model_id_body
+    assert "model.name" in model_id_body
+    assert "model.id" in model_id_body
+    assert "typeof value === 'string'" in model_id_body
+    assert "channelModelId" in values_body
+    assert "channelModelId" in has_model_body
+
+
+def test_channel_sort_direction_only_applies_to_primary_comparison():
+    html = admin_html()
+    body = function_body(html, "renderChannelCards")
+
+    assert "const primaryResult" in body
+    assert "return sortDir === 'asc' ? primaryResult : -primaryResult;" in body
+    assert "return String(a.name || '').localeCompare(String(b.name || ''));" in body
+    assert "sortDir === 'asc' ? result : -result" not in body
+
+
+def test_route_detail_uses_supported_channel_switches_not_manual_entry_add_delete():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "routeChannelRows" in body
+    assert "支持该模型的渠道" in body
+    assert "+ 增加顺序项" not in body
+    assert "re-account" not in body
+
+
+def test_route_channel_rows_preserve_existing_enabled_order_and_default_all_enabled():
+    html = admin_html()
+
+    assert "function routeChannelRows(" in html
+    assert "function collectRouteChannelEntries(" in html
+    rows_body = function_body(html, "routeChannelRows")
+    collect_body = function_body(html, "collectRouteChannelEntries")
+
+    assert "supportedProviders" in rows_body
+    assert "route.entries" in rows_body
+    assert "route.__defaultAllChannels" in rows_body
+    assert "route-channel-enabled" in rows_body
+    assert "route-channel-row" in collect_body
+
+
+def test_route_channel_rows_preserve_existing_account_in_dataset_and_overview():
+    html = admin_html()
+    rows_body = function_body(html, "routeChannelRows")
+    collect_body = function_body(html, "collectRouteChannelEntries")
+    detail_body = function_body(html, "openRouteDetail")
+
+    assert "accountByProvider" in rows_body
+    assert "data-account" in rows_body
+    assert "existingAccount" in rows_body
+    assert "指定账号" in rows_body
+    assert "dataset.account" in collect_body
+    assert "指定账号" in detail_body or "routeChannelRows(route)" in detail_body
+
+
+def test_save_model_routing_normalizes_and_validates_routes_before_post():
+    html = admin_html()
+    save_body = function_body(html, "saveModelRouting")
+    normalize_body = function_body(html, "normalizeRoutesForSave")
+    validate_body = function_body(html, "validateRoutesForSave")
+
+    assert "normalizeRoutesForSave" in save_body
+    assert "validateRoutesForSave" in save_body
+    assert "if (!validateRoutesForSave(routes)) return" in save_body
+    assert "routes" in save_body
+    assert "window._modelRoutes" in save_body
+    assert "filter(e => e && e.provider)" in normalize_body
+    assert "请先打开模型专用线路详情，选择模型并确认支持渠道后再保存" in validate_body
+    assert "api('/admin/model-routing'" in save_body
+
+
+def test_collect_route_entries_for_save_does_not_serialize_default_all_as_empty_entries():
+    html = admin_html()
+
+    if "function collectRouteEntriesForSave(" in html:
+        body = function_body(html, "collectRouteEntriesForSave")
+        assert "return []" not in body
+        assert "collectRouteChannelEntries()" in body
+
+
+def test_open_route_detail_saves_displayed_enabled_channel_entries():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "entries: collectRouteChannelEntries()" in body or "entries: collectRouteEntriesForSave(route)" in body
+
+
+def test_open_route_detail_refreshes_supported_channels_on_model_change_not_input():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "modelInput.oninput" not in body
+    assert "modelInput.onchange = () => refreshRouteChannelBody(route)" in body
+
+
+def test_route_channel_switch_binding_uses_toggle_markup():
+    html = admin_html()
+    body = function_body(html, "bindRouteChannelSwitches")
+
+    assert ".toggle input" in body
+    assert ".switch input" not in body
+
+
+def test_route_channel_switch_binding_tracks_explicit_user_edits():
+    html = admin_html()
+    body = function_body(html, "bindRouteChannelSwitches")
+
+    assert "dataset.userEdited" in body
+
+
+def test_refresh_route_channel_body_preserves_default_all_until_user_edits():
+    html = admin_html()
+    body = function_body(html, "refreshRouteChannelBody")
+
+    assert "route.__defaultAllChannels" in body
+    assert "dataset.userEdited" in body
+    assert "entries" in body
+    assert "[]" in body
+
+
+def test_open_route_detail_refreshes_supported_channels_when_model_changes():
+    html = admin_html()
+    body = function_body(html, "openRouteDetail")
+
+    assert "function refreshRouteChannelBody(" in html
+    assert "refreshRouteChannelBody(route)" in body or "rdModel" in body
+
+
+def test_refresh_route_channel_body_preserves_current_enabled_entries():
+    html = admin_html()
+    body = function_body(html, "refreshRouteChannelBody")
+
+    assert "collectRouteChannelEntries()" in body
+    assert "routeChannelRows(draft)" in body
+    assert "bindRouteChannelSwitches()" in body

@@ -430,11 +430,11 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
     """将 OpenAI 格式响应转换为 Anthropic Messages API 格式"""
     choice_list = openai_resp.get("choices") or [{}]
     choice = choice_list[0]
-    message = choice.get("message", {})
-    content_str = message.get("content", "")
-    thinking_str = message.get("reasoning_content", "")
-    tool_calls = message.get("tool_calls", [])
-    finish_reason = choice.get("finish_reason", "stop")
+    message = choice.get("message", {}) or {}
+    content_str = message.get("content", "") or ""
+    thinking_str = message.get("reasoning_content", "") or ""
+    tool_calls = message.get("tool_calls", []) or []
+    finish_reason = choice.get("finish_reason", "stop") or "stop"
 
     content_blocks = []
 
@@ -483,6 +483,368 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
             "output_tokens": openai_resp.get("usage", {}).get("completion_tokens", 0)
         }
     }
+
+
+def _json_dumps_compact(value) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _responses_text_from_content(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type in ("input_text", "output_text", "text"):
+                    parts.append(str(item.get("text") or ""))
+                elif item.get("text") is not None:
+                    parts.append(str(item.get("text") or ""))
+                elif item.get("content") is not None:
+                    parts.append(_responses_text_from_content(item.get("content")))
+        return "\n".join([p for p in parts if p])
+    return _json_dumps_compact(content)
+
+
+def _responses_tool_to_openai(tool: dict) -> dict:
+    if not isinstance(tool, dict):
+        return tool
+    if tool.get("type") == "function":
+        if isinstance(tool.get("function"), dict):
+            return tool
+        function = {"name": tool.get("name", "")}
+        if tool.get("description") is not None:
+            function["description"] = tool.get("description")
+        if tool.get("parameters") is not None:
+            function["parameters"] = tool.get("parameters")
+        return {"type": "function", "function": function}
+    return tool
+
+
+def _openai_tool_to_responses(tool: dict) -> dict:
+    if not isinstance(tool, dict):
+        return tool
+    if tool.get("type") == "function":
+        function = tool.get("function") or {}
+        if not isinstance(function, dict):
+            return tool
+        result = {"type": "function", "name": function.get("name", "")}
+        if function.get("description") is not None:
+            result["description"] = function.get("description")
+        if function.get("parameters") is not None:
+            result["parameters"] = function.get("parameters")
+        return result
+    return tool
+
+
+def responses_usage_to_openai_usage(usage: dict) -> dict:
+    if not isinstance(usage, dict):
+        return {}
+    details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    cached = int(usage.get("cached_tokens") or details.get("cached_tokens") or usage.get("cache_read_input_tokens") or 0)
+    cache_creation = int(
+        usage.get("cache_creation_tokens")
+        or usage.get("cache_creation_input_tokens")
+        or details.get("cache_creation_tokens")
+        or details.get("cache_creation_input_tokens")
+        or 0
+    )
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion + cached + cache_creation,
+        "cached_tokens": cached,
+        "cache_creation_tokens": cache_creation,
+        "prompt_tokens_details": {"cached_tokens": cached, "cache_creation_input_tokens": cache_creation},
+    }
+
+
+def openai_usage_to_responses_usage(usage: dict | None) -> dict:
+    normalized = responses_usage_to_openai_usage(usage or {})
+    return {
+        "input_tokens": normalized.get("prompt_tokens", 0),
+        "output_tokens": normalized.get("completion_tokens", 0),
+        "total_tokens": normalized.get("total_tokens", 0),
+        "input_tokens_details": {
+            "cached_tokens": normalized.get("cached_tokens", 0),
+            "cache_creation_tokens": normalized.get("cache_creation_tokens", 0),
+        },
+    }
+
+
+def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
+    messages: list[dict] = []
+    instructions = body.get("instructions")
+    if isinstance(instructions, str) and instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    input_value = body.get("input")
+    if isinstance(input_value, str):
+        messages.append({"role": "user", "content": input_value})
+    elif isinstance(input_value, list):
+        pending_tool_outputs = []
+        for item in input_value:
+            if isinstance(item, str):
+                messages.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "function_call_output":
+                messages.append({
+                    "role": "tool",
+                    "content": _responses_text_from_content(item.get("output")),
+                    "tool_call_id": item.get("call_id") or item.get("id") or "",
+                })
+                continue
+            if item_type == "function_call":
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": _json_dumps_compact(item.get("arguments") or ""),
+                        },
+                    }],
+                })
+                continue
+            role = item.get("role") or ("assistant" if item_type == "message" and item.get("role") == "assistant" else "user")
+            if role == "developer":
+                role = "system"
+            content = _responses_text_from_content(item.get("content"))
+            if content or role in ("system", "user", "assistant"):
+                messages.append({"role": role, "content": content})
+        messages.extend(pending_tool_outputs)
+
+    kwargs: dict = {}
+    if body.get("max_output_tokens") is not None:
+        kwargs["max_tokens"] = body.get("max_output_tokens")
+    for key in (
+        "temperature", "top_p", "tool_choice", "parallel_tool_calls", "store", "include",
+        "truncation", "previous_response_id", "reasoning", "service_tier", "user",
+    ):
+        if body.get(key) is not None:
+            kwargs[key] = body.get(key)
+    if body.get("tools") is not None:
+        kwargs["tools"] = [_responses_tool_to_openai(t) for t in (body.get("tools") or [])]
+    return messages, kwargs
+
+
+def openai_messages_to_responses_payload(model: str, messages: list[dict], stream: bool, kwargs: dict) -> dict:
+    payload = {"model": model, "input": [], "stream": stream}
+    instruction_parts = []
+    for message in messages or []:
+        role = message.get("role", "user")
+        content = message.get("content", "")
+        if role in ("system", "developer"):
+            if content:
+                instruction_parts.append(_responses_text_from_content(content))
+            continue
+        if role == "tool":
+            payload["input"].append({
+                "type": "function_call_output",
+                "call_id": message.get("tool_call_id", ""),
+                "output": _responses_text_from_content(content),
+            })
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            for tool_call in message.get("tool_calls") or []:
+                function = tool_call.get("function") or {}
+                payload["input"].append({
+                    "type": "function_call",
+                    "call_id": tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                    "name": function.get("name", ""),
+                    "arguments": function.get("arguments", ""),
+                })
+        if content or role in ("user", "assistant"):
+            payload["input"].append({
+                "role": role,
+                "content": [{"type": "input_text" if role == "user" else "output_text", "text": _responses_text_from_content(content)}],
+            })
+    if instruction_parts:
+        payload["instructions"] = "\n".join(instruction_parts)
+    if kwargs.get("max_tokens") is not None:
+        payload["max_output_tokens"] = kwargs.get("max_tokens")
+    if kwargs.get("tools") is not None:
+        payload["tools"] = [_openai_tool_to_responses(t) for t in (kwargs.get("tools") or [])]
+    for key in (
+        "temperature", "top_p", "tool_choice", "parallel_tool_calls", "store", "include",
+        "truncation", "previous_response_id", "reasoning", "service_tier", "user",
+    ):
+        if kwargs.get(key) is not None:
+            payload[key] = kwargs.get(key)
+    return payload
+
+
+def openai_to_responses_response(openai_resp: dict, model: str) -> dict:
+    choice = ((openai_resp or {}).get("choices") or [{}])[0] or {}
+    message = choice.get("message") or {}
+    response_id = (openai_resp or {}).get("id") or f"resp_{uuid.uuid4().hex[:24]}"
+    output = []
+    content = message.get("content") or ""
+    if content or not message.get("tool_calls"):
+        output.append({
+            "type": "message",
+            "id": f"msg_{uuid.uuid4().hex[:24]}",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": content, "annotations": []}],
+        })
+    for tool_call in message.get("tool_calls") or []:
+        function = tool_call.get("function") or {}
+        output.append({
+            "type": "function_call",
+            "id": tool_call.get("id") or f"fc_{uuid.uuid4().hex[:24]}",
+            "call_id": tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+            "name": function.get("name", ""),
+            "arguments": function.get("arguments", ""),
+            "status": "completed",
+        })
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": (openai_resp or {}).get("created") or int(time.time()),
+        "status": "completed",
+        "model": model,
+        "output": output,
+        "output_text": content,
+        "usage": openai_usage_to_responses_usage((openai_resp or {}).get("usage") or {}),
+    }
+
+
+def responses_to_openai_response(resp: dict, model: str) -> dict:
+    content_parts = []
+    reasoning_parts = []
+    tool_calls = []
+    for item in (resp or {}).get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "message":
+            content_parts.append(_responses_text_from_content(item.get("content")))
+        elif item_type == "function_call":
+            tool_calls.append({
+                "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "")},
+            })
+        elif item_type == "reasoning":
+            reasoning_parts.append(_responses_text_from_content(item.get("content") or item.get("summary")))
+    if not content_parts and (resp or {}).get("output_text"):
+        content_parts.append(str(resp.get("output_text") or ""))
+    message = {"role": "assistant", "content": "".join(content_parts)}
+    if reasoning_parts:
+        message["reasoning_content"] = "\n".join(reasoning_parts)
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {
+        "id": (resp or {}).get("id") or generate_completion_id(),
+        "object": "chat.completion",
+        "created": (resp or {}).get("created_at") or int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+        "usage": responses_usage_to_openai_usage((resp or {}).get("usage") or {}),
+    }
+
+
+def make_responses_sse_event(event_type: str, data: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerator[str, None]:
+    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+    message_id = f"msg_{uuid.uuid4().hex[:24]}"
+    created_at = int(time.time())
+    response_base = {"id": response_id, "object": "response", "created_at": created_at, "status": "in_progress", "model": model, "output": []}
+    yield make_responses_sse_event("response.created", {**response_base, "status": "in_progress"})
+    yield make_responses_sse_event("response.in_progress", response_base)
+
+    item_started = False
+    part_started = False
+    output_text = ""
+    usage = {}
+    finish_reason = None
+    async for chunk_str in openai_stream:
+        if isinstance(chunk_str, dict):
+            continue
+        if not isinstance(chunk_str, str):
+            continue
+        for line in chunk_str.splitlines():
+            if not line.startswith("data:"):
+                continue
+            line_data = line[5:].strip()
+            if not line_data or line_data == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(line_data)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("usage"):
+                usage = chunk.get("usage") or usage
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if choice.get("finish_reason"):
+                    finish_reason = choice.get("finish_reason")
+                text_delta = delta.get("content") or ""
+                if text_delta:
+                    if not item_started:
+                        item_started = True
+                        yield make_responses_sse_event("response.output_item.added", {
+                            "type": "response.output_item.added", "output_index": 0,
+                            "item": {"type": "message", "id": message_id, "status": "in_progress", "role": "assistant", "content": []},
+                        })
+                    if not part_started:
+                        part_started = True
+                        yield make_responses_sse_event("response.content_part.added", {
+                            "type": "response.content_part.added", "item_id": message_id, "output_index": 0, "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []},
+                        })
+                    output_text += text_delta
+                    yield make_responses_sse_event("response.output_text.delta", {
+                        "type": "response.output_text.delta", "item_id": message_id, "output_index": 0, "content_index": 0, "delta": text_delta,
+                    })
+    if not item_started:
+        item_started = True
+        part_started = True
+        yield make_responses_sse_event("response.output_item.added", {
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": message_id, "status": "in_progress", "role": "assistant", "content": []},
+        })
+        yield make_responses_sse_event("response.content_part.added", {
+            "type": "response.content_part.added", "item_id": message_id, "output_index": 0, "content_index": 0,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        })
+    yield make_responses_sse_event("response.output_text.done", {
+        "type": "response.output_text.done", "item_id": message_id, "output_index": 0, "content_index": 0, "text": output_text,
+    })
+    yield make_responses_sse_event("response.content_part.done", {
+        "type": "response.content_part.done", "item_id": message_id, "output_index": 0, "content_index": 0,
+        "part": {"type": "output_text", "text": output_text, "annotations": []},
+    })
+    output_item = {
+        "type": "message", "id": message_id, "status": "completed", "role": "assistant",
+        "content": [{"type": "output_text", "text": output_text, "annotations": []}],
+    }
+    yield make_responses_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": output_item})
+    completed = {
+        "id": response_id, "object": "response", "created_at": created_at, "status": "completed", "model": model,
+        "output": [output_item], "output_text": output_text, "usage": openai_usage_to_responses_usage(usage),
+    }
+    if finish_reason:
+        completed["finish_reason"] = finish_reason
+    yield make_responses_sse_event("response.completed", completed)
 
 
 def _merge_tool_calls(partial_tool_calls: list) -> list:

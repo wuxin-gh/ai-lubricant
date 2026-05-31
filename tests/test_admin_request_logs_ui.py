@@ -98,7 +98,7 @@ def test_cached_token_label_uses_cache_read_wording():
 
 def test_request_log_backend_query_exposes_requested_and_actual_model_aliases():
     source = (Path(__file__).resolve().parents[1] / "db.py").read_text(encoding="utf-8")
-    query_body = source[source.index("async def query_request_logs"):source.index("    @staticmethod", source.index("async def query_request_logs"))]
+    query_body = source[source.index("async def query_request_logs"):source.index("    @classmethod", source.index("async def query_request_logs") + 1)]
 
     assert "model," in query_body
     assert "model AS requested_model" in query_body

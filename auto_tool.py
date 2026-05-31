@@ -14,7 +14,7 @@ class AutoTool:
     async def send_request(cls, method, path, **kwargs):
         for i in range(3):
             try:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
                     async with session.request(method, config.tool_url + path, **kwargs) as resp:
                         return json.loads(await resp.text())
             except Exception as e:

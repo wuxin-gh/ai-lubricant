@@ -6,9 +6,9 @@ from typing import Optional
 
 from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 
+
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
-
 
 class Config:
     """配置管理 - 静态类"""
@@ -16,6 +16,8 @@ class Config:
     _config: dict = None
     _providers: dict = None
     _api_keys_cache: list[dict] = []
+    _model_routes: list[dict] | None = None
+    _model_groups: dict | None = None
 
     @classmethod
     def _load(cls) -> dict:
@@ -39,6 +41,7 @@ class Config:
             await CONFIG_STORE.init()
         cls.reload()
         await cls.refresh_api_keys_cache()
+        await cls.refresh_model_routing_cache()
 
     @classmethod
     async def refresh_api_keys_cache(cls):
@@ -50,9 +53,21 @@ class Config:
             cls._api_keys_cache = []
 
     @classmethod
+    async def refresh_model_routing_cache(cls):
+        try:
+            from db import PostgresClient
+            cls._model_routes = await PostgresClient.list_model_routes()
+            cls._model_groups = await PostgresClient.list_model_groups()
+        except Exception:
+            cls._model_routes = None
+            cls._model_groups = None
+
+    @classmethod
     async def reload_async(cls) -> dict:
         cls._config = None
         cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
         return await cls._load_async()
 
     @classmethod
@@ -87,6 +102,8 @@ class Config:
         """重新加载配置"""
         cls._config = None
         cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
         return cls._load()
 
     # ==================== API Key ====================
@@ -136,11 +153,15 @@ class Config:
     # ==================== Model Routing ====================
     @classmethod
     def get_model_routes(cls) -> list[dict]:
+        if cls._model_routes is not None:
+            return cls._model_routes
         routes = cls._load().get("model_routes", {}).get("routes", [])
         return routes if isinstance(routes, list) else []
 
     @classmethod
     def get_model_groups(cls) -> dict:
+        if cls._model_groups is not None:
+            return cls._model_groups
         groups = cls._load().get("model_groups", {}).get("groups", {})
         return groups if isinstance(groups, dict) else {}
 
@@ -160,6 +181,21 @@ class Config:
         group = cls.get_enabled_model_groups().get(model) or {}
         groups = cls.get_enabled_model_groups()
         return [m for m in group.get("models", []) if isinstance(m, str) and m and m not in groups]
+
+    @classmethod
+    def get_model_group_remark(cls, model: str) -> str:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return str(group.get("remark") or group.get("display_name") or "").strip()
+
+    @classmethod
+    def model_group_hidden_in_admin(cls, model: str) -> bool:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return bool(group.get("hidden_in_admin") or group.get("extra_cache"))
+
+    @classmethod
+    def is_extra_cache_model_group(cls, model: str) -> bool:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        return bool(group.get("extra_cache"))
 
     @classmethod
     def get_model_group_provider_filter(cls, model: str) -> tuple[set[str], set[str]]:
@@ -218,6 +254,11 @@ class Config:
                 return dict(route)
         return None
 
+    @classmethod
+    def get_tokenizer_rules(cls) -> list[dict]:
+        rules = cls._load().get("tokenizer", {}).get("rules", [])
+        return rules if isinstance(rules, list) else []
+
     # ==================== Providers ====================
     @classmethod
     def get_providers(cls) -> dict:
@@ -239,10 +280,12 @@ class Config:
         return 30
 
     @classmethod
+    def stream_incomplete_error_enabled(cls) -> bool:
+        stream = cls._load().get("stream", {}) or {}
+        return stream.get("incomplete_error_enabled", True) is not False
+
+    @classmethod
     def get_provider_retry_count(cls, provider: str) -> int:
-        provider_config = cls.get_providers().get(provider) or {}
-        if provider_config.get("retry_count") is not None:
-            return int(provider_config.get("retry_count") or 0)
         return int(cls._load().get("retry", {}).get("max_retries", 3) or 0)
 
     @classmethod

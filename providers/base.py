@@ -3,6 +3,7 @@ import asyncio
 import inspect
 import json
 import random
+import ssl
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -20,9 +21,56 @@ from message_utils import (
     combine_messages,
     MESSAGE_TAG_GUIDE,
     _merge_tool_calls,
+    convert_stream_to_responses,
+    openai_to_responses_response,
 )
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
 from limits import ProviderLimitState
+
+
+def validate_upstream_context_budget(model: str, payload: dict, model_info: dict | None = None) -> None:
+    try:
+        from main import validate_upstream_context_budget as _validate
+    except Exception:
+        return
+    _validate(model, payload, model_info)
+
+
+def make_insecure_connector() -> aiohttp.TCPConnector:
+    ssl_context = ssl.create_default_context()
+    ssl_context.check_hostname = False
+    ssl_context.verify_mode = ssl.CERT_NONE
+    ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ssl_context.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+    return aiohttp.TCPConnector(ssl=ssl_context)
+
+
+def format_aiohttp_error(e: Exception, url: str = "") -> str:
+    prefix = f"{url} " if url else ""
+    if isinstance(e, (aiohttp.ClientConnectorSSLError, aiohttp.ClientSSLError, aiohttp.ClientConnectorCertificateError)):
+        return f"{prefix}SSL handshake failed: {type(e).__name__}: {e}"
+    if isinstance(e, aiohttp.ClientConnectorError):
+        return f"{prefix}connect failed: {type(e).__name__}: {e}"
+    if isinstance(e, asyncio.TimeoutError):
+        return f"{prefix}timeout: {type(e).__name__}: {e}"
+    if isinstance(e, aiohttp.ClientError):
+        return f"{prefix}HTTP client error: {type(e).__name__}: {e}"
+    return f"{prefix}{type(e).__name__}: {e}"
+
+
+class IncompleteStreamError(Exception):
+    def __init__(self, message: str = "upstream stream ended before completion"):
+        super().__init__(message)
+        self.code = "upstream_incomplete_stream"
+
+
+class EmptyNonStreamResponseError(Exception):
+    def __init__(self, message: str = "upstream returned empty non-stream response"):
+        super().__init__(message)
+        self.code = "upstream_empty_non_stream_response"
 
 
 class BaseProvider(ABC):
@@ -228,14 +276,12 @@ class BaseProvider(ABC):
                     if isinstance(chunk, dict) and not chunk:
                         if not role_sent:
                             role_sent = True
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=role, chunk={role_chunk[:200]!r}")
                             yield role_chunk
                         continue
 
                     # 首个非空 chunk 时如果还没发过 role chunk（兜底），发送之
                     if not role_sent:
                         role_sent = True
-                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=role, chunk={role_chunk[:200]!r}")
                         yield role_chunk
 
                     chunk_count += 1
@@ -257,7 +303,6 @@ class BaseProvider(ABC):
                             else:
                                 tc = make_openai_chunk(completion_id, model_id,
                                                         {"reasoning_content": thinking}, None)
-                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking, len={len(thinking)}, preview={thinking[:100]!r}")
                                 yield tc
                         if tool_calls:
                             stream_tool_calls.extend(tool_calls)
@@ -295,7 +340,6 @@ class BaseProvider(ABC):
 
                         if content:
                             if kwargs.get("tools"):
-                                logger.debug(f"[Base.stream_content_with_tools] completion_id={completion_id}, chunk_len={len(content)}, preview={content[:200]!r}")
                                 pending_content += content
                                 prefix, complete_blocks, remaining = extract_complete_tool_calls(pending_content)
                                 if complete_blocks:
@@ -316,7 +360,7 @@ class BaseProvider(ABC):
                                             yield tc
                                         else:
                                             full_content += block
-                                            logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}, preview={block[:220]!r}")
+                                            logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}")
                                 elif find_tool_call_start(pending_content) < 0 and len(pending_content) > 4096:
                                     if full_tool_calls:
                                         full_content += pending_content
@@ -332,7 +376,6 @@ class BaseProvider(ABC):
                                 full_content += content
                                 tc = make_openai_chunk(completion_id, model_id,
                                                         {"content": content}, None)
-                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content, len={len(content)}, preview={content[:100]!r}")
                                 yield tc
                     else:
                         yield chunk
@@ -374,7 +417,7 @@ class BaseProvider(ABC):
             if not full_tool_calls and kwargs.get("tools") and getattr(self, "NEEDS_STREAM_TOOL_FALLBACK", False):
                 logger.warning(f"[BaseProvider.chat.tool_fallback_needed] completion_id={completion_id}, "
                                f"provider={self.PROVIDER_NAME}, tools_count={len(kwargs.get('tools') or [])}, "
-                               f"content_len={len(full_content)}, content_tail={full_content[-200:]!r}")
+                               f"content_len={len(full_content)}")
                 fallback_result = await self._do_non_stream_chat(model_id, messages, **kwargs)
                 fallback_message = (fallback_result or {}).get("choices", [{}])[0].get("message", {})
                 fallback_content = fallback_message.get("content", "")
@@ -410,8 +453,7 @@ class BaseProvider(ABC):
             logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}, chunk_count_from_provider={chunk_count}, "
-                        f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}, "
-                        f"content_preview={full_content[:300]!r}, thinking_preview={full_thinking[:200]!r}")
+                        f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}")
 
             # OpenAI SDK 期望结束 chunk 里仍然带有 choices[0]
             # usage 信息单独通过额外 chunk 返回，同时保持 choices 结构存在
@@ -433,9 +475,7 @@ class BaseProvider(ABC):
                 yield usage_str
 
             finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
-            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=finish, finish_reason={finish_reason}, chunk={finish_chunk[:200]!r}")
             yield finish_chunk
-            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=done")
             yield "data: [DONE]\n\n"
 
         else:
@@ -565,7 +605,78 @@ class BaseProvider(ABC):
                 "message_id": anthropic_body.get("id") if isinstance(anthropic_body, dict) else None,
             }
 
-    # ==================== 公用工具方法 ====================
+    async def chat_responses(
+        self,
+        model_id: str,
+        messages: list[dict],
+        stream: bool = False,
+        **kwargs
+    ):
+        raw_body = kwargs.get("_raw_responses_body")
+        same_protocol = (
+            getattr(self, "protocol", None) == "responses"
+            and isinstance(raw_body, dict)
+            and raw_body.get("input") is not None
+        )
+
+        if same_protocol:
+            passthrough_stream = getattr(self, "_responses_passthrough_stream", None)
+            passthrough_nonstream = getattr(self, "_responses_passthrough_nonstream", None)
+            if stream and passthrough_stream is not None:
+                async for chunk in passthrough_stream(model_id, raw_body, **kwargs):
+                    yield chunk
+                return
+            if not stream and passthrough_nonstream is not None:
+                result = await passthrough_nonstream(model_id, raw_body, **kwargs)
+                yield result
+                return
+
+        if stream:
+            usage_capture: dict = {"value": None}
+            response_id_capture: dict = {"value": None}
+
+            async def _intercept_openai():
+                async for chunk in self.chat(model_id, messages, stream=True, **kwargs):
+                    if isinstance(chunk, str):
+                        try:
+                            for line in chunk.split("\n"):
+                                if not line.startswith("data:"):
+                                    continue
+                                line_data = line[5:].strip()
+                                if not line_data or line_data == "[DONE]":
+                                    continue
+                                obj = json.loads(line_data)
+                                if isinstance(obj, dict):
+                                    if obj.get("usage"):
+                                        usage_capture["value"] = obj["usage"]
+                                    if obj.get("id") and not response_id_capture["value"]:
+                                        response_id_capture["value"] = obj["id"]
+                        except Exception:
+                            pass
+                    yield chunk
+
+            first_emitted = False
+            async for responses_event in convert_stream_to_responses(_intercept_openai(), model_id):
+                if not first_emitted:
+                    first_emitted = True
+                    yield {}
+                yield responses_event
+            yield {
+                "_passthrough_done": True,
+                "usage": usage_capture["value"],
+                "response_id": response_id_capture["value"],
+            }
+        else:
+            result = await self._do_non_stream_chat(model_id, messages, **kwargs)
+            responses_body = openai_to_responses_response(result, model_id) if isinstance(result, dict) else result
+            usage = result.get("usage") if isinstance(result, dict) else None
+            yield {
+                "_passthrough_responses": True,
+                "body": responses_body,
+                "usage": usage,
+                "response_id": responses_body.get("id") if isinstance(responses_body, dict) else None,
+            }
+
     async def send_sse_request(
         self,
         method: str,
@@ -598,15 +709,18 @@ class BaseProvider(ABC):
 
         session = self._session
         if session is None or session.closed:
-            session = aiohttp.ClientSession()
+            session = aiohttp.ClientSession(connector=make_insecure_connector())
             self._session = session
-        async with session.request(
+        try:
+            request_context = session.request(
                 method, url,
                 headers=headers,
                 chunked=True,
                 proxy=self.proxy,
+                ssl=False,
                 **kwargs
-            ) as response:
+            )
+            async with request_context as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 if on_headers:
@@ -614,11 +728,10 @@ class BaseProvider(ABC):
                     if inspect.isawaitable(result):
                         await result
                 if response.status != 200:
-                    message = await response.text()
+                    body = await response.read()
+                    message = body.decode(response.charset or 'utf-8', errors='replace')
                     await self.record_router_response_body(message, {"router_response_body_callback": router_response_body_callback})
-                    header_text = json.dumps(headers, ensure_ascii=False, indent=4)
-                    kw_text = json.dumps(kwargs, ensure_ascii=False, indent=4)
-                    logger.debug(f"send sse request error, method: {method}, url: {url}, \nheaders: {header_text[:100]}, \nkwargs: {kw_text[:100]}")
+                    logger.debug(f"send sse request error, method={method}, url={url}, status={response.status}, body_len={len(body)}")
                     raise HTTPException(status_code=response.status, detail=message)
                 async for chunk in response.content.iter_any():
                     buffer += chunk
@@ -633,6 +746,51 @@ class BaseProvider(ABC):
                     if decoded.strip():
                         await self.record_router_response_body(decoded, {"router_response_body_callback": router_response_body_callback})
                         yield decoded
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=format_aiohttp_error(e, url)) from e
+
+    @staticmethod
+    def is_sse_comment_only(event_str: str) -> bool:
+        has_line = False
+        for line in event_str.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            has_line = True
+            if not stripped.startswith(":"):
+                return False
+        return has_line
+
+    @staticmethod
+    def openai_sse_completed(event_str: str) -> bool:
+        try:
+            for line in event_str.strip().split('\n'):
+                if not line.startswith("data:"):
+                    continue
+                line_data = line[5:].strip()
+                if line_data == "[DONE]":
+                    return True
+                if not line_data:
+                    continue
+                event = json.loads(line_data)
+                for choice in event.get("choices", []) or []:
+                    if choice.get("finish_reason"):
+                        return True
+        except (AttributeError, json.JSONDecodeError, ValueError):
+            return False
+        return False
+
+    @staticmethod
+    def openai_error_sse(message: str, code: str = "upstream_incomplete_stream") -> str:
+        payload = {"error": {"message": message, "type": code, "code": code}}
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    @staticmethod
+    def anthropic_error_sse(message: str, code: str = "upstream_incomplete_stream") -> str:
+        payload = {"type": "error", "error": {"type": "api_error", "message": message, "code": code}}
+        return f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     @staticmethod
     def parse_sse_data(event_str: str) -> tuple[str, str, list]:
@@ -677,7 +835,7 @@ class BaseProvider(ABC):
                         if delta.get("tool_calls"):
                             tool_calls.extend(delta["tool_calls"])
         except json.JSONDecodeError as e:
-            logger.warning(f"[BaseProvider.parse_sse_data] JSON decode failed: {e}, raw={event_str[:200]!r}")
+            logger.warning(f"[BaseProvider.parse_sse_data] JSON decode failed: {e}, raw_len={len(event_str)}")
 
         return content, thinking, tool_calls
 

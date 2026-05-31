@@ -8,7 +8,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import BaseProvider
+from providers.base import BaseProvider, make_insecure_connector
 from message_utils import generate_completion_id
 
 
@@ -51,7 +51,7 @@ class PuterProvider(BaseProvider):
             return []
 
         url = f"{self.BASE_URL}/puterai/chat/models/details"
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=self.DEFAULT_HEADERS, proxy=self.proxy) as response:
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
@@ -75,7 +75,7 @@ class PuterProvider(BaseProvider):
         data = self._build_chat_request(model_id, messages, True, **kwargs)
         url = f"{self.BASE_URL}/drivers/call"
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
@@ -105,7 +105,7 @@ class PuterProvider(BaseProvider):
         data = self._build_chat_request(model_id, messages, False, **kwargs)
         url = f"{self.BASE_URL}/drivers/call"
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
@@ -168,7 +168,7 @@ class PuterProvider(BaseProvider):
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            logger.debug(f"[Puter.stream] invalid line: {line[:200]}")
+            logger.debug(f"[Puter.stream] invalid line len={len(line)}")
             return
 
         event_type = event.get("type")
@@ -276,7 +276,7 @@ class PuterProvider(BaseProvider):
 
     async def _call_driver(self, data: dict, **kwargs):
         url = f"{self.BASE_URL}/drivers/call"
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)

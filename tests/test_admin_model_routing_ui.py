@@ -54,12 +54,12 @@ def test_existing_model_group_name_is_readonly_and_not_renamed():
 
 def test_model_group_actions_include_copy_flow():
     html = admin_html()
-    table_body = function_body(html, "refreshModelRoutingTables")
+    card_body = function_body(html, "groupCardHtml")
     detail_body = function_body(html, "openGroupDetail")
 
-    assert 'openCopyModelGroup' in table_body
+    assert 'openCopyModelGroup' in card_body
     assert 'openCopyModelGroup' in detail_body
-    assert '复制' in table_body
+    assert '复制' in card_body
     assert '复制模型组' in detail_body
     assert 'function openCopyModelGroup(' in html
     assert 'function copyModelGroup(' in html
@@ -90,20 +90,15 @@ def test_copy_model_group_preserves_source_settings():
 
 def test_model_group_inline_handlers_use_json_escaped_arguments():
     html = admin_html()
-    table_body = function_body(html, "refreshModelRoutingTables")
-    render_body = function_body(html, "renderModelRoutingPage")
+    card_body = function_body(html, "groupCardHtml")
     detail_body = function_body(html, "openGroupDetail")
 
     assert "function jsArg(" in html
     assert "async function jsArg(" not in html
-    assert "openGroupDetail(${jsArg(name)})" in table_body
-    assert "openCopyModelGroup(${jsArg(name)})" in table_body
-    assert "deleteModelGroup(${jsArg(name)})" in table_body
-    assert "window._modelGroups[${jsArg(name)}].enabled" in table_body
-    assert "openGroupDetail(${jsArg(name)})" in render_body
-    assert "openCopyModelGroup(${jsArg(name)})" in render_body
-    assert "deleteModelGroup(${jsArg(name)})" in render_body
-    assert "window._modelGroups[${jsArg(name)}].enabled" in render_body
+    assert "toggleModelGroupEnabled(${jsArg(name)}, this.checked)" in card_body
+    assert "openGroupDetail(${jsArg(name)})" in card_body
+    assert "openCopyModelGroup(${jsArg(name)})" in card_body
+    assert "deleteModelGroup(${jsArg(name)})" in card_body
     assert "openCopyModelGroup(${jsArg(name)})" in detail_body
     assert "openCopyModelGroup('${escAttr(name)}')" not in html
     assert "window._modelGroups['${escAttr(name)}']" not in html

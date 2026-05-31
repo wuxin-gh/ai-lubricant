@@ -10,7 +10,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import BaseProvider
+from providers.base import BaseProvider, make_insecure_connector
 from message_utils import generate_completion_id
 
 user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
@@ -110,7 +110,7 @@ class ZenmuxProvider(BaseProvider):
 
         params = {'ctoken': self.ctoken}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=headers, params=params, proxy=self.proxy) as response:
                 if response.status != 200:
                     logger.error(
@@ -157,7 +157,7 @@ class ZenmuxProvider(BaseProvider):
         self._model_raw_data = {}
         self._model_providers = {}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.get(url, headers=headers, proxy=self.proxy, params=params) as response:
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
@@ -272,7 +272,7 @@ class ZenmuxProvider(BaseProvider):
         payload = self._build_chat_add_payload(model_id, messages, **kwargs)
         params = {'ctoken': self.ctoken}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 if response.status != 200:
                     resp_text = await response.text() or ''
@@ -304,7 +304,7 @@ class ZenmuxProvider(BaseProvider):
                     f"messages_count={len(messages)}, tools_count={len(kwargs.get('tools') or [])}, "
                     f"max_tokens={kwargs.get('max_tokens')}, reasoning={payload.get('reasoning')}")
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(payload, kwargs)
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 await self.record_response_headers(response.headers, kwargs)
@@ -336,9 +336,8 @@ class ZenmuxProvider(BaseProvider):
                         html_check_done = True
                         preview = buffer.lstrip()[:200].decode('utf-8', errors='ignore')
                         if preview.startswith('<!DOCTYPE') or preview.startswith('<html'):
-                            raw_text = buffer[:500].decode('utf-8', errors='replace')
                             logger.error(f"[Zenmux._do_stream_chat] zenmux返回HTML而非SSE！username={self.username}, "
-                                         f"model={real_model_id}, raw_preview={raw_text[:300]}")
+                                         f"model={real_model_id}, raw_len={len(buffer)}")
                             raise HTTPException(status_code=429, detail="请稍后再试")
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
@@ -413,13 +412,12 @@ class ZenmuxProvider(BaseProvider):
                                     "usage": usage,
                                 }
                         except json.JSONDecodeError:
-                            logger.debug(f"[Zenmux._do_stream_chat] remaining buffer: {decoded[:200]}")
+                            logger.debug(f"[Zenmux._do_stream_chat] remaining buffer len={len(decoded)}")
 
                 # 空响应时打印原始数据，便于诊断
                 raw_total_len = sum(len(c) for c in raw_response_chunks)
                 if zenmux_chunk_count == 0 and raw_total_len > 0:
-                    raw_preview = b''.join(raw_response_chunks[:5])[:500].decode('utf-8', errors='replace')
-                    logger.warning(f"[Zenmux._do_stream_chat] ⚠️ 空响应诊断: raw_total_len={raw_total_len}, raw_preview={raw_preview!r}")
+                    logger.warning(f"[Zenmux._do_stream_chat] ⚠️ 空响应诊断: raw_total_len={raw_total_len}")
 
                 log_level = "warning" if zenmux_chunk_count == 0 else "info"
                 getattr(logger, log_level)(
@@ -436,14 +434,14 @@ class ZenmuxProvider(BaseProvider):
         payload = self._build_chat_payload(model_id, messages, False, **kwargs)
         params = {'ctoken': self.ctoken}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(payload, kwargs)
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 text = await response.text()
                 await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
-                    logger.error(f"{url =}, {payload = }\n{headers = }")
+                    logger.error(f"[Zenmux._do_non_stream_chat] url={url}, status={response.status}, payload_keys={list(payload.keys())}")
                     raise HTTPException(status_code=response.status, detail=text)
 
                 resp = json.loads(text)
@@ -451,7 +449,7 @@ class ZenmuxProvider(BaseProvider):
                 if error:
                     status_code = error.get('code') if isinstance(error, dict) else 500
                     detail = error.get('message') if isinstance(error, dict) else str(error)
-                    logger.error(f"{url =}, {payload = }\n{headers = }")
+                    logger.error(f"[Zenmux._do_non_stream_chat] url={url}, status={response.status}, payload_keys={list(payload.keys())}")
                     raise HTTPException(status_code=status_code or 500, detail=detail)
 
                 if resp.get('choices'):
@@ -550,7 +548,7 @@ class ZenmuxProvider(BaseProvider):
 
         params = {'ctoken': self.ctoken}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 text = await response.text()
                 if response.status != 200:
@@ -639,7 +637,7 @@ class ZenmuxProvider(BaseProvider):
                     f"sample_count={sample_count}, response_format={response_format}")
         params = {'ctoken': self.ctoken}
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             async with session.post(url, headers=headers, json=payload, proxy=self.proxy, params=params) as response:
                 text = await response.text()
                 if response.status != 200:

@@ -16,6 +16,7 @@ class ModelScopeProvider(CustomProvider):
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.PROVIDER_NAME = "modelscope"
+        self.auto_update_models = False
 
         # 解析统一配额配置（兼容旧 tpm_limit 命名）
         daily_limit = int(kwargs.get("daily_request_limit") or kwargs.get("tpm_limit") or 2000)
@@ -79,6 +80,18 @@ class ModelScopeProvider(CustomProvider):
 
     async def record_message(self, model_id: str, messages: list[dict] | None = None) -> None:
         await self.quotas.record(model_id=model_id)
+        try:
+            from rate_limiter import ModelClientPool
+            snapshot = await self.get_quota_snapshot()
+            account_remaining = snapshot.get("daily_requests_remaining")
+            account_limit = snapshot.get("daily_requests_limit")
+            if account_remaining is not None:
+                ModelClientPool.update_account_provider_quota(self.PROVIDER_NAME, self.username, account_remaining, account_limit)
+            model_remaining = (snapshot.get("model_daily_remaining") or {}).get(model_id)
+            if model_id and model_remaining is not None:
+                ModelClientPool.update_model_provider_quota(model_id, self.PROVIDER_NAME, int(model_remaining))
+        except (TypeError, ValueError):
+            pass
 
     async def update_quota_from_headers(self, headers: dict, model_id: str | None = None) -> None:
         await self.quotas.update_from_headers(headers, model_id)

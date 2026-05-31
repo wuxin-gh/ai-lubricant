@@ -13,10 +13,10 @@ from openai import OpenAI
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://gw2.oops.asia/v1"
-API_KEY = "sk-653afd6eaa5d68bf28da728879c50a4dc8a53a24bb3030726ef56caffeab022d"  # 本地代理不需要真实key
-MODEL = "gpt-5.5"  # 根据实际可用模型调整
-# MODEL = "claude-opus-4-6"  # 根据实际可用模型调整
+BASE_URL = "https://a-ocnfniawgw.cn-shanghai.fcapp.run/v1"
+API_KEY = "sk-2ke4LRNFwRoAK3WNNFRZ1zptv0Whls1XbvIMmebhRyTThT3r"  # 本地代理不需要真实key
+# MODEL = "skywork-ai/skyclaw-v1-lite"  # 根据实际可用模型调整
+MODEL = "claude-opus-4-6"  # 根据实际可用模型调整
 
 
 def get_client():
