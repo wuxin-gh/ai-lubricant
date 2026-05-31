@@ -73,6 +73,50 @@ async def _del_admin_session(token: str):
         await redis.delete(key)
 
 
+def _has_first_token_content(chunk):
+    if chunk is None:
+        return False
+    if isinstance(chunk, str):
+        lines = chunk.splitlines()
+        looks_like_sse = any(line.lstrip().startswith(("data:", "event:", "id:", "retry:", ":")) for line in lines)
+        if not looks_like_sse:
+            return bool(chunk.strip())
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                continue
+            line = line[5:].strip()
+            if not line or line == "[DONE]":
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                return True
+            if _has_first_token_content(payload):
+                return True
+        return False
+    if isinstance(chunk, dict):
+        for choice in chunk.get("choices", []) or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content") or delta.get("text"):
+                return True
+            message = choice.get("message") or {}
+            if message.get("content"):
+                return True
+            text = choice.get("text")
+            if text:
+                return True
+        delta = chunk.get("delta") or {}
+        if delta.get("content") or delta.get("text"):
+            return True
+        if chunk.get("text") or chunk.get("content"):
+            return True
+        return False
+    return bool(chunk)
+
+
 def _read_json(path: Path) -> dict:
     if path == CONFIG_FILE:
         return CONFIG_STORE.read_main()
@@ -736,14 +780,21 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
     provider_configs = config.Config.get_providers()
     provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
     group_names = set(groups.keys())
+    normalized_group_names = set()
     real_models = _real_model_ids()
     api_keys = await PostgresClient.list_api_keys()
 
     for group_name, group in groups.items():
         if not group_name or not isinstance(group_name, str):
             raise HTTPException(status_code=400, detail="模型组名称必填")
-        if group_name in real_models:
-            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 与真实模型冲突")
+        normalized_group_name = group_name.strip()
+        if not normalized_group_name:
+            raise HTTPException(status_code=400, detail="模型组名称不能为空")
+        if normalized_group_name in normalized_group_names:
+            raise HTTPException(status_code=400, detail=f"模型组名称重复: {normalized_group_name}")
+        normalized_group_names.add(normalized_group_name)
+        if normalized_group_name in real_models:
+            raise HTTPException(status_code=400, detail=f"模型组 '{normalized_group_name}' 与真实模型冲突")
         if not isinstance(group, dict):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 配置必须是对象")
         members = group.get("models", [])
@@ -1492,8 +1543,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     "router_response_body_callback": _router_response_body_callback,
                 }
                 async for chunk in c.provider.chat(model, test_messages, stream=stream, **chat_kwargs):
-                    if first_token_ms is None and chunk:
-                        first_token_ms = int((time.time() - start_time) * 1000)
+                    if first_token_ms is None and _has_first_token_content(chunk):
+                        first_token_ms = max(1, int((time.time() - start_time) * 1000))
                     if stream:
                         response_body["events"].append(chunk)
                         if not preview_full:

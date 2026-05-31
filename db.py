@@ -577,7 +577,14 @@ class PostgresClient:
             rows = await conn.fetch(
                 f"""
                 SELECT id, request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
-                       account_username, model, endpoint, success, status, stream, duration_ms, first_token_ms,
+                       account_username, model, model AS requested_model,
+                       coalesce(
+                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'routed_model', ''),
+                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'model', ''),
+                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'requested_model', ''),
+                           model
+                       ) AS actual_model,
+                       endpoint, success, status, stream, duration_ms, first_token_ms,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path, error
                 FROM request_logs
                 {where_sql}
@@ -618,6 +625,13 @@ class PostgresClient:
         data["response_body"] = cls._loads_json(data.get("response_body"), {})
         data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
         data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
+        data["requested_model"] = data.get("model")
+        actual_model = data.get("model")
+        retry_path = data.get("retry_path") if isinstance(data.get("retry_path"), list) else []
+        if retry_path and isinstance(retry_path[-1], dict):
+            final_attempt = retry_path[-1]
+            actual_model = final_attempt.get("routed_model") or final_attempt.get("model") or final_attempt.get("requested_model") or actual_model
+        data["actual_model"] = actual_model
         return data
 
     @classmethod

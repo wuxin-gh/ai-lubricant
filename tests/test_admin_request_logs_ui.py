@@ -1,0 +1,164 @@
+from pathlib import Path
+
+
+ADMIN_HTML = Path(__file__).resolve().parents[1] / "static" / "admin.html"
+
+
+def admin_html() -> str:
+    return ADMIN_HTML.read_text(encoding="utf-8")
+
+
+def function_body(source: str, name: str) -> str:
+    marker = f"function {name}("
+    assert marker in source, f"Function {name} declaration not found"
+    start = source.index(marker)
+    brace = source.index("{", start)
+    depth = 0
+    quote = None
+    escaped = False
+    template_expr_depth = 0
+    for index in range(brace, len(source)):
+        char = source[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif quote == "`" and char == "$" and source[index + 1:index + 2] == "{":
+                template_expr_depth += 1
+            elif quote == "`" and char == "}" and template_expr_depth:
+                template_expr_depth -= 1
+            elif char == quote and not template_expr_depth:
+                quote = None
+            continue
+        if char in "'\"`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError(f"Function {name} body not found")
+
+
+def test_request_logs_table_hides_request_id_columns_and_parent_request_text():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert "requestIdCell" not in body
+    assert "父 " not in body
+    assert "父请求" not in body
+    assert "请求ID" not in body
+    assert "请求 ID" not in body
+
+
+def test_request_log_detail_shows_request_id_but_not_parent_request_metadata():
+    body = function_body(admin_html(), "showRequestLogDetail")
+
+    assert "请求ID" in body or "请求 ID" in body
+    assert "parent_request_id" not in body
+    assert "父请求" not in body
+
+
+def test_request_log_model_formatter_prefers_explicit_requested_and_actual_fields():
+    formatter_body = function_body(admin_html(), "formatRequestLogModel")
+
+    assert "const requested = r.requested_model || r.model || '-'" in formatter_body
+    assert "const actual = r.actual_model || r.model || ''" in formatter_body
+    assert "actual && actual !== requested" in formatter_body
+    assert "${esc(requested)}(${esc(actual)})" in formatter_body
+
+
+def test_request_log_table_renders_model_formatter_result_in_model_cell():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert '<th style="padding:7px 8px">模型</th>' in body
+    assert '<td style="padding:7px 8px;font-family:var(--fontM)">${formatRequestLogModel(r)}</td>' in body
+    assert "mkModelCell" not in body
+
+
+def test_request_log_detail_uses_cache_read_wording():
+    body = function_body(admin_html(), "showRequestLogDetail")
+
+    assert "缓存读" in body
+    assert "缓存读取" not in body
+
+
+def test_request_log_detail_renders_model_formatter_result_in_model_row():
+    body = function_body(admin_html(), "showRequestLogDetail")
+
+    assert '<div class="kv-row"><span class="key">模型</span><span class="val" style="color:var(--blue)">${formatRequestLogModel(r)}</span></div>' in body
+
+
+def test_cached_token_label_uses_cache_read_wording():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert "缓存读" in body
+    assert ">读 " not in body
+
+def test_request_log_backend_query_exposes_requested_and_actual_model_aliases():
+    source = (Path(__file__).resolve().parents[1] / "db.py").read_text(encoding="utf-8")
+    query_body = source[source.index("async def query_request_logs"):source.index("    @staticmethod", source.index("async def query_request_logs"))]
+
+    assert "model," in query_body
+    assert "model AS requested_model" in query_body
+    assert "model AS actual_model" not in query_body
+    assert "AS actual_model" in query_body
+    assert "retry_path" in query_body
+    assert "jsonb_array_length" in query_body
+    assert "routed_model" in query_body
+
+
+def test_request_log_detail_derives_requested_and_actual_model_fields():
+    source = (Path(__file__).resolve().parents[1] / "db.py").read_text(encoding="utf-8")
+    detail_body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
+
+    assert 'data["requested_model"] = data.get("model")' in detail_body
+    assert 'data["actual_model"]' in detail_body
+    assert "routed_model" in detail_body
+    assert "requested_model" in detail_body
+
+
+def test_backend_rejects_duplicate_or_blank_normalized_model_group_names():
+    source = (Path(__file__).resolve().parents[1] / "admin.py").read_text(encoding="utf-8")
+    validation_body = source[source.index("async def _validate_model_routing"):source.index("@router.get(\"/model-routing\")", source.index("async def _validate_model_routing"))]
+
+    assert "normalized_group_names" in validation_body
+    assert "模型组名称不能为空" in validation_body
+    assert "模型组名称重复" in validation_body
+
+
+def test_admin_streaming_first_token_uses_content_helper_and_minimum_one_ms():
+    source = (Path(__file__).resolve().parents[1] / "admin.py").read_text(encoding="utf-8")
+
+    assert "def _has_first_token_content(chunk):" in source
+    assert "if first_token_ms is None and _has_first_token_content(chunk):" in source
+    assert "first_token_ms = max(1, int((time.time() - start_time) * 1000))" in source
+    assert "if first_token_ms is None and chunk:" not in source
+
+
+def test_main_streaming_ttft_uses_content_helper_and_minimum_one_ms():
+    source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+
+    assert "def _has_first_token_content(chunk):" in source
+    assert "if stream and not ttft_recorded and _has_first_token_content(chunk):" in source
+    assert "if stream and not ttft_recorded and chunk:" not in source
+    assert "ttft_ms = _duration_ms(attempt_start)" in source
+
+
+def test_has_first_token_content_ignores_empty_done_and_usage_only_chunks():
+    import json
+
+    source = (Path(__file__).resolve().parents[1] / "admin.py").read_text(encoding="utf-8")
+    helper_source = source[source.index("def _has_first_token_content(chunk):"):source.index("def _read_json", source.index("def _has_first_token_content(chunk):"))]
+    namespace = {"json": json}
+    exec(helper_source, namespace)
+    has_content = namespace["_has_first_token_content"]
+
+    assert not has_content("")
+    assert not has_content("data: [DONE]\n\n")
+    assert not has_content({"usage": {"total_tokens": 1}, "choices": []})
+    assert not has_content({"choices": [{"delta": {}}]})
+    assert has_content('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+    assert has_content({"choices": [{"delta": {"content": "hi"}}]})
+    assert has_content({"choices": [{"message": {"content": "hi"}}]})

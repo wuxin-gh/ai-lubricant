@@ -253,6 +253,50 @@ def _json_response_headers() -> dict:
     return {"content-type": "application/json"}
 
 
+def _has_first_token_content(chunk):
+    if chunk is None:
+        return False
+    if isinstance(chunk, str):
+        lines = chunk.splitlines()
+        looks_like_sse = any(line.lstrip().startswith(("data:", "event:", "id:", "retry:", ":")) for line in lines)
+        if not looks_like_sse:
+            return bool(chunk.strip())
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                continue
+            line = line[5:].strip()
+            if not line or line == "[DONE]":
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                return True
+            if _has_first_token_content(payload):
+                return True
+        return False
+    if isinstance(chunk, dict):
+        for choice in chunk.get("choices", []) or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content") or delta.get("text"):
+                return True
+            message = choice.get("message") or {}
+            if message.get("content"):
+                return True
+            text = choice.get("text")
+            if text:
+                return True
+        delta = chunk.get("delta") or {}
+        if delta.get("content") or delta.get("text"):
+            return True
+        if chunk.get("text") or chunk.get("content"):
+            return True
+        return False
+    return bool(chunk)
+
+
 def _stream_response_headers() -> dict:
     return {
         "content-type": "text/event-stream; charset=utf-8",
@@ -827,7 +871,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             route_info["public_model_id"] = public_model_id
             route_info["upstream_model_id"] = upstream_model_id
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
-                if stream and not ttft_recorded and chunk:
+                if stream and not ttft_recorded and _has_first_token_content(chunk):
                     ttft_ms = _duration_ms(attempt_start)
                     ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
