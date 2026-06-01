@@ -188,6 +188,14 @@ class Config:
         return str(group.get("remark") or group.get("display_name") or "").strip()
 
     @classmethod
+    def get_model_group_strategy(cls, model: str) -> str:
+        group = cls.get_enabled_model_groups().get(model) or {}
+        raw = str(group.get("selection_strategy") or "sequential").strip()
+        if raw not in ("sequential", "random_member", "random_all"):
+            return "sequential"
+        return raw
+
+    @classmethod
     def model_group_hidden_in_admin(cls, model: str) -> bool:
         group = cls.get_enabled_model_groups().get(model) or {}
         return bool(group.get("hidden_in_admin") or group.get("extra_cache"))
