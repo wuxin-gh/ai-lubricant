@@ -4,12 +4,13 @@
 
 ## 推荐阅读路径
 
-1. [平台说明](./platform.md)
-2. [系统架构](./architecture.md)
-3. [系统模块索引](./modules/README.md)
-4. [渠道文档索引](./providers/README.md)
-5. [统一问题与改进清单](./issues.md)
-6. [新对话交接指南](./guides/new-chat-handoff.md)
+1. [项目文档中枢](./project-system/README.md)
+2. [平台说明](./platform.md)
+3. [系统架构](./architecture.md)
+4. [系统模块索引](./modules/README.md)
+5. [渠道文档索引](./providers/README.md)
+6. [统一问题与改进清单](./issues.md)
+7. [新对话交接指南](./guides/new-chat-handoff.md)
 
 ## 系统结构
 
@@ -32,6 +33,7 @@
 
 ## 专题文档
 
+- [项目文档中枢](./project-system/README.md)：四级文档体系、总计划、白皮书、实施计划和代码索引。
 - [完善建议](./improvements.md)：较高层面的后续建设建议。
 - [Codex 工作提示词](./codex-prompt.md)：目录结构、计划编写、改动规范和搜索规则。
 - [新对话交接指南](./guides/new-chat-handoff.md)：开启新对话时如何让 AI 继续使用本项目的约定和模式。
