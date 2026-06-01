@@ -24,6 +24,7 @@ from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
+from usage_utils import normalize_usage
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
@@ -2141,16 +2142,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 if first_token_ms is not None:
                     log_data["first_token_ms"] = first_token_ms
                 if usage_info:
-                    log_data["prompt_tokens"] = int(usage_info.get("prompt_tokens") or usage_info.get("input_tokens") or 0)
-                    log_data["completion_tokens"] = int(usage_info.get("completion_tokens") or usage_info.get("output_tokens") or 0)
-                    log_data["cached_tokens"] = int(usage_info.get("cached_tokens") or usage_info.get("cache_read_input_tokens") or (usage_info.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-                    log_data["cache_creation_tokens"] = int(
-                        usage_info.get("cache_creation_tokens")
-                        or usage_info.get("cache_creation_input_tokens")
-                        or (usage_info.get("prompt_tokens_details") or {}).get("cache_creation_input_tokens")
-                        or 0
-                    )
-                    log_data["total_tokens"] = log_data["prompt_tokens"] + log_data["completion_tokens"] + log_data["cached_tokens"] + log_data["cache_creation_tokens"]
+                    normalized_usage = normalize_usage(usage_info)
+                    log_data.update(normalized_usage)
                     try:
                         await ModelClientPool.record_token_usage(model, name, c.username, log_data["total_tokens"])
                     except Exception:

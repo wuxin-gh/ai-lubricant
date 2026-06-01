@@ -1340,15 +1340,15 @@ class PostgresClient:
             data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
             data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
 
-            request_ids = [
+            legacy_request_ids = [
                 str(item.get("request_id"))
                 for item in data["retry_path"]
                 if isinstance(item, dict) and item.get("request_id")
             ]
-            if request_ids:
+            if legacy_request_ids:
                 rows = await conn.fetch(
                     "SELECT id, request_id FROM request_logs WHERE request_id = ANY($1::text[])",
-                    request_ids,
+                    legacy_request_ids,
                 )
                 id_by_request_id = {row["request_id"]: row["id"] for row in rows}
                 for item in data["retry_path"]:
@@ -1356,6 +1356,44 @@ class PostgresClient:
                         request_id = str(item.get("request_id"))
                         if request_id in id_by_request_id:
                             item["log_id"] = id_by_request_id[request_id]
+            log_ids = []
+            for item in data["retry_path"]:
+                try:
+                    log_id = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if log_id > 0 and log_id not in log_ids:
+                    log_ids.append(log_id)
+            if log_ids:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, request_id, parent_request_id, provider_name, account_username, model,
+                           endpoint, success, status, stream, duration_ms, first_token_ms,
+                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                           router_request_body, router_response_body, response_body, response_headers,
+                           upstream_status, error, extract(epoch from created_at)::float AS time
+                    FROM request_logs
+                    WHERE id = ANY($1::int[])
+                    """,
+                    log_ids,
+                )
+                rows_by_id = {int(row["id"]): dict(row) for row in rows}
+                enriched = []
+                for log_id in log_ids:
+                    item = rows_by_id.get(log_id)
+                    if not item:
+                        enriched.append(log_id)
+                        continue
+                    item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
+                    item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
+                    item["response_body"] = cls._loads_json(item.get("response_body"), {})
+                    item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
+                    item["provider"] = item.get("provider_name")
+                    item["account"] = item.get("account_username")
+                    item["routed_model"] = item.get("model")
+                    item["log_id"] = log_id
+                    enriched.append(item)
+                data["retry_path"] = enriched
             data["requested_model"] = data.get("model")
             actual_model = data.get("model")
             if data["retry_path"] and isinstance(data["retry_path"][-1], dict):

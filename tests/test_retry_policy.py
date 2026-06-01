@@ -3,7 +3,52 @@ from fastapi import HTTPException
 import main
 from db import PostgresClient
 from message_utils import openai_messages_to_responses_payload
+from usage_utils import normalize_usage
 
+
+def test_normalize_usage_keeps_cache_tokens_as_input_details():
+    usage = normalize_usage({
+        "input_tokens": 100,
+        "output_tokens": 30,
+        "input_tokens_details": {
+            "cached_tokens": 40,
+            "cache_creation_input_tokens": 10,
+        },
+    })
+
+    assert usage == {
+        "prompt_tokens": 100,
+        "completion_tokens": 30,
+        "total_tokens": 130,
+        "cached_tokens": 40,
+        "cache_creation_tokens": 10,
+    }
+
+
+def test_usage_normalization_keeps_cache_tokens_as_input_details():
+    assert main._usage({
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 30,
+            "input_tokens_details": {
+                "cached_tokens": 40,
+                "cache_creation_input_tokens": 10,
+            },
+        }
+    }) == {
+        "prompt_tokens": 100,
+        "completion_tokens": 30,
+        "total_tokens": 130,
+        "cached_tokens": 40,
+        "cache_creation_tokens": 10,
+    }
+    assert normalize_usage({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4}) == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "cached_tokens": 4,
+        "cache_creation_tokens": 0,
+    }
 
 def test_query_request_logs_defaults_to_channel_attempt_rows():
     source = open("db.py", encoding="utf-8").read()
