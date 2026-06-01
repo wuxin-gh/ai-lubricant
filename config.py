@@ -10,6 +10,9 @@ from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
+SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
+DEFAULT_SELECTION_STRATEGY = "sequential"
+
 class Config:
     """配置管理 - 静态类"""
 
@@ -190,9 +193,9 @@ class Config:
     @classmethod
     def get_model_group_strategy(cls, model: str) -> str:
         group = cls.get_enabled_model_groups().get(model) or {}
-        raw = str(group.get("selection_strategy") or "sequential").strip()
-        if raw not in ("sequential", "random_member", "random_all"):
-            return "sequential"
+        raw = str(group.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
+        if raw not in SELECTION_STRATEGIES:
+            return DEFAULT_SELECTION_STRATEGY
         return raw
 
     @classmethod

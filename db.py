@@ -18,6 +18,10 @@ DEFAULT_DB_CONFIG = {
 }
 
 
+SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
+DEFAULT_SELECTION_STRATEGY = "sequential"
+
+
 def get_db_config() -> dict:
     try:
         import config
@@ -1080,8 +1084,8 @@ class PostgresClient:
         models = cls._clean_string_list(group.get("models", []))
         if not group_name or not models:
             return None
-        strategy_raw = str(group.get("selection_strategy") or "sequential").strip()
-        strategy = strategy_raw if strategy_raw in ("sequential", "random_member", "random_all") else "sequential"
+        strategy_raw = str(group.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
+        strategy = strategy_raw if strategy_raw in SELECTION_STRATEGIES else DEFAULT_SELECTION_STRATEGY
         return {
             "name": group_name,
             "enabled": cls._to_bool(group.get("enabled"), True),
@@ -1114,9 +1118,9 @@ class PostgresClient:
         d = dict(row)
         for field in ("models", "provider_whitelist", "provider_blacklist", "api_key_ids", "api_key_names"):
             d[field] = cls._loads_json(d.get(field), [])
-        strategy = d.get("selection_strategy") or "sequential"
-        if strategy not in ("sequential", "random_member", "random_all"):
-            strategy = "sequential"
+        strategy = d.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY
+        if strategy not in SELECTION_STRATEGIES:
+            strategy = DEFAULT_SELECTION_STRATEGY
         d["selection_strategy"] = strategy
         return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy")}
 
