@@ -80,7 +80,7 @@ def get_model_group_strategy(cls, name: str) -> str:
 
 3. `collect_candidates()` 现在按 `_candidate_models` 顺序遍历。把循环改成"从 `start_index` 起按 `(member, provider, account)` 三元组收集候选项"，再补"从 0 到 `start_index`"的剩余部分；过滤规则保持不变（group 白/黑名单、key 白/黑名单、TPM、quota、`can_accept`）。
 
-4. `reserve_from_candidates()` 保持现状：从候选里抽一项 reserve，失败则把该项剔除并继续。如果策略是 `random_all`，则在每次重新进入 `reserve_from_candidates`（即 `_get_available_client_with_provider` 失败重试的二次调用）时重新 `random.shuffle(candidates)`，让失败重试也走新随机点。
+4. `reserve_from_candidates()` 保持现状：从候选里抽一项 reserve，失败则把该项剔除并继续。若策略是 `random_all`，则在每次新进入 `_get_available_client_with_provider`（包括它因 429 触发 `return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key)` 递归的入口）对候选执行一次 `random.shuffle(candidates)`。同一次调用内的失败剔除后不再重复 shuffle。
 
 5. `random_member` 不再 shuffle 候选；它只是把"先试谁"换成随机起点。重试时不再次随机（避免每次都换起点、丢失顺序试调语义）。
 
