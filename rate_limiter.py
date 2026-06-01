@@ -649,6 +649,22 @@ class ProviderPool:
             # 所有账号都不可用
             return None
 
+    async def get_initialized_provider(self) -> BaseProvider | None:
+        """拉上游模型列表专用：只看账号凭据是否已初始化，不走请求级限流（冷却/RPM/TPM/并发）。"""
+        if not self.clients:
+            return None
+        async with self._lock:
+            if not self.clients:
+                return None
+            if self._current_index >= len(self.clients) or self._current_index < 0:
+                self._current_index = 0
+            for _ in range(len(self.clients)):
+                client = self.clients[self._current_index]
+                self._current_index = (self._current_index + 1) % len(self.clients)
+                if client.provider.is_init():
+                    return client.provider
+            return None
+
     def mark_account_cooldown(self, username: str, seconds: int, reason: str = ""):
         seconds = max(0, int(seconds or 0))
         if seconds <= 0:
@@ -1082,10 +1098,10 @@ class ModelClientPool:
         if not pool.clients:
             raise HTTPException(status_code=400, detail=f"渠道 '{provider_name}' 未配置任何账号")
 
-        client = await pool.get_available_client()
+        client = await pool.get_initialized_provider()
         logger.debug(f"获取 {provider_name} 上游模型列表, {client}...")
         if client is None:
-            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号（全部冷却或鉴权失败）")
+            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号（均未完成初始化）")
 
         models = await client.fetch_upstream_model_list()
         if not models:
@@ -1148,7 +1164,7 @@ class ModelClientPool:
                 continue
 
             try:
-                client = await pool.get_available_client()
+                client = await pool.get_initialized_provider()
                 if client is None:
                     logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
                     continue
