@@ -68,3 +68,43 @@ def test_get_model_group_strategy_normalizes_invalid_value():
 def test_get_model_group_strategy_for_missing_group():
     config.Config._model_groups = {}
     assert config.Config.get_model_group_strategy("missing") == "sequential"
+
+
+import pytest
+from fastapi import HTTPException
+
+import admin
+
+
+def test_validate_model_routing_rejects_invalid_selection_strategy(monkeypatch):
+    routes = []
+    groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "garbage"}}
+    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {})
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: set())
+    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
+
+    with pytest.raises(HTTPException) as exc:
+        import asyncio
+        asyncio.run(admin._validate_model_routing(routes, groups))
+
+    assert exc.value.status_code == 400
+    assert "selection_strategy" in exc.value.detail
+
+
+def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
+    routes = []
+    groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "random_all"}}
+    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {})
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: set())
+    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
+
+    import asyncio
+    asyncio.run(admin._validate_model_routing(routes, groups))
+
+
+async def _async_return(value):
+    return value

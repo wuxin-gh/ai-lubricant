@@ -1036,6 +1036,9 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
         nested = [m for m in members if m in group_names]
         if nested:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 不能引用其他模型组: {', '.join(nested)}")
+        strategy_raw = group.get("selection_strategy")
+        if strategy_raw is not None and strategy_raw not in ("sequential", "random_member", "random_all"):
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 sequential / random_member / random_all")
         for fld in ("provider_whitelist", "provider_blacklist"):
             raw = group.get(fld)
             if raw is None:
