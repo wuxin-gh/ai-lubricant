@@ -1419,6 +1419,14 @@ class ModelClientPool:
         return [model_id]
 
     @classmethod
+    def _pick_start_index(cls, strategy: str, member_count: int) -> int:
+        if member_count <= 0:
+            return 0
+        if strategy == "random_member":
+            return random.randrange(member_count)
+        return 0
+
+    @classmethod
     def _route_entries(cls, route: dict | None) -> list[dict]:
         if not route:
             return []

@@ -108,3 +108,28 @@ def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
 
 async def _async_return(value):
     return value
+
+
+from rate_limiter import ModelClientPool
+
+
+def _patch_group(monkeypatch, strategy):
+    monkeypatch.setattr(config.Config, "is_model_group", lambda model: model == "g1")
+    monkeypatch.setattr(config.Config, "get_model_group_models", lambda model: ["m1", "m2"] if model == "g1" else [])
+    monkeypatch.setattr(config.Config, "get_model_group_strategy", lambda model: strategy)
+    monkeypatch.setattr(config.Config, "get_model_group_provider_filter", lambda model: (set(), set()))
+    monkeypatch.setattr(config.Config, "get_api_key_provider_filter", lambda api_key: (set(), set()))
+
+
+def test_pick_start_index_for_sequential():
+    assert ModelClientPool._pick_start_index("sequential", 3) == 0
+
+
+def test_pick_start_index_for_random_member_within_range(monkeypatch):
+    import random
+    monkeypatch.setattr(random, "randrange", lambda n: n - 1)
+    assert ModelClientPool._pick_start_index("random_member", 5) == 4
+
+
+def test_pick_start_index_falls_back_to_sequential_for_invalid_strategy():
+    assert ModelClientPool._pick_start_index("garbage", 3) == 0
