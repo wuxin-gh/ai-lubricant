@@ -144,6 +144,7 @@ body.theme-light .mm-chip.active{background:var(--blue);border-color:var(--blue)
 .status-badge.ok{background:rgba(38,183,82,.15);color:var(--green)}
 .status-badge.err{background:rgba(229,72,77,.15);color:var(--red)}
 .status-badge.warn{background:rgba(232,168,40,.15);color:var(--yellow)}
+.status-badge.off{background:rgba(105,113,128,.15);color:var(--text2)}
 /* ====== 分页 ====== */
 .pagination{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-top:1px solid var(--border);font-size:12px}
 .pagination .pages{display:flex;gap:4px}
@@ -207,8 +208,14 @@ body.theme-light .mm-chip.active{background:var(--blue);border-color:var(--blue)
 .routing-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:12px;background:rgba(77,140,247,.12);border:1px solid rgba(77,140,247,.18);color:var(--blue);font-size:11px;line-height:1.3}
 .routing-chip.muted{background:rgba(105,113,128,.12);border-color:rgba(105,113,128,.18);color:var(--text2)}
 .routing-chip.warn{background:rgba(232,168,40,.12);border-color:rgba(232,168,40,.2);color:var(--yellow)}
-.routing-summary{flex:1;padding:9px 10px;border-radius:var(--radius);background:var(--bg);border:1px solid rgba(255,255,255,.04);font-size:12px;color:var(--text);line-height:1.55;white-space:pre-wrap}
-.routing-card-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto}
+.routing-summary{flex:1;padding:9px 10px;border-radius:var(--radius);background:var(--bg);border:1px solid rgba(255,255,255,.04);font-size:12px;color:var(--text);line-height:1.55;white-space:pre-wrap;max-height:130px;overflow-y:auto}
+.routing-summary::-webkit-scrollbar{width:6px}
+.routing-summary::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
+.routing-card-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:auto}
+.routing-card-actions .btn.sm{margin-left:6px}
+.routing-card-actions .btn.sm:first-child{margin-left:0}
+.routing-enable-select{background:var(--bg3);border:1px solid var(--border);border-radius:6px;color:var(--textH);font-size:11.5px;padding:3px 8px;cursor:pointer}
+.routing-enable-select:hover{border-color:var(--blue)}
 .routing-empty{padding:24px;border:1px dashed var(--border);border-radius:var(--radiusL);text-align:center;color:var(--text2);background:rgba(105,113,128,.06);font-size:13px}
 /* ====== 图表 ====== */
 .chart-bar{display:flex;align-items:flex-end;gap:8px;height:170px;padding:10px 0 0;border-bottom:1px solid var(--border)}
@@ -254,8 +261,9 @@ body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 .form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s,background .12s}
 .form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.12)}
 .form-group textarea{resize:vertical;min-height:90px;font-family:var(--fontM);font-size:12px;line-height:1.5}
-.form-row{display:flex;gap:12px;align-items:flex-start}
-.form-row .form-group{flex:1}
+.form-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.form-row .form-group{flex:1 1 200px;min-width:200px}
+.form-row .form-group.form-group-full{flex-basis:100%}
 .form-hint{font-size:11px;color:var(--text2);margin-top:4px;line-height:1.45}
 @media (max-width:760px){.form-row{flex-direction:column;gap:0}.form-row .form-group{width:100%}}
 
@@ -1317,7 +1325,7 @@ async function renderChannelsPage() {
       <div class="channel-filters">
       <input id="channelNameFilter" placeholder="按名字/备注筛选" value="${escAttr(f.name || '')}" oninput="S.channelFilters.name=this.value;renderChannelCards()">
       <select id="channelStatusFilter" onchange="S.channelFilters.status=this.value;renderChannelCards()">
-        <option value="">全部状态</option><option value="ok" ${f.status==='ok'?'selected':''}>正常</option><option value="cooldown" ${f.status==='cooldown'?'selected':''}>冷却</option><option value="error" ${f.status==='error'?'selected':''}>异常</option><option value="disabled" ${f.status==='disabled'?'selected':''}>禁用</option>
+        <option value="">全部状态</option><option value="ok" ${f.status==='ok'?'selected':''}>正常</option><option value="requesting" ${f.status==='requesting'?'selected':''}>正在请求</option><option value="cooldown" ${f.status==='cooldown'?'selected':''}>冷却</option><option value="error" ${f.status==='error'?'selected':''}>异常</option><option value="disabled" ${f.status==='disabled'?'selected':''}>禁用</option>
       </select>
       <select id="channelTypeFilter" onchange="S.channelFilters.type=this.value;renderChannelCards()">
         <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option><option value="modelscope" ${f.type==='modelscope'?'selected':''}>ModelScope</option>
@@ -1350,6 +1358,7 @@ function renderChannelCards() {
   const sortDir = filters.sortDir === 'asc' ? 'asc' : 'desc';
   const statusOf = (p) => {
     if (!p.enabled) return 'disabled';
+    if ((p.requesting_account_count || 0) > 0) return 'requesting';
     if ((p.enabled_account_count || 0) > 0 && (p.auth_account_count || 0) === 0) return 'error';
     if ((p.cooldown_account_count || 0) > 0) return 'cooldown';
     return 'ok';
@@ -1383,7 +1392,7 @@ function renderChannelCards() {
     const status = statusOf(p);
     const titleCls = status === 'ok' ? 'ok' : 'err';
     const disabledHint = status === 'disabled' ? '<span style="font-size:11px;color:var(--red);font-weight:500;margin-left:6px">已禁用</span>' : status === 'error' ? '' : '';
-    const statusBadge = status === 'disabled' ? '<span class="tag off">禁用</span>' : status === 'error' ? '<span class="tag err">异常</span>' : status === 'cooldown' ? '<span class="tag warn">冷却</span>' : '<span class="tag on">正常</span>';
+    const statusBadge = status === 'disabled' ? '<span class="tag off">禁用</span>' : status === 'error' ? '<span class="tag err">异常</span>' : status === 'cooldown' ? '<span class="tag warn">冷却</span>' : status === 'requesting' ? '<span class="tag warn">正在请求</span>' : '<span class="tag on">正常</span>';
     return `<div class="provider-card">
       <div class="card-top">
         <div style="min-width:0">
@@ -1445,7 +1454,11 @@ async function renderDashboard() {
   const totalReq = Number(S.stats.total_requests || 0);
   const logRows = logs.map(l => {
     const timeStr = new Date(l.time*1000).toLocaleTimeString();
-    const statusTag = l.status==='ok' ? '<span class="tag on">OK</span>' : `<span class="tag err">${l.error||l.status}</span>`;
+    let statusTag;
+    if (l.status === 'ok') statusTag = '<span class="tag on">OK</span>';
+    else if (l.status === 'requesting') statusTag = '<span class="tag warn">请求中</span>';
+    else if (l.status === 'cancelled') statusTag = '<span class="tag off">已取消</span>';
+    else statusTag = `<span class="tag err">${l.error||l.status}</span>`;
     const shortKey = l.api_key ? l.api_key.slice(0,12)+'...' : '?';
     return `<tr style="font-size:12px;border-bottom:1px solid var(--border)">
       <td style="padding:5px 8px;color:var(--text2);white-space:nowrap">${timeStr}</td>
@@ -2368,11 +2381,11 @@ function routingGroupSummary(group) {
 function routeCardHtml(route, i) {
   const entryCount = (route.entries || []).length;
   return `<div class="routing-card">
-    <div class="routing-card-title"><span class="name">${esc(route.model || '未选择模型')}</span><label class="toggle on"><input type="checkbox" ${route.enabled!==false?'checked':''} onchange="toggleModelRouteEnabled(${i}, this.checked)"><span class="slider"></span></label></div>
-    <div class="routing-card-sub">ID：${esc(route.id || '新线路')} · ${esc(routingKeyLabel(route))}</div>
+    <div class="routing-card-title"><span class="name">${esc(route.remark || route.model || '未选择模型')}</span><label class="toggle on" title="线路状态"><input type="checkbox" ${route.enabled!==false?'checked':''} onchange="toggleModelRouteEnabled(${i}, this.checked)"><span class="slider"></span></label></div>
+    <div class="routing-card-sub">模型：${esc(route.model || '-')} · ${esc(routingKeyLabel(route))}</div>
     <div class="routing-chip-row"><span class="routing-chip">${entryCount} 个顺序项</span><span class="routing-chip ${route.enabled!==false?'':'muted'}">${route.enabled!==false?'启用':'禁用'}</span></div>
     <div class="routing-summary">${esc(routingEntrySummary(route.entries))}</div>
-    <div class="routing-card-actions"><span class="routing-card-sub">独立保存</span><span><button class="btn sm" onclick="openRouteDetail(${i})">详情</button><button class="btn danger sm" onclick="deleteModelRoute(${i})">删除</button></span></div>
+    <div class="routing-card-actions"><span><button class="btn sm" onclick="openRouteDetail(${i})">详情</button><button class="btn danger sm" onclick="deleteModelRoute(${i})">删除</button></span></div>
   </div>`;
 }
 
@@ -2386,7 +2399,7 @@ function groupCardHtml(name, group) {
     <div class="routing-card-sub">组名：${esc(name)} · ${esc(routingKeyLabel(group))}</div>
     <div class="routing-chip-row"><span class="routing-chip">${models.length} 个模型</span><span class="routing-chip ${filters.length?'warn':'muted'}">${esc(filters.join(' / ') || '不限渠道')}</span><span class="routing-chip ${group.enabled!==false?'':'muted'}">${group.enabled!==false?'启用':'禁用'}</span></div>
     <div class="routing-summary">${esc(routingGroupSummary(group))}</div>
-    <div class="routing-card-actions"><span class="routing-card-sub">独立保存</span><span><button class="btn sm" onclick="openGroupDetail(${jsArg(name)})">详情</button><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制</button><button class="btn danger sm" onclick="deleteModelGroup(${jsArg(name)})">删除</button></span></div>
+    <div class="routing-card-actions"><span><button class="btn sm" onclick="openGroupDetail(${jsArg(name)})">详情</button><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制</button><button class="btn danger sm" onclick="deleteModelGroup(${jsArg(name)})">删除</button></span></div>
   </div>`;
 }
 
@@ -2411,11 +2424,11 @@ function modelOptionList() {
 function apiKeyScopeHtml(item) {
   const keys = ((window._modelRoutingMeta || {}).api_keys || []);
   const selectedIds = new Set((item.api_key_ids || []).map(String));
-  return `<div class="api-key-scope form-group"><div class="api-key-scope-actions"><label><input type="checkbox" id="scopeAll" ${item.use_all_api_keys!==false?'checked':''} onchange="document.getElementById('scopeKeys').disabled=this.checked"> 全部 API Key 可使用</label></div><label>可使用 API Key</label><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select><div class="form-hint">来自数据库 API Key；名称为空时显示脱敏 Key。</div></div>`;
+  return `<div class="api-key-scope form-group" style="grid-column:span 2"><label>可使用 API Key</label><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select><div class="form-hint">勾选"全部"时此处禁用。名称为空时显示脱敏 Key。</div></div>`;
 }
 
 function readApiKeyScope() {
-  const useAll = document.getElementById('scopeAll').checked;
+  const useAll = document.getElementById('scopeAll').value === 'true';
   return {use_all_api_keys: useAll, api_key_ids: useAll ? [] : [...document.getElementById('scopeKeys').selectedOptions].map(o => o.value)};
 }
 
@@ -2423,6 +2436,29 @@ function moveRouteEntry(btn, dir) {
   const row = btn.closest('tr');
   const sibling = dir < 0 ? row.previousElementSibling : row.nextElementSibling;
   if (sibling) row.parentNode.insertBefore(dir < 0 ? row : sibling, dir < 0 ? sibling : row);
+}
+
+function pinRouteEntry(btn) {
+  const row = btn.closest('tr');
+  const tbody = row.parentNode;
+  if (!tbody || row === tbody.firstElementChild) return;
+  tbody.insertBefore(row, tbody.firstElementChild);
+  tbody.querySelectorAll('.route-channel-row').forEach((r, idx) => {
+    if (idx === 0) {
+      const pin = r.querySelector('.route-channel-pin');
+      if (pin) pin.remove();
+    } else {
+      if (!r.querySelector('.route-channel-pin')) {
+        const btnEl = document.createElement('button');
+        btnEl.className = 'btn sm route-channel-pin';
+        btnEl.onclick = () => pinRouteEntry(btnEl);
+        btnEl.title = '置顶到首位';
+        btnEl.style.cssText = 'padding:2px 6px;font-size:13px';
+        btnEl.textContent = '📌';
+        r.querySelector('td').insertBefore(btnEl, r.querySelector('td').firstChild);
+      }
+    }
+  });
 }
 
 function providerSupportsModel(provider, model) {
@@ -2455,8 +2491,9 @@ function routeChannelRows(route) {
     const accountCount = (provider.accounts || []).length;
     const existingAccount = accountByProvider.get(provider.name) || '';
     const accountText = `账号 ${accountCount}${existingAccount ? ` · 指定账号 ${esc(existingAccount)}` : ''}`;
+    const pinCell = index === 0 ? '' : `<button class="btn sm route-channel-pin" onclick="pinRouteEntry(this)" title="置顶到首位" style="padding:2px 6px;font-size:13px">📌</button>`;
     return `<tr class="route-channel-row" data-provider="${escAttr(provider.name)}" data-account="${escAttr(existingAccount)}" style="border-bottom:1px solid var(--border)">
-      <td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td>
+      <td style="padding:7px;white-space:nowrap">${pinCell}<button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td>
       <td style="padding:7px">${toggleHtml(enabled, `routeChannelEnabled_${index}`, 'on')}<input class="route-channel-enabled" type="hidden" value="${enabled ? 'true' : 'false'}"></td>
       <td style="padding:7px;font-family:var(--fontM)">${esc(provider.name)}</td>
       <td style="padding:7px;color:var(--text2)">${accountText}</td>
@@ -2503,8 +2540,8 @@ function collectRouteChannelEntries() {
 function openRouteDetail(i) {
   const isNew = i === null || i === undefined;
   const route = isNew ? {enabled:true, model:'', entries:[], use_all_api_keys:true, api_key_ids:[]} : window._modelRoutes[i];
-  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label>${searchSelectHtml({id:'rdModel', value:route.model||'', placeholder:'输入或选择模型', options:modelOptionList()})}</div><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div>`, async () => {
-    const nextRoute = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
+  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label>${searchSelectHtml({id:'rdModel', value:route.model||'', placeholder:'输入或选择模型', options:modelOptionList()})}</div><div class="form-group"><label>备注名</label><input id="rdRemark" value="${escAttr(route.remark || '')}" placeholder="可选：用于列表展示的说明文字"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${route.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${route.use_all_api_keys===false?'selected':''}>指定</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><div style="max-height:340px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius)"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="position:sticky;top:0;background:var(--bg2)"><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div></div>`, async () => {
+    const nextRoute = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), remark: document.getElementById('rdRemark').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     if (isNew) window._modelRoutes.push(nextRoute); else window._modelRoutes[i] = nextRoute;
     await saveModelRouteDetail(isNew ? window._modelRoutes.length - 1 : i);
     toast('模型专用线路已保存', 'success');
@@ -2526,7 +2563,9 @@ async function toggleModelRouteEnabled(i, enabled) {
   await renderModelRoutingPage();
 }
 
-async function saveModelRouteDetail(i) {
+async function setModelRouteEnabled(i, value) {
+  await toggleModelRouteEnabled(i, value === 'true');
+}async function saveModelRouteDetail(i) {
   const route = window._modelRoutes[i];
   if (route.id) {
     return await api(`/admin/model-routes/${encodeURIComponent(route.id)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(route)});
@@ -2546,8 +2585,38 @@ async function deleteModelRoute(i) {
   await renderModelRoutingPage();
 }
 
-function groupModelRow(model='') {
-  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px"><button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px">${searchSelectHtml({id:'gm_' + Math.random().toString(36).slice(2, 9), value:model, placeholder:'选择模型', options:modelOptionList(), valueClass:'gm-model', clearable:true})}</td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
+function groupModelRow(model='', isFirst=false) {
+  const pinBtn = isFirst ? '' : '<button class="btn sm group-model-pin" onclick="pinGroupModel(this)" title="置顶到首位" style="padding:2px 6px;font-size:13px">📌</button>';
+  return `<tr style="border-bottom:1px solid var(--border)"><td style="padding:7px;white-space:nowrap">${pinBtn}<button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td><td style="padding:7px">${searchSelectHtml({id:'gm_' + Math.random().toString(36).slice(2, 9), value:model, placeholder:'选择模型', options:modelOptionList(), valueClass:'gm-model', clearable:true})}</td><td style="padding:7px;text-align:right"><button class="btn danger sm" onclick="this.closest('tr').remove()">删除</button></td></tr>`;
+}
+
+function pinGroupModel(btn) {
+  const row = btn.closest('tr');
+  const tbody = row.parentNode;
+  if (!tbody || row === tbody.firstElementChild) return;
+  tbody.insertBefore(row, tbody.firstElementChild);
+  tbody.querySelectorAll('tr').forEach((r, idx) => {
+    if (idx === 0) {
+      const pin = r.querySelector('.group-model-pin');
+      if (pin) pin.remove();
+    } else {
+      if (!r.querySelector('.group-model-pin')) {
+        const btnEl = document.createElement('button');
+        btnEl.className = 'btn sm group-model-pin';
+        btnEl.onclick = () => pinGroupModel(btnEl);
+        btnEl.title = '置顶到首位';
+        btnEl.style.cssText = 'padding:2px 6px;font-size:13px';
+        btnEl.textContent = '📌';
+        r.querySelector('td').insertBefore(btnEl, r.querySelector('td').firstChild);
+      }
+    }
+  });
+}
+
+function appendGroupModelRow() {
+  const tbody = document.getElementById('groupModelBody');
+  if (!tbody) return;
+  tbody.insertAdjacentHTML('beforeend', groupModelRow('', false));
 }
 
 function openGroupDetail(name) {
@@ -2557,7 +2626,7 @@ function openGroupDetail(name) {
   const whitelistTags = (group.provider_whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blacklistTags = (group.provider_blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
   const copyAction = isNew ? '' : `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制模型组</button></div>`;
-  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map(groupModelRow).join('') || groupModelRow()}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="document.getElementById('groupModelBody').insertAdjacentHTML('beforeend', groupModelRow())">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
+  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${group.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${group.use_all_api_keys===false?'selected':''}>指定</option></select></div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map((m, idx) => groupModelRow(m, idx === 0)).join('') || groupModelRow('', true)}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="appendGroupModelRow()">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
     const nextName = isNew ? document.getElementById('gdName').value.trim() : name;
     if (!nextName) throw new Error('模型组名称不能为空');
     const whitelist = [...document.querySelectorAll('#whitelistTags .prov-tag')].map(el => el.dataset.name);
@@ -3085,6 +3154,9 @@ async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
   };
   const mkStatusCell = (r) => {
     if (r.success) return '<span class="status-badge ok"><span class="dot-sm green"></span>成功</span>';
+    if (r.status === 'requesting') return '<span class="status-badge warn"><span class="dot-sm yellow"></span>请求中</span>';
+    if (r.status === 'cancelled') return '<span class="status-badge off"><span class="dot-sm gray"></span>已取消</span>';
+    if (r.status === 'empty_non_stream') return '<span class="status-badge warn"><span class="dot-sm yellow"></span>空响应</span>';
     return '<span class="status-badge err"><span class="dot-sm red"></span>失败</span>';
   };
   const mkErrorCell = (r) => mkErrorPreview(attemptError(r), '220px') || '<span style="color:var(--text2);font-size:11px">-</span>';
@@ -3559,7 +3631,7 @@ async function showRequestLogDetail(id) {
     <div class="kv-row"><span class="key">流式</span><span class="val">${r.stream?'<span class="tag on">是</span>':'<span class="tag off">否</span>'}</span></div>
     ${tokenHtml}
     ${statusCodeHtml}
-    <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}</span></div>
+    <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':r.status==='requesting'?'<span class="status-badge warn">请求中</span>':r.status==='cancelled'?'<span class="status-badge off">已取消</span>':r.status==='empty_non_stream'?'<span class="status-badge warn">空响应</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}</span></div>
   </div>
   ${retryPathHtml ? renderCollapsibleLogSection('重试路径', retryPathHtml, false, toCopyText(retryPath)) : ''}
   ${renderCollapsibleLogSection('请求参数', renderLogJson(req), false, toCopyText(r.request_body))}

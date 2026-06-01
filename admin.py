@@ -1490,6 +1490,7 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
         "account_count": len(accounts_cfg),
         "enabled_account_count": len(enabled_accounts),
         "auth_account_count": sum(1 for c in clients if getattr(c.provider, "is_init", lambda: False)()),
+        "requesting_account_count": sum(1 for c in clients if getattr(c, "_in_flight", 0) > 0),
         "cooldown_account_count": sum(1 for c in clients if now < getattr(c, "_cooldown_until", 0)),
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
         "updated_at_ts": _provider_updated_at_ts(cfg),
