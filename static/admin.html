@@ -257,12 +257,12 @@ body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 
 /* ====== 表单 ====== */
 .form-group{margin-bottom:14px;min-width:0}
-.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:6px;font-weight:600}
+.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:6px;font-weight:600;height:18px;line-height:18px}
 .form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s,background .12s}
 .form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.12)}
 .form-group textarea{resize:vertical;min-height:90px;font-family:var(--fontM);font-size:12px;line-height:1.5}
-.form-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
-.form-row .form-group{flex:1 1 200px;min-width:200px}
+.form-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+.form-row .form-group{flex:1 1 200px;min-width:200px;margin-bottom:0}
 .form-row .form-group.form-group-full{flex-basis:100%}
 .form-hint{font-size:11px;color:var(--text2);margin-top:4px;line-height:1.45}
 @media (max-width:760px){.form-row{flex-direction:column;gap:0}.form-row .form-group{width:100%}}
@@ -407,7 +407,9 @@ body.theme-light .accounts-toolbar .filter-btn.active{background:var(--blue);col
 .empty{text-align:center;padding:40px;color:var(--text2);font-size:13px;border:1px dashed var(--border);border-radius:var(--radiusL);background:rgba(105,113,128,.06)}
 /* ====== 第三方组件：flatpickr ====== */
 .date-input{cursor:pointer;background:var(--bg)!important;padding-left:34px!important;background-image:linear-gradient(transparent,transparent),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%2364748b' stroke-width='1.8' viewBox='0 0 24 24'%3E%3Crect x='3' y='4' width='18' height='18' rx='3'/%3E%3Cpath d='M8 2v4M16 2v4M3 10h18'/%3E%3C/svg%3E")!important;background-repeat:no-repeat!important;background-position:10px center!important}
-.time-range-filter{position:relative;flex:0 0 340px;margin-bottom:0}
+.time-range-filter{position:relative;flex:0 0 340px;margin-bottom:0;display:flex;flex-direction:column}
+.time-range-filter>label{height:18px;line-height:18px;margin-bottom:6px;font-size:12px;color:var(--text);font-weight:600}
+.time-range-filter>button.time-range-trigger{margin-top:0;height:36px}
 .time-range-trigger{width:100%;justify-content:space-between;text-align:left;padding:8px 11px!important;font-family:var(--font);font-size:13px!important;line-height:1.2!important}
 .time-range-summary{color:var(--textH)}
 .time-range-panel{font-family:var(--font);font-size:13px;position:absolute;z-index:200;top:calc(100% + 8px);left:0;width:min(720px,calc(100vw - 48px));display:grid;grid-template-columns:210px minmax(260px,1fr);gap:14px;padding:14px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface);box-shadow:var(--shadow)}
@@ -464,7 +466,8 @@ body:not(.theme-light) .flatpickr-time input:hover,body:not(.theme-light) .flatp
 .table-modern tr:last-child td{border-bottom:0}
 .table-modern tr:hover td{background:var(--hover)}
 .toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:12px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface)}
-.toolbar-query-btn{align-self:flex-end;margin-left:auto}
+.toolbar-panel .form-group{margin-bottom:0}
+.toolbar-query-btn{align-self:flex-end;margin-left:auto;height:36px}
 .log-block{background:var(--bg);padding:10px;border-radius:var(--radius);overflow-x:auto}
 body.theme-light .log-block{background:#fff;color:var(--textH)}
 .metric-card{background:linear-gradient(180deg,var(--surface),var(--bg2));border:1px solid var(--border);border-radius:var(--radiusL);padding:14px;box-shadow:0 8px 22px rgba(0,0,0,.12)}
@@ -1400,7 +1403,6 @@ function renderChannelCards() {
           <div class="card-meta">${p.remark ? esc(p.name) + ' · ' : ''}${providerTypeLabel(p)}</div>
         </div>
         <div class="card-actions">
-          ${statusBadge}
           <button class="btn sm" onclick="navTo(${escAttr(JSON.stringify(p.name))})">管理</button>
           ${p.custom_channel?`<button class="btn sm danger" onclick="deleteProviderChannel(${escAttr(JSON.stringify(p.name))})">删除</button>`:''}
         </div>
