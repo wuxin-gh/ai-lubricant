@@ -97,7 +97,7 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS request_logs (
                     id BIGSERIAL PRIMARY KEY,
                     request_id TEXT NOT NULL,
-                    parent_request_id TEXT,
+                    parent_log_id BIGINT REFERENCES request_logs(id),
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     api_key TEXT,
                     api_key_name TEXT,
@@ -115,7 +115,6 @@ class PostgresClient:
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-                    retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
                     request_body JSONB,
                     router_request_body JSONB,
                     router_response_body JSONB,
@@ -129,12 +128,15 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_request_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_status TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)")
+            await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id")
+            await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS retry_path")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_parent_log_id ON request_logs(parent_log_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_account ON request_logs(account_username)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_api_key ON request_logs(api_key)")
@@ -861,26 +863,35 @@ class PostgresClient:
             created_at = datetime.fromtimestamp(created_at, timezone.utc)
         elif created_at is None:
             created_at = datetime.now(timezone.utc)
+        parent_log_id = data.get("parent_log_id")
+        if parent_log_id is not None:
+            try:
+                parent_log_id = int(parent_log_id)
+            except (TypeError, ValueError):
+                parent_log_id = None
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO request_logs(
-                    request_id, parent_request_id, created_at, api_key, api_key_name, provider_name, account_username,
+                    request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, account_username,
                     model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, retry_path,
+                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                     request_body, router_request_body, router_response_body, response_body,
                     request_headers, response_headers, upstream_status, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26,$27
                 )
                 RETURNING id
                 """,
-                data.get("request_id"), data.get("parent_request_id"), created_at, data.get("api_key"), data.get("api_key_name"),
+                data.get("request_id"),
+                parent_log_id,
+                created_at,
+                data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
-                data.get("first_token_ms"), int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
+                data.get("first_token_ms"),
+                int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
                 int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
-                cls._dumps(data.get("retry_path") or []),
                 cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
@@ -895,20 +906,26 @@ class PostgresClient:
     async def update_request_log(cls, log_id: int, data: dict):
         if not cls.pool or not log_id:
             return
+        parent_log_id = data.get("parent_log_id")
+        if parent_log_id is not None:
+            try:
+                parent_log_id = int(parent_log_id)
+            except (TypeError, ValueError):
+                parent_log_id = None
         async with cls.pool.acquire() as conn:
             await conn.execute(
                 """
                 UPDATE request_logs SET
-                    success=$2,
-                    status=$3,
-                    duration_ms=$4,
-                    first_token_ms=$5,
-                    prompt_tokens=$6,
-                    completion_tokens=$7,
-                    total_tokens=$8,
-                    cached_tokens=$9,
-                    cache_creation_tokens=$10,
-                    retry_path=$11::jsonb,
+                    parent_log_id=$2,
+                    success=$3,
+                    status=$4,
+                    duration_ms=$5,
+                    first_token_ms=$6,
+                    prompt_tokens=$7,
+                    completion_tokens=$8,
+                    total_tokens=$9,
+                    cached_tokens=$10,
+                    cache_creation_tokens=$11,
                     router_request_body=$12::jsonb,
                     router_response_body=$13::jsonb,
                     response_body=$14::jsonb,
@@ -918,6 +935,7 @@ class PostgresClient:
                 WHERE id=$1
                 """,
                 log_id,
+                parent_log_id,
                 bool(data.get("success")),
                 data.get("status"),
                 int(data.get("duration_ms") or 0),
@@ -927,7 +945,6 @@ class PostgresClient:
                 int(data.get("total_tokens") or 0),
                 int(data.get("cached_tokens") or 0),
                 int(data.get("cache_creation_tokens") or 0),
-                cls._dumps(data.get("retry_path") or []),
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
@@ -960,7 +977,6 @@ class PostgresClient:
             add("created_at >= to_timestamp(${})", filters["start_time"])
         if filters.get("end_time"):
             add("created_at <= to_timestamp(${})", filters["end_time"])
-        where.append("parent_request_id IS NOT NULL")
 
         where_sql = " WHERE " + " AND ".join(where) if where else ""
         count_args = args.copy()
@@ -969,18 +985,11 @@ class PostgresClient:
             total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
-                SELECT id, request_id, parent_request_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
-                       account_username, model, model AS requested_model,
-                       coalesce(
-                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'routed_model', ''),
-                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'model', ''),
-                           nullif(retry_path->(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1)->>'requested_model', ''),
-                           model
-                       ) AS actual_model,
+                SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
+                       account_username, model, model AS requested_model, model AS actual_model,
                        endpoint, success, status, stream, duration_ms, first_token_ms,
                        upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                       jsonb_array_length(COALESCE(retry_path, '[]'::jsonb)) AS retry_count,
                        error IS NOT NULL AND error <> '' AS has_error,
                        CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
                 FROM request_logs
@@ -1348,9 +1357,6 @@ class PostgresClient:
             if not row:
                 return None
             data = dict(row)
-            data["retry_path"] = cls._loads_json(data.get("retry_path"), [])
-            if not isinstance(data["retry_path"], list):
-                data["retry_path"] = []
             data["request_body"] = cls._loads_json(data.get("request_body"), {})
             data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
             data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
@@ -1358,67 +1364,37 @@ class PostgresClient:
             data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
             data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
 
-            legacy_request_ids = [
-                str(item.get("request_id"))
-                for item in data["retry_path"]
-                if isinstance(item, dict) and item.get("request_id")
-            ]
-            if legacy_request_ids:
-                rows = await conn.fetch(
-                    "SELECT id, request_id FROM request_logs WHERE request_id = ANY($1::text[])",
-                    legacy_request_ids,
-                )
-                id_by_request_id = {row["request_id"]: row["id"] for row in rows}
-                for item in data["retry_path"]:
-                    if isinstance(item, dict):
-                        request_id = str(item.get("request_id"))
-                        if request_id in id_by_request_id:
-                            item["log_id"] = id_by_request_id[request_id]
-            log_ids = []
-            for item in data["retry_path"]:
-                try:
-                    log_id = int(item)
-                except (TypeError, ValueError):
-                    continue
-                if log_id > 0 and log_id not in log_ids:
-                    log_ids.append(log_id)
-            if log_ids:
-                rows = await conn.fetch(
-                    """
-                    SELECT id, request_id, parent_request_id, provider_name, account_username, model,
-                           endpoint, success, status, stream, duration_ms, first_token_ms,
-                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                           router_request_body, router_response_body, response_body, response_headers,
-                           upstream_status, error, extract(epoch from created_at)::float AS time
-                    FROM request_logs
-                    WHERE id = ANY($1::int[])
-                    """,
-                    log_ids,
-                )
-                rows_by_id = {int(row["id"]): dict(row) for row in rows}
-                enriched = []
-                for log_id in log_ids:
-                    item = rows_by_id.get(log_id)
-                    if not item:
-                        enriched.append(log_id)
-                        continue
-                    item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
-                    item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
-                    item["response_body"] = cls._loads_json(item.get("response_body"), {})
-                    item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
-                    item["provider"] = item.get("provider_name")
-                    item["account"] = item.get("account_username")
-                    item["routed_model"] = item.get("model")
-                    item["log_id"] = log_id
-                    enriched.append(item)
-                data["retry_path"] = enriched
-            data["requested_model"] = data.get("model")
-            actual_model = data.get("model")
-            if data["retry_path"] and isinstance(data["retry_path"][-1], dict):
-                final_attempt = data["retry_path"][-1]
-                actual_model = final_attempt.get("routed_model") or final_attempt.get("model") or final_attempt.get("requested_model") or actual_model
-            data["actual_model"] = actual_model
-            return data
+            attempt_rows = await conn.fetch(
+                """
+                SELECT id, request_id, extract(epoch from created_at)::float AS time,
+                       provider_name, account_username, model, endpoint, success, status, stream,
+                       duration_ms, first_token_ms, upstream_status,
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                       request_body, router_request_body, router_response_body, response_body, response_headers,
+                       error IS NOT NULL AND error <> '' AS has_error,
+                       CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
+                FROM request_logs
+                WHERE parent_log_id = $1
+                ORDER BY created_at ASC, id ASC
+                """,
+                log_id,
+            )
+        attempts = []
+        for r in attempt_rows:
+            item = dict(r)
+            item["request_body"] = cls._loads_json(item.get("request_body"), {})
+            item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
+            item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
+            item["response_body"] = cls._loads_json(item.get("response_body"), {})
+            item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
+            attempts.append(item)
+        data["attempts"] = attempts
+        data["requested_model"] = data.get("model")
+        actual_model = data.get("model")
+        if attempts:
+            actual_model = attempts[-1].get("model") or actual_model
+        data["actual_model"] = actual_model
+        return data
 
     @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
@@ -1442,8 +1418,8 @@ class PostgresClient:
         add("api_key_name=${}", filters.get("api_key_name") or filters.get("api_key"))
         add("model=${}", filters.get("model"))
 
-        client_where = where + ["parent_request_id IS NULL"]
-        channel_where = where + ["parent_request_id IS NOT NULL"]
+        client_where = where + ["parent_log_id IS NULL"]
+        channel_where = where + ["parent_log_id IS NOT NULL"]
         client_where_sql = " WHERE " + " AND ".join(client_where)
         channel_where_sql = " WHERE " + " AND ".join(channel_where)
         exception_where_sql = channel_where_sql + " AND (success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200'))"
@@ -1471,8 +1447,7 @@ class PostgresClient:
                            coalesce(avg(duration_ms),0) AS avg_duration_ms,
                            coalesce(sum(prompt_tokens),0) AS prompt_tokens,
                            coalesce(sum(completion_tokens),0) AS completion_tokens,
-                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END),0) AS error_count,
-                           coalesce(sum(greatest(jsonb_array_length(coalesce(retry_path, '[]'::jsonb)) - 1, 0)),0) AS retry_count
+                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END),0) AS error_count
                     FROM request_logs {client_where_sql}
                 """, *args)
                 end_for_span = end_time or time.time()
@@ -1489,7 +1464,6 @@ class PostgresClient:
                     "cache_creation_tokens": int(summary["cache_creation_tokens"] or 0),
                     "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
                     "error_count": int(summary["error_count"] or 0),
-                    "retry_count": int(summary["retry_count"] or 0),
                     "avg_prm": requests / span_minutes,
                     "avg_tpm": total_tokens / span_minutes,
                 }
@@ -1534,7 +1508,7 @@ class PostgresClient:
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
-                WHERE api_key=$1 AND success=true AND parent_request_id IS NULL
+                WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
                 """,
                 api_key,
             )
@@ -1555,7 +1529,7 @@ class PostgresClient:
                 SELECT extract(epoch from created_at) AS time, api_key, api_key_name, model, endpoint,
                        status, prompt_tokens, completion_tokens, total_tokens, duration_ms, error
                 FROM request_logs
-                WHERE parent_request_id IS NULL
+                WHERE parent_log_id IS NULL
                 ORDER BY created_at DESC
                 LIMIT $1
                 """,
@@ -1566,7 +1540,7 @@ class PostgresClient:
     @classmethod
     async def total_successful_request_count(cls) -> int:
         async with cls.pool.acquire() as conn:
-            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true AND parent_request_id IS NULL")
+            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true AND parent_log_id IS NULL")
         return int(value or 0)
 
     @classmethod
@@ -1582,7 +1556,7 @@ class PostgresClient:
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
                 FROM request_logs
-                WHERE success=true AND parent_request_id IS NULL
+                WHERE success=true AND parent_log_id IS NULL
                 GROUP BY coalesce(api_key_name, api_key, 'anonymous')
                 ORDER BY requests DESC
                 """
@@ -1604,7 +1578,7 @@ class PostgresClient:
         day = date or datetime.now(timezone.utc)
         start = day.replace(hour=0, minute=0, second=0, microsecond=0)
         end = start + timedelta(days=1)
-        where = "account_username=$1 AND success=true AND parent_request_id IS NOT NULL AND created_at >= $2 AND created_at < $3"
+        where = "account_username=$1 AND success=true AND parent_log_id IS NOT NULL AND created_at >= $2 AND created_at < $3"
         args = [username, start, end]
         if provider_name:
             where += " AND provider_name=$4"

@@ -3128,10 +3128,15 @@ async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
     if (!value) return '';
     return `<div title="${escAttr(value)}" style="font-size:11px;color:var(--red);margin-top:2px;max-width:${maxWidth};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(value)}</div>`;
   };
+  const mkRequestIdTags = (r) => {
+    const parent = r.parent_log_id != null ? `<span class="tag" style="font-family:var(--fontM);font-size:10px;background:rgba(77,140,247,.15);color:var(--blue)" title="所属主行 DB #${esc(r.parent_log_id)}">父 #${esc(r.parent_log_id)}</span>` : '';
+    return `<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+      <span class="tag" style="font-family:var(--fontM);font-size:10px">${esc(r.request_id || '-')}</span>
+      ${parent}
+    </div>`;
+  };
   const mkRetryTags = (r) => {
-    const count = Number(r.retry_count || 0);
-    if (!count) return '<span style="color:var(--text2);font-size:11px">-</span>';
-    return `<span class="tag ${r.success?'on':'err'}" style="font-size:10px;padding:1px 5px" title="完整重试路径请查看详情">${count} 次</span>`;
+    return mkRequestIdTags(r);
   };
   const mkTimeCell = (r) => {
     const fmtSec = v => v != null ? `${(Number(v) / 1000).toFixed(2)}s` : '-';
@@ -3196,7 +3201,7 @@ async function renderRequestLogsPage(page=1, pageSize=20, refreshLatest=false) {
 
   const filterHtml = requestLogFilterHtml(provider, model, success);
 
-  document.getElementById('content').innerHTML = filterHtml + `<div class="card"><div class="card-header"><h3>请求日志</h3><span class="meta">${total} 条</span></div><div class="card-body" style="padding:0"><div style="overflow:auto;max-height:calc(100vh - 320px)"><table style="width:100%;min-width:1000px;border-collapse:collapse"><thead><tr style="font-size:11px;color:var(--text2);text-align:center;background:var(--bg3)"><th style="padding:7px 8px">时间</th><th style="padding:7px 8px">渠道/账号</th><th style="padding:7px 8px">API Key</th><th style="padding:7px 8px">模型</th><th style="padding:7px 8px;text-align:center">用时/首字</th><th style="padding:7px 8px;text-align:center">输入/输出</th><th style="padding:7px 8px">重试路径</th><th style="padding:7px 8px">结果</th><th style="padding:7px 8px">异常内容</th><th style="padding:7px 8px">操作</th></tr></thead><tbody>${tableRows||'<tr><td colspan="10" class="empty">暂无日志</td></tr>'}</tbody></table></div>
+  document.getElementById('content').innerHTML = filterHtml + `<div class="card"><div class="card-header"><h3>请求日志</h3><span class="meta">${total} 条</span></div><div class="card-body" style="padding:0"><div style="overflow:auto;max-height:calc(100vh - 320px)"><table style="width:100%;min-width:1000px;border-collapse:collapse"><thead><tr style="font-size:11px;color:var(--text2);text-align:center;background:var(--bg3)"><th style="padding:7px 8px">时间</th><th style="padding:7px 8px">渠道/账号</th><th style="padding:7px 8px">API Key</th><th style="padding:7px 8px">模型</th><th style="padding:7px 8px;text-align:center">用时/首字</th><th style="padding:7px 8px;text-align:center">输入/输出</th><th style="padding:7px 8px">请求路径</th><th style="padding:7px 8px">结果</th><th style="padding:7px 8px">异常内容</th><th style="padding:7px 8px">操作</th></tr></thead><tbody>${tableRows||'<tr><td colspan="10" class="empty">暂无日志</td></tr>'}</tbody></table></div>
   <div class="pagination">
     <div class="info">显示 ${startIdx}-${endIdx} / ${total} 条</div>
     <div class="pages">
@@ -3380,26 +3385,46 @@ function formatLogError(raw) {
   if (typeof parsed === 'string') return statusPrefix + parsed;
   try { return statusPrefix + JSON.stringify(parsed); } catch (_) { return statusPrefix + text; }
 }
-function renderRetryPathPanel(retryPath, currentLogId=null) {
-  if (!Array.isArray(retryPath) || !retryPath.length) return '';
-  return retryPath.map((x,i) => {
-    const provider = x.provider || x.provider_name || x.channel || '?';
-    const account = x.account || x.account_username || x.username || '?';
-    const model = x.routed_model || x.model || x.requested_model || '?';
-    const requestId = x.request_id || '';
-    const logId = x.log_id || null;
-    const ok = x.ok !== false && !['error', 'empty_non_stream', 'cancelled'].includes(x.status);
-    const body = renderLogJson(x);
+function renderAttemptsPath(attempts, requestId, currentLogId=null) {
+  if (!Array.isArray(attempts) || !attempts.length) {
+    return `<div class="empty">请求 ID ${esc(requestId || '-')} 没有记录渠道请求路径</div>`;
+  }
+  const header = `<div class="kv-row"><span class="key">请求 ID</span><span class="val" style="font-family:var(--fontM)">${esc(requestId || '-')}</span></div>`;
+  const items = attempts.map((item, i) => {
+    const logId = item.id;
+    const provider = item.provider_name || '-';
+    const account = item.account_username || '-';
+    const model = item.model || '-';
+    const ok = !!item.success;
+    const status = ok ? '成功' : (item.status || '失败');
+    const duration = ((item.duration_ms || 0) / 1000).toFixed(2);
+    const ttft = item.first_token_ms ? `${(item.first_token_ms / 1000).toFixed(2)}s` : '-';
+    const promptTokens = item.prompt_tokens || 0;
+    const completionTokens = item.completion_tokens || 0;
+    const cachedTokens = item.cached_tokens || 0;
+    const cacheCreationTokens = item.cache_creation_tokens || 0;
+    const totalTokens = promptTokens + completionTokens;
     const arrow = i > 0 ? '<span style="color:var(--text2);margin-right:6px">→</span>' : '';
-    const requestIdHtml = requestId
-      ? (logId && String(logId) !== String(currentLogId)
-          ? `<button class="btn sm ghost" style="font-family:var(--fontM);font-size:11px;padding:1px 6px" onclick="event.stopPropagation();showRequestLogDetail('${escAttr(String(logId))}')">${esc(requestId)}</button>`
-          : `<span class="tag" style="font-family:var(--fontM);font-size:11px">${esc(requestId)}</span>`)
-      : '';
-    const title = `${arrow}<span class="tag ${ok?'on':'err'}">${esc(ok ? '成功' : '失败')}</span>${requestIdHtml}<span>${esc(provider)} / ${esc(account)} / ${esc(model)}</span>`;
-    const meta = x.retry !== undefined ? `<span class="tag">retry ${esc(x.retry)}</span>` : '';
-    return renderLogItem(title, meta, body, false, formatLogError(x.error || ''));
+    const same = String(logId) === String(currentLogId);
+    const logBtn = same
+      ? `<span class="tag" style="font-family:var(--fontM);font-size:11px">DB #${esc(logId)}</span>`
+      : `<button class="btn sm ghost" style="font-family:var(--fontM);font-size:11px;padding:1px 6px" onclick="event.stopPropagation();showRequestLogDetail(${Number(logId) || 0})">DB #${esc(logId)}</button>`;
+    const cacheTags = `${cachedTokens > 0 ? `<span class="tag" style="font-size:10px;background:rgba(105,113,128,.15);color:var(--text2)">缓存读 ${cachedTokens}</span>` : ''}${cacheCreationTokens > 0 ? `<span class="tag" style="font-size:10px;background:rgba(255,165,0,.15);color:#f39c12">缓存写 ${cacheCreationTokens}</span>` : ''}`;
+    const errorHtml = !ok && item.error_preview ? `<div style="font-size:12px;color:var(--red);margin-top:6px">${esc(formatLogError(item.error_preview))}</div>` : '';
+    return `<div class="log-block" style="padding:10px;border-radius:10px;background:var(--bg3)">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+        ${arrow}${logBtn}
+        <span class="tag ${ok ? 'on' : 'err'}">${esc(status)}</span>
+        <span class="tag">${esc(provider)} / ${esc(account)} / ${esc(model)}</span>
+      </div>
+      <div style="font-size:12px;color:var(--text2);display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <span>用时 ${duration}s</span><span>· TTFT ${ttft}</span><span>· Token ${totalTokens}（入 ${promptTokens} / 出 ${completionTokens}）</span>
+        ${cacheTags}
+      </div>
+      ${errorHtml}
+    </div>`;
   }).join('');
+  return `<div style="display:flex;flex-direction:column;gap:8px">${header}${items}</div>`;
 }
 function compactLogContent(content) {
   if (content === null || content === undefined) return '';
@@ -3602,9 +3627,9 @@ async function showRequestLogDetail(id) {
   const routerReq = parseLogJsonValue(r.router_request_body, {});
   const routerResp = parseLogJsonValue(r.router_response_body, {});
   const respHeaders = parseLogJsonValue(r.response_headers, {});
-  const retryPath = parseLogJsonValue(r.retry_path, []);
-  const retryPathList = Array.isArray(retryPath) ? retryPath : [];
-  const retryPathHtml = retryPathList.length > 1 ? renderRetryPathPanel(retryPathList, id) : '';
+  const attempts = Array.isArray(r.attempts) ? r.attempts : [];
+  const attemptsSorted = [...attempts].sort((a, b) => (a.time || 0) - (b.time || 0));
+  const pathHtml = renderAttemptsPath(attemptsSorted, r.request_id, id);
   const duration = ((r.duration_ms||0)/1000).toFixed(2);
   const ttft = r.first_token_ms ? ((r.first_token_ms)/1000).toFixed(2) : '-';
   const messagesHtml = renderLogMessages(req.messages);
@@ -3612,7 +3637,7 @@ async function showRequestLogDetail(id) {
   const assistantHtml = extractAssistantContent(resp);
   const serverToolCallsHtml = renderServerToolCalls(extractServerToolCalls(resp));
   const usageHtml = Object.keys(extractUsage(resp)).length ? renderLogJson(extractUsage(resp)) : '';
-  const totalTokens = (r.prompt_tokens||0) + (r.completion_tokens||0) + (r.cached_tokens||0) + (r.cache_creation_tokens||0);
+  const totalTokens = (r.prompt_tokens||0) + (r.completion_tokens||0);
   const tokenHtml = totalTokens ? `<div class="kv-row"><span class="key">Token</span><span class="val">
       <span class="tag on">输入 ${r.prompt_tokens||0}</span>
       <span class="tag" style="background:rgba(77,140,247,.15);color:var(--blue)">输出 ${r.completion_tokens||0}</span>
@@ -3624,6 +3649,7 @@ async function showRequestLogDetail(id) {
   openModal(`请求详情 #${id}`, `<div style="max-height:60vh;overflow-y:auto;padding-right:8px">
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
     <div class="kv-row" style="min-width:0"><span class="key">请求 ID</span><span class="val" style="font-family:var(--fontM);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${escAttr(r.request_id||'-')}">${esc(r.request_id||'-')}</span></div>
+    <div class="kv-row"><span class="key">父日志 DB</span><span class="val">${r.parent_log_id != null ? `<button class="btn sm ghost" onclick="showRequestLogDetail(${r.parent_log_id})">#${esc(r.parent_log_id)}</button>` : '<span style="color:var(--text2)">顶层</span>'}</span></div>
     <div class="kv-row"><span class="key">渠道</span><span class="val">${providerLinkTag(r.provider_name || '-')}</span></div>
     <div class="kv-row"><span class="key">账号</span><span class="val"><span class="tag" title="${escAttr(r.account_username||'-')}">${esc(accountDisplayName(r.provider_name, r.account_username))}</span></span></div>
     <div class="kv-row"><span class="key">模型</span><span class="val" style="color:var(--blue)">${formatRequestLogModel(r)}</span></div>
@@ -3635,7 +3661,7 @@ async function showRequestLogDetail(id) {
     ${statusCodeHtml}
     <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':r.status==='requesting'?'<span class="status-badge warn">请求中</span>':r.status==='cancelled'?'<span class="status-badge off">已取消</span>':r.status==='empty_non_stream'?'<span class="status-badge warn">空响应</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}</span></div>
   </div>
-  ${retryPathHtml ? renderCollapsibleLogSection('重试路径', retryPathHtml, false, toCopyText(retryPath)) : ''}
+  ${pathHtml ? renderCollapsibleLogSection('请求路径', pathHtml, false, toCopyText({request_id: r.request_id, attempts: attemptsSorted})) : ''}
   ${renderCollapsibleLogSection('请求参数', renderLogJson(req), false, toCopyText(r.request_body))}
   ${renderScrollableLogSection('消息体', messagesHtml, '360px', toCopyText(req.messages))}
   ${renderScrollableLogSection('请求工具定义', clientToolsHtml, '360px', toCopyText(req.tools))}

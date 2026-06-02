@@ -434,19 +434,45 @@ def _new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:12]}"
 
 
+async def _insert_main_request_log(
+    *,
+    request_id: str,
+    created_at: float,
+    api_key: str | None,
+    api_key_name: str | None,
+    model: str,
+    endpoint: str,
+    stream: bool,
+    request_body: dict,
+    request_headers: dict | None,
+) -> int | None:
+    log_data = {
+        "request_id": request_id,
+        "created_at": created_at,
+        "api_key": api_key,
+        "api_key_name": api_key_name,
+        "model": model,
+        "endpoint": endpoint,
+        "stream": stream,
+        "success": False,
+        "status": "requesting",
+        "duration_ms": 0,
+        "request_body": request_body,
+        "request_headers": request_headers,
+    }
+    return await _log_request(log_data)
+
+
 def _channel_attempt_endpoint(provider_name: str | None, username: str | None) -> str:
     provider = provider_name or "unknown"
     account = username or "unknown"
     return f"channel://{provider}/{account}"
 
 
-def _channel_attempt_request_id(parent_request_id: str, retry_index: int) -> str:
-    return f"{parent_request_id}_attempt_{retry_index}"
-
-
 def _build_channel_attempt_log(
     *,
-    parent_request_id: str,
+    parent_log_id: int | None,
+    request_id: str,
     route_info: dict,
     model: str,
     messages: list,
@@ -464,11 +490,9 @@ def _build_channel_attempt_log(
 ) -> dict:
     provider_name = route_info.get("provider")
     username = route_info.get("account")
-    attempt_request_id = route_info.get("request_id") or _channel_attempt_request_id(parent_request_id, route_info.get("retry", 0))
-    route_info["request_id"] = attempt_request_id
     log_data = {
-        "request_id": attempt_request_id,
-        "parent_request_id": parent_request_id,
+        "request_id": request_id,
+        "parent_log_id": parent_log_id,
         "created_at": start_time,
         "api_key": api_key,
         "api_key_name": api_key_name,
@@ -481,7 +505,6 @@ def _build_channel_attempt_log(
         "stream": stream,
         "duration_ms": duration_ms,
         "first_token_ms": route_info.get("ttft_ms"),
-        "retry_path": [{**route_info, "request_id": attempt_request_id}],
         "request_body": {"model": model, "messages": messages, "stream": stream},
         "router_request_body": route_info.get("router_request_body"),
         "router_response_body": route_info.get("router_response_body"),
@@ -497,8 +520,8 @@ def _build_channel_attempt_log(
 
 async def _finalize_channel_attempt_log(
     *,
+    parent_log_id: int | None,
     request_id: str | None = None,
-    parent_request_id: str | None = None,
     route_info: dict,
     model: str,
     messages: list,
@@ -513,11 +536,11 @@ async def _finalize_channel_attempt_log(
     error: str,
     usage: dict | None = None,
 ) -> None:
-    parent_id = parent_request_id or request_id
-    if not parent_id or not route_info.get("provider"):
+    if not request_id or not route_info.get("provider"):
         return
     log_data = _build_channel_attempt_log(
-        parent_request_id=parent_id,
+        parent_log_id=parent_log_id,
+        request_id=request_id,
         route_info=route_info,
         model=model,
         messages=messages,
@@ -619,16 +642,6 @@ def _openai_stream_error_chunk(message: str, code: str = "upstream_incomplete_st
 
 def _duration_ms(start: float) -> int:
     return max(1, int(round((time.time() - start) * 1000)))
-
-
-def _append_retry_path_id(retry_path: list[int], route_info: dict) -> None:
-    log_id = route_info.get("log_id")
-    try:
-        log_id = int(log_id)
-    except (TypeError, ValueError):
-        return
-    if log_id > 0 and log_id not in retry_path:
-        retry_path.append(log_id)
 
 
 def _last_route_field(last_route_info: dict | None, key: str, default=None):
@@ -926,18 +939,14 @@ def _stream_summary_to_openai_response(model: str, summary: dict) -> dict | None
 async def _collect_non_stream_result(stream_gen):
     """收集非流式结果，若为空则抛出 500"""
     result = None
-    retry_path = []
     last_route_info = {}
     try:
         async for r in stream_gen:
-            if isinstance(r, dict) and "_retry_path" in r:
-                retry_path = r.get("_retry_path") or []
+            if isinstance(r, dict) and "_last_route_info" in r:
                 last_route_info = r.get("_last_route_info") or last_route_info
                 continue
             result = r
     except Exception as e:
-        if retry_path:
-            setattr(e, "_retry_path", retry_path)
         if last_route_info:
             setattr(e, "_last_route_info", last_route_info)
         raise
@@ -945,8 +954,6 @@ async def _collect_non_stream_result(stream_gen):
         raise HTTPException(status_code=500, detail="模型无响应")
     first_token_ms = _last_route_first_token_ms(last_route_info)
     if isinstance(result, dict):
-        if retry_path:
-            result["_retry_path"] = retry_path
         if last_route_info:
             result["_last_route_info"] = last_route_info
         if first_token_ms is not None:
@@ -1066,13 +1073,24 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     kwargs["request_id"] = request_id
     kwargs["request_headers"] = request_headers
     start_time = time.time()
+    main_log_id = await _insert_main_request_log(
+        request_id=request_id,
+        created_at=start_time,
+        api_key=api_key,
+        api_key_name=_api_key_name(api_key),
+        model=model,
+        endpoint="/v1/chat/completions",
+        stream=stream,
+        request_body=body,
+        request_headers=request_headers,
+    )
+    kwargs["parent_log_id"] = main_log_id
     stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
 
         async def logging_stream():
-            retry_path = []
             last_route_info = {}
             status = "ok"
             error = ""
@@ -1082,8 +1100,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             skip_log = False
             try:
                 async for chunk in stream_gen:
-                    if isinstance(chunk, dict) and "_retry_path" in chunk:
-                        retry_path = chunk.get("_retry_path") or []
+                    if isinstance(chunk, dict) and "_last_route_info" in chunk:
                         last_route_info = chunk.get("_last_route_info") or last_route_info
                         continue
                     _append_stream_summary(response_summary, chunk)
@@ -1092,7 +1109,6 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             except IncompleteStreamError as e:
                 status = "error"
                 error = str(e)
-                retry_path = getattr(e, "_retry_path", retry_path) or retry_path
                 last_route_info = getattr(e, "_last_route_info", last_route_info) or last_route_info
                 error_chunk = _openai_stream_error_chunk(error)
                 _append_stream_log_body(response_body, error_chunk)
@@ -1100,7 +1116,6 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
-                retry_path = getattr(stream_gen, "_retry_path", retry_path) or retry_path
                 last_route_info = getattr(stream_gen, "_last_route_info", last_route_info) or last_route_info
                 raise
             except Exception as e:
@@ -1111,39 +1126,49 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 raise
             finally:
                 if skip_log:
+                    if main_log_id:
+                        await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
                     await _release_api_key_limit(request)
                     return
                 usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
                 log_response_body = usage_body or response_body
                 first_token_ms = _last_route_first_token_ms(last_route_info)
                 log_data = {
-                    "request_id": request_id,
-                    "created_at": start_time,
-                    "api_key": api_key,
-                    "api_key_name": _api_key_name(api_key),
-                    "provider_name": _last_route_field(last_route_info, "provider"),
-                    "account_username": _last_route_field(last_route_info, "account"),
-                    "model": model,
-                    "endpoint": "/v1/chat/completions",
+                    "parent_log_id": None,
                     "success": status == "ok",
                     "status": status,
-                    "stream": True,
                     "duration_ms": _duration_ms(start_time),
                     "first_token_ms": first_token_ms,
-                    "retry_path": retry_path,
-                    "request_body": body,
                     "router_request_body": _last_route_field(last_route_info, "router_request_body"),
                     "router_response_body": _last_route_field(last_route_info, "router_response_body"),
                     "response_body": log_response_body,
-                    "request_headers": request_headers,
                     "response_headers": _last_route_response_headers(last_route_info),
                     "upstream_status": _last_route_upstream_status(last_route_info),
                     "error": error,
                 }
-                log_data.update(_zero_usage() if status != "ok" else _usage(usage_body, body))
+                if status == "ok":
+                    log_data.update(_usage(usage_body, body))
+                else:
+                    log_data.update(_zero_usage())
+                log_data["provider_name"] = _last_route_field(last_route_info, "provider")
+                log_data["account_username"] = _last_route_field(last_route_info, "account")
                 await _record_api_key_usage(api_key, log_data)
                 await _release_api_key_limit(request)
-                _schedule_log_request(log_data)
+                if main_log_id:
+                    await PostgresClient.update_request_log(main_log_id, log_data)
+                else:
+                    log_data.update({
+                        "request_id": request_id,
+                        "created_at": start_time,
+                        "api_key": api_key,
+                        "api_key_name": _api_key_name(api_key),
+                        "model": model,
+                        "endpoint": "/v1/chat/completions",
+                        "stream": True,
+                        "request_body": body,
+                        "request_headers": request_headers,
+                    })
+                    _schedule_log_request(log_data)
 
         return StreamingResponse(
             logging_stream(),
@@ -1155,38 +1180,44 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         result = await _collect_non_stream_result(stream_gen)
     except NoAvailableAccountError:
         # acquisition 失败，未发起上游请求；不写日志，直接抛给客户端
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
         await _release_api_key_limit(request)
         raise
     except Exception as e:
-        retry_path = getattr(e, "_retry_path", []) or []
         last_route_info = getattr(e, "_last_route_info", {}) or {}
-        await _log_request({
-            "request_id": request_id,
-            "created_at": start_time,
-            "api_key": api_key,
-            "api_key_name": _api_key_name(api_key),
-            "provider_name": _last_route_field(last_route_info, "provider"),
-            "account_username": _last_route_field(last_route_info, "account"),
-            "model": model,
-            "endpoint": "/v1/chat/completions",
+        error_data = {
+            "parent_log_id": None,
             "success": False,
             "status": "error",
-            "stream": False,
             "duration_ms": _duration_ms(start_time),
-            "retry_path": retry_path,
-            "request_body": body,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
             "router_request_body": _last_route_field(last_route_info, "router_request_body"),
             "router_response_body": _last_route_field(last_route_info, "router_response_body"),
             "response_body": {"error": str(e)},
-            "request_headers": request_headers,
             "response_headers": _last_route_response_headers(last_route_info),
             "upstream_status": _last_route_upstream_status(last_route_info),
             "error": str(e),
-        })
+        }
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, error_data)
+        else:
+            error_data.update({
+                "request_id": request_id,
+                "created_at": start_time,
+                "api_key": api_key,
+                "api_key_name": _api_key_name(api_key),
+                "model": model,
+                "endpoint": "/v1/chat/completions",
+                "stream": False,
+                "request_body": body,
+                "request_headers": request_headers,
+            })
+            await _log_request(error_data)
         await _release_api_key_limit(request)
         raise
 
-    retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     last_route_info = result.pop("_last_route_info", {}) if isinstance(result, dict) else {}
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
@@ -1200,44 +1231,59 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             usage_for_stats.get("cached_tokens", 0),
             usage_for_stats.get("cache_creation_tokens", 0)
         )
-        if retry_path:
-            routed_model = _last_route_field(last_route_info, "routed_model", model)
-            await ModelClientPool.record_token_usage(
-                routed_model,
-                _last_route_field(last_route_info, "provider"),
-                _last_route_field(last_route_info, "account"),
-                usage_for_stats.get("total_tokens", 0)
-            )
+        routed_model = _last_route_field(last_route_info, "routed_model", model)
+        await ModelClientPool.record_token_usage(
+            routed_model,
+            _last_route_field(last_route_info, "provider"),
+            _last_route_field(last_route_info, "account"),
+            usage_for_stats.get("total_tokens", 0)
+        )
         _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
                         usage_for_stats.get("prompt_tokens", 0),
                         usage_for_stats.get("completion_tokens", 0),
                         usage_for_stats.get("cached_tokens", 0),
                         usage_for_stats.get("cache_creation_tokens", 0))
 
-    await _log_request({
-        "request_id": request_id,
-        "created_at": start_time,
-        "api_key": api_key,
-        "api_key_name": _api_key_name(api_key),
-        "provider_name": _last_route_field(last_route_info, "provider"),
-        "account_username": _last_route_field(last_route_info, "account"),
-        "model": model,
-        "endpoint": "/v1/chat/completions",
-        "success": True,
-        "status": "ok",
-        "stream": False,
-        "duration_ms": _duration_ms(start_time),
-        "first_token_ms": first_token_ms,
-        **usage_for_stats,
-        "retry_path": retry_path,
-        "request_body": body,
-        "router_request_body": _last_route_field(last_route_info, "router_request_body"),
-        "router_response_body": _last_route_field(last_route_info, "router_response_body"),
-        "response_body": result,
-        "request_headers": request_headers,
-        "response_headers": _last_route_response_headers(last_route_info),
-        "upstream_status": _last_route_upstream_status(last_route_info),
-    })
+    if main_log_id:
+        await PostgresClient.update_request_log(main_log_id, {
+            "parent_log_id": None,
+            "success": True,
+            "status": "ok",
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": result,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
+    else:
+        await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": _api_key_name(api_key),
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "model": model,
+            "endpoint": "/v1/chat/completions",
+            "success": True,
+            "status": "ok",
+            "stream": False,
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "request_body": body,
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": result,
+            "request_headers": request_headers,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
 
     await _release_api_key_limit(request)
     return JSONResponse(result)
@@ -1283,9 +1329,7 @@ def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
     return any(marker in code or marker in message for marker in non_retryable_markers)
 
 
-def _attach_retry_path(error: Exception, retry_path: list[int], last_route_info: dict | None = None):
-    if retry_path:
-        setattr(error, "_retry_path", retry_path)
+def _attach_last_route(error: Exception, last_route_info: dict | None = None):
     if last_route_info:
         setattr(error, "_last_route_info", last_route_info)
     return error
@@ -1310,9 +1354,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
     total_attempts = max_retries + 1
     tried_accounts = []
-    retry_path = []
     last_error = None
     request_id = kwargs.get("request_id")
+    parent_log_id = kwargs.get("parent_log_id")
     last_route_info = {}
     request_headers = kwargs.pop("request_headers", None)
 
@@ -1360,7 +1404,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
             pending_log = _build_channel_attempt_log(
-                parent_request_id=request_id,
+                parent_log_id=parent_log_id,
+                request_id=request_id,
                 route_info=route_info,
                 model=model,
                 messages=messages,
@@ -1383,7 +1428,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             route_info["upstream_model_id"] = upstream_model_id
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 if isinstance(chunk, dict):
-                    if not any(key in chunk for key in ("_passthrough_done", "_retry_path")):
+                    if not any(key in chunk for key in ("_passthrough_done", "_last_route_info")):
                         attempt_response_body = chunk
                     if chunk.get("usage"):
                         attempt_usage_body = chunk
@@ -1401,9 +1446,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) or attempt_usage_body
             route_info["status"] = "success"
             last_route_info = dict(route_info)
-            _append_retry_path_id(retry_path, route_info)
             attempt_logged = True
             await _finalize_channel_attempt_log(
+                parent_log_id=parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -1419,7 +1464,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 error="",
                 usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False) if attempt_usage_body else None,
             )
-            yield {"_retry_path": retry_path, "_last_route_info": last_route_info}
+            yield {"_last_route_info": last_route_info}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except NoAvailableAccountError:
@@ -1440,9 +1485,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error_code"] = e.code
                 if route_info:
                     last_route_info = dict(route_info)
-                    _append_retry_path_id(retry_path, route_info)
                 attempt_logged = True
                 await _finalize_channel_attempt_log(
+                    parent_log_id=parent_log_id,
                     request_id=request_id,
                     route_info=route_info,
                     model=model,
@@ -1462,10 +1507,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
                         pool.mark_account_exception(username, reason=error_text)
-            if retry_path:
-                setattr(e, "_retry_path", retry_path)
-                setattr(e, "_last_route_info", last_route_info)
-                yield {"_retry_path": retry_path, "_last_route_info": last_route_info}
+            setattr(e, "_last_route_info", last_route_info)
+            yield {"_last_route_info": last_route_info}
             raise
         except EmptyNonStreamResponseError as e:
             last_error = e
@@ -1482,9 +1525,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error_code"] = e.code
                 if route_info:
                     last_route_info = dict(route_info)
-                    _append_retry_path_id(retry_path, route_info)
                 attempt_logged = True
                 await _finalize_channel_attempt_log(
+                    parent_log_id=parent_log_id,
                     request_id=request_id,
                     route_info=route_info,
                     model=model,
@@ -1519,9 +1562,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["upstream_status"] = str(e.status_code)
                 if route_info:
                     last_route_info = dict(route_info)
-                    _append_retry_path_id(retry_path, route_info)
                 attempt_logged = True
                 await _finalize_channel_attempt_log(
+                    parent_log_id=parent_log_id,
                     request_id=request_id,
                     route_info=route_info,
                     model=model,
@@ -1549,10 +1592,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 }
             is_rate_limit = e.status_code == 429 or (provider_name and e.status_code in config.Config.get_rate_limit_status_codes(provider_name))
             if _is_non_retryable_upstream_error(e) and not is_rate_limit:
-                if retry_path:
-                    yield {"_retry_path": retry_path, "_last_route_info": last_route_info}
+                yield {"_last_route_info": last_route_info}
                 logger.info(f"[重试调度._chat_with_retry] 上游返回不可重试请求错误，直接返回客户端，不冻结账号: provider={provider_name}, account={username}, status={e.status_code}, error={e.detail}")
-                raise _attach_retry_path(e, retry_path, last_route_info)
+                raise _attach_last_route(e, last_route_info)
             if client is not None:
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
@@ -1576,9 +1618,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 route_info["error"] = error_text
                 if route_info:
                     last_route_info = dict(route_info)
-                    _append_retry_path_id(retry_path, route_info)
                 attempt_logged = True
                 await _finalize_channel_attempt_log(
+                    parent_log_id=parent_log_id,
                     request_id=request_id,
                     route_info=route_info,
                     model=model,
@@ -1613,11 +1655,10 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     route_info["error"] = "stream cancelled before upstream completed"
                     if route_info:
                         last_route_info = dict(route_info)
-                        _append_retry_path_id(retry_path, route_info)
-                    setattr(stream_gen, "_retry_path", retry_path)
                     setattr(stream_gen, "_last_route_info", last_route_info)
                     cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
                     await _finalize_channel_attempt_log(
+                        parent_log_id=parent_log_id,
                         request_id=request_id,
                         route_info=route_info,
                         model=model,
@@ -1637,8 +1678,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 account_client = None
                 client = None
 
-    if retry_path:
-        yield {"_retry_path": retry_path, "_last_route_info": last_route_info}
+    yield {"_last_route_info": last_route_info}
     # 重试耗尽：上游错误保留为限流包装；无可用账号返回服务不可用
     if last_error is not None:
         if isinstance(last_error, EmptyNonStreamResponseError):
@@ -1646,7 +1686,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             raise HTTPException(status_code=502, detail=detail)
         if isinstance(last_error, HTTPException):
             if _is_non_retryable_upstream_error(last_error):
-                raise _attach_retry_path(last_error, retry_path, last_route_info)
+                raise _attach_last_route(last_error, last_route_info)
             last_provider = _last_route_field(last_route_info, "provider")
             rate_codes = set(config.Config.get_rate_limit_status_codes(last_provider)) | {429}
             is_rate_limit = last_error.status_code in rate_codes
@@ -1680,6 +1720,18 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
     start_time = time.time()
+    main_log_id = await _insert_main_request_log(
+        request_id=request_id,
+        created_at=start_time,
+        api_key=api_key,
+        api_key_name=_api_key_name(api_key),
+        model=model,
+        endpoint="/v1/responses",
+        stream=stream,
+        request_body=body,
+        request_headers=request_headers,
+    )
+    full_kwargs["parent_log_id"] = main_log_id
     responses_stream = _chat_with_retry(
         model,
         openai_messages,
@@ -1692,7 +1744,6 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
 
     if stream:
         response_headers = _stream_response_headers()
-        retry_path = []
         last_route_info = {}
         status = "ok"
         error = ""
@@ -1702,12 +1753,11 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         skip_log = False
 
         async def responses_stream_with_logging():
-            nonlocal status, error, retry_path, last_route_info, captured_usage, captured_response_id, skip_log
+            nonlocal status, error, last_route_info, captured_usage, captured_response_id, skip_log
             try:
                 async for chunk in responses_stream:
                     if isinstance(chunk, dict):
-                        if "_retry_path" in chunk:
-                            retry_path = chunk.get("_retry_path") or []
+                        if "_last_route_info" in chunk:
                             last_route_info = chunk.get("_last_route_info") or last_route_info
                             continue
                         if chunk.get("_passthrough_done"):
@@ -1722,7 +1772,6 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
-                retry_path = getattr(responses_stream, "_retry_path", retry_path) or retry_path
                 last_route_info = getattr(responses_stream, "_last_route_info", last_route_info) or last_route_info
                 raise
             except Exception as e:
@@ -1733,6 +1782,8 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                 raise
             finally:
                 if skip_log:
+                    if main_log_id:
+                        await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
                     await _release_api_key_limit(request)
                     return
                 usage_body = dict(response_body)
@@ -1742,71 +1793,85 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                     usage_body["id"] = captured_response_id
                 first_token_ms = _last_route_first_token_ms(last_route_info)
                 log_data = {
-                    "request_id": request_id,
-                    "created_at": start_time,
-                    "api_key": api_key,
-                    "api_key_name": _api_key_name(api_key),
-                    "provider_name": _last_route_field(last_route_info, "provider"),
-                    "account_username": _last_route_field(last_route_info, "account"),
-                    "model": model,
-                    "endpoint": "/v1/responses",
+                    "parent_log_id": None,
                     "success": status == "ok",
                     "status": status,
-                    "stream": True,
                     "duration_ms": _duration_ms(start_time),
                     "first_token_ms": first_token_ms,
-                    "retry_path": retry_path,
-                    "request_body": body,
+                    "provider_name": _last_route_field(last_route_info, "provider"),
+                    "account_username": _last_route_field(last_route_info, "account"),
                     "router_request_body": _last_route_field(last_route_info, "router_request_body"),
                     "router_response_body": _last_route_field(last_route_info, "router_response_body"),
                     "response_body": response_body,
-                    "request_headers": request_headers,
                     "response_headers": _last_route_response_headers(last_route_info),
                     "upstream_status": _last_route_upstream_status(last_route_info),
                     "error": error,
                 }
-                log_data.update(_zero_usage() if status != "ok" else _usage(usage_body, body))
+                if status == "ok":
+                    log_data.update(_usage(usage_body, body))
+                else:
+                    log_data.update(_zero_usage())
                 await _record_api_key_usage(api_key, log_data)
                 await _release_api_key_limit(request)
-                _schedule_log_request(log_data)
+                if main_log_id:
+                    await PostgresClient.update_request_log(main_log_id, log_data)
+                else:
+                    log_data.update({
+                        "request_id": request_id,
+                        "created_at": start_time,
+                        "api_key": api_key,
+                        "api_key_name": _api_key_name(api_key),
+                        "model": model,
+                        "endpoint": "/v1/responses",
+                        "stream": True,
+                        "request_body": body,
+                        "request_headers": request_headers,
+                    })
+                    _schedule_log_request(log_data)
 
         return StreamingResponse(responses_stream_with_logging(), media_type="text/event-stream", headers=response_headers)
 
     try:
         result = await _collect_non_stream_result(responses_stream)
     except NoAvailableAccountError:
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
         await _release_api_key_limit(request)
         raise
     except Exception as e:
-        retry_path = getattr(e, "_retry_path", []) or []
         last_route_info = getattr(e, "_last_route_info", {}) or {}
-        await _log_request({
-            "request_id": request_id,
-            "created_at": start_time,
-            "api_key": api_key,
-            "api_key_name": _api_key_name(api_key),
-            "provider_name": _last_route_field(last_route_info, "provider"),
-            "account_username": _last_route_field(last_route_info, "account"),
-            "model": model,
-            "endpoint": "/v1/responses",
+        error_data = {
+            "parent_log_id": None,
             "success": False,
             "status": "error",
-            "stream": False,
             "duration_ms": _duration_ms(start_time),
-            "retry_path": retry_path,
-            "request_body": body,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
             "router_request_body": _last_route_field(last_route_info, "router_request_body"),
             "router_response_body": _last_route_field(last_route_info, "router_response_body"),
             "response_body": {"error": str(e)},
-            "request_headers": request_headers,
             "response_headers": _last_route_response_headers(last_route_info),
             "upstream_status": _last_route_upstream_status(last_route_info),
             "error": str(e),
-        })
+        }
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, error_data)
+        else:
+            error_data.update({
+                "request_id": request_id,
+                "created_at": start_time,
+                "api_key": api_key,
+                "api_key_name": _api_key_name(api_key),
+                "model": model,
+                "endpoint": "/v1/responses",
+                "stream": False,
+                "request_body": body,
+                "request_headers": request_headers,
+            })
+            await _log_request(error_data)
         await _release_api_key_limit(request)
         raise
 
-    retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     last_route_info = result.pop("_last_route_info", {}) if isinstance(result, dict) else {}
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
     if isinstance(result, dict) and result.get("_passthrough_responses"):
@@ -1827,14 +1892,13 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             usage_for_stats.get("cached_tokens", 0),
             usage_for_stats.get("cache_creation_tokens", 0),
         )
-        if retry_path:
-            routed_model = _last_route_field(last_route_info, "routed_model", model)
-            await ModelClientPool.record_token_usage(
-                routed_model,
-                _last_route_field(last_route_info, "provider"),
-                _last_route_field(last_route_info, "account"),
-                usage_for_stats.get("total_tokens", 0),
-            )
+        routed_model = _last_route_field(last_route_info, "routed_model", model)
+        await ModelClientPool.record_token_usage(
+            routed_model,
+            _last_route_field(last_route_info, "provider"),
+            _last_route_field(last_route_info, "account"),
+            usage_for_stats.get("total_tokens", 0),
+        )
         _add_recent_log(
             api_key,
             model,
@@ -1846,30 +1910,46 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             usage_for_stats.get("cache_creation_tokens", 0),
         )
 
-    await _log_request({
-        "request_id": request_id,
-        "created_at": start_time,
-        "api_key": api_key,
-        "api_key_name": _api_key_name(api_key),
-        "provider_name": _last_route_field(last_route_info, "provider"),
-        "account_username": _last_route_field(last_route_info, "account"),
-        "model": model,
-        "endpoint": "/v1/responses",
-        "success": True,
-        "status": "ok",
-        "stream": False,
-        "duration_ms": _duration_ms(start_time),
-        "first_token_ms": first_token_ms,
-        **usage_for_stats,
-        "retry_path": retry_path,
-        "request_body": body,
-        "router_request_body": _last_route_field(last_route_info, "router_request_body"),
-        "router_response_body": _last_route_field(last_route_info, "router_response_body"),
-        "response_body": responses_result,
-        "request_headers": request_headers,
-        "response_headers": _last_route_response_headers(last_route_info),
-        "upstream_status": _last_route_upstream_status(last_route_info),
-    })
+    if main_log_id:
+        await PostgresClient.update_request_log(main_log_id, {
+            "parent_log_id": None,
+            "success": True,
+            "status": "ok",
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": responses_result,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
+    else:
+        await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": _api_key_name(api_key),
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "model": model,
+            "endpoint": "/v1/responses",
+            "success": True,
+            "status": "ok",
+            "stream": False,
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "request_body": body,
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": responses_result,
+            "request_headers": request_headers,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
     await _release_api_key_limit(request)
     return JSONResponse(responses_result)
 
@@ -1921,13 +2001,24 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
     start_time = time.time()
+    main_log_id = await _insert_main_request_log(
+        request_id=request_id,
+        created_at=start_time,
+        api_key=api_key,
+        api_key_name=_api_key_name(api_key),
+        model=model,
+        endpoint="/v1/messages",
+        stream=stream,
+        request_body=body,
+        request_headers=request_headers,
+    )
+    full_kwargs["parent_log_id"] = main_log_id
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
     anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), chat_method="chat_anthropic", **full_kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
-        retry_path = []
         last_route_info = {}
         status = "ok"
         error = ""
@@ -1937,13 +2028,12 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         skip_log = False
 
         async def anthropic_stream_with_error():
-            nonlocal status, error, retry_path, last_route_info, captured_usage, captured_message_id, skip_log
+            nonlocal status, error, last_route_info, captured_usage, captured_message_id, skip_log
             chunk_count = 0
             try:
                 async for chunk in anthropic_stream:
                     if isinstance(chunk, dict):
-                        if "_retry_path" in chunk:
-                            retry_path = chunk.get("_retry_path") or []
+                        if "_last_route_info" in chunk:
                             last_route_info = chunk.get("_last_route_info") or last_route_info
                             continue
                         if chunk.get("_passthrough_done"):
@@ -1961,7 +2051,6 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
-                retry_path = getattr(anthropic_stream, "_retry_path", retry_path) or retry_path
                 last_route_info = getattr(anthropic_stream, "_last_route_info", last_route_info) or last_route_info
                 raise
             except Exception as e:
@@ -1980,6 +2069,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 yield error_event
             finally:
                 if skip_log:
+                    if main_log_id:
+                        await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
                     await _release_api_key_limit(request)
                     return
                 usage_body = dict(response_body)
@@ -1988,33 +2079,41 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 log_response_body = response_body
                 first_token_ms = _last_route_first_token_ms(last_route_info)
                 log_data = {
-                    "request_id": request_id,
-                    "created_at": start_time,
-                    "api_key": api_key,
-                    "api_key_name": _api_key_name(api_key),
-                    "provider_name": _last_route_field(last_route_info, "provider"),
-                    "account_username": _last_route_field(last_route_info, "account"),
-                    "model": model,
-                    "endpoint": "/v1/messages",
+                    "parent_log_id": None,
                     "success": status == "ok",
                     "status": status,
-                    "stream": True,
                     "duration_ms": _duration_ms(start_time),
                     "first_token_ms": first_token_ms,
-                    "retry_path": retry_path,
-                    "request_body": body,
+                    "provider_name": _last_route_field(last_route_info, "provider"),
+                    "account_username": _last_route_field(last_route_info, "account"),
                     "router_request_body": _last_route_field(last_route_info, "router_request_body"),
                     "router_response_body": _last_route_field(last_route_info, "router_response_body"),
                     "response_body": log_response_body,
-                    "request_headers": request_headers,
                     "response_headers": _last_route_response_headers(last_route_info),
                     "upstream_status": _last_route_upstream_status(last_route_info),
                     "error": error,
                 }
-                log_data.update(_zero_usage() if status != "ok" else _usage(usage_body, body))
+                if status == "ok":
+                    log_data.update(_usage(usage_body, body))
+                else:
+                    log_data.update(_zero_usage())
                 await _record_api_key_usage(api_key, log_data)
                 await _release_api_key_limit(request)
-                _schedule_log_request(log_data)
+                if main_log_id:
+                    await PostgresClient.update_request_log(main_log_id, log_data)
+                else:
+                    log_data.update({
+                        "request_id": request_id,
+                        "created_at": start_time,
+                        "api_key": api_key,
+                        "api_key_name": _api_key_name(api_key),
+                        "model": model,
+                        "endpoint": "/v1/messages",
+                        "stream": True,
+                        "request_body": body,
+                        "request_headers": request_headers,
+                    })
+                    _schedule_log_request(log_data)
 
         return StreamingResponse(
             anthropic_stream_with_error(),
@@ -2026,37 +2125,43 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         result = await _collect_non_stream_result(anthropic_stream)
     except NoAvailableAccountError:
         # acquisition 失败，未发起上游请求；不写日志，直接抛给客户端
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, {"status": "skipped", "duration_ms": _duration_ms(start_time)})
         await _release_api_key_limit(request)
         raise
     except Exception as e:
-        retry_path = getattr(e, "_retry_path", []) or []
         last_route_info = getattr(e, "_last_route_info", {}) or {}
-        await _log_request({
-            "request_id": request_id,
-            "created_at": start_time,
-            "api_key": api_key,
-            "api_key_name": _api_key_name(api_key),
-            "provider_name": _last_route_field(last_route_info, "provider"),
-            "account_username": _last_route_field(last_route_info, "account"),
-            "model": model,
-            "endpoint": "/v1/messages",
+        error_data = {
+            "parent_log_id": None,
             "success": False,
             "status": "error",
-            "stream": False,
             "duration_ms": _duration_ms(start_time),
-            "retry_path": retry_path,
-            "request_body": body,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
             "router_request_body": _last_route_field(last_route_info, "router_request_body"),
             "router_response_body": _last_route_field(last_route_info, "router_response_body"),
             "response_body": {"error": str(e)},
-            "request_headers": request_headers,
             "response_headers": _last_route_response_headers(last_route_info),
             "upstream_status": _last_route_upstream_status(last_route_info),
             "error": str(e),
-        })
+        }
+        if main_log_id:
+            await PostgresClient.update_request_log(main_log_id, error_data)
+        else:
+            error_data.update({
+                "request_id": request_id,
+                "created_at": start_time,
+                "api_key": api_key,
+                "api_key_name": _api_key_name(api_key),
+                "model": model,
+                "endpoint": "/v1/messages",
+                "stream": False,
+                "request_body": body,
+                "request_headers": request_headers,
+            })
+            await _log_request(error_data)
         await _release_api_key_limit(request)
         raise
-    retry_path = result.pop("_retry_path", []) if isinstance(result, dict) else []
     last_route_info = result.pop("_last_route_info", {}) if isinstance(result, dict) else {}
     first_token_ms = result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
@@ -2079,43 +2184,58 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             usage_for_stats.get("cached_tokens", 0),
             usage_for_stats.get("cache_creation_tokens", 0)
         )
-        if retry_path:
-            routed_model = _last_route_field(last_route_info, "routed_model", model)
-            await ModelClientPool.record_token_usage(
-                routed_model,
-                _last_route_field(last_route_info, "provider"),
-                _last_route_field(last_route_info, "account"),
-                usage_for_stats.get("total_tokens", 0)
-            )
+        routed_model = _last_route_field(last_route_info, "routed_model", model)
+        await ModelClientPool.record_token_usage(
+            routed_model,
+            _last_route_field(last_route_info, "provider"),
+            _last_route_field(last_route_info, "account"),
+            usage_for_stats.get("total_tokens", 0)
+        )
         _add_recent_log(api_key, model, "/v1/messages", "ok",
                         usage_for_stats.get("prompt_tokens", 0),
                         usage_for_stats.get("completion_tokens", 0),
                         usage_for_stats.get("cached_tokens", 0),
                         usage_for_stats.get("cache_creation_tokens", 0))
-    await _log_request({
-        "request_id": request_id,
-        "created_at": start_time,
-        "api_key": api_key,
-        "api_key_name": _api_key_name(api_key),
-        "provider_name": _last_route_field(last_route_info, "provider"),
-        "account_username": _last_route_field(last_route_info, "account"),
-        "model": model,
-        "endpoint": "/v1/messages",
-        "success": True,
-        "status": "ok",
-        "stream": False,
-        "duration_ms": _duration_ms(start_time),
-        "first_token_ms": first_token_ms,
-        **usage_for_stats,
-        "retry_path": retry_path,
-        "request_body": body,
-        "router_request_body": _last_route_field(last_route_info, "router_request_body"),
-        "router_response_body": _last_route_field(last_route_info, "router_response_body"),
-        "response_body": anthropic_result,
-        "request_headers": request_headers,
-        "response_headers": _last_route_response_headers(last_route_info),
-        "upstream_status": _last_route_upstream_status(last_route_info),
-    })
+    if main_log_id:
+        await PostgresClient.update_request_log(main_log_id, {
+            "parent_log_id": None,
+            "success": True,
+            "status": "ok",
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": anthropic_result,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
+    else:
+        await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": _api_key_name(api_key),
+            "provider_name": _last_route_field(last_route_info, "provider"),
+            "account_username": _last_route_field(last_route_info, "account"),
+            "model": model,
+            "endpoint": "/v1/messages",
+            "success": True,
+            "status": "ok",
+            "stream": False,
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": first_token_ms,
+            **usage_for_stats,
+            "request_body": body,
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
+            "response_body": anthropic_result,
+            "request_headers": request_headers,
+            "response_headers": _last_route_response_headers(last_route_info),
+            "upstream_status": _last_route_upstream_status(last_route_info),
+        })
     await _release_api_key_limit(request)
     return JSONResponse(anthropic_result)
 

@@ -47,7 +47,7 @@ def test_request_log_ui_layout_and_theme_regressions():
     render_body = function_body(source, "renderRequestLogsPage")
     detail_body = function_body(source, "showRequestLogDetail")
     channels_body = function_body(source, "renderChannelCards")
-    retry_body = function_body(source, "renderRetryPathPanel")
+    path_body = function_body(source, "renderAttemptsPath")
 
     assert 'sidebar-tools-row' in source
     assert 'theme-menu footer-theme-menu' in source
@@ -60,16 +60,15 @@ def test_request_log_ui_layout_and_theme_regressions():
     assert "titleCls = status === 'ok' ? 'ok' : 'err'" in channels_body
     assert "disabledHint = status === 'disabled'" in channels_body
     assert "status === 'error' ? ''" in channels_body
-    assert "retryPathHtml ?" in detail_body and "retryPathList.length > 1" in detail_body
-    assert "showRequestLogDetail" in retry_body
-    assert "${esc(provider)} / ${esc(account)} / ${esc(model)}" in retry_body
+    assert "pathHtml" in detail_body and "attemptsSorted" in detail_body
+    assert "showRequestLogDetail" in path_body
+    assert "${esc(provider)} / ${esc(account)} / ${esc(model)}" in path_body
 
 
 def test_request_logs_table_hides_request_id_columns_and_parent_request_text():
     body = function_body(admin_html(), "renderRequestLogsPage")
 
     assert "requestIdCell" not in body
-    assert "父 " not in body
     assert "父请求" not in body
     assert "请求ID" not in body
     assert "请求 ID" not in body
@@ -125,11 +124,9 @@ def test_request_log_backend_query_exposes_requested_and_actual_model_aliases():
 
     assert "model," in query_body
     assert "model AS requested_model" in query_body
-    assert "model AS actual_model" not in query_body
-    assert "AS actual_model" in query_body
-    assert "retry_path" in query_body
-    assert "jsonb_array_length" in query_body
-    assert "routed_model" in query_body
+    assert "model AS actual_model" in query_body
+    assert "retry_path" not in query_body
+    assert "jsonb_array_length" not in query_body
 
 
 def test_request_log_detail_derives_requested_and_actual_model_fields():
@@ -138,8 +135,43 @@ def test_request_log_detail_derives_requested_and_actual_model_fields():
 
     assert 'data["requested_model"] = data.get("model")' in detail_body
     assert 'data["actual_model"]' in detail_body
-    assert "routed_model" in detail_body
-    assert "requested_model" in detail_body
+    assert "attempts" in detail_body
+    assert "parent_log_id = $1" in detail_body
+    assert "retry_path" not in detail_body
+
+
+def test_request_logs_table_renders_request_id_for_all_rows():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert "r.request_id" in body
+    assert "r.parent_log_id" in body
+    assert "parent_request_id" not in body
+    assert "retry_path" not in body
+
+
+def test_request_log_detail_renders_path_from_attempts_sorted_by_created_at():
+    body = function_body(admin_html(), "showRequestLogDetail")
+
+    assert "attempts" in body
+    assert "parent_log_id" in body
+    assert "parent_request_id" not in body
+    assert "retry_path" not in body
+    assert "renderRetryPathPanel" not in body
+    assert "renderAttemptsPath" in body
+
+
+def test_render_attempts_path_uses_id_and_request_id_fields():
+    body = function_body(admin_html(), "renderAttemptsPath")
+
+    assert "item.id" in body
+    assert "requestId" in body
+    assert "item.provider_name" in body
+    assert "item.account_username" in body
+    assert "item.first_token_ms" in body
+    assert "item.prompt_tokens" in body
+    assert "item.completion_tokens" in body
+    assert "retry_path" not in body
+    assert "parent_request_id" not in body
 
 
 def test_backend_rejects_duplicate_or_blank_normalized_model_group_names():

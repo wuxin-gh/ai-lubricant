@@ -2041,7 +2041,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             "max_tokens": 8,
         }
         log_data = {
-            "request_id": uuid.uuid4().hex,
+            "request_id": f"req_{uuid.uuid4().hex[:12]}",
             "api_key_name": "admin-test",
             "provider_name": name,
             "account_username": c.username,
