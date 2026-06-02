@@ -133,3 +133,9 @@ def test_open_group_detail_defaults_selection_strategy_to_sequential_for_new_gro
     body = function_body(admin_html(), "openGroupDetail")
 
     assert "selection_strategy: 'sequential'" in body
+
+
+def test_copy_model_group_preserves_selection_strategy():
+    body = function_body(admin_html(), "copyModelGroup")
+
+    assert "selection_strategy" in body

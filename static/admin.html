@@ -2696,6 +2696,7 @@ async function copyModelGroup(sourceName, nextName) {
   copy.api_key_names = [...(source.api_key_names || [])];
   copy.hidden_in_admin = !!source.hidden_in_admin;
   copy.extra_cache = !!source.extra_cache;
+  copy.selection_strategy = source.selection_strategy || 'sequential';
   const previousGroup = window._modelGroups[nextName];
   window._modelGroups[nextName] = copy;
   try {
