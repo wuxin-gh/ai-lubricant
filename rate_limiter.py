@@ -1453,6 +1453,11 @@ class ModelClientPool:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
         candidate_models = cls._candidate_models(model_id, route)
+        strategy = config.Config.get_model_group_strategy(model_id) if config.Config.is_model_group(model_id) else "sequential"
+        start_idx = cls._pick_start_index(strategy, len(candidate_models))
+        ordered_candidates = list(candidate_models[start_idx:] + candidate_models[:start_idx])
+        if strategy == "random_all":
+            random.shuffle(ordered_candidates)
         route_entries = cls._route_entries(route)
         route_type = "route" if route else ("model_group" if config.Config.is_model_group(model_id) else "smart")
 
@@ -1470,7 +1475,7 @@ class ModelClientPool:
             entry_account = entry.get("account") if entry else None
             candidates = []
             tpm_limited_models = []
-            for routed_model in candidate_models:
+            for routed_model in ordered_candidates:
                 routes = cls._model_routes.get(routed_model) or []
                 if not routes:
                     continue

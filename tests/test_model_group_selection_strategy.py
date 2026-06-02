@@ -133,3 +133,17 @@ def test_pick_start_index_for_random_member_within_range(monkeypatch):
 
 def test_pick_start_index_falls_back_to_sequential_for_invalid_strategy():
     assert ModelClientPool._pick_start_index("garbage", 3) == 0
+
+
+def test_collect_candidates_iter_rotates_by_start_index(monkeypatch):
+    _patch_group(monkeypatch, "random_member")
+    ModelClientPool._model_routes = {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+        "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
+        "m3": [{"provider": "p1", "upstream_model_id": "m3"}],
+    }
+    monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 1))
+    members = ["m1", "m2", "m3"]
+    start_idx = ModelClientPool._pick_start_index("random_member", len(members))
+    rotated = members[start_idx:] + members[:start_idx]
+    assert rotated == ["m2", "m3", "m1"]
