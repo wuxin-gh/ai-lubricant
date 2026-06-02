@@ -117,3 +117,19 @@ def test_api_key_scope_uses_grouped_layout():
     assert 'api-key-scope' in body
     assert 'api-key-scope-actions' in body
     assert '可使用 API Key' in body
+
+
+def test_open_group_detail_renders_selection_strategy_select():
+    body = function_body(admin_html(), "openGroupDetail")
+
+    assert 'id="gdSelectionStrategy"' in body
+    assert 'value="sequential"' in body
+    assert 'value="random_member"' in body
+    assert 'value="random_all"' in body
+    assert "选择策略" in body
+
+
+def test_open_group_detail_defaults_selection_strategy_to_sequential_for_new_group():
+    body = function_body(admin_html(), "openGroupDetail")
+
+    assert "selection_strategy: 'sequential'" in body
