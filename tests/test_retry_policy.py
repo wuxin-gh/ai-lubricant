@@ -106,14 +106,17 @@ def test_dashboard_stats_and_billing_use_parent_log_id_filter():
         assert "retry_path" not in body
 
 
-def test_main_inserts_main_row_first_and_attempts_use_parent_log_id():
+def test_main_does_not_insert_separate_main_row_and_attempts_use_parent_log_id():
     main_source = open("main.py", encoding="utf-8").read()
 
     assert "_channel_attempt_request_id" not in main_source
     assert "parent_log_id" in main_source
     assert "parent_request_id" not in main_source
     assert "retry_path" not in main_source
-    assert "_insert_main_request_log" in main_source
+    assert "_insert_main_request_log" not in main_source
+    assert "main_log_id" not in main_source
+    assert "first_attempt_log_id" in main_source
+    assert "attempt_parent_log_id" in main_source
 
 
 def test_admin_test_request_writes_parent_log_id_null():
