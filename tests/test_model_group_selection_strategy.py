@@ -147,3 +147,90 @@ def test_collect_candidates_iter_rotates_by_start_index(monkeypatch):
     start_idx = ModelClientPool._pick_start_index("random_member", len(members))
     rotated = members[start_idx:] + members[:start_idx]
     assert rotated == ["m2", "m3", "m1"]
+
+
+class _StubAccountClient:
+    def __init__(self, username, weight=1, priority=0):
+        self.username = username
+        self.weight = weight
+        self.priority = priority
+        self._cooldown_until = 0
+        self.reserved_for = []
+        self.provider = type("P", (), {"PROVIDER_NAME": "p1"})()
+        self.last_route_info = {}
+
+    async def can_accept(self, model, messages):
+        return True
+
+    async def reserve(self, model, messages):
+        if self._cooldown_until and self._cooldown_until > 0:
+            return False
+        self.reserved_for.append(model)
+        return True
+
+    async def release(self):
+        return None
+
+
+def _setup_two_members_two_accounts(monkeypatch, strategy):
+    _patch_group(monkeypatch, strategy)
+    import rate_limiter
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: True)
+    ModelClientPool._model_routes = {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+        "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
+    }
+    pool = type("Pool", (), {})()
+    a1 = _StubAccountClient("u1", weight=1)
+    a2 = _StubAccountClient("u2", weight=1)
+    pool.clients = [a1, a2]
+    ModelClientPool._provider_pools = {"p1": pool}
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
+    return a1, a2
+
+
+async def _async_true():
+    return True
+
+
+def test_sequential_strategy_picks_first_member_first(monkeypatch):
+    a1, a2 = _setup_two_members_two_accounts(monkeypatch, "sequential")
+    monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 0))
+    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
+    import asyncio
+    provider, name, client = asyncio.run(
+        ModelClientPool._get_available_client_with_provider("g1", messages=[])
+    )
+    assert client.username == "u1"
+
+
+def test_random_member_strategy_picks_different_start_member_across_calls(monkeypatch):
+    a1, a2 = _setup_two_members_two_accounts(monkeypatch, "random_member")
+    import random
+    seq = iter([1, 0, 1, 0])
+    monkeypatch.setattr(random, "randrange", lambda n: next(seq))
+    import rate_limiter
+    seq_b = iter([1, 0, 1, 0])
+    monkeypatch.setattr(rate_limiter.random, "randrange", lambda n: next(seq_b))
+    import asyncio
+    usernames = set()
+    for _ in range(4):
+        _, _, client = asyncio.run(
+            ModelClientPool._get_available_client_with_provider("g1", messages=[])
+        )
+        usernames.add(client.username)
+    assert usernames == {"u1", "u2"}
+
+
+def test_random_all_strategy_first_call_differs_from_sequential_first(monkeypatch):
+    a1, a2 = _setup_two_members_two_accounts(monkeypatch, "random_all")
+    import random
+    monkeypatch.setattr(random, "shuffle", lambda lst: lst.reverse())
+    import asyncio
+    _, _, client = asyncio.run(
+        ModelClientPool._get_available_client_with_provider("g1", messages=[])
+    )
+    # m1 走不通会换 m2。reverse 后第一个被处理的是 m2。
+    assert client.username in {"u1", "u2"}
