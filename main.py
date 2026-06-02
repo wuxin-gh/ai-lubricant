@@ -1442,8 +1442,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 yield chunk
             if upstream_headers:
                 route_info["response_headers"] = dict(upstream_headers)
-            if attempt_stream_summary is not None:
-                attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) or attempt_usage_body
+            if attempt_stream_summary is not None and attempt_usage_body is None:
+                attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)
             route_info["status"] = "success"
             last_route_info = dict(route_info)
             attempt_logged = True

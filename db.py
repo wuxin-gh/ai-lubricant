@@ -906,36 +906,28 @@ class PostgresClient:
     async def update_request_log(cls, log_id: int, data: dict):
         if not cls.pool or not log_id:
             return
-        parent_log_id = data.get("parent_log_id")
-        if parent_log_id is not None:
-            try:
-                parent_log_id = int(parent_log_id)
-            except (TypeError, ValueError):
-                parent_log_id = None
         async with cls.pool.acquire() as conn:
             await conn.execute(
                 """
                 UPDATE request_logs SET
-                    parent_log_id=$2,
-                    success=$3,
-                    status=$4,
-                    duration_ms=$5,
-                    first_token_ms=$6,
-                    prompt_tokens=$7,
-                    completion_tokens=$8,
-                    total_tokens=$9,
-                    cached_tokens=$10,
-                    cache_creation_tokens=$11,
-                    router_request_body=$12::jsonb,
-                    router_response_body=$13::jsonb,
-                    response_body=$14::jsonb,
-                    response_headers=$15::jsonb,
-                    upstream_status=$16,
-                    error=$17
+                    success=$2,
+                    status=$3,
+                    duration_ms=$4,
+                    first_token_ms=$5,
+                    prompt_tokens=$6,
+                    completion_tokens=$7,
+                    total_tokens=$8,
+                    cached_tokens=$9,
+                    cache_creation_tokens=$10,
+                    router_request_body=$11::jsonb,
+                    router_response_body=$12::jsonb,
+                    response_body=$13::jsonb,
+                    response_headers=$14::jsonb,
+                    upstream_status=$15,
+                    error=$16
                 WHERE id=$1
                 """,
                 log_id,
-                parent_log_id,
                 bool(data.get("success")),
                 data.get("status"),
                 int(data.get("duration_ms") or 0),
