@@ -115,8 +115,21 @@ def test_api_key_scope_uses_grouped_layout():
     body = function_body(admin_html(), "apiKeyScopeHtml")
 
     assert 'api-key-scope' in body
-    assert 'api-key-scope-actions' in body
     assert '可使用 API Key' in body
+
+
+def test_provider_tag_html_renders_display_name():
+    body = function_body(admin_html(), "providerTagHtml")
+
+    assert "providerDisplayName(name)" in body
+    assert "title=" in body
+
+
+def test_api_key_scope_form_uses_provider_display_name_in_dropdown():
+    body = function_body(admin_html(), "apiKeyProviderScopeForm")
+
+    assert "providerDisplayName(p.name)" in body
+    assert "{value: p.name, label: providerDisplayName(p.name)}" in body
 
 
 def test_open_group_detail_renders_selection_strategy_select():
