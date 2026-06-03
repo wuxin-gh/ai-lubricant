@@ -1016,8 +1016,20 @@ def _validate_responses_request(body: dict, api_key: str | None = None):
         raise HTTPException(status_code=400, detail="缺少 model 参数")
     if "input" not in body:
         raise HTTPException(status_code=400, detail="缺少 input 参数")
-    if api_key and not config.Config.is_model_allowed_for_key(api_key, model):
-        raise HTTPException(status_code=403, detail=f"API Key 无权访问模型: {model}")
+    if api_key:
+        api_key_name = _api_key_name(api_key)
+        if config.Config.is_model_group(model):
+            if not config.Config.model_group_allows_api_key(model, api_key, api_key_name):
+                raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
+            if not model_metadata.has_explicit_metadata(model):
+                raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
+            if not ModelClientPool.get_model_group_available_members(model):
+                raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
+        else:
+            if not config.Config.resolve_model_route(model, api_key, api_key_name):
+                raise HTTPException(status_code=403, detail=f"API Key 无权访问模型: {model}")
+            if not model_metadata.has_explicit_metadata(model):
+                raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
     if not openai_messages:
         raise HTTPException(status_code=400, detail="input 不能为空")
@@ -1497,7 +1509,6 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     route_info["error"] = "stream cancelled before upstream completed"
                     if route_info:
                         last_route_info = dict(route_info)
-                    setattr(stream_gen, "_last_route_info", last_route_info)
                     cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
                     await _finalize_channel_attempt_log(
                         parent_log_id=attempt_parent_log_id,
