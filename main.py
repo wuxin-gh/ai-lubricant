@@ -458,6 +458,7 @@ def _build_channel_attempt_log(
     response_body: dict | None,
     error: str,
     usage: dict | None = None,
+    client_request_path: str | None = None,
 ) -> dict:
     provider_name = route_info.get("provider")
     username = route_info.get("account")
@@ -476,7 +477,7 @@ def _build_channel_attempt_log(
         "stream": stream,
         "duration_ms": duration_ms,
         "first_token_ms": route_info.get("ttft_ms"),
-        "request_body": {"model": model, "messages": messages, "stream": stream},
+        "request_body": {"model": model, "messages": messages, "stream": stream, "path": client_request_path},
         "router_request_body": route_info.get("router_request_body"),
         "router_response_body": route_info.get("router_response_body"),
         "response_body": response_body,
@@ -506,6 +507,7 @@ async def _finalize_channel_attempt_log(
     response_body: dict | None,
     error: str,
     usage: dict | None = None,
+    client_request_path: str | None = None,
 ) -> None:
     if not request_id or not route_info.get("provider"):
         return
@@ -526,6 +528,7 @@ async def _finalize_channel_attempt_log(
         response_body=response_body,
         error=error,
         usage=usage,
+        client_request_path=client_request_path,
     )
     if route_info.get("log_id"):
         await PostgresClient.update_request_log(route_info["log_id"], log_data)
@@ -1055,6 +1058,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     request_id = _new_request_id()
     kwargs["request_id"] = request_id
     kwargs["request_headers"] = request_headers
+    kwargs["client_request_path"] = request.url.path
     start_time = time.time()
     stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **kwargs)
 
@@ -1210,6 +1214,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     first_attempt_log_id = None
     last_route_info = {}
     request_headers = kwargs.pop("request_headers", None)
+    client_request_path = kwargs.pop("client_request_path", None)
 
     client = None
     account_client = None
@@ -1271,6 +1276,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 status="requesting",
                 response_body=None,
                 error="",
+                client_request_path=client_request_path,
             )
             route_info["log_id"] = await _log_request(pending_log)
             if first_attempt_log_id is None:
@@ -1311,6 +1317,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 api_key=api_key,
                 api_key_name=api_key_name,
                 request_headers=request_headers,
+                client_request_path=client_request_path,
                 attempt_start=attempt_start,
                 success=True,
                 status="ok",
@@ -1350,6 +1357,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1390,6 +1398,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1427,6 +1436,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1483,6 +1493,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1520,6 +1531,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                         api_key=api_key,
                         api_key_name=api_key_name,
                         request_headers=request_headers,
+                        client_request_path=client_request_path,
                         attempt_start=attempt_start,
                         success=False,
                         status="cancelled",
@@ -1572,6 +1584,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
+    full_kwargs["client_request_path"] = request.url.path
     start_time = time.time()
     responses_stream = _chat_with_retry(
         model,
@@ -1721,6 +1734,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
+    full_kwargs["client_request_path"] = request.url.path
     start_time = time.time()
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
