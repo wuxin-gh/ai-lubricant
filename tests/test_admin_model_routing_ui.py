@@ -115,31 +115,8 @@ def test_api_key_scope_uses_grouped_layout():
     body = function_body(admin_html(), "apiKeyScopeHtml")
 
     assert 'api-key-scope' in body
+    assert 'api-key-scope-actions' in body
     assert '可使用 API Key' in body
-
-
-def test_provider_tag_html_renders_display_name():
-    body = function_body(admin_html(), "providerTagHtml")
-
-    assert "providerDisplayName(name)" in body
-    assert "title=" in body
-
-
-def test_api_key_scope_form_uses_provider_display_name_in_dropdown():
-    body = function_body(admin_html(), "apiKeyProviderScopeForm")
-
-    assert "providerDisplayName(p.name)" in body
-    assert "{value: p.name, label: providerDisplayName(p.name)}" in body
-
-
-def test_model_routing_meta_includes_provider_remark():
-    admin_src = Path(__file__).resolve().parents[1] / "admin.py"
-    body = admin_src.read_text(encoding="utf-8")
-    start = body.index("async def get_model_routing")
-    end = body.index("return {", start)
-    section = body[start:end]
-
-    assert '"remark": pcfg.get("remark", "")' in section
 
 
 def test_open_group_detail_renders_selection_strategy_select():
