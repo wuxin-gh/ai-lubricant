@@ -1090,6 +1090,7 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         pcfg = provider_configs.get(name, {})
         providers.append({
             "name": name,
+            "remark": pcfg.get("remark", ""),
             "enabled": pcfg.get("enabled", True),
             "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
             "models": [m.get("id") for m in _provider_models(name) if m.get("id")],

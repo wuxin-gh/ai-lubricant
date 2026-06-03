@@ -2624,7 +2624,7 @@ function appendGroupModelRow() {
 function openGroupDetail(name) {
   const isNew = name === null || name === undefined;
   const group = isNew ? {enabled:true, name:'', remark:'', hidden_in_admin:false, extra_cache:false, models:[], use_all_api_keys:true, api_key_ids:[], provider_whitelist:[], provider_blacklist:[], selection_strategy: 'sequential'} : (window._modelGroups[name] || {enabled:true, models:[], use_all_api_keys:true, provider_whitelist:[], provider_blacklist:[], selection_strategy: 'sequential'});
-  const providerOptions = ((window._modelRoutingMeta || {}).providers || []).map(p => p.name);
+  const providerOptions = ((window._modelRoutingMeta || {}).providers || []).map(p => ({value: p.name, label: providerDisplayName(p.name)}));
   const whitelistTags = (group.provider_whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blacklistTags = (group.provider_blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
   const copyAction = isNew ? '' : `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制模型组</button></div>`;
@@ -2739,7 +2739,7 @@ async function deleteModelGroup(name) {
 }
 
 function providerTagHtml(name, kind) {
-  return `<span class="prov-tag" data-name="${escAttr(name)}" style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;background:var(--bg3);border-radius:12px;font-size:11px">${esc(name)}<button class="btn xs ghost" style="padding:0 4px" onclick="this.parentElement.remove()">×</button></span>`;
+  return `<span class="prov-tag" data-name="${escAttr(name)}" title="${escAttr(name)}" style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;background:var(--bg3);border-radius:12px;font-size:11px">${esc(providerDisplayName(name))}<button class="btn xs ghost" style="padding:0 4px" onclick="this.parentElement.remove()">×</button></span>`;
 }
 function addProviderTag(kind, containerId, inputId) {
   const inp = document.getElementById(inputId);
@@ -5435,7 +5435,7 @@ function apiKeyLimitForm(rateLimit = {}) {
 
 // API Key 可使用渠道（白/黑名单）。空集合 = 不限制。
 function apiKeyProviderScopeForm(whitelist = [], blacklist = []) {
-  const allProviders = (S.providers || []).map(p => p.name).filter(Boolean);
+  const allProviders = (S.providers || []).map(p => ({value: p.name, label: providerDisplayName(p.name)})).filter(o => o.value);
   const wlTags = (whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blTags = (blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
   return `<div class="section-title" style="margin-top:12px">可使用渠道</div>
