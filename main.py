@@ -81,7 +81,8 @@ async def lifespan(_app: FastAPI):
 
     await PostgresClient.init()
     logger.debug(f"postgres db init success")
-    await config.Config.initialize_store()
+    if hasattr(config.CONFIG_STORE, "init"):
+        await config.CONFIG_STORE.init()
     await JdbcClient.ping()
     logger.debug(f"redis db init success")
     await model_metadata.init_cache()

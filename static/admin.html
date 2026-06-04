@@ -2773,9 +2773,9 @@ function validateRoutesForSave(routes) {
 async function saveModelRouting() {
   const routes = normalizeRoutesForSave(window._modelRoutes || []);
   if (!validateRoutesForSave(routes)) return;
-  await api('/admin/model-routing', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_routes:{routes},model_groups:{groups:window._modelGroups || {}}})});
+  await api('/admin/model-routing', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_routes:{routes}})});
   window._modelRoutes = routes;
-  toast('模型路由/分组已保存', 'success');
+  toast('模型路由已保存', 'success');
   await renderModelRoutingPage();
 }
 

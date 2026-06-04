@@ -176,7 +176,7 @@ def test_render_attempts_path_uses_id_and_request_id_fields():
 
 def test_backend_rejects_duplicate_or_blank_normalized_model_group_names():
     source = (Path(__file__).resolve().parents[1] / "admin.py").read_text(encoding="utf-8")
-    validation_body = source[source.index("async def _validate_model_routing"):source.index("@router.get(\"/model-routing\")", source.index("async def _validate_model_routing"))]
+    validation_body = source[source.index("async def _validate_model_groups"):source.index("@router.get(\"/model-routing\")", source.index("async def _validate_model_groups"))]
 
     assert "normalized_group_names" in validation_body
     assert "模型组名称不能为空" in validation_body

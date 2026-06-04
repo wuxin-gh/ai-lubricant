@@ -813,8 +813,7 @@ class ModelClientPool:
     """模型客户端池 - 一个模型可有多个提供商"""
 
     _provider_pools: dict[str, ProviderPool] = {}
-    _models: list[dict] = []
-    _model_routes: dict[str, list[dict]] = {}  # model_id -> [{provider, upstream_model_id}]
+    _model_routes: dict[str, list[dict]] = {}  # model_id -> [{provider, upstream_model_id}]  (C7, only cache to keep)
     _model_providers: dict[str, list[str]] = {}  # model_id -> providers (兼容旧路径)
     _model_upstream_map: dict[tuple[str, str], str] = {}  # 兼容旧路径，route_info 中的 upstream_model_id 是新路径真相源
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
@@ -871,8 +870,8 @@ class ModelClientPool:
         for provider_pool in cls._provider_pools.values():
             await provider_pool.event.wait()
 
-        await cls.refresh_models()
-        logger.info(f"模型初始化完成，加载 {len(cls._models)} 个模型")
+        await cls.refresh_model_routes_from_db()
+        logger.info(f"模型初始化完成，加载 {len(cls._model_routes)} 个模型")
 
         await ModelClientPool.clean_message()
 
@@ -918,7 +917,7 @@ class ModelClientPool:
             await asyncio.sleep(interval * 60)
             try:
                 logger.info("定时刷新模型列表...")
-                await cls.refresh_models()
+                await cls.refresh_model_routes_from_db()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1038,25 +1037,19 @@ class ModelClientPool:
         return model_list
 
     @classmethod
-    def rebuild_model_response_cache(cls) -> None:
-        cls._models = cls._build_models_from_routes()
-
-    @classmethod
     def get_models_response(cls) -> dict:
         """获取 OpenAI 格式模型列表"""
-        cls.rebuild_model_response_cache()
         return {
             "object": "list",
-            "data": cls._models
+            "data": cls._build_models_from_routes(),
         }
 
     @classmethod
     def get_admin_models_response(cls) -> dict:
-        cls.rebuild_model_response_cache()
         return {
             "object": "list",
             "data": [
-                m for m in cls._models
+                m for m in cls._build_models_from_routes()
                 if not (m.get("type") == "model_group" and config.Config.model_group_hidden_in_admin(m.get("id")))
             ]
         }
@@ -1145,51 +1138,54 @@ class ModelClientPool:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
 
     @classmethod
-    async def refresh_models(cls):
-        """刷新所有模型列表。
-
-        语义：
-        1. 每个 auto_update_models=True 的渠道：拉上游，信任渠道模型列表，将新 upstream 自动加入 provider_models。
-        2. 从 provider_models 全表重建运行时 _model_routes。
-        3. /v1/models 响应只从 routes 中返回有显式 model_metadata 的模型。
+    async def sync_upstream_models(cls, provider_name: str | None = None) -> None:
+        """手动同步上游：拉指定（或所有 auto_update_models=True 的）渠道的上游模型列表，
+        与 provider_models 表做 diff，将新 upstream 自动加入 provider_models。
+        然后刷新 _model_routes。
         """
-        for provider_name in cls.get_provider_names():
-            pool = cls.get_provider_pool(provider_name)
+        for name in cls.get_provider_names() if provider_name is None else [provider_name]:
+            pool = cls.get_provider_pool(name)
             if not pool or not pool.clients:
                 continue
 
             any_provider = pool.clients[0].provider
             if not getattr(any_provider, "auto_update_models", True):
-                logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
+                logger.debug(f"{name} auto_update_models=False，跳过上游拉取")
                 continue
 
             try:
                 client = await pool.get_initialized_provider()
                 if client is None:
-                    logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
+                    logger.info(f"{name} 没有可用账号，跳过模型刷新")
                     continue
                 upstream = await client.fetch_upstream_model_list()
             except Exception:
-                logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
+                logger.error(f"获取 {name} 上游模型列表失败: {traceback.format_exc()}")
                 continue
 
             upstream_ids = {(m.get("id") or "").strip() for m in upstream if m.get("id")}
             upstream_ids.discard("")
-            existing = await PostgresClient.list_provider_models(provider_name)
+            existing = await PostgresClient.list_provider_models(name)
             existing_ids = {r["upstream_model_id"] for r in existing}
             to_add = upstream_ids - existing_ids
             to_remove = existing_ids - upstream_ids
 
             for uid in to_add:
-                await PostgresClient.upsert_provider_model(provider_name, uid, uid)
+                await PostgresClient.upsert_provider_model(name, uid, uid)
             for uid in to_remove:
-                await PostgresClient.delete_provider_model(provider_name, uid)
+                await PostgresClient.delete_provider_model(name, uid)
 
             logger.debug(
-                f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
+                f"{name} 同步：上游 {len(upstream_ids)} 个，"
                 f"新增 {len(to_add)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
             )
 
+        await cls.refresh_model_routes_from_db()
+
+    @classmethod
+    async def refresh_model_routes_from_db(cls) -> None:
+        """仅从 provider_models 表重建运行时 _model_routes / _model_providers / _model_upstream_map。
+        不打上游。"""
         rows = await PostgresClient.list_provider_models(None)
         routes: dict[str, list[dict]] = {}
         by_model: dict[str, list[str]] = {}
@@ -1209,7 +1205,6 @@ class ModelClientPool:
         cls._model_routes = routes
         cls._model_providers = by_model
         cls._model_upstream_map = upstream_map
-        cls.rebuild_model_response_cache()
 
     @classmethod
     async def clean_message(cls):
