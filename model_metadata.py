@@ -1,22 +1,22 @@
 """模型基础信息配置。
 
-DB 是真相源。`apply_model_metadata` 等热路径直接走 DB（每次现拉），数据量小不缓存。
-Redis 仍然用于跨进程失效通知。
+数据库 (PostgreSQL) 作为真相源，Redis 缓存跨进程失效，进程内常驻 dict 给同步调用兜底。
+
+`apply_model_metadata` 是高频同步调用，因此走内存缓存；管理接口写库之后会通知 Redis，
+其它进程下次访问时拉取最新缓存。
 """
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 
 from loguru import logger
 
-import config
-import nest_asyncio
 from db import PostgresClient
 
-nest_asyncio.apply()
-
 CONFIG_PATH = Path(__file__).with_name("model_metadata.json")
-_WRITE_LOCK = asyncio.Lock()
+_WRITE_LOCK = threading.Lock()
 
 FALLBACK_DEFAULT_MODEL_METADATA = {
     "max_tokens": 4096,
@@ -32,6 +32,11 @@ FALLBACK_DEFAULT_MODEL_METADATA = {
 _REDIS_KEY = "model-api:model_metadata"
 _REDIS_TTL = 300  # 5 分钟
 
+# 进程内缓存
+_cache: dict = {"default": dict(FALLBACK_DEFAULT_MODEL_METADATA), "models_by_id": {}}
+_cache_loaded_at: float = 0.0
+_CACHE_TTL = 60  # 1 分钟兜底刷新
+
 
 def _redis():
     try:
@@ -41,15 +46,14 @@ def _redis():
         return None
 
 
-def _run_async(coro):
-    """Run coroutine from sync context. Works both with and without a running event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop and loop.is_running():
-        return asyncio.run(coro)
-    return asyncio.run(coro)
+def _index_models(models: list[dict]) -> dict:
+    by_id: dict = {}
+    for m in models or []:
+        mid = m.get("model_id") or m.get("id")
+        if not mid:
+            continue
+        by_id[mid] = m
+    return by_id
 
 
 def _build_groups_index(by_id: dict, default: dict) -> dict:
@@ -59,6 +63,7 @@ def _build_groups_index(by_id: dict, default: dict) -> dict:
     没有任何已配置元数据的成员时，模型组没有元数据（视为不存在）。
     """
     try:
+        import config
         group_names = list(config.Config.get_enabled_model_groups().keys())
     except Exception:
         return {}
@@ -86,27 +91,51 @@ def _build_groups_index(by_id: dict, default: dict) -> dict:
     return groups_by_id
 
 
-def _load_models_by_id() -> tuple[dict, dict]:
-    """直接走 DB 现拉。返回 (models_by_id, default)。"""
-    default = _run_async(PostgresClient.get_model_metadata_default()) or {}
-    items = _run_async(PostgresClient.list_model_metadata()) or []
-    by_id: dict = {}
-    for m in items:
-        mid = m.get("model_id") or m.get("id")
-        if not mid:
-            continue
-        by_id[mid] = m
-    return by_id, default
-
-
-def _get_combined_indices() -> tuple[dict, dict, dict]:
-    by_id, default = _load_models_by_id()
+def _apply_payload_to_cache(payload: dict) -> None:
+    global _cache, _cache_loaded_at
+    default = {**FALLBACK_DEFAULT_MODEL_METADATA, **(payload.get("default") or {})}
+    models = payload.get("models") or []
+    by_id = _index_models(models)
     groups_by_id = _build_groups_index(by_id, default)
-    return by_id, groups_by_id, default
+    _cache = {"default": default, "models_by_id": by_id, "groups_by_id": groups_by_id}
+    _cache_loaded_at = time.time()
+
+
+def rebuild_group_metadata_cache() -> None:
+    """模型组配置变更后，仅重建特殊模型元数据缓存。"""
+    _ensure_cache_sync()
+    _cache["groups_by_id"] = _build_groups_index(_cache.get("models_by_id") or {}, _cache.get("default") or {})
+
+
+async def _load_from_db() -> dict:
+    default = await PostgresClient.get_model_metadata_default()
+    models = await PostgresClient.list_model_metadata()
+    return {"default": default or {}, "models": models}
+
+
+async def _refresh_cache_async() -> dict:
+    payload: dict | None = None
+    redis = _redis()
+    if redis is not None:
+        try:
+            raw = await redis.get(_REDIS_KEY)
+            if raw:
+                payload = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+        except Exception:
+            payload = None
+    if payload is None:
+        payload = await _load_from_db()
+        if redis is not None:
+            try:
+                await redis.set(_REDIS_KEY, json.dumps(payload, ensure_ascii=False), ex=_REDIS_TTL)
+            except Exception:
+                pass
+    _apply_payload_to_cache(payload)
+    return payload
 
 
 async def init_cache() -> None:
-    """应用启动时调用：迁移 JSON → DB（仅当 DB 空），无需再刷进程内缓存。"""
+    """应用启动时调用：迁移 JSON → DB（仅当 DB 空），然后刷新缓存。"""
     try:
         count = await PostgresClient.count_model_metadata()
     except Exception as e:
@@ -114,6 +143,7 @@ async def init_cache() -> None:
         count = -1
     if count == 0 and CONFIG_PATH.exists():
         await _migrate_from_json()
+    await _refresh_cache_async()
 
 
 async def _migrate_from_json() -> None:
@@ -141,44 +171,65 @@ async def _migrate_from_json() -> None:
 
 
 async def invalidate_cache() -> None:
-    """清掉 Redis 缓存。进程内不再有持久缓存。"""
+    """清掉 Redis 缓存并立即刷新进程内缓存。管理接口写库后调用。"""
     redis = _redis()
     if redis is not None:
         try:
             await redis.delete(_REDIS_KEY)
         except Exception:
             pass
+    await _refresh_cache_async()
+
+
+def _ensure_cache_sync() -> None:
+    """同步调用入口（如 apply_model_metadata），尝试拉一次缓存。"""
+    global _cache_loaded_at
+    if _cache_loaded_at and (time.time() - _cache_loaded_at) < _CACHE_TTL:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop and loop.is_running():
+        # 同步调用在异步事件循环里：跳过刷新，继续用旧缓存。
+        return
+    try:
+        asyncio.run(_refresh_cache_async())
+    except Exception as e:
+        logger.debug(f"同步刷新 model_metadata 缓存失败: {e}")
 
 
 # ==================== 对外接口 ====================
 
 def get_default_metadata() -> dict:
-    default = _run_async(PostgresClient.get_model_metadata_default()) or {}
-    return {**FALLBACK_DEFAULT_MODEL_METADATA, **default}
+    _ensure_cache_sync()
+    return dict(_cache.get("default") or FALLBACK_DEFAULT_MODEL_METADATA)
 
 
 def get_model_metadata(model_id: str) -> tuple[dict, bool]:
     """返回 (metadata, is_default_only)。按 model_id 命中；模型组命中合成的特殊记录。"""
-    by_id, groups_by_id, default = _get_combined_indices()
-    metadata = {**FALLBACK_DEFAULT_MODEL_METADATA, **default}
-    record = by_id.get(model_id) or groups_by_id.get(model_id)
+    _ensure_cache_sync()
+    metadata = dict(FALLBACK_DEFAULT_MODEL_METADATA)
+    metadata.update(_cache.get("default") or {})
+    by_id = _cache.get("models_by_id") or {}
+    record = by_id.get(model_id) or (_cache.get("groups_by_id") or {}).get(model_id)
     if not record:
         return metadata, True
-    record_copy = {k: v for k, v in record.items() if k != "model_id"}
+    record_copy = {k: v for k, v in record.items() if k not in ("model_id",)}
     metadata.update(record_copy)
     return metadata, False
 
 
 def has_explicit_metadata(model_id: str) -> bool:
+    _ensure_cache_sync()
     if not model_id:
         return False
-    by_id, groups_by_id, _ = _get_combined_indices()
-    return model_id in by_id or model_id in groups_by_id
+    return model_id in (_cache.get("models_by_id") or {}) or model_id in (_cache.get("groups_by_id") or {})
 
 
 def get_explicit_metadata(model_id: str) -> dict | None:
-    by_id, groups_by_id, _ = _get_combined_indices()
-    record = by_id.get(model_id) or groups_by_id.get(model_id)
+    _ensure_cache_sync()
+    record = (_cache.get("models_by_id") or {}).get(model_id) or (_cache.get("groups_by_id") or {}).get(model_id)
     if not record:
         return None
     return dict(record)
@@ -200,12 +251,15 @@ def apply_model_metadata(provider: str, model: dict) -> dict:
 
 
 def reapply_to_models(models: list[dict]) -> int:
-    """把当前 DB 中的元数据重新打到一组已缓存的 model dict 上（in-place）。
+    """把当前缓存的元数据重新打到一组已缓存的 model dict 上（in-place）。
 
+    用户编辑/删除元数据后调用，避免重新拉取上游 provider 的模型列表。
     - 有显式 record：强制覆盖（用户显式配置永远赢）。
     - 无显式 record：只补全缺失字段（避免擦除 provider 返回的真实值）。
     """
-    by_id, _, default = _get_combined_indices()
+    _ensure_cache_sync()
+    default = dict(_cache.get("default") or {})
+    by_id = _cache.get("models_by_id") or {}
     touched = 0
     for m in models or []:
         mid = m.get("id")
@@ -230,12 +284,12 @@ def reapply_to_models(models: list[dict]) -> int:
 # ==================== 管理接口（异步） ====================
 
 async def list_metadata_from_db_async() -> dict:
-    return {"default": await PostgresClient.get_model_metadata_default() or {}, "models": await PostgresClient.list_model_metadata()}
+    return await _load_from_db()
 
 
 async def list_metadata_async() -> dict:
-    """与 list_metadata_from_db_async 等价：进程内已无缓存。"""
-    return await list_metadata_from_db_async()
+    payload = await _refresh_cache_async()
+    return payload
 
 
 async def upsert_metadata_async(model_id: str, data: dict) -> dict:

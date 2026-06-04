@@ -140,6 +140,7 @@ def _write_json(path: Path, data: dict):
     else:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+    config.Config.reload()
 
 
 async def _log_operation(token: str, action: str, target_type: str = None, target_name: str = None, old_data: dict = None, new_data: dict = None):
@@ -153,6 +154,10 @@ async def _log_operation(token: str, action: str, target_type: str = None, targe
 async def _write_json_async(path: Path, data: dict):
     if path == CONFIG_FILE and hasattr(CONFIG_STORE, "write_main_async"):
         await CONFIG_STORE.write_main_async(data)
+    else:
+        _write_json(path, data)
+        return
+    await config.Config.reload_async()
 
 
 def _builtin_provider_default_config(name: str) -> dict | None:
@@ -241,6 +246,7 @@ async def _read_provider_config(name: str) -> dict:
 
 async def _write_provider_config(name: str, data: dict):
     await CONFIG_STORE.write_provider_async(name, data)
+    await config.Config.reload_async()
 
 
 def _provider_extra(name: str, cfg: dict) -> dict:
@@ -345,7 +351,7 @@ def _remove_account_from_routing_config(cfg: dict, provider_name: str, username:
 
 async def _remove_provider_runtime(name: str):
     ModelClientPool._provider_pools.pop(name, None)
-    await ModelClientPool.refresh_model_routes_from_db()
+    await ModelClientPool.refresh_models()
 
 
 async def _cleanup_account_routes(provider_name: str, username: str) -> bool:
@@ -391,7 +397,7 @@ async def _require_admin(authorization: Optional[str] = Header(None)):
 async def _init_pool_and_refresh_models(pool):
     await pool.restore_cooldowns()
     await pool.init_all()
-    await ModelClientPool.refresh_model_routes_from_db()
+    await ModelClientPool.refresh_models()
 
 
 async def _refresh_models_after_account_init(provider, client):
@@ -401,7 +407,7 @@ async def _refresh_models_after_account_init(provider, client):
         client.auth_ok = True
         client.auth_checked_at = now
         client.auth_error = ""
-        await ModelClientPool.refresh_model_routes_from_db()
+        await ModelClientPool.refresh_models()
     except Exception as e:
         client.auth_ok = False
         client.auth_checked_at = now
@@ -432,7 +438,7 @@ async def _load_provider_runtime(name: str, cfg: dict):
         pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
         asyncio.create_task(_init_pool_and_refresh_models(pool))
     else:
-        await ModelClientPool.refresh_model_routes_from_db()
+        await ModelClientPool.refresh_models()
 
 
 def _get_provider_class(name: str):
@@ -487,7 +493,7 @@ def _remove_account_from_pool(provider_name: str, username: str):
     pool = ModelClientPool.get_provider_pool(provider_name)
     if pool:
         pool.clients = [c for c in pool.clients if c.username != username]
-    asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+    asyncio.create_task(ModelClientPool.refresh_models())
 
 
 def _update_pool_rpm(provider_name: str, rpm: int):
@@ -549,7 +555,7 @@ def _hot_update_custom_provider(provider_name: str, cfg: dict, changed_keys: set
             client.concurrent_limit = int(new_concurrent or 0)
 
     if changed_keys & _MODEL_REFRESH_KEYS:
-        asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+        asyncio.create_task(ModelClientPool.refresh_models())
 
 
 # ==================== 认证 ====================
@@ -849,6 +855,8 @@ async def update_rate_limit_config(data: dict, token: str = Header(None, alias="
     cfg = _read_json(CONFIG_FILE)
     cfg["rate_limit"] = {"status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown}
     _write_json(CONFIG_FILE, cfg)
+    from config import Config
+    Config.reload()
     return {"ok": True, "status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown}
 
 
@@ -885,6 +893,7 @@ async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Author
 async def add_api_key(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     row = await PostgresClient.add_api_key(data)
+    await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
     return {"ok": True, "key": row}
 
@@ -895,6 +904,7 @@ async def update_api_key(key_id: int, data: dict, token: str = Header(None, alia
     row = await PostgresClient.update_api_key(key_id, data)
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
     return {"ok": True, "key": row}
 
@@ -905,6 +915,7 @@ async def delete_api_key(key_id: int, token: str = Header(None, alias="Authoriza
     ok = await PostgresClient.delete_api_key(key_id)
     if not ok:
         raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
     return {"ok": True}
 
 
@@ -929,6 +940,7 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
     row = await PostgresClient.toggle_api_key_disabled(key_id, disabled)
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
     return {"ok": True}
 
 
@@ -992,8 +1004,9 @@ def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
     }
 
 
-async def _validate_model_groups(groups: dict):
-    """只校验模型组（不依赖 _validate_model_routes 的 routes 引用）。"""
+async def _validate_model_routing(routes: list[dict], groups: dict):
+    if not isinstance(routes, list):
+        raise HTTPException(status_code=400, detail="model_routes.routes 必须是数组")
     if not isinstance(groups, dict):
         raise HTTPException(status_code=400, detail="model_groups.groups 必须是对象")
 
@@ -1039,16 +1052,6 @@ async def _validate_model_groups(groups: dict):
                     raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 中渠道 '{p}' 不存在")
         _normalize_key_scope(group, api_keys)
 
-
-async def _validate_model_routes(routes: list[dict]):
-    """只校验模型专用线路。"""
-    if not isinstance(routes, list):
-        raise HTTPException(status_code=400, detail="model_routes.routes 必须是数组")
-
-    provider_configs = config.Config.get_providers()
-    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
-    api_keys = await PostgresClient.list_api_keys()
-
     for route in routes:
         if not isinstance(route, dict):
             raise HTTPException(status_code=400, detail="线路配置必须是对象")
@@ -1078,12 +1081,6 @@ async def _validate_model_routes(routes: list[dict]):
                     raise HTTPException(status_code=400, detail=f"线路 '{model}' 指定的账号 '{account}' 不属于渠道 '{provider}'")
 
 
-async def _validate_model_routing(routes: list[dict], groups: dict):
-    """保留的旧入口：同时校验两组，仍供 PUT /admin/model-routing 使用。"""
-    await _validate_model_routes(routes)
-    await _validate_model_groups(groups)
-
-
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -1109,9 +1106,10 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
     }
 
 
-async def _after_model_route_write():
-    """模型专用线路的写后钩子：仅刷新 _model_routes（C7）。"""
-    asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+async def _after_model_routing_write():
+    await config.Config.refresh_model_routing_cache()
+    await _mm.invalidate_cache()
+    asyncio.create_task(ModelClientPool.refresh_models())
 
 
 async def _validate_model_route_write(route: dict, route_id: str | None = None):
@@ -1120,7 +1118,7 @@ async def _validate_model_route_write(route: dict, route_id: str | None = None):
     if route_id:
         candidate["id"] = route_id
     routes.append(candidate)
-    await _validate_model_routes(routes)
+    await _validate_model_routing(routes, await PostgresClient.list_model_groups())
 
 
 async def _validate_model_group_write(name: str, group: dict):
@@ -1129,7 +1127,7 @@ async def _validate_model_group_write(name: str, group: dict):
     candidate = dict(group or {})
     candidate["name"] = candidate.get("name") or name
     groups[candidate["name"]] = candidate
-    await _validate_model_groups(groups)
+    await _validate_model_routing(await PostgresClient.list_model_routes(), groups)
 
 
 @router.post("/model-routes")
@@ -1140,7 +1138,7 @@ async def create_model_route(data: dict, token: str = Header(None, alias="Author
         route = await PostgresClient.upsert_model_route(data, None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "create_model_route", "model_route", route.get("id"), None, route)
     return {"ok": True, "model_route": route}
 
@@ -1156,7 +1154,7 @@ async def update_model_route(route_id: str, data: dict, token: str = Header(None
         route = await PostgresClient.upsert_model_route(data, route_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "update_model_route", "model_route", route_id, old_route, route)
     return {"ok": True, "model_route": route}
 
@@ -1170,7 +1168,7 @@ async def delete_model_route(route_id: str, token: str = Header(None, alias="Aut
     deleted = await PostgresClient.delete_model_route(route_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="model route not found")
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "delete_model_route", "model_route", route_id, old_route, None)
     return {"ok": True}
 
@@ -1189,7 +1187,7 @@ async def create_model_group(data: dict, token: str = Header(None, alias="Author
         group = await PostgresClient.upsert_model_group(name, data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "create_model_group", "model_group", group.get("name", name), None, group)
     return {"ok": True, "model_group": group}
 
@@ -1213,7 +1211,7 @@ async def update_model_group(name: str, data: dict, token: str = Header(None, al
         group = await PostgresClient.upsert_model_group(name, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "update_model_group", "model_group", name, old_group, group)
     return {"ok": True, "model_group": group}
 
@@ -1227,7 +1225,7 @@ async def delete_model_group(name: str, token: str = Header(None, alias="Authori
     deleted = await PostgresClient.delete_model_group(name)
     if not deleted:
         raise HTTPException(status_code=404, detail="model group not found")
-    await _after_model_route_write()
+    await _after_model_routing_write()
     await _log_operation(token, "delete_model_group", "model_group", name, old_group, None)
     return {"ok": True}
 
@@ -1297,7 +1295,7 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
     for name in existing_group_names - set(normalized_groups.keys()):
         await PostgresClient.delete_model_group(name)
 
-    await _after_model_route_write()
+    await _after_model_routing_write()
     old_data = {"model_routes": {"routes": existing_routes}, "model_groups": {"groups": existing_groups}}
     new_data = {"model_routes": {"routes": normalized_routes}, "model_groups": {"groups": normalized_groups}}
     await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, new_data)
@@ -1528,8 +1526,11 @@ async def delete_provider(name: str, token: str = Header(None, alias="Authorizat
     if routing_changed:
         await _write_json_async(CONFIG_FILE, main_cfg)
     api_key_filters_changed = await PostgresClient.remove_provider_from_api_key_filters(name)
+    if api_key_filters_changed:
+        await config.Config.refresh_api_keys_cache()
 
     await CONFIG_STORE.delete_provider_async(name)
+    await config.Config.reload_async()
     await _remove_provider_runtime(name)
     await _log_operation(token, "delete_provider", "provider", name, old_data, None)
     return {"ok": True}
@@ -1770,7 +1771,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
     if pool:
         if not enabled:
             pool.clients.clear()
-            await ModelClientPool.refresh_model_routes_from_db()
+            await ModelClientPool.refresh_models()
         else:
             cfg = await _read_provider_config(name)
             pool.add_accounts(cfg.get("accounts", []), _provider_rpm(cfg), _provider_extra(name, cfg))
@@ -1800,7 +1801,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
     """事务整覆盖该渠道的模型行。
 
     body: {"models": [{"upstream_model_id": str, "model_id": str}, ...]}
-    覆盖后立即触发 refresh_model_routes_from_db() 重建内存表（不打上游）。
+    覆盖后立即触发 refresh_models() 重建内存表（不打上游）。
     """
     await _require_admin(authorization)
     payload = data.get("models")
@@ -1818,7 +1819,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
         model_id = (item.get("model_id") or "").strip() or upstream_id
         rows.append((upstream_id, model_id))
     await PostgresClient.bulk_replace_provider_models(name, rows)
-    asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+    asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True, "count": len(rows)}
 
 
@@ -1831,7 +1832,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
         raise HTTPException(status_code=400, detail="upstream_model_id 必填")
     model_id = (data.get("model_id") or "").strip() or upstream_id
     await PostgresClient.upsert_provider_model(name, upstream_id, model_id)
-    asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+    asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True}
 
 
@@ -1839,7 +1840,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
 async def delete_provider_model_endpoint(name: str, upstream_model_id: str, authorization: Optional[str] = Header(None)):
     await _require_admin(authorization)
     ok = await PostgresClient.delete_provider_model(name, upstream_model_id)
-    asyncio.create_task(ModelClientPool.refresh_model_routes_from_db())
+    asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": ok}
 
 
@@ -1848,7 +1849,7 @@ async def refresh_provider_models(name: str, authorization: Optional[str] = Head
     """手动刷新模型列表"""
     await _require_admin(authorization)
     upstream = await ModelClientPool.fetch_provider_upstream_models(name)
-    await ModelClientPool.refresh_model_routes_from_db()
+    await ModelClientPool.refresh_models()
     return {"ok": True, **upstream}
 
 
@@ -2024,7 +2025,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
-    model = data.get("model") or next(iter(ModelClientPool._model_routes.keys()), "")
+    model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
     test_type = data.get("test_type", "health")
     results = []
     for c in pool.clients:
@@ -2389,7 +2390,7 @@ async def get_stats(include_token_stats: bool = False, token: str = Header(None,
 
     result = {
         "providers": provider_list,
-        "models_count": len(ModelClientPool._model_routes),
+        "models_count": len(ModelClientPool._models),
         "total_requests": await PostgresClient.total_successful_request_count(),
     }
     if include_token_stats:
@@ -2468,6 +2469,7 @@ async def update_model_metadata_default(data: dict, token: str = Header(None, al
     await _require_admin(token)
     cleaned = _clean_metadata_payload(data)
     new_default = await _mm.update_default_async(cleaned)
+    ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
     return {"ok": True, "default": new_default}
 
@@ -2543,6 +2545,7 @@ async def sync_from_openrouter(data: dict, token: str = Header(None, alias="Auth
         results.append({"openrouter_id": openrouter_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
+    ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "sync_model_metadata_openrouter", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -2615,6 +2618,7 @@ async def sync_from_modelsdev(data: dict, token: str = Header(None, alias="Autho
         results.append({"provider": provider_key, "source_id": source_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
+    ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "sync_model_metadata_modelsdev", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -2627,6 +2631,7 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
         raise HTTPException(status_code=400, detail="model_id 必填")
     cleaned = _clean_metadata_payload(data)
     merged = await _mm.upsert_metadata_async(model_id, cleaned)
+    ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}
 
@@ -2637,5 +2642,6 @@ async def delete_model_metadata_entry(model_id: str, token: str = Header(None, a
     ok = await _mm.delete_metadata_async(model_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"模型 '{model_id}' 不存在")
+    ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
     return {"ok": True}

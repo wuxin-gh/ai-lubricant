@@ -1,16 +1,11 @@
 """配置管理模块"""
-import asyncio
 import os
 import secrets
 from pathlib import Path
 from typing import Optional
 
-import nest_asyncio
-
 from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
-from db import PostgresClient
 
-nest_asyncio.apply()
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
@@ -18,29 +13,101 @@ CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)
 SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
 DEFAULT_SELECTION_STRATEGY = "sequential"
 
-
-def _run_async(coro):
-    """Run coroutine from sync context. Works both with and without a running event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop and loop.is_running():
-        # nest_asyncio allows asyncio.run inside a running loop
-        return asyncio.run(coro)
-    return asyncio.run(coro)
-
-
 class Config:
-    """配置管理 - 同步壳。内部走 DB / 文件 / Redis，调用方零感知。"""
+    """配置管理 - 静态类"""
+
+    _config: dict = None
+    _providers: dict = None
+    _api_keys_cache: list[dict] = []
+    _model_routes: list[dict] | None = None
+    _model_groups: dict | None = None
 
     @classmethod
     def _load(cls) -> dict:
-        return CONFIG_STORE.read_main()
+        """加载配置"""
+        if cls._config is None:
+            cls._config = CONFIG_STORE.read_main()
+        return cls._config
 
     @classmethod
-    def get_providers(cls) -> dict:
-        return _run_async(PostgresClient.list_provider_configs())
+    def _load_providers(cls) -> dict:
+        """从数据库加载渠道配置"""
+        if cls._providers is not None:
+            return cls._providers
+
+        cls._providers = CONFIG_STORE.list_providers()
+        return cls._providers
+
+    @classmethod
+    async def initialize_store(cls):
+        if hasattr(CONFIG_STORE, "init"):
+            await CONFIG_STORE.init()
+        cls.reload()
+        await cls.refresh_api_keys_cache()
+        await cls.refresh_model_routing_cache()
+
+    @classmethod
+    async def refresh_api_keys_cache(cls):
+        try:
+            from db import PostgresClient
+            keys = await PostgresClient.list_api_keys()
+            cls._api_keys_cache = keys
+        except Exception:
+            cls._api_keys_cache = []
+
+    @classmethod
+    async def refresh_model_routing_cache(cls):
+        try:
+            from db import PostgresClient
+            cls._model_routes = await PostgresClient.list_model_routes()
+            cls._model_groups = await PostgresClient.list_model_groups()
+        except Exception:
+            cls._model_routes = None
+            cls._model_groups = None
+
+    @classmethod
+    async def reload_async(cls) -> dict:
+        cls._config = None
+        cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
+        return await cls._load_async()
+
+    @classmethod
+    async def _load_async(cls) -> dict:
+        if cls._config is None:
+            if hasattr(CONFIG_STORE, "read_main_async"):
+                cls._config = await CONFIG_STORE.read_main_async()
+            else:
+                cls._config = CONFIG_STORE.read_main()
+        return cls._config
+
+    @classmethod
+    async def _load_providers_async(cls) -> dict:
+        if cls._providers is not None:
+            return cls._providers
+        if hasattr(CONFIG_STORE, "list_providers_async"):
+            cls._providers = await CONFIG_STORE.list_providers_async()
+        else:
+            cls._providers = CONFIG_STORE.list_providers()
+        return cls._providers
+
+    @classmethod
+    async def get_providers_async(cls) -> dict:
+        return await cls._load_providers_async()
+
+    @classmethod
+    async def get_main_async(cls) -> dict:
+        return await cls._load_async()
+
+    @classmethod
+    def reload(cls) -> dict:
+        """重新加载配置"""
+        cls._config = None
+        cls._providers = None
+        cls._model_routes = None
+        cls._model_groups = None
+        return cls._load()
 
     # ==================== API Key ====================
     @classmethod
@@ -48,14 +115,10 @@ class Config:
         return cls._load().get("api_keys", {}).get("enabled", False)
 
     @classmethod
-    def _list_api_keys(cls) -> list[dict]:
-        return _run_async(PostgresClient.list_api_keys())
-
-    @classmethod
     def get_api_key_config(cls, api_key: str, include_disabled: bool = False) -> Optional[dict]:
         if not api_key:
             return None
-        for k in cls._list_api_keys():
+        for k in cls._api_keys_cache:
             key = k.get("key") or ""
             if secrets.compare_digest(str(key), str(api_key)) and (include_disabled or not k.get("disabled")):
                 return k
@@ -93,11 +156,17 @@ class Config:
     # ==================== Model Routing ====================
     @classmethod
     def get_model_routes(cls) -> list[dict]:
-        return _run_async(PostgresClient.list_model_routes())
+        if cls._model_routes is not None:
+            return cls._model_routes
+        routes = cls._load().get("model_routes", {}).get("routes", [])
+        return routes if isinstance(routes, list) else []
 
     @classmethod
     def get_model_groups(cls) -> dict:
-        return _run_async(PostgresClient.list_model_groups())
+        if cls._model_groups is not None:
+            return cls._model_groups
+        groups = cls._load().get("model_groups", {}).get("groups", {})
+        return groups if isinstance(groups, dict) else {}
 
     @classmethod
     def get_enabled_model_groups(cls) -> dict:
@@ -202,6 +271,10 @@ class Config:
         return rules if isinstance(rules, list) else []
 
     # ==================== Providers ====================
+    @classmethod
+    def get_providers(cls) -> dict:
+        return cls._load_providers()
+
     @classmethod
     def get_provider_accounts(cls, provider: str) -> list[dict]:
         provider_config = cls.get_providers().get(provider)
@@ -376,3 +449,4 @@ is_debug = Config.is_debug()
 redis = Config.get_redis_config()
 tool_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14828" if is_debug else "http://10.31.2.56:14828")
 notice_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14827" if is_debug else "http://10.31.2.56:14827")
+

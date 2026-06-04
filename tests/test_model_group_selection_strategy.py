@@ -50,23 +50,23 @@ def test_model_group_row_reads_selection_strategy():
 import config
 
 
-def test_get_model_group_strategy_falls_back_to_sequential(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: {"g1": {"models": ["m1"], "enabled": True}}))
+def test_get_model_group_strategy_falls_back_to_sequential():
+    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True}}
     assert config.Config.get_model_group_strategy("g1") == "sequential"
 
 
-def test_get_model_group_strategy_returns_stored_value(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "random_member"}}))
+def test_get_model_group_strategy_returns_stored_value():
+    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "random_member"}}
     assert config.Config.get_model_group_strategy("g1") == "random_member"
 
 
-def test_get_model_group_strategy_normalizes_invalid_value(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "garbage"}}))
+def test_get_model_group_strategy_normalizes_invalid_value():
+    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "garbage"}}
     assert config.Config.get_model_group_strategy("g1") == "sequential"
 
 
-def test_get_model_group_strategy_for_missing_group(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: {}))
+def test_get_model_group_strategy_for_missing_group():
+    config.Config._model_groups = {}
     assert config.Config.get_model_group_strategy("missing") == "sequential"
 
 
