@@ -62,9 +62,10 @@ def format_aiohttp_error(e: Exception, url: str = "") -> str:
 
 
 class IncompleteStreamError(Exception):
-    def __init__(self, message: str = "upstream stream ended before completion"):
+    def __init__(self, message: str = "upstream stream ended before completion", code: str = "upstream_incomplete_stream", upstream_error=None):
         super().__init__(message)
-        self.code = "upstream_incomplete_stream"
+        self.code = code
+        self.upstream_error = upstream_error
 
 
 class EmptyNonStreamResponseError(Exception):
@@ -841,19 +842,18 @@ class BaseProvider(ABC):
 
     @staticmethod
     def parse_sse_usage(event_str: str) -> dict | None:
-        """从 OpenAI 兼容 SSE 事件中提取 usage（若存在）。"""
+        """从 SSE 事件中提取 usage（OpenAI 顶层或 Responses/Anthropic 嵌套）。"""
         try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
-                    continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]" or not line_data:
-                    continue
-                event = json.loads(line_data)
-                usage = event.get("usage")
-                if usage:
+            _, payload = parse_sse_event(event_str)
+            if isinstance(payload, dict):
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
                     return usage
-        except json.JSONDecodeError:
+                for key in ("response", "message"):
+                    value = payload.get(key)
+                    if isinstance(value, dict) and isinstance(value.get("usage"), dict):
+                        return value["usage"]
+        except (AttributeError, json.JSONDecodeError, ValueError):
             pass
         return None
 

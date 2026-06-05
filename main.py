@@ -23,6 +23,7 @@ import model_metadata
 
 from admin import router as admin_router
 from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response
@@ -81,7 +82,8 @@ async def lifespan(_app: FastAPI):
 
     await PostgresClient.init()
     logger.debug(f"postgres db init success")
-    await config.Config.initialize_store()
+    if hasattr(config.CONFIG_STORE, "init"):
+        await config.CONFIG_STORE.init()
     await JdbcClient.ping()
     logger.debug(f"redis db init success")
     await model_metadata.init_cache()
@@ -97,8 +99,9 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("tabbit", TabbitProvider)
     ModelClientPool.register_provider("modelscope", ModelScopeProvider)
     ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
+    ModelClientPool.register_provider("cloudflare", CloudflareProvider)
 
-    provider_configs = config.Config.get_providers()
+    provider_configs = await config.Config.get_providers()
     provider_configs.setdefault("kimi-ai", {
         "enabled": True,
         "type": "builtin",
@@ -111,9 +114,23 @@ async def lifespan(_app: FastAPI):
         "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
         "accounts": [],
     })
+    provider_configs.setdefault("cloudflare", {
+        "enabled": True,
+        "type": "builtin",
+        "remark": "Cloudflare Workers AI",
+        "protocol": "openai",
+        "base_url": "",
+        "chat_path": "/chat/completions",
+        "models_path": "",
+        "supports_stream": True,
+        "auto_update_models": True,
+        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
+        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+        "accounts": [],
+    })
 
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai", "cloudflare"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
@@ -124,7 +141,7 @@ async def lifespan(_app: FastAPI):
     for provider_name, provider_config in provider_configs.items():
         if provider_config.get("enabled", True):
             accounts = provider_config.get("accounts", [])
-            ModelClientPool.add_accounts(provider_name, accounts)
+            await ModelClientPool.add_accounts(provider_name, accounts)
 
     # 初始化账号与模型管理器
     asyncio.create_task(
@@ -185,7 +202,7 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
     if not api_key:
         raise HTTPException(status_code=401, detail="缺少 API Key")
 
-    apikey = config.Config.get_api_key_config(api_key, include_disabled=True)
+    apikey = await config.Config.get_api_key_config(api_key, include_disabled=True)
     if not apikey:
         raise HTTPException(status_code=401, detail="无效的 API Key")
 
@@ -375,7 +392,7 @@ def _request_max_tokens(body: dict) -> int:
     return value
 
 
-def _validate_chat_request(body: dict, api_key: str | None = None):
+async def _validate_chat_request(body: dict, api_key: str | None = None):
     """校验 chat 请求的 model、messages、max_tokens 参数，返回 (model, messages)"""
     model = body.get("model")
     if not model:
@@ -387,18 +404,18 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
         logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
-    api_key_name = _api_key_name(api_key)
-    if config.Config.is_model_group(model):
-        if not config.Config.model_group_allows_api_key(model, api_key, api_key_name):
+    api_key_name = await _api_key_name(api_key)
+    if await config.Config.is_model_group(model):
+        if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
             raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
-        if not model_metadata.has_explicit_metadata(model):
+        if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
-        if not ModelClientPool.get_model_group_available_members(model):
+        if not await ModelClientPool.get_model_group_available_members(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
     else:
         if not ModelClientPool.get_model_routes(model):
             raise HTTPException(status_code=404, detail=f"模型 '{model}' 不存在")
-        if not model_metadata.has_explicit_metadata(model):
+        if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
 
     requested_max_tokens = _request_max_tokens(body)
@@ -536,10 +553,10 @@ async def _finalize_channel_attempt_log(
         _schedule_log_request(log_data)
 
 
-def _api_key_name(api_key: str | None) -> str:
+async def _api_key_name(api_key: str | None) -> str:
     if not api_key:
         return ""
-    cfg = config.Config.get_api_key_config(api_key) or {}
+    cfg = await config.Config.get_api_key_config(api_key) or {}
     return cfg.get("name") or cfg.get("remark") or api_key[:12]
 
 
@@ -939,7 +956,7 @@ async def _collect_non_stream_result(stream_gen):
 @app.get("/models")
 async def list_models():
     """获取模型列表 —— 直接返回内存里聚合好的 _models，id 即 provider_models.model_id。"""
-    return ModelClientPool.get_models_response()
+    return await ModelClientPool.get_models_response()
 
 
 def _build_openai_kwargs(body: dict) -> dict:
@@ -1013,25 +1030,25 @@ def _build_openai_kwargs(body: dict) -> dict:
     return kwargs
 
 
-def _validate_responses_request(body: dict, api_key: str | None = None):
+async def _validate_responses_request(body: dict, api_key: str | None = None):
     model = body.get("model")
     if not model:
         raise HTTPException(status_code=400, detail="缺少 model 参数")
     if "input" not in body:
         raise HTTPException(status_code=400, detail="缺少 input 参数")
     if api_key:
-        api_key_name = _api_key_name(api_key)
-        if config.Config.is_model_group(model):
-            if not config.Config.model_group_allows_api_key(model, api_key, api_key_name):
+        api_key_name = await _api_key_name(api_key)
+        if await config.Config.is_model_group(model):
+            if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
                 raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
-            if not model_metadata.has_explicit_metadata(model):
+            if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
-            if not ModelClientPool.get_model_group_available_members(model):
+            if not await ModelClientPool.get_model_group_available_members(model):
                 raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
         else:
-            if not config.Config.resolve_model_route(model, api_key, api_key_name):
+            if not await config.Config.resolve_model_route(model, api_key, api_key_name):
                 raise HTTPException(status_code=403, detail=f"API Key 无权访问模型: {model}")
-            if not model_metadata.has_explicit_metadata(model):
+            if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
     if not openai_messages:
@@ -1049,7 +1066,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, messages = _validate_chat_request(body, api_key)
+    model, messages = await _validate_chat_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
     stream = body.get("stream", False)
@@ -1060,7 +1077,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     kwargs["request_headers"] = request_headers
     kwargs["client_request_path"] = request.url.path
     start_time = time.time()
-    stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **kwargs)
+    api_key_name = await _api_key_name(api_key)
+    stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=api_key_name, **kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
@@ -1196,12 +1214,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
     传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
     """
-    route = config.Config.resolve_model_route(model, api_key, api_key_name)
+    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
     route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
     route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
     model_providers = ModelClientPool.get_model_providers(model)
-    if not model_providers and config.Config.is_model_group(model):
-        for group_model in config.Config.get_model_group_models(model):
+    if not model_providers and await config.Config.is_model_group(model):
+        for group_model in await config.Config.get_model_group_models(model):
             model_providers = ModelClientPool.get_model_providers(group_model)
             if model_providers:
                 break
@@ -1454,7 +1472,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     "error": str(e.detail),
                             "upstream_status": str(e.status_code),
                 }
-            is_rate_limit = e.status_code == 429 or (provider_name and e.status_code in config.Config.get_rate_limit_status_codes(provider_name))
+            rate_codes = await config.Config.get_rate_limit_status_codes(provider_name) if provider_name else []
+            is_rate_limit = e.status_code == 429 or e.status_code in rate_codes
             if _is_non_retryable_upstream_error(e) and not is_rate_limit:
                 yield {"_last_route_info": last_route_info}
                 logger.info(f"[重试调度._chat_with_retry] 上游返回不可重试请求错误，直接返回客户端，不冻结账号: provider={provider_name}, account={username}, status={e.status_code}, error={e.detail}")
@@ -1553,7 +1572,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             if _is_non_retryable_upstream_error(last_error):
                 raise _attach_last_route(last_error, last_route_info)
             last_provider = _last_route_field(last_route_info, "provider")
-            rate_codes = set(config.Config.get_rate_limit_status_codes(last_provider)) | {429}
+            rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
             is_rate_limit = last_error.status_code in rate_codes
             detail = {
                         "upstream_status": last_error.status_code,
@@ -1574,7 +1593,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, openai_messages, response_kwargs = _validate_responses_request(body, api_key)
+    model, openai_messages, response_kwargs = await _validate_responses_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
     full_kwargs = dict(response_kwargs)
@@ -1586,12 +1605,13 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     full_kwargs["request_headers"] = request_headers
     full_kwargs["client_request_path"] = request.url.path
     start_time = time.time()
+    api_key_name = await _api_key_name(api_key)
     responses_stream = _chat_with_retry(
         model,
         openai_messages,
         stream,
         api_key=api_key,
-        api_key_name=_api_key_name(api_key),
+        api_key_name=api_key_name,
         chat_method="chat_responses",
         **full_kwargs,
     )
@@ -1697,7 +1717,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, _ = _validate_chat_request(body, api_key)
+    model, _ = await _validate_chat_request(body, api_key)
     _validate_context_budget(model, body, "anthropic")
     await _acquire_api_key_limit(request, api_key)
 
@@ -1738,7 +1758,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     start_time = time.time()
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
-    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), chat_method="chat_anthropic", **full_kwargs)
+    api_key_name = await _api_key_name(api_key)
+    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method="chat_anthropic", **full_kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
@@ -1852,7 +1873,7 @@ async def billing_usage(authorization: Optional[str] = Header(None)):
         api_key = authorization[7:]
 
     # 如果没有有效 API Key，返回空统计
-    if not api_key or not config.Config.get_api_key_config(api_key):
+    if not api_key or not await config.Config.get_api_key_config(api_key):
         api_key = "anonymous"
 
     stats = await PostgresClient.billing_usage(api_key)

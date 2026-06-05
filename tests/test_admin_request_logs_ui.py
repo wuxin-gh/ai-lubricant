@@ -88,14 +88,17 @@ def test_request_log_model_formatter_prefers_explicit_requested_and_actual_field
     assert "const requested = r.requested_model || r.model || '-'" in formatter_body
     assert "const actual = r.actual_model || r.model || ''" in formatter_body
     assert "actual && actual !== requested" in formatter_body
-    assert "${esc(requested)}(${esc(actual)})" in formatter_body
+    assert '实际 ${esc(actual)}' in formatter_body
+    assert "table-stack" in formatter_body
 
 
 def test_request_log_table_renders_model_formatter_result_in_model_cell():
     body = function_body(admin_html(), "renderRequestLogsPage")
 
-    assert '<th style="padding:7px 8px">模型</th>' in body
+    assert '<th style="padding:7px 8px;width:145px">模型</th>' in body
+    assert '<th style="padding:7px 8px">实际模型</th>' not in body
     assert '<td style="padding:7px 8px;font-family:var(--fontM)">${formatRequestLogModel(r)}</td>' in body
+    assert 'colspan="11"' in body
     assert "mkModelCell" not in body
 
 
@@ -118,13 +121,44 @@ def test_cached_token_label_uses_cache_read_wording():
     assert "缓存读" in body
     assert ">读 " not in body
 
+def test_request_logs_table_has_client_column_and_stream_safe_time_cell():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert '<th style="padding:7px 8px;text-align:center;width:74px">客户端</th>' in body
+    assert "clientTypeLabel(r.client_type || 'unknown')" in body
+    assert "if (!r.stream || !r.success)" in body
+    assert "if (!r.first_token_ms)" in body
+    assert "${dur}</span><span style=\"color:var(--text2);font-size:11px;margin-left:4px\">/ ${ttft}" in body
+
+
+def test_request_logs_table_error_column_has_fixed_wrapping_width():
+    body = function_body(admin_html(), "renderRequestLogsPage")
+
+    assert "table-layout:fixed" in body
+    assert '<th style="padding:7px 8px;width:196px">异常内容</th>' in body
+    assert 'width:196px;max-width:196px' in body
+    assert 'width:180px;max-width:180px' in body
+    assert 'title="${escAttr(value)}"' in body
+    assert '-webkit-line-clamp:2' in body
+    assert 'word-break:break-word' in body
+
+
+def test_stream_attempt_log_keeps_provider_usage_chunk_when_summary_has_no_usage():
+    source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    retry_body = source[source.index("async def _chat_with_retry"):source.index("@app.post(\"/v1/responses\")", source.index("async def _chat_with_retry"))]
+
+    assert 'if attempt_stream_summary is not None and attempt_usage_body is None:' in retry_body
+    assert 'summary_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)' not in retry_body
+    assert 'usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False)' in retry_body
+
+
 def test_request_log_backend_query_exposes_requested_and_actual_model_aliases():
     source = (Path(__file__).resolve().parents[1] / "db.py").read_text(encoding="utf-8")
     query_body = source[source.index("async def query_request_logs"):source.index("    @classmethod", source.index("async def query_request_logs") + 1)]
 
     assert "model," in query_body
     assert "model AS requested_model" in query_body
-    assert "model AS actual_model" in query_body
+    assert "coalesce(actual_model, model) AS actual_model" in query_body
     assert "retry_path" not in query_body
     assert "jsonb_array_length" not in query_body
 
@@ -134,7 +168,8 @@ def test_request_log_detail_derives_requested_and_actual_model_fields():
     detail_body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
 
     assert 'data["requested_model"] = data.get("model")' in detail_body
-    assert 'data["actual_model"]' in detail_body
+    assert 'data.get("actual_model") or data.get("model")' in detail_body
+    assert 'attempts[-1].get("actual_model")' in detail_body
     assert "attempts" in detail_body
     assert "parent_log_id = $1" in detail_body
     assert "retry_path" not in detail_body
@@ -176,7 +211,7 @@ def test_render_attempts_path_uses_id_and_request_id_fields():
 
 def test_backend_rejects_duplicate_or_blank_normalized_model_group_names():
     source = (Path(__file__).resolve().parents[1] / "admin.py").read_text(encoding="utf-8")
-    validation_body = source[source.index("async def _validate_model_routing"):source.index("@router.get(\"/model-routing\")", source.index("async def _validate_model_routing"))]
+    validation_body = source[source.index("async def _validate_model_groups"):source.index("@router.get(\"/model-routing\")", source.index("async def _validate_model_groups"))]
 
     assert "normalized_group_names" in validation_body
     assert "模型组名称不能为空" in validation_body
@@ -217,3 +252,5 @@ def test_has_first_token_content_ignores_empty_done_and_usage_only_chunks():
     assert has_content('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
     assert has_content({"choices": [{"delta": {"content": "hi"}}]})
     assert has_content({"choices": [{"message": {"content": "hi"}}]})
+    assert has_content({"choices": [{"delta": {"reasoning_content": "thinking"}}]})
+    assert has_content({"choices": [{"delta": {"thinking_delta": "thinking"}}]})

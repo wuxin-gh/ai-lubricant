@@ -30,8 +30,15 @@ def normalize_usage(usage: dict | None) -> dict:
         "cache_creation_tokens",
         "cache_creation_input_tokens",
         "prompt_tokens_details.cache_creation_input_tokens",
+        "prompt_tokens_details.cache_creation_tokens",
         "input_tokens_details.cache_creation_tokens",
         "input_tokens_details.cache_creation_input_tokens",
+    )
+    reasoning = usage_value(
+        usage,
+        "reasoning_tokens",
+        "completion_tokens_details.reasoning_tokens",
+        "output_tokens_details.reasoning_tokens",
     )
     total = prompt + completion
     return {
@@ -40,4 +47,5 @@ def normalize_usage(usage: dict | None) -> dict:
         "total_tokens": total,
         "cached_tokens": cached,
         "cache_creation_tokens": cache_creation,
+        "reasoning_tokens": reasoning,
     }

@@ -20,6 +20,7 @@ import config
 from balance_checker import BalanceService
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy
 from providers import CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers.cloudflare import CloudflareProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
 from db import PostgresClient
@@ -180,6 +181,25 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
+        },
+        "cloudflare": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Cloudflare Workers AI",
+            "protocol": "openai",
+            "base_url": "",
+            "chat_path": "/chat/completions",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": True,
+            "timeout": 600,
+            "account_priority": 0,
+            "account_weight": 1,
+            "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
+            "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
         }
     }
     cfg = defaults.get(name)
@@ -260,8 +280,8 @@ def _provider_rpm(cfg: dict) -> int:
     return rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0))
 
 
-def _provider_config_exists_sync(name: str) -> bool:
-    return name in config.Config.get_providers() or _builtin_provider_default_config(name) is not None
+async def _provider_config_exists_in_registry(name: str) -> bool:
+    return name in (await config.Config.get_providers()) or _builtin_provider_default_config(name) is not None
 
 
 async def _provider_config_exists(name: str) -> bool:
@@ -446,6 +466,7 @@ def _get_provider_class(name: str):
     mapping = {
         "modelscope": ModelScopeProvider,
         "kimi-ai": KimiAiProvider,
+        "cloudflare": CloudflareProvider,
     }
     return mapping.get(name, CustomProvider)
 
@@ -947,13 +968,13 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
 # ==================== 模型路由 / 模型组 ====================
 
 
-def _routing_models_metadata() -> list[dict]:
-    return ModelClientPool.get_admin_models_response().get("data", [])
+async def _routing_models_metadata() -> list[dict]:
+    return (await ModelClientPool.get_admin_models_response()).get("data", [])
 
 
-def _real_model_ids() -> set[str]:
+async def _real_model_ids() -> set[str]:
     return {
-        m.get("id") for m in _routing_models_metadata()
+        m.get("id") for m in await _routing_models_metadata()
         if m.get("id") and m.get("type") != "model_group" and m.get("owned_by") != "model-group"
     }
 
@@ -1010,11 +1031,11 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
     if not isinstance(groups, dict):
         raise HTTPException(status_code=400, detail="model_groups.groups 必须是对象")
 
-    provider_configs = config.Config.get_providers()
+    provider_configs = await config.Config.get_providers()
     provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
     group_names = set(groups.keys())
     normalized_group_names = set()
-    real_models = _real_model_ids()
+    real_models = await _real_model_ids()
     api_keys = await PostgresClient.list_api_keys()
 
     for group_name, group in groups.items():
@@ -1084,9 +1105,9 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    provider_configs = config.Config.get_providers()
+    provider_configs = await config.Config.get_providers()
     providers = []
-    for name in _provider_names():
+    for name in _provider_names(provider_configs):
         pcfg = provider_configs.get(name, {})
         providers.append({
             "name": name,
@@ -1101,7 +1122,7 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         "model_routes": {"routes": routes},
         "model_groups": {"groups": groups},
         "providers": providers,
-        "models": _routing_models_metadata(),
+        "models": await _routing_models_metadata(),
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
 
@@ -1305,8 +1326,8 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
 # ==================== Provider 查询接口 ====================
 
 
-def _provider_names() -> list[str]:
-    names = set(config.Config.get_providers().keys())
+def _provider_names(provider_configs: dict | None = None) -> list[str]:
+    names = set((provider_configs or {}).keys())
     if _builtin_provider_default_config("kimi-ai") is not None:
         names.add("kimi-ai")
     names.update(ModelClientPool.get_provider_names())
@@ -1504,8 +1525,8 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
 @router.get("/providers")
 async def list_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    provider_configs = config.Config.get_providers()
-    return [_provider_summary_response(name, provider_configs.get(name, {})) for name in _provider_names()]
+    provider_configs = await config.Config.get_providers()
+    return [_provider_summary_response(name, provider_configs.get(name, {})) for name in _provider_names(provider_configs)]
 
 
 @router.delete("/providers/{name}")
@@ -1750,9 +1771,10 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
 @router.get("/custom-providers")
 async def list_custom_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
+    providers_config = await config.Config.get_providers()
     return [
         {"name": name, **cfg}
-        for name, cfg in config.Config.get_providers().items()
+        for name, cfg in providers_config.items()
         if _is_custom_provider_config(cfg)
     ]
 
@@ -2469,7 +2491,7 @@ async def update_model_metadata_default(data: dict, token: str = Header(None, al
     await _require_admin(token)
     cleaned = _clean_metadata_payload(data)
     new_default = await _mm.update_default_async(cleaned)
-    ModelClientPool.rebuild_model_response_cache()
+    await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
     return {"ok": True, "default": new_default}
 
@@ -2545,7 +2567,7 @@ async def sync_from_openrouter(data: dict, token: str = Header(None, alias="Auth
         results.append({"openrouter_id": openrouter_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    ModelClientPool.rebuild_model_response_cache()
+    await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "sync_model_metadata_openrouter", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -2618,7 +2640,7 @@ async def sync_from_modelsdev(data: dict, token: str = Header(None, alias="Autho
         results.append({"provider": provider_key, "source_id": source_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    ModelClientPool.rebuild_model_response_cache()
+    await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "sync_model_metadata_modelsdev", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -2631,7 +2653,7 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
         raise HTTPException(status_code=400, detail="model_id 必填")
     cleaned = _clean_metadata_payload(data)
     merged = await _mm.upsert_metadata_async(model_id, cleaned)
-    ModelClientPool.rebuild_model_response_cache()
+    await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}
 
@@ -2642,6 +2664,6 @@ async def delete_model_metadata_entry(model_id: str, token: str = Header(None, a
     ok = await _mm.delete_metadata_async(model_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"模型 '{model_id}' 不存在")
-    ModelClientPool.rebuild_model_response_cache()
+    await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
     return {"ok": True}
