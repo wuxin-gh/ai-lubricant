@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS request_logs (
     router_response_body JSONB,
     response_body JSONB,
     request_headers JSONB,
+    router_request_headers JSONB,
     response_headers JSONB,
     upstream_status TEXT,
     error TEXT
@@ -111,6 +112,9 @@ ALTER TABLE request_logs
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS request_headers JSONB;
+
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS router_request_headers JSONB;
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS response_headers JSONB;

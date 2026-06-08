@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Protocol
 from db import PostgresClient
 
-
 class ConfigStore(Protocol):
     def read_main(self) -> dict:
         ...

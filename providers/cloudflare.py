@@ -65,12 +65,14 @@ class CloudflareProvider(CustomProvider):
                 model_id = item
                 model = {"id": model_id, "name": model_id}
             elif isinstance(item, dict):
-                model_id = item.get("id") or item.get("name") or item.get("model")
+                model_id = self._model_id_from_item(item)
                 if not model_id:
                     continue
                 model = dict(item)
+                if item.get("id") and item.get("id") != model_id:
+                    model["cloudflare_id"] = item.get("id")
                 model["id"] = model_id
-                model.setdefault("name", item.get("display_name") or item.get("description") or model_id)
+                model["name"] = model_id
             else:
                 continue
             model.setdefault("owned_by", "cloudflare")
@@ -80,3 +82,11 @@ class CloudflareProvider(CustomProvider):
                 model["channel_remark"] = self.channel_remark
             models.append(model)
         return models
+
+    @staticmethod
+    def _model_id_from_item(item: dict) -> str:
+        for key in ("name", "model", "id"):
+            value = str(item.get(key) or "").strip()
+            if value.startswith("@cf/"):
+                return value
+        return str(item.get("name") or item.get("model") or item.get("id") or "").strip()

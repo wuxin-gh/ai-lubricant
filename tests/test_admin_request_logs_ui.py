@@ -42,6 +42,22 @@ def function_body(source: str, name: str) -> str:
     raise AssertionError(f"Function {name} body not found")
 
 
+def test_admin_custom_channel_media_generation_paths_and_test_endpoints():
+    source = admin_html()
+    create_body = function_body(source, "renderCustomCreatePage")
+    edit_body = function_body(source, "showCustomConfig")
+    read_body = function_body(source, "readCustomChannelForm")
+    test_body = function_body(source, "runMediaTestModel")
+
+    assert "ccImagePath" in create_body and "ccVideoPath" in create_body
+    assert "ccSupportsImage" not in create_body and "ccSupportsVideo" not in create_body
+    assert "ccImagePath" in edit_body and "ccVideoPath" in edit_body
+    assert "supports_image_generation" not in read_body
+    assert "supports_video_generation" not in read_body
+    assert "/v1/images/generations" in test_body
+    assert "/v1/videos/generations" in test_body
+
+
 def test_request_log_ui_layout_and_theme_regressions():
     source = admin_html()
     render_body = function_body(source, "renderRequestLogsPage")
@@ -195,6 +211,14 @@ def test_request_log_detail_renders_path_from_attempts_sorted_by_created_at():
     assert "renderAttemptsPath" in body
 
 
+def test_request_log_detail_renders_router_request_headers_section():
+    body = function_body(admin_html(), "showRequestLogDetail")
+
+    assert "routerReqHeaders" in body
+    assert "r.router_request_headers" in body
+    assert "发送给渠道的 Headers" in body
+
+
 def test_render_attempts_path_uses_id_and_request_id_fields():
     body = function_body(admin_html(), "renderAttemptsPath")
 
@@ -254,3 +278,6 @@ def test_has_first_token_content_ignores_empty_done_and_usage_only_chunks():
     assert has_content({"choices": [{"message": {"content": "hi"}}]})
     assert has_content({"choices": [{"delta": {"reasoning_content": "thinking"}}]})
     assert has_content({"choices": [{"delta": {"thinking_delta": "thinking"}}]})
+    assert has_content({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]})
+    assert has_content('event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"x","input":{}}}\n\n')
+    assert has_content('event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"x"}}\n\n')

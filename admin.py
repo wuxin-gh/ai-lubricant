@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from functools import wraps
 from typing import Optional
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -19,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 import config
 from balance_checker import BalanceService
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy
-from providers import CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers import CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider
 from providers.cloudflare import CloudflareProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
@@ -105,18 +106,47 @@ def _has_first_token_content(chunk):
     if isinstance(chunk, dict):
         for choice in chunk.get("choices", []) or []:
             delta = choice.get("delta") or {}
-            if delta.get("content") or delta.get("text"):
-                return True
+            if isinstance(delta, str):
+                if delta.strip():
+                    return True
+            elif isinstance(delta, dict):
+                if delta.get("content") or delta.get("text") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or delta.get("thinking_delta") or delta.get("tool_calls") or delta.get("function_call"):
+                    return True
             message = choice.get("message") or {}
-            if message.get("content"):
+            if isinstance(message, str):
+                if message.strip():
+                    return True
+            elif isinstance(message, dict) and (message.get("content") or message.get("tool_calls") or message.get("function_call")):
                 return True
             text = choice.get("text")
             if text:
                 return True
-        delta = chunk.get("delta") or {}
-        if delta.get("content") or delta.get("text"):
+        if chunk.get("type") == "content_block_start":
+            content_block = chunk.get("content_block") or {}
+            if isinstance(content_block, dict) and content_block.get("type") in ("text", "thinking", "tool_use"):
+                return True
+        if chunk.get("type") == "content_block_delta":
+            delta_obj = chunk.get("delta") or {}
+            if isinstance(delta_obj, str):
+                if delta_obj.strip():
+                    return True
+            elif isinstance(delta_obj, dict) and (delta_obj.get("text") or delta_obj.get("thinking") or delta_obj.get("partial_json") or delta_obj.get("input_json_delta")):
+                return True
+        if chunk.get("type") == "response.output_item.added":
+            item = chunk.get("item") or {}
+            if isinstance(item, dict) and item.get("type") in ("message", "function_call"):
+                return True
+        if chunk.get("type") == "text_delta" and chunk.get("text"):
             return True
-        if chunk.get("text") or chunk.get("content"):
+        if chunk.get("type") == "thinking_delta" and chunk.get("thinking"):
+            return True
+        delta = chunk.get("delta") or {}
+        if isinstance(delta, str):
+            if delta.strip():
+                return True
+        elif isinstance(delta, dict) and (delta.get("content") or delta.get("text") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or delta.get("thinking_delta") or delta.get("tool_calls") or delta.get("function_call")):
+            return True
+        if chunk.get("text") or chunk.get("content") or chunk.get("tool_calls") or chunk.get("function_call"):
             return True
         return False
     return bool(chunk)
@@ -200,6 +230,25 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
+        },
+        "edgeone-ai": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "EdgeOne AI",
+            "protocol": "openai",
+            "base_url": "",
+            "chat_path": "/v1/chat/completions",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "account_priority": 0,
+            "account_weight": 1,
+            "health_check": {"enabled": False, "interval_minutes": 30, "test_model": "deepseek-v4-flash"},
+            "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
         }
     }
     cfg = defaults.get(name)
@@ -211,6 +260,120 @@ def _mask_secret(value: str) -> str:
     if len(text) <= 8:
         return "*" * len(text)
     return f"{text[:4]}...{text[-4:]}"
+
+
+def _proxy_id(item: dict) -> str:
+    raw = (item.get("id") or "").strip()
+    if raw:
+        return raw
+    seed = f"{item.get('name', '')}|{item.get('url', '')}"
+    return "proxy_" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_proxy_item(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=400, detail="代理配置必须是对象")
+    name = (item.get("name") or "").strip()
+    url = (item.get("url") or "").strip()
+    if not name or not url:
+        raise HTTPException(status_code=400, detail="代理配置必须包含 name 和 url")
+    return {
+        "id": _proxy_id({**item, "name": name, "url": url}),
+        "name": name,
+        "url": url,
+        "username": (item.get("username") or "").strip(),
+        "password": item.get("password") or "",
+    }
+
+
+def _normalize_proxies(items) -> list[dict]:
+    seen: set[str] = set()
+    result: list[dict] = []
+    for item in items or []:
+        proxy = _normalize_proxy_item(item)
+        if proxy["id"] in seen:
+            raise HTTPException(status_code=400, detail=f"代理 ID 重复: {proxy['id']}")
+        seen.add(proxy["id"])
+        result.append(proxy)
+    return result
+
+
+def _proxy_effective_url(proxy: dict | None) -> str:
+    if not proxy:
+        return ""
+    url = (proxy.get("url") or "").strip()
+    username = (proxy.get("username") or "").strip()
+    password = proxy.get("password") or ""
+    if not url or not username:
+        return url
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return url
+    host = parts.hostname or ""
+    if not host:
+        return url
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    auth = quote(username, safe="")
+    if password:
+        auth += ":" + quote(str(password), safe="")
+    return urlunsplit((parts.scheme, f"{auth}@{host}", parts.path, parts.query, parts.fragment))
+
+
+def _read_proxies() -> list[dict]:
+    cfg = _read_json(CONFIG_FILE)
+    return _normalize_proxies(cfg.get("proxies", []))
+
+
+def _find_proxy(proxies: list[dict], ref: str | None) -> dict | None:
+    value = (ref or "").strip()
+    if not value:
+        return None
+    for proxy in proxies or []:
+        if value in {proxy.get("id"), proxy.get("name"), proxy.get("url")}:
+            return proxy
+    return None
+
+
+def _resolve_account_proxy(acc: dict, proxies: list[dict] | None = None) -> str:
+    proxies = proxies if proxies is not None else _read_proxies()
+    proxy = _find_proxy(proxies, acc.get("proxy_id") or acc.get("proxy"))
+    if proxy:
+        return _proxy_effective_url(proxy)
+    return (acc.get("proxy") or "").strip()
+
+
+def _runtime_accounts(accounts: list[dict], proxies: list[dict] | None = None) -> list[dict]:
+    proxies = proxies if proxies is not None else _read_proxies()
+    result = []
+    for acc in accounts or []:
+        item = dict(acc)
+        item["proxy"] = _resolve_account_proxy(item, proxies)
+        result.append(item)
+    return result
+
+
+def _normalize_account_proxy_ref(acc: dict, proxies: list[dict]) -> dict:
+    item = dict(acc or {})
+    ref = (item.get("proxy_id") or item.get("proxy") or "").strip()
+    if ref:
+        proxy = _find_proxy(proxies, ref)
+        if not proxy:
+            raise HTTPException(status_code=400, detail=f"代理不存在: {ref}")
+        item["proxy_id"] = proxy["id"]
+    else:
+        item.pop("proxy_id", None)
+    item.pop("proxy", None)
+    return item
+
+
+def _sanitize_proxy_for_log(proxy: dict) -> dict:
+    item = dict(proxy or {})
+    if item.get("password"):
+        item["password"] = _mask_secret(item["password"])
+    return item
 
 
 def _find_duplicate_account_tokens(accounts: list[dict]) -> list[dict]:
@@ -443,6 +606,112 @@ def _validate_provider_name(name: str):
         raise HTTPException(status_code=400, detail="渠道名只能包含字母、数字、下划线、中划线，长度 2-50")
 
 
+def _normalize_base_url_for_compare(url: str) -> str:
+    value = (url or "").strip()
+    return (value[:-1] if value.endswith("/") else value).lower()
+
+
+def _trim_one_trailing_slash(url: str) -> str:
+    value = (url or "").strip()
+    return value[:-1] if value.endswith("/") else value
+
+
+def _quick_provider_slug(base_url: str) -> tuple[str, str]:
+    try:
+        parts = urlsplit(base_url)
+    except Exception:
+        parts = None
+    host = (parts.hostname if parts else "") or ""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", host.removeprefix("api.").split(".")[0].lower()).strip("-") or "custom"
+    if len(slug) < 2:
+        slug = f"cc-{slug}"
+    return slug[:50], host or base_url
+
+
+def _extract_quick_provider_connections(raw: str) -> list[dict]:
+    text = (raw or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="请输入 base_url 和 API Key")
+
+    candidates: list[dict] = []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            candidates = [parsed]
+        elif isinstance(parsed, list):
+            candidates = [x for x in parsed if isinstance(x, dict)]
+    except Exception:
+        candidates = []
+
+    if candidates:
+        conns = []
+        for item in candidates:
+            key = (item.get("key") or item.get("api_key") or item.get("password") or "").strip()
+            url = (item.get("url") or item.get("base_url") or "").strip()
+            if key and url:
+                conns.append({"key": key, "url": _trim_one_trailing_slash(url)})
+        if conns:
+            return conns
+
+    conns = []
+    current_url = ""
+    keys: list[str] = []
+    for line in [x.strip() for x in text.splitlines() if x.strip()]:
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                item = json.loads(line)
+            except Exception:
+                item = None
+            if isinstance(item, dict):
+                key = (item.get("key") or item.get("api_key") or item.get("password") or "").strip()
+                url = (item.get("url") or item.get("base_url") or "").strip()
+                if key and url:
+                    conns.append({"key": key, "url": _trim_one_trailing_slash(url)})
+                    continue
+        if re.match(r"^https?://", line, re.I):
+            current_url = _trim_one_trailing_slash(line)
+        else:
+            keys.append(line)
+    if conns:
+        return conns
+    if not current_url:
+        raise HTTPException(status_code=400, detail="请至少输入一行 base_url，例如 https://api.example.com")
+    if not keys:
+        raise HTTPException(status_code=400, detail="请至少输入一个 API Key")
+    return [{"key": key, "url": current_url} for key in keys]
+
+
+async def _detect_quick_custom_provider(raw: str) -> dict:
+    conns = _extract_quick_provider_connections(raw)
+    base_url = _trim_one_trailing_slash(conns[0]["url"])
+    if not re.match(r"^https?://", base_url, re.I):
+        raise HTTPException(status_code=400, detail="base_url 格式不正确")
+    keys = []
+    seen_keys = set()
+    for item in conns:
+        if _normalize_base_url_for_compare(item["url"]) != _normalize_base_url_for_compare(base_url):
+            raise HTTPException(status_code=400, detail="一次快捷创建只能使用同一个 base_url")
+        if item["key"] not in seen_keys:
+            seen_keys.add(item["key"])
+            keys.append(item["key"])
+    provider_configs = await config.Config.get_providers()
+    normalized = _normalize_base_url_for_compare(base_url)
+    duplicates = []
+    for name in _provider_names(provider_configs):
+        cfg = provider_configs.get(name, {}) or {}
+        if _normalize_base_url_for_compare(cfg.get("base_url")) == normalized:
+            duplicates.append({"name": name, "remark": cfg.get("remark", ""), "base_url": cfg.get("base_url", "")})
+    name, remark = _quick_provider_slug(base_url)
+    return {
+        "ok": True,
+        "base_url": base_url,
+        "name": name,
+        "remark": remark,
+        "accounts": [{"username": f"key-{i + 1}", "password": key, "switch": True} for i, key in enumerate(keys)],
+        "duplicate_providers": duplicates,
+    }
+
+
 async def _load_provider_runtime(name: str, cfg: dict):
     if not ModelClientPool.get_provider_pool(name):
         provider_class = _get_provider_class(name)
@@ -455,7 +724,7 @@ async def _load_provider_runtime(name: str, cfg: dict):
         provider_extra["rate_limit"] = cfg.get("rate_limit", {})
         provider_extra["limit_policy"] = await get_effective_provider_policy(name)
         provider_extra["provider_name"] = name
-        pool.add_accounts(cfg.get("accounts", []), rpm, provider_extra)
+        pool.add_accounts(_runtime_accounts(cfg.get("accounts", [])), rpm, provider_extra)
         asyncio.create_task(_init_pool_and_refresh_models(pool))
     else:
         await ModelClientPool.refresh_models()
@@ -467,6 +736,7 @@ def _get_provider_class(name: str):
         "modelscope": ModelScopeProvider,
         "kimi-ai": KimiAiProvider,
         "cloudflare": CloudflareProvider,
+        "edgeone-ai": EdgeOneAIProvider,
     }
     return mapping.get(name, CustomProvider)
 
@@ -486,14 +756,16 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     if acc.get("switch") is False:
         return
 
-    extra_copy = dict(extra)
+    runtime_acc = dict(acc)
+    runtime_acc["proxy"] = _resolve_account_proxy(acc)
+    extra_copy = {k: v for k, v in extra.items() if k != "proxies"}
     extra_copy.setdefault("provider_name", provider_name)
-    extra_copy.update({k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")})
+    extra_copy.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
 
     provider = pool.client_class(
-        username=acc["username"],
-        password=acc.get("password", ""),
-        proxy=acc.get("proxy"),
+        username=runtime_acc["username"],
+        password=runtime_acc.get("password", ""),
+        proxy=runtime_acc.get("proxy"),
         **extra_copy
     )
     client = AccountClient(
@@ -531,6 +803,10 @@ _PROVIDER_HOT_ATTRS = {
     "base_url": "base_url",
     "chat_path": "chat_path",
     "models_path": "models_path",
+    "image_path": "image_path",
+    "video_path": "video_path",
+    "supports_image_generation": "supports_image_generation",
+    "supports_video_generation": "supports_video_generation",
     "supports_stream": "supports_stream",
     "auto_update_models": "auto_update_models",
     "timeout": "timeout_seconds",
@@ -968,8 +1244,8 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
 # ==================== 模型路由 / 模型组 ====================
 
 
-async def _routing_models_metadata() -> list[dict]:
-    return (await ModelClientPool.get_admin_models_response()).get("data", [])
+async def _routing_models_metadata(enabled_groups: dict | None = None) -> list[dict]:
+    return await ModelClientPool.get_admin_model_route_options(enabled_groups)
 
 
 async def _real_model_ids() -> set[str]:
@@ -1025,7 +1301,7 @@ def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
     }
 
 
-async def _validate_model_routing(routes: list[dict], groups: dict):
+async def _validate_model_groups(routes: list[dict], groups: dict):
     if not isinstance(routes, list):
         raise HTTPException(status_code=400, detail="model_routes.routes 必须是数组")
     if not isinstance(groups, dict):
@@ -1105,7 +1381,12 @@ async def _validate_model_routing(routes: list[dict], groups: dict):
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    provider_configs = await config.Config.get_providers()
+    provider_configs, api_keys, routes, groups = await asyncio.gather(
+        config.Config.get_providers(),
+        PostgresClient.list_api_keys(),
+        PostgresClient.list_model_routes(),
+        PostgresClient.list_model_groups(),
+    )
     providers = []
     for name in _provider_names(provider_configs):
         pcfg = provider_configs.get(name, {})
@@ -1115,16 +1396,21 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
             "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
             "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
         })
-    api_keys = await PostgresClient.list_api_keys()
-    routes = await PostgresClient.list_model_routes()
-    groups = await PostgresClient.list_model_groups()
+    enabled_groups = {
+        name: group for name, group in (groups or {}).items()
+        if isinstance(group, dict) and group.get("enabled", True) and isinstance(group.get("models"), list) and group.get("models")
+    }
+    models = await _routing_models_metadata(enabled_groups)
     return {
         "model_routes": {"routes": routes},
         "model_groups": {"groups": groups},
         "providers": providers,
-        "models": await _routing_models_metadata(),
+        "models": models,
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
+
+
+_validate_model_routing = _validate_model_groups
 
 
 async def _after_model_routing_write():
@@ -1362,6 +1648,10 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "base_url": cfg.get("base_url"),
         "chat_path": cfg.get("chat_path"),
         "models_path": cfg.get("models_path"),
+        "image_path": cfg.get("image_path"),
+        "video_path": cfg.get("video_path"),
+        "supports_image_generation": cfg.get("supports_image_generation", False),
+        "supports_video_generation": cfg.get("supports_video_generation", False),
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
         "supports_stream": cfg.get("supports_stream", True),
@@ -1396,11 +1686,14 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
         # 以 Redis TTL 为冷却剩余时间的权威；Redis 不可用或无数据则回退到内存值
-        cooldown_remaining = await RedisLimitBackend.get_account_cooldown_remaining(name, client.username)
+        cooldown_info = await RedisLimitBackend.get_account_cooldown_info(name, client.username)
+        cooldown_remaining = int(cooldown_info["remaining"]) if cooldown_info else 0
         if cooldown_remaining <= 0 and client._cooldown_until > now:
             cooldown_remaining = int(client._cooldown_until - now)
         elif cooldown_remaining > 0:
             client._cooldown_until = now + cooldown_remaining
+            if cooldown_info and cooldown_info.get("reason"):
+                client.cooldown_reason = str(cooldown_info.get("reason") or "")
         in_cooldown = cooldown_remaining > 0
 
         quota_snapshot = {}
@@ -1450,6 +1743,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "priority": client.priority,
             "weight": client.weight,
             "cooldown": in_cooldown,
+            "cooldown_reason": getattr(client, "cooldown_reason", "") or client.disable_reason or client.auth_error or "",
             "cooldown_remaining": cooldown_remaining if in_cooldown else 0,
             "cooldown_until": int(now + cooldown_remaining) if in_cooldown else 0,
             "daily_requests_remaining": daily_requests_remaining,
@@ -1494,6 +1788,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
                 "priority": acc.get("priority", cfg.get("account_priority", 0)),
                 "weight": acc.get("weight", cfg.get("account_weight", 0)),
                 "cooldown": False,
+                "cooldown_reason": acc.get("disable_reason", "账号开关已关闭"),
                 "cooldown_remaining": 0,
             })
     return accounts
@@ -1511,6 +1806,8 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
         "remark": cfg.get("remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
+        "protocol": cfg.get("protocol"),
+        "base_url": cfg.get("base_url"),
         "account_count": len(accounts_cfg),
         "enabled_account_count": len(enabled_accounts),
         "auth_account_count": sum(1 for c in clients if getattr(c.provider, "is_init", lambda: False)()),
@@ -1731,6 +2028,60 @@ async def get_provider_raw_config(name: str, token: str = Header(None, alias="Au
     return await _read_provider_config(name)
 
 
+def _custom_provider_config_from_payload(data: dict) -> dict:
+    return {
+        "enabled": data.get("enabled", True),
+        "type": "custom",
+        "custom_channel": True,
+        "remark": data.get("remark", ""),
+        "protocol": data.get("protocol", "openai"),
+        "base_url": data.get("base_url", ""),
+        "chat_path": data.get("chat_path", ""),
+        "models_path": data.get("models_path", "/v1/models"),
+        "image_path": data.get("image_path", "/v1/images/generations"),
+        "video_path": data.get("video_path", "/v1/videos/generations"),
+        "supports_stream": data.get("supports_stream", True),
+        "auto_update_models": data.get("auto_update_models", True),
+        "timeout": data.get("timeout", 600),
+        "account_priority": data.get("account_priority", 0),
+        "account_weight": data.get("account_weight", 0),
+        "health_check": data.get("health_check", {"enabled": False, "interval_minutes": 30, "test_model": ""}),
+        "balance": data.get("balance", {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30}),
+        "client_preset": data.get("client_preset", "none"),
+        "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
+        "accounts": [_normalize_account_proxy_ref(a, _read_proxies()) for a in data.get("accounts", []) if isinstance(a, dict)],
+    }
+
+
+async def _fetch_unsaved_custom_provider_models(data: dict) -> list[dict]:
+    cfg = _custom_provider_config_from_payload(data)
+    base_url = (cfg.get("base_url") or "").strip()
+    if not base_url:
+        raise HTTPException(status_code=400, detail="base_url 必填")
+    accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict) and (a.get("password") or a.get("api_key") or a.get("key"))]
+    if not accounts:
+        raise HTTPException(status_code=400, detail="至少需要填写一个账号 API Key")
+    acc = _runtime_accounts([accounts[0]])[0]
+    extra = {k: v for k, v in _provider_extra(data.get("name") or "custom-preview", cfg).items() if k != "proxies"}
+    provider = CustomProvider(
+        username=acc.get("username") or "preview",
+        password=acc.get("password") or acc.get("api_key") or acc.get("key") or "",
+        proxy=acc.get("proxy"),
+        **extra,
+    )
+    models = await provider.fetch_upstream_model_list()
+    if not models:
+        fetch_err = getattr(provider, "_last_fetch_models_error", "") or ""
+        raise HTTPException(status_code=502, detail=f"上游模型列表获取失败: {fetch_err}" if fetch_err else "上游模型列表为空")
+    return models
+
+
+@router.post("/custom-providers/detect")
+async def detect_custom_provider_input(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return await _detect_quick_custom_provider(data.get("raw", ""))
+
+
 @router.post("/custom-providers")
 async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -1742,30 +2093,30 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
     if not data.get("accounts"):
         raise HTTPException(status_code=400, detail="自定义渠道必须至少添加一个账号")
 
-    cfg = {
-        "enabled": data.get("enabled", True),
-        "type": "custom",
-        "custom_channel": True,
-        "remark": data.get("remark", ""),
-        "protocol": data.get("protocol", "openai"),
-        "base_url": data.get("base_url", ""),
-        "chat_path": data.get("chat_path", ""),
-        "models_path": data.get("models_path", "/v1/models"),
-        "supports_stream": data.get("supports_stream", True),
-        "auto_update_models": data.get("auto_update_models", True),
-        "timeout": data.get("timeout", 600),
-        "account_priority": data.get("account_priority", 0),
-        "account_weight": data.get("account_weight", 0),
-        "health_check": data.get("health_check", {"enabled": True, "interval_minutes": 30, "test_model": ""}),
-        "balance": data.get("balance", {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30}),
-        "client_preset": data.get("client_preset", "none"),
-        "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
-        "accounts": data.get("accounts", []),
-    }
+    cfg = _custom_provider_config_from_payload(data)
     await _write_provider_config(name, cfg)
     await _load_provider_runtime(name, cfg)
     await _log_operation(token, "create_provider", "provider", name, None, cfg)
     return {"ok": True, "name": name}
+
+
+@router.post("/custom-providers/upstream-models")
+async def preview_custom_provider_upstream_models(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    models = await _fetch_unsaved_custom_provider_models(data)
+    upstream_models = []
+    for model in models:
+        upstream_id = (model.get("id") or "").strip()
+        if not upstream_id:
+            continue
+        upstream_models.append({
+            "upstream_model_id": upstream_id,
+            "name": model.get("name") or upstream_id,
+            "tracked": False,
+            "current_model_id": upstream_id,
+            "raw": model.get("raw"),
+        })
+    return {"ok": True, "provider": data.get("name") or "custom-preview", "upstream_models": upstream_models, "models": upstream_models}
 
 
 @router.get("/custom-providers")
@@ -1796,7 +2147,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
             await ModelClientPool.refresh_models()
         else:
             cfg = await _read_provider_config(name)
-            pool.add_accounts(cfg.get("accounts", []), _provider_rpm(cfg), _provider_extra(name, cfg))
+            pool.add_accounts(_runtime_accounts(cfg.get("accounts", [])), _provider_rpm(cfg), _provider_extra(name, cfg))
             asyncio.create_task(_init_pool_and_refresh_models(pool))
     return {"ok": True}
 
@@ -1829,7 +2180,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
     payload = data.get("models")
     if not isinstance(payload, list):
         raise HTTPException(status_code=400, detail="models 必须是数组")
-    rows: list[tuple[str, str]] = []
+    rows: list[dict] = []
     seen: set[str] = set()
     for item in payload:
         if not isinstance(item, dict):
@@ -1839,9 +2190,17 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
             continue
         seen.add(upstream_id)
         model_id = (item.get("model_id") or "").strip() or upstream_id
-        rows.append((upstream_id, model_id))
+        rows.append({
+            "upstream_model_id": upstream_id,
+            "model_id": model_id,
+            "max_tokens": item.get("max_tokens"),
+            "account_tpm": item.get("account_tpm"),
+            "thinking_mode": item.get("thinking_mode"),
+            "thinking_max_tokens": item.get("thinking_max_tokens"),
+            "extra_config": item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {},
+        })
     await PostgresClient.bulk_replace_provider_models(name, rows)
-    asyncio.create_task(ModelClientPool.refresh_models())
+    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
     return {"ok": True, "count": len(rows)}
 
 
@@ -1853,8 +2212,17 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
     if not upstream_id:
         raise HTTPException(status_code=400, detail="upstream_model_id 必填")
     model_id = (data.get("model_id") or "").strip() or upstream_id
-    await PostgresClient.upsert_provider_model(name, upstream_id, model_id)
-    asyncio.create_task(ModelClientPool.refresh_models())
+    await PostgresClient.upsert_provider_model(
+        name,
+        upstream_id,
+        model_id,
+        max_tokens=data.get("max_tokens"),
+        account_tpm=data.get("account_tpm"),
+        thinking_mode=data.get("thinking_mode"),
+        thinking_max_tokens=data.get("thinking_max_tokens"),
+        extra_config=data.get("extra_config") if isinstance(data.get("extra_config"), dict) else {},
+    )
+    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
     return {"ok": True}
 
 
@@ -1862,7 +2230,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
 async def delete_provider_model_endpoint(name: str, upstream_model_id: str, authorization: Optional[str] = Header(None)):
     await _require_admin(authorization)
     ok = await PostgresClient.delete_provider_model(name, upstream_model_id)
-    asyncio.create_task(ModelClientPool.refresh_models())
+    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
     return {"ok": ok}
 
 
@@ -1942,7 +2310,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
     cfg = await _read_provider_config(name)
     changed_keys: set[str] = set()
     for key in (
-        "remark", "protocol", "base_url", "chat_path", "models_path",
+        "remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path",
         "account_priority", "account_weight", "supports_stream", "auto_update_models",
         "timeout", "health_check", "balance", "client_preset", "rate_limit"
     ):
@@ -1969,6 +2337,7 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     data.setdefault("switch", True)
+    data = _normalize_account_proxy_ref(data, _read_proxies())
     cfg.setdefault("accounts", []).append(data)
     await _write_provider_config(name, cfg)
 
@@ -1981,6 +2350,7 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
 async def update_account(name: str, username: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
+    data = _normalize_account_proxy_ref(data, _read_proxies())
     for i, acc in enumerate(cfg.get("accounts", [])):
         if acc.get("username") == username:
             cfg["accounts"][i] = data
@@ -2040,6 +2410,15 @@ async def check_provider_accounts(name: str, authorization: Optional[str] = Head
     return {"ok": True, "message": "账号状态检查已触发，请稍后刷新查看结果"}
 
 
+def _format_admin_error(error) -> str:
+    if isinstance(error, dict):
+        nested = error.get("error")
+        if isinstance(nested, dict):
+            return str(nested.get("message") or nested.get("detail") or nested)
+        return str(error.get("message") or error.get("detail") or error)
+    return str(error or "")
+
+
 @router.post("/providers/{name}/accounts/test")
 async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -2060,7 +2439,6 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             "model": model,
             "messages": test_messages,
             "stream": stream,
-            "max_tokens": 8,
         }
         log_data = {
             "request_id": f"req_{uuid.uuid4().hex[:12]}",
@@ -2075,6 +2453,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             "request_body": test_request_body,
         }
         upstream_headers: dict = {}
+        upstream_request_headers: dict = {}
         router_request_body: dict | None = None
         router_response_body = None
         first_token_ms: int | None = None
@@ -2104,6 +2483,15 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     if status:
                         log_data["upstream_status"] = str(status)
 
+                def _router_request_headers_callback(headers):
+                    upstream_request_headers.clear()
+                    if isinstance(headers, dict):
+                        sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
+                        upstream_request_headers.update({
+                            str(k): "***" if any(part in str(k).lower() for part in sensitive_parts) else str(v)
+                            for k, v in headers.items()
+                        })
+
                 def _router_request_body_callback(payload):
                     nonlocal router_request_body
                     router_request_body = payload
@@ -2113,8 +2501,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     router_response_body = payload
 
                 chat_kwargs = {
-                    "max_tokens": 8,
                     "response_headers_callback": _response_headers_callback,
+                    "router_request_headers_callback": _router_request_headers_callback,
                     "router_request_body_callback": _router_request_body_callback,
                     "router_response_body_callback": _router_response_body_callback,
                 }
@@ -2161,6 +2549,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 log_data.update({"success": True, "status": "ok", "response_body": response_body})
                 if upstream_headers:
                     log_data["response_headers"] = dict(upstream_headers)
+                if upstream_request_headers:
+                    log_data["router_request_headers"] = dict(upstream_request_headers)
                 if router_request_body is not None:
                     log_data["router_request_body"] = router_request_body
                 if router_response_body is not None:
@@ -2178,19 +2568,21 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             error_info = {"username": c.username, "ok": False}
             if hasattr(e, 'status_code'):
                 error_info["status_code"] = e.status_code
-                error_info["error"] = getattr(e, 'detail', str(e)) or str(e)
+                error_info["error"] = _format_admin_error(getattr(e, 'detail', str(e)) or str(e))
             elif hasattr(e, 'status'):
                 error_info["status_code"] = e.status
-                error_info["error"] = getattr(e, 'message', str(e)) or str(e)
+                error_info["error"] = _format_admin_error(getattr(e, 'message', str(e)) or str(e))
             else:
-                error_info["error"] = str(e)
+                error_info["error"] = _format_admin_error(str(e))
             error_info["duration_ms"] = int((time.time() - start_time) * 1000)
             results.append(error_info)
-            log_data.update({"response_body": error_info, "error": error_info.get("error")})
+            log_data.update({"response_body": error_info, "error": error_info.get("error"), "upstream_status": str(error_info.get("status_code")) if error_info.get("status_code") else log_data.get("upstream_status")})
         finally:
             log_data["duration_ms"] = int((time.time() - start_time) * 1000)
             if upstream_headers and "response_headers" not in log_data:
                 log_data["response_headers"] = dict(upstream_headers)
+            if upstream_request_headers and "router_request_headers" not in log_data:
+                log_data["router_request_headers"] = dict(upstream_request_headers)
             if router_request_body is not None and "router_request_body" not in log_data:
                 log_data["router_request_body"] = router_request_body
             if router_response_body is not None and "router_response_body" not in log_data:
@@ -2296,7 +2688,7 @@ async def clear_account_cooldown(name: str, username: str, token: str = Header(N
 @router.get("/config/proxies")
 async def get_proxies(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    return _read_json(CONFIG_FILE).get("proxies", [])
+    return _normalize_proxies(_read_json(CONFIG_FILE).get("proxies", []))
 
 
 @router.put("/config/proxies")
@@ -2304,13 +2696,10 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
     """全量更新代理池 [{name, url}]"""
     await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
-    # 基本校验
-    for item in data:
-        if not item.get("name") or not item.get("url"):
-            raise HTTPException(status_code=400, detail="代理配置必须包含 name 和 url")
-    cfg["proxies"] = data
+    proxies = _normalize_proxies(data)
+    cfg["proxies"] = proxies
     _write_json(CONFIG_FILE, cfg)
-    return {"ok": True, "count": len(data)}
+    return {"ok": True, "count": len(proxies)}
 
 
 # ==================== 最近请求日志 ====================

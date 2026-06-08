@@ -3,7 +3,6 @@ import os
 import secrets
 from pathlib import Path
 from typing import Optional
-
 from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
 
@@ -17,6 +16,37 @@ DEFAULT_SELECTION_STRATEGY = "sequential"
 
 class Config:
     """配置管理"""
+
+    @classmethod
+    def reload(cls) -> dict:
+        """兼容管理端写配置后的同步刷新；当前配置存储本身维护缓存。"""
+        if hasattr(CONFIG_STORE, "refresh_cache"):
+            try:
+                import asyncio
+                asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    asyncio.run(CONFIG_STORE.refresh_cache())
+                except Exception:
+                    pass
+        return cls._load()
+
+    @classmethod
+    async def reload_async(cls) -> dict:
+        """兼容管理端写配置后的异步刷新。"""
+        if hasattr(CONFIG_STORE, "refresh_cache"):
+            await CONFIG_STORE.refresh_cache()
+        return await CONFIG_STORE.read_main_async() if hasattr(CONFIG_STORE, "read_main_async") else cls._load()
+
+    @classmethod
+    async def refresh_api_keys_cache(cls) -> None:
+        """API Key 现在直接读 DB；保留刷新入口供 admin/db 写路径调用。"""
+        return None
+
+    @classmethod
+    async def refresh_model_routing_cache(cls) -> None:
+        """模型路由/分组现在直接读 DB；保留刷新入口供 admin/db 写路径调用。"""
+        return None
 
     @classmethod
     def _load(cls) -> dict:

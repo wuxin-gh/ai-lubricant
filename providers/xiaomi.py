@@ -346,21 +346,12 @@ class XiaomiProvider(BaseProvider):
                     }
 
             elif event_type == "usage":
-                # 小米返回 token usage 信息
-                prompt_tokens = event_data.get("promptTokens", 0)
-                completion_tokens = event_data.get("completionTokens", 0)
-                total_tokens = event_data.get("totalTokens", 0)
-                logger.debug(f"[Xiaomi.usage] conv_id={conversation_id}, prompt={prompt_tokens}, "
-                             f"completion={completion_tokens}, total={total_tokens}")
+                logger.debug(f"[Xiaomi.usage] conv_id={conversation_id}, usage={event_data}")
                 yield {
                     "content": "",
                     "thinking": "",
                     "tool_calls": [],
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens
-                    }
+                    "usage": event_data,
                 }
 
         # 完成对话并异步删除

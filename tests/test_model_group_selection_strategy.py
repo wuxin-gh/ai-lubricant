@@ -183,6 +183,7 @@ def _setup_two_members_two_accounts(monkeypatch, strategy):
     _patch_group(monkeypatch, strategy)
     import rate_limiter
     monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
     monkeypatch.setattr(ModelClientPool, "_model_routes", {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
@@ -202,7 +203,37 @@ async def _async_true():
     return True
 
 
-def test_sequential_strategy_picks_first_member_first(monkeypatch):
+def test_media_operation_filters_chat_only_provider(monkeypatch):
+    _patch_group(monkeypatch, "sequential")
+    import rate_limiter
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({"output_modalities": ["image"], "capabilities": {"image_generation": True}}, True)))
+    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+        "m2": [{"provider": "p2", "upstream_model_id": "m2"}],
+    })
+    pool1 = type("Pool", (), {})()
+    pool2 = type("Pool", (), {})()
+    chat_only = _StubAccountClient("u1")
+    image_account = _StubAccountClient("u2")
+    chat_only.provider = type("ChatOnly", (), {"PROVIDER_NAME": "p1"})()
+    image_account.provider = type("ImageProvider", (), {"PROVIDER_NAME": "p2", "supports_image_generation": True, "generate_image": lambda self: None})()
+    pool1.clients = [chat_only]
+    pool2.clients = [image_account]
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool1, "p2": pool2})
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+    monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
+    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
+
+    import asyncio
+    _, provider_name, client = asyncio.run(
+        ModelClientPool._get_available_client_with_provider("g1", messages=[], operation="image_generation")
+    )
+
+    assert provider_name == "p2"
+    assert client.username == "u2"
+
     a1, a2 = _setup_two_members_two_accounts(monkeypatch, "sequential")
     monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 0))
     monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))

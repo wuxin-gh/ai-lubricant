@@ -23,7 +23,9 @@ from message_utils import (
     _merge_tool_calls,
     convert_stream_to_responses,
     openai_to_responses_response,
+    iter_sse_payloads,
 )
+from usage_utils import normalize_usage
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
 from limits import ProviderLimitState
 
@@ -85,6 +87,7 @@ class BaseProvider(ABC):
     # 周期任务是否拉取该渠道的上游模型列表。非自定义渠道默认 True，
     # 自定义渠道由 CustomProvider.__init__ 从配置读取（默认 False）。
     auto_update_models: bool = True
+    is_custom_providers: bool = False
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
@@ -142,6 +145,14 @@ class BaseProvider(ABC):
         if inspect.isawaitable(result):
             await result
 
+    async def record_router_request_headers(self, headers, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("router_request_headers_callback")
+        if not callback:
+            return
+        result = callback(dict(headers or {}))
+        if inspect.isawaitable(result):
+            await result
+
     async def record_router_request_body(self, body, kwargs: dict | None = None) -> None:
         callback = (kwargs or {}).get("router_request_body_callback")
         if not callback:
@@ -173,6 +184,49 @@ class BaseProvider(ABC):
             val = kwargs.get(key)
             if val is not None:
                 payload[key_map.get(key, key)] = val
+
+    def format_openai_usage(self, usage: dict | None) -> dict | None:
+        if not isinstance(usage, dict):
+            return None
+        normalized = normalize_usage(usage)
+        if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0:
+            return dict(usage) if self.is_custom_providers else None
+        result = {
+            "prompt_tokens": normalized["prompt_tokens"],
+            "completion_tokens": normalized["completion_tokens"],
+            "total_tokens": normalized["total_tokens"],
+        }
+        if normalized["cached_tokens"] or normalized["cache_creation_tokens"]:
+            result["prompt_tokens_details"] = {
+                "cached_tokens": normalized["cached_tokens"],
+                "cache_creation_input_tokens": normalized["cache_creation_tokens"],
+            }
+        if normalized["reasoning_tokens"]:
+            result["completion_tokens_details"] = {"reasoning_tokens": normalized["reasoning_tokens"]}
+        result["cached_tokens"] = normalized["cached_tokens"]
+        result["cache_creation_tokens"] = normalized["cache_creation_tokens"]
+        result["reasoning_tokens"] = normalized["reasoning_tokens"]
+        return result
+
+    def format_openai_response(self, response: dict | None) -> dict | None:
+        if not isinstance(response, dict) or self.is_custom_providers:
+            return response
+        result = dict(response)
+        usage = self.format_openai_usage(result.get("usage"))
+        if usage is not None:
+            result["usage"] = usage
+        return result
+
+    def format_openai_stream_chunk(self, chunk):
+        if self.is_custom_providers or not isinstance(chunk, dict):
+            return chunk
+        result = dict(chunk)
+        usage = self.format_openai_usage(result.get("usage"))
+        if usage is not None:
+            result["usage"] = usage
+        elif "usage" in result:
+            result.pop("usage", None)
+        return result
 
     # ==================== 认证相关 ====================
     @abstractmethod
@@ -214,6 +268,12 @@ class BaseProvider(ABC):
         if raw is not None:
             item["raw"] = raw
         return item
+
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持图片生成")
+
+    async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持视频生成")
 
     # ==================== 聊天接口 ====================
     async def chat(
@@ -286,6 +346,7 @@ class BaseProvider(ABC):
                         yield role_chunk
 
                     chunk_count += 1
+                    chunk = self.format_openai_stream_chunk(chunk)
                     if isinstance(chunk, dict):
                         thinking = chunk.get("thinking", "")
                         content = chunk.get("content", "")
@@ -481,7 +542,7 @@ class BaseProvider(ABC):
 
         else:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
-            yield result
+            yield self.format_openai_response(result)
 
     @abstractmethod
     async def _do_stream_chat(
@@ -689,8 +750,11 @@ class BaseProvider(ABC):
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
         response_headers_callback = kwargs.pop('response_headers_callback', None)
+        router_request_headers_callback = kwargs.pop('router_request_headers_callback', None)
         router_request_body_callback = kwargs.pop('router_request_body_callback', None)
         router_response_body_callback = kwargs.pop('router_response_body_callback', None)
+        if router_request_headers_callback:
+            await self.record_router_request_headers(headers, {"router_request_headers_callback": router_request_headers_callback})
         if router_request_body_callback:
             request_body = {k: v for k, v in kwargs.items() if k in ("json", "data", "params")}
             await self.record_router_request_body(request_body, {"router_request_body_callback": router_request_body_callback})
@@ -766,21 +830,14 @@ class BaseProvider(ABC):
 
     @staticmethod
     def openai_sse_completed(event_str: str) -> bool:
-        try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
-                    continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]":
+        for event in iter_sse_payloads(event_str):
+            if event == "[DONE]":
+                return True
+            if not isinstance(event, dict):
+                continue
+            for choice in event.get("choices", []) or []:
+                if choice.get("finish_reason"):
                     return True
-                if not line_data:
-                    continue
-                event = json.loads(line_data)
-                for choice in event.get("choices", []) or []:
-                    if choice.get("finish_reason"):
-                        return True
-        except (AttributeError, json.JSONDecodeError, ValueError):
-            return False
         return False
 
     @staticmethod
@@ -801,14 +858,9 @@ class BaseProvider(ABC):
         tool_calls = []
 
         try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
+            for event in iter_sse_payloads(event_str):
+                if event == "[DONE]" or not isinstance(event, dict):
                     continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]" or not line_data:
-                    continue
-
-                event = json.loads(line_data)
 
                 # Qwen 格式
                 if "data" in event and isinstance(event["data"], dict):

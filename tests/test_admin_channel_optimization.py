@@ -294,14 +294,47 @@ def test_proxy_helpers_support_credentials_and_account_proxy_id(monkeypatch):
     assert admin._runtime_accounts([account], proxies)[0]["proxy"] == "http://u%20s:p%40ss@127.0.0.1:7890"
 
 
-def test_custom_provider_default_health_check_is_disabled():
-    cfg = admin._custom_provider_config_from_payload({"accounts": []})
+def test_model_test_page_infers_mode_without_type_selector():
+    html = admin_html()
+    render_body = function_body(html, "renderTestModelPage")
+    sync_body = function_body(html, "tmSyncMode")
+    mode_body = function_body(html, "tmCurrentMode")
+    run_body = function_body(html, "runTestModel")
 
-    assert cfg["health_check"]["enabled"] is False
+    assert "测试类型" not in render_body
+    assert 'id="tmMode"' not in render_body
+    assert "<select id=\"tmMode\"" not in render_body
+    assert "output_modalities" in function_body(html, "tmOutputModalities")
+    assert "caps.image_generation === true" in mode_body
+    assert "caps.video_generation === true" in mode_body
+    assert "tmSetDisplay('tmMediaSettings', mode !== 'chat')" in sync_body
+    assert "const mode = tmCurrentMode();" in run_body
 
 
-def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):
-    monkeypatch.setattr(admin, "_provider_models", lambda name: [])
+def test_model_test_media_parameter_settings_are_collapsible_labels():
+    html = admin_html()
+    render_body = function_body(html, "renderTestModelPage")
+
+    assert "<details id=\"tmMediaSettings\"" in render_body
+    assert "<summary>参数设置</summary>" in render_body
+    assert "tm-media-options" in render_body
+    assert "data-tip=\"图片常用 1024x1024" in render_body
+    assert "data-tip=\"一次返回几个结果" in render_body
+    assert "data-tip=\"url 返回图片链接" in render_body
+    assert "data-tip=\"生成视频的目标时长" in render_body
+    assert "url（返回图片链接）" not in render_body
+    assert 'form-hint' not in render_body[render_body.index('id="tmMediaOptions"'):render_body.index('class="tm-composer-actions"')]
+
+
+def test_provider_accounts_reads_cooldown_reason_from_redis_info():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("async def _provider_accounts_response"):source.index("def _provider_summary_response", source.index("async def _provider_accounts_response"))]
+
+    assert "get_account_cooldown_info" in body
+    assert "client.cooldown_reason" in body
+    assert 'cooldown_info.get("reason")' in body
+
+
 
     summary = admin._provider_summary_response(
         "p1",

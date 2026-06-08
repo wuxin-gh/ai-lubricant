@@ -16,17 +16,19 @@ def usage_value(usage: dict, *keys: str) -> int:
 
 def normalize_usage(usage: dict | None) -> dict:
     usage = usage or {}
-    prompt = usage_value(usage, "prompt_tokens", "input_tokens")
-    completion = usage_value(usage, "completion_tokens", "output_tokens")
+    native_usage = usage.get("nativeUsage") if isinstance(usage.get("nativeUsage"), dict) else {}
+    source = {**native_usage, **usage}
+    prompt = usage_value(source, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
+    completion = usage_value(source, "completion_tokens", "output_tokens", "completionTokens", "outputTokens")
     cached = usage_value(
-        usage,
+        source,
         "cached_tokens",
         "cache_read_input_tokens",
         "prompt_tokens_details.cached_tokens",
         "input_tokens_details.cached_tokens",
     )
     cache_creation = usage_value(
-        usage,
+        source,
         "cache_creation_tokens",
         "cache_creation_input_tokens",
         "prompt_tokens_details.cache_creation_input_tokens",
@@ -35,7 +37,7 @@ def normalize_usage(usage: dict | None) -> dict:
         "input_tokens_details.cache_creation_input_tokens",
     )
     reasoning = usage_value(
-        usage,
+        source,
         "reasoning_tokens",
         "completion_tokens_details.reasoning_tokens",
         "output_tokens_details.reasoning_tokens",
