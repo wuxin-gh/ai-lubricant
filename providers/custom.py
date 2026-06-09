@@ -131,6 +131,30 @@ class CustomProvider(BaseProvider):
         "prompt_cache_key", "client_metadata",
     )
 
+    OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "user",
+    )
+
+    OPENAI_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "user",
+    )
+
+    ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+    )
+
+    RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "user",
+    )
+
+    RESPONSES_FROM_OPENAI_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "store", "user",
+    )
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.protocol = kwargs.get("protocol", "openai").lower()
@@ -472,7 +496,15 @@ class CustomProvider(BaseProvider):
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
             return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=False)
-        return self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, stream, **kwargs))
+        if kwargs.get("_from_responses"):
+            payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        else:
+            payload_kwargs = kwargs
+            apply_defaults = True
+        openai_payload = self._build_openai_payload(model_id, messages, stream, **payload_kwargs, _skip_client_preset_body=True)
+        data = self._openai_request_to_anthropic({**openai_payload, "_skip_client_preset_body": True})
+        return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=apply_defaults)
 
     async def _anthropic_passthrough_stream(self, model_id: str, body: dict, **kwargs):
         """同协议原始 SSE 直通（流式）。
@@ -1073,8 +1105,16 @@ class CustomProvider(BaseProvider):
             "messages": messages,
             "stream": stream,
         }
-        self._copy_present(kwargs, payload, self.OPENAI_PAYLOAD_KEYS)
+        if kwargs.get("_from_anthropic"):
+            payload_keys = self.OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS
+        elif kwargs.get("_from_responses"):
+            payload_keys = self.OPENAI_FROM_RESPONSES_PAYLOAD_KEYS
+        else:
+            payload_keys = self.OPENAI_PAYLOAD_KEYS
+        self._copy_present(kwargs, payload, payload_keys)
         if kwargs.get("_skip_client_preset_body"):
+            return payload
+        if kwargs.get("_from_anthropic") or kwargs.get("_from_responses"):
             return payload
         return self._apply_client_preset_body(payload, "chat", kwargs.get("client_type"))
 
@@ -1085,8 +1125,17 @@ class CustomProvider(BaseProvider):
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
             return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=False)
-        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, kwargs)
-        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"))
+        if kwargs.get("_from_anthropic"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        elif kwargs.get("_from_openai"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_OPENAI_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        else:
+            payload_kwargs = kwargs
+            apply_defaults = True
+        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, payload_kwargs)
+        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=apply_defaults)
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
         system_parts = []
@@ -1178,7 +1227,7 @@ class CustomProvider(BaseProvider):
         headers["x-codex-turn-metadata"] = json.dumps(turn_metadata, ensure_ascii=False, separators=(",", ":"))
         return headers
 
-    def _headers(self, endpoint: str | None = None) -> dict:
+    def _headers(self, endpoint: str | None = None, apply_preset: bool = True) -> dict:
         headers = {
             "Content-Type": "application/json",
         }
@@ -1187,8 +1236,11 @@ class CustomProvider(BaseProvider):
             headers["anthropic-version"] = "2023-06-01"
         else:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        preset = dict(self.CLIENT_PRESETS.get(self._effective_client_preset(endpoint)) or {})
-        if self._effective_client_preset(endpoint) == "codex-cli":
+        if not apply_preset:
+            return headers
+        preset_name = self._effective_client_preset(endpoint)
+        preset = dict(self.CLIENT_PRESETS.get(preset_name) or {})
+        if preset_name == "codex-cli":
             preset = self._codex_headers(preset)
         for k, v in preset.items():
             if k.lower() == "anthropic-beta" and headers.get("anthropic-beta"):
@@ -1217,8 +1269,8 @@ class CustomProvider(BaseProvider):
             flags.append("code-execution-2025-05-22")
         return ",".join(flags)
 
-    def _anthropic_headers(self, data: dict) -> dict:
-        headers = self._headers("anthropic")
+    def _anthropic_headers(self, data: dict, apply_preset: bool = True) -> dict:
+        headers = self._headers("anthropic", apply_preset=apply_preset)
         if self.protocol != "anthropic":
             return headers
         beta = self._anthropic_beta_for_payload(data)
