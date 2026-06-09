@@ -25,7 +25,7 @@ from message_utils import (
     iter_sse_payloads,
 )
 from usage_utils import normalize_usage
-from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
+from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
 from limits import ProviderLimitState
 
 
@@ -335,7 +335,6 @@ class BaseProvider(ABC):
             seen_finish_output = False
             seen_usage_output = False
             seen_done_output = False
-            pending_content = ""   # 内容缓冲，用于处理跨 chunk 的工具调用起始标签
             chunk_count = 0  # 统计从渠道收到的 chunk 数
             role_sent = False
 
@@ -421,44 +420,12 @@ class BaseProvider(ABC):
                             yield tc
 
                         if content:
-                            if kwargs.get("tools"):
-                                pending_content += content
-                                prefix, complete_blocks, remaining = extract_complete_tool_calls(pending_content)
-                                if complete_blocks:
-                                    pending_content = remaining
-                                    if prefix and not full_tool_calls:
-                                        full_content += prefix
-                                        tc = make_openai_chunk(completion_id, model_id,
-                                                                {"content": prefix}, None)
-                                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_before_tool, len={len(prefix)}")
-                                        yield tc
-                                    for block in complete_blocks:
-                                        _, parsed = parse_tool_calls_from_content(block)
-                                        if parsed:
-                                            full_tool_calls.extend(parsed)
-                                            tc = make_openai_chunk(completion_id, model_id,
-                                                                    {"tool_calls": parsed}, None)
-                                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_stream, count={len(parsed)}")
-                                            yield tc
-                                        else:
-                                            full_content += block
-                                            logger.info(f"[Base.stream_tool_parse_miss] completion_id={completion_id}, len={len(block)}")
-                                elif find_tool_call_start(pending_content) < 0 and len(pending_content) > 4096:
-                                    if full_tool_calls:
-                                        full_content += pending_content
-                                        pending_content = ""
-                                        continue
-                                    full_content += pending_content
-                                    tc = make_openai_chunk(completion_id, model_id,
-                                                            {"content": pending_content}, None)
-                                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_flush, len={len(pending_content)}")
-                                    yield tc
-                                    pending_content = ""
-                            else:
-                                full_content += content
-                                tc = make_openai_chunk(completion_id, model_id,
-                                                        {"content": content}, None)
-                                yield tc
+                            # 客户端输出不能因为服务端内部 tools 解析/统计而被缓存或重排。
+                            # 上游给了 content，就立即按目标协议输出；full_content 只作为日志/统计副本。
+                            full_content += content
+                            tc = make_openai_chunk(completion_id, model_id,
+                                                    {"content": content}, None)
+                            yield tc
 
                         if chunk_finish_reason and not seen_finish_output:
                             finish_str = str(chunk_finish_reason)
@@ -506,71 +473,8 @@ class BaseProvider(ABC):
                 logger.error(f"[Base.stream_error] completion_id={completion_id}, error={type(e).__name__}: {e}")
                 raise
 
-            # 流结束后处理剩余内容缓冲
-            if pending_content:
-                _, parsed = parse_tool_calls_from_content(pending_content)
-                if parsed:
-                    full_tool_calls.extend(parsed)
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"tool_calls": parsed}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_parsed_drain, count={len(parsed)}")
-                    yield tc
-                else:
-                    full_content += pending_content
-                    if not full_tool_calls:
-                        tc = make_openai_chunk(completion_id, model_id,
-                                                {"content": pending_content}, None)
-                        logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_pending_drain, len={len(pending_content)}")
-                        yield tc
-
-            # 对未使用文本式工具的渠道，从累积内容做兜底解析
-            if not full_tool_calls and full_content:
-                _, parsed_tool_calls = self.parse_tool_calls(full_content)
-                if parsed_tool_calls:
-                    full_tool_calls.extend(parsed_tool_calls)
-                    logger.info(f"[BaseProvider.chat] completion_id={completion_id}, "
-                                f"parsed_tool_calls_count={len(parsed_tool_calls)}, "
-                                f"tool_names={[tc['function']['name'] for tc in parsed_tool_calls]}")
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"tool_calls": parsed_tool_calls}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_fallback_parse, count={len(parsed_tool_calls)}")
-                    yield tc
-
-            # 对声明需要流式工具调用兜底的渠道，使用非流式结果兜底解析 tool_calls
-            if not full_tool_calls and kwargs.get("tools") and getattr(self, "NEEDS_STREAM_TOOL_FALLBACK", False):
-                logger.warning(f"[BaseProvider.chat.tool_fallback_needed] completion_id={completion_id}, "
-                               f"provider={self.PROVIDER_NAME}, tools_count={len(kwargs.get('tools') or [])}, "
-                               f"content_len={len(full_content)}")
-                fallback_result = await self._do_non_stream_chat(model_id, messages, **kwargs)
-                fallback_message = (fallback_result or {}).get("choices", [{}])[0].get("message", {})
-                fallback_content = fallback_message.get("content", "")
-                fallback_thinking = fallback_message.get("reasoning_content", "")
-                fallback_tool_calls = fallback_message.get("tool_calls", []) or []
-
-                if fallback_thinking and not full_thinking:
-                    full_thinking = fallback_thinking
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"reasoning_content": fallback_thinking}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=thinking_fallback, len={len(fallback_thinking)}")
-                    yield tc
-
-                if fallback_content and not full_content:
-                    full_content = fallback_content
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"content": fallback_content}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=content_fallback, len={len(fallback_content)}")
-                    yield tc
-
-                if fallback_tool_calls:
-                    full_tool_calls.extend(fallback_tool_calls)
-                    logger.info(f"[BaseProvider.chat.tool_fallback_success] completion_id={completion_id}, "
-                                f"tool_calls_count={len(fallback_tool_calls)}, "
-                                f"tool_names={[tc['function']['name'] for tc in fallback_tool_calls]}")
-                    tc = make_openai_chunk(completion_id, model_id,
-                                            {"tool_calls": fallback_tool_calls}, None)
-                    logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_fallback, count={len(fallback_tool_calls)}")
-                    yield tc
-
+            # 客户端可见的流式输出到这里已经按上游顺序即时发出。
+            # 下面只允许做内部统计/日志，不允许再根据 full_content 解析并向客户端补发内容或工具调用。
             # 结束兜底：正常上游事件已即时输出，这里只补缺失的终止信号。
             finish_reason = upstream_finish_reason or ("tool_calls" if full_tool_calls else "stop")
             logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "

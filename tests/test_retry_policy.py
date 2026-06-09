@@ -289,6 +289,41 @@ def test_stream_partial_tool_call_arguments_are_yielded_immediately():
     ]
 
 
+def test_stream_content_with_tools_is_not_buffered_after_done():
+    class ContentWithToolsProvider(StreamOrderProvider):
+        async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+            yield {"content": "你好！我在。", "thinking": "", "tool_calls": []}
+            yield {"content": "", "thinking": "", "tool_calls": [], "finish_reason": "stop"}
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}}
+            yield {"content": "", "thinking": "", "tool_calls": [], "done": True}
+
+    provider = ContentWithToolsProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat(
+            "m",
+            [{"role": "user", "content": "hi"}],
+            stream=True,
+            tools=[{"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}],
+        )]
+
+    chunks = asyncio.run(collect())
+    events = _stream_json_events(chunks)
+    content_index = next(
+        i for i, event in enumerate(events)
+        if event.get("choices") and event["choices"][0].get("delta", {}).get("content") == "你好！我在。"
+    )
+    finish_index = next(
+        i for i, event in enumerate(events)
+        if event.get("choices") and event["choices"][0].get("finish_reason") == "stop"
+    )
+    done_index = chunks.index("data: [DONE]\n\n")
+    content_chunk_index = next(i for i, chunk in enumerate(chunks) if isinstance(chunk, str) and "你好！我在。" in chunk)
+
+    assert content_index < finish_index
+    assert content_chunk_index < done_index
+
+
 def test_stream_done_is_only_synthesized_when_missing():
     provider = StreamOrderProvider("u", "p")
 
