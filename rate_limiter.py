@@ -672,7 +672,7 @@ class ProviderPool:
         for client in self.clients:
             if client.username == username:
                 client.set_cooldown(seconds)
-                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds))
+                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds, reason))
                 suffix = f"，原因: {reason}" if reason else ""
                 logger.warning(f"[{self.provider_name}] 账号 {username} 已设置 {seconds} 秒冷却{suffix}")
                 break

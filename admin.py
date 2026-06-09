@@ -1374,12 +1374,14 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         now = time.time()
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
-        # 以 Redis TTL 为冷却剩余时间的权威；Redis 不可用或无数据则回退到内存值
-        cooldown_remaining = await RedisLimitBackend.get_account_cooldown_remaining(name, client.username)
-        if cooldown_remaining <= 0 and client._cooldown_until > now:
-            cooldown_remaining = int(client._cooldown_until - now)
-        elif cooldown_remaining > 0:
+        # 冷却状态直接以 Redis TTL 为准，避免内存冷却原因自然过期后残留。
+        cooldown_info = await RedisLimitBackend.get_account_cooldown_info(name, client.username)
+        cooldown_remaining = int(cooldown_info["remaining"]) if cooldown_info else 0
+        cooldown_reason = str(cooldown_info.get("reason") or "") if cooldown_info else ""
+        if cooldown_remaining > 0:
             client._cooldown_until = now + cooldown_remaining
+        else:
+            client._cooldown_until = 0
         in_cooldown = cooldown_remaining > 0
 
         quota_snapshot = {}
@@ -1429,6 +1431,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "priority": client.priority,
             "weight": client.weight,
             "cooldown": in_cooldown,
+            "cooldown_reason": cooldown_reason if in_cooldown else "",
             "cooldown_remaining": cooldown_remaining if in_cooldown else 0,
             "cooldown_until": int(now + cooldown_remaining) if in_cooldown else 0,
             "daily_requests_remaining": daily_requests_remaining,
@@ -1473,6 +1476,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
                 "priority": acc.get("priority", cfg.get("account_priority", 0)),
                 "weight": acc.get("weight", cfg.get("account_weight", 0)),
                 "cooldown": False,
+                "cooldown_reason": "",
                 "cooldown_remaining": 0,
             })
     return accounts
