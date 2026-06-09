@@ -3963,11 +3963,12 @@ async function showRequestLogDetail(id) {
   const upstreamStatus = r.upstream_status || (respHeaders && respHeaders[':status']) || '';
   const upstreamReturnedModel = extractUpstreamReturnedModel(resp, r.upstream_returned_model || '');
   const upstreamReturnedModelHtml = upstreamReturnedModel ? `<div class="kv-row"><span class="key">上游返回模型</span><span class="val" style="font-family:var(--fontM);color:var(--blue)">${esc(upstreamReturnedModel)}</span></div>` : '';
-  const statusCodeHtml = upstreamStatus ? `<div class="kv-row"><span class="key">渠道状态码</span><span class="val">${renderStatusCodeBadge(upstreamStatus)}</span></div>` : '';
+  const statusCodeInlineHtml = upstreamStatus ? `<span style="display:inline-flex;align-items:center;gap:6px;margin-left:8px"><span style="color:var(--text2);font-size:12px">渠道状态码</span>${renderStatusCodeBadge(upstreamStatus)}</span>` : '';
   const clientType = r.client_type || req.client_type || 'unknown';
   const clientHtml = `<div class="kv-row"><span class="key">客户端</span><span class="val"><span class="tag" title="${escAttr(clientType)}" style="background:rgba(105,113,128,.12);color:var(--text2)">${esc(clientTypeLabel(clientType))}</span></span></div>`;
   openModal(`请求详情 #${id}`, `<div style="max-height:60vh;overflow-y:auto;padding-right:8px">
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
+    <div class="kv-row"><span class="key">ID</span><span class="val" style="font-family:var(--fontM)">#${esc(r.id ?? id)}</span></div>
     <div class="kv-row" style="min-width:0"><span class="key">请求 ID</span><span class="val" style="font-family:var(--fontM);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${escAttr(r.request_id||'-')}">${esc(r.request_id||'-')}</span></div>
     <div class="kv-row"><span class="key">父日志 DB</span><span class="val">${r.parent_log_id != null ? `<button class="btn sm ghost" onclick="showRequestLogDetail(${r.parent_log_id})">#${esc(r.parent_log_id)}</button>` : '<span style="color:var(--text2)">顶层</span>'}</span></div>
     <div class="kv-row"><span class="key">渠道</span><span class="val">${providerLinkTag(r.provider_name || '-')}</span></div>
@@ -3980,8 +3981,7 @@ async function showRequestLogDetail(id) {
     <div class="kv-row"><span class="key">用时</span><span class="val">${duration}s (TTFT ${ttft}s)</span></div>
     <div class="kv-row"><span class="key">流式</span><span class="val">${r.stream?'<span class="tag on">是</span>':'<span class="tag off">否</span>'}</span></div>
     ${tokenHtml}
-    ${statusCodeHtml}
-    <div class="kv-row"><span class="key">状态</span><span class="val">${r.success?'<span class="status-badge ok">成功</span>':r.status==='requesting'?'<span class="status-badge warn">请求中</span>':r.status==='cancelled'?'<span class="status-badge off">已取消</span>':r.status==='empty_non_stream'?'<span class="status-badge warn">空响应</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}</span></div>
+    <div class="kv-row"><span class="key">状态</span><span class="val" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${r.success?'<span class="status-badge ok">成功</span>':r.status==='requesting'?'<span class="status-badge warn">请求中</span>':r.status==='cancelled'?'<span class="status-badge off">已取消</span>':r.status==='empty_non_stream'?'<span class="status-badge warn">空响应</span>':'<span class="status-badge err">失败: '+esc(formatLogError(r.error).slice(0,400))+'</span>'}${statusCodeInlineHtml}</span></div>
   </div>
   ${pathHtml ? renderCollapsibleLogSection('请求路径', pathHtml, false, toCopyText({request_id: r.request_id, attempts: attemptsSorted})) : ''}
   ${renderCollapsibleLogSection('请求参数', renderLogJson(req), false, toCopyText(r.request_body))}
