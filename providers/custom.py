@@ -405,19 +405,28 @@ class CustomProvider(BaseProvider):
             if self.openai_sse_completed(event):
                 completed = True
             content, thinking, tool_calls = self.parse_sse_data(event)
-            if content or thinking or tool_calls:
-                has_output = True
-                yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
             usage = self.parse_sse_usage(event)
             if usage:
                 pending_usage = usage
+            done = any(payload == "[DONE]" for payload in iter_sse_payloads(event))
+            if done:
+                completed = True
+            if content or thinking or tool_calls or usage or reason or done:
+                if content or thinking or tool_calls:
+                    has_output = True
+                yield {
+                    "content": content,
+                    "thinking": thinking,
+                    "tool_calls": tool_calls,
+                    "usage": usage,
+                    "finish_reason": reason,
+                    "done": done,
+                }
         if kwargs.get("stream_incomplete_error_enabled", True):
             if not completed:
                 raise IncompleteStreamError("upstream stream ended before [DONE] or finish_reason")
             if not has_output and finish_reason == "stop" and _completion_tokens(pending_usage) <= 0:
                 raise IncompleteStreamError("upstream stream completed with empty output and zero completion tokens")
-        if pending_usage:
-            yield {"content": "", "thinking": "", "tool_calls": [], "usage": pending_usage, "finish_reason": finish_reason}
 
     def _parse_json_response(self, text: str):
         try:

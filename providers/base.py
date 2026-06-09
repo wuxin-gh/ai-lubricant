@@ -20,7 +20,6 @@ from message_utils import (
     generate_completion_id,
     combine_messages,
     MESSAGE_TAG_GUIDE,
-    _merge_tool_calls,
     convert_stream_to_responses,
     openai_to_responses_response,
     iter_sse_payloads,
@@ -331,9 +330,11 @@ class BaseProvider(ABC):
             full_content = ""
             full_thinking = ""
             full_tool_calls = []
-            stream_tool_calls = []
             full_usage = None  # 收集 usage 信息
             upstream_finish_reason = None  # 保留上游明确返回的结束原因
+            seen_finish_output = False
+            seen_usage_output = False
+            seen_done_output = False
             pending_content = ""   # 内容缓冲，用于处理跨 chunk 的工具调用起始标签
             chunk_count = 0  # 统计从渠道收到的 chunk 数
             role_sent = False
@@ -371,6 +372,22 @@ class BaseProvider(ABC):
                         yield role_chunk
 
                     chunk_count += 1
+                    if isinstance(chunk, str):
+                        for payload in iter_sse_payloads(chunk):
+                            if payload == "[DONE]":
+                                seen_done_output = True
+                            elif isinstance(payload, dict):
+                                if isinstance(payload.get("usage"), dict):
+                                    full_usage = payload["usage"]
+                                    seen_usage_output = True
+                                for choice in payload.get("choices", []) or []:
+                                    reason = choice.get("finish_reason")
+                                    if reason:
+                                        upstream_finish_reason = str(reason)
+                                        seen_finish_output = True
+                        yield chunk
+                        continue
+
                     chunk = self.format_channel_stream_chunk(chunk)
                     if isinstance(chunk, dict):
                         thinking = chunk.get("thinking", "")
@@ -381,9 +398,11 @@ class BaseProvider(ABC):
                         if chunk_finish_reason:
                             upstream_finish_reason = str(chunk_finish_reason)
 
+                        chunk_done = bool(chunk.get("done") or chunk.get("_done"))
+
                         full_thinking += thinking
 
-                        # 收集 usage 信息
+                        # 收集并立即输出 usage 信息；收集用于日志/兜底，输出不等到流结束。
                         if usage:
                             full_usage = usage
 
@@ -395,38 +414,11 @@ class BaseProvider(ABC):
                                                         {"reasoning_content": thinking}, None)
                                 yield tc
                         if tool_calls:
-                            stream_tool_calls.extend(tool_calls)
-                            merged_tool_calls = _merge_tool_calls(stream_tool_calls)
-                            completed_tool_calls = []
-                            for idx, merged_tool_call in enumerate(merged_tool_calls):
-                                current_function = merged_tool_call.get("function", {})
-                                current_name = current_function.get("name", "")
-                                current_arguments = current_function.get("arguments", "")
-
-                                previous = full_tool_calls[idx] if idx < len(full_tool_calls) else None
-                                previous_function = previous.get("function", {}) if previous else {}
-                                previous_name = previous_function.get("name", "")
-                                previous_arguments = previous_function.get("arguments", "")
-
-                                if current_name == previous_name and current_arguments == previous_arguments:
-                                    continue
-
-                                if not current_name or not current_arguments:
-                                    continue
-
-                                try:
-                                    json.loads(current_arguments)
-                                except (TypeError, json.JSONDecodeError):
-                                    continue
-
-                                completed_tool_calls.append(merged_tool_call)
-
-                            full_tool_calls = merged_tool_calls
-                            if completed_tool_calls:
-                                tc = make_openai_chunk(completion_id, model_id,
-                                                        {"tool_calls": completed_tool_calls}, None)
-                                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls, count={len(completed_tool_calls)}, names={[tc['function']['name'] for tc in completed_tool_calls]}")
-                                yield tc
+                            full_tool_calls.extend(tool_calls)
+                            tc = make_openai_chunk(completion_id, model_id,
+                                                    {"tool_calls": tool_calls}, None)
+                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_delta, count={len(tool_calls)}")
+                            yield tc
 
                         if content:
                             if kwargs.get("tools"):
@@ -467,6 +459,47 @@ class BaseProvider(ABC):
                                 tc = make_openai_chunk(completion_id, model_id,
                                                         {"content": content}, None)
                                 yield tc
+
+                        if chunk_finish_reason and not seen_finish_output:
+                            finish_str = str(chunk_finish_reason)
+                            if usage and not seen_usage_output:
+                                finish_payload = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": int(time.time()),
+                                    "model": model_id,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": finish_str,
+                                    }],
+                                    "usage": usage,
+                                }
+                                finish_chunk = f"data: {json.dumps(finish_payload, ensure_ascii=False)}\n\n"
+                                seen_usage_output = True
+                            else:
+                                finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
+                            seen_finish_output = True
+                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=finish, finish_reason={finish_str}")
+                            yield finish_chunk
+
+                        if usage and not seen_usage_output:
+                            usage_chunk = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": int(time.time()),
+                                "model": model_id,
+                                "choices": [],
+                                "usage": usage
+                            }
+                            usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                            seen_usage_output = True
+                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
+                            yield usage_str
+
+                        if chunk_done and not seen_done_output:
+                            seen_done_output = True
+                            yield "data: [DONE]\n\n"
                     else:
                         yield chunk
             except Exception as e:
@@ -538,19 +571,19 @@ class BaseProvider(ABC):
                     logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_fallback, count={len(fallback_tool_calls)}")
                     yield tc
 
-            # 结束 chunk
+            # 结束兜底：正常上游事件已即时输出，这里只补缺失的终止信号。
             finish_reason = upstream_finish_reason or ("tool_calls" if full_tool_calls else "stop")
             logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}, chunk_count_from_provider={chunk_count}, "
                         f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}")
 
-            finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
-            yield finish_chunk
+            if not seen_finish_output:
+                finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
+                yield finish_chunk
+                seen_finish_output = True
 
-            # usage 必须在 finish_reason 之后返回；部分客户端会把 usage chunk 当作结束统计，
-            # 若先于 finish_reason 会导致漏掉 tool_calls/stop 等最终结束信号。
-            if full_usage:
+            if full_usage and not seen_usage_output:
                 usage_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -560,10 +593,12 @@ class BaseProvider(ABC):
                     "usage": full_usage
                 }
                 usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
-                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={full_usage}")
+                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage_fallback, usage={full_usage}")
                 yield usage_str
+                seen_usage_output = True
 
-            yield "data: [DONE]\n\n"
+            if not seen_done_output:
+                yield "data: [DONE]\n\n"
 
         else:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)

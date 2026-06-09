@@ -222,7 +222,7 @@ def _stream_json_events(chunks):
     return events
 
 
-def test_stream_finish_reason_is_emitted_before_usage_chunk():
+def test_stream_finish_reason_and_usage_order_follows_internal_chunk_order():
     provider = StreamOrderProvider("u", "p")
 
     async def collect():
@@ -235,8 +235,69 @@ def test_stream_finish_reason_is_emitted_before_usage_chunk():
     )
     usage_index = next(i for i, event in enumerate(events) if event.get("usage"))
 
-    assert finish_index < usage_index
-    assert events[usage_index]["choices"] == []
+    assert finish_index == usage_index
+    assert events[usage_index]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_stream_usage_before_finish_order_is_preserved():
+    class UsageFirstProvider(StreamOrderProvider):
+        async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+            yield {
+                "content": "",
+                "thinking": "",
+                "tool_calls": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            }
+            yield {"content": "", "thinking": "", "tool_calls": [], "finish_reason": "stop"}
+
+    provider = UsageFirstProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+
+    events = _stream_json_events(asyncio.run(collect()))
+    usage_index = next(i for i, event in enumerate(events) if event.get("usage"))
+    finish_index = next(
+        i for i, event in enumerate(events)
+        if event.get("choices") and event["choices"][0].get("finish_reason") == "stop"
+    )
+
+    assert usage_index < finish_index
+    assert len([event for event in events if event.get("usage")]) == 1
+
+
+def test_stream_partial_tool_call_arguments_are_yielded_immediately():
+    class PartialToolProvider(StreamOrderProvider):
+        async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+            yield {"content": "", "thinking": "", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"command"'}}]}
+            yield {"content": "", "thinking": "", "tool_calls": [{"index": 0, "function": {"arguments": ':"pwd"'}}]}
+            yield {"content": "", "thinking": "", "tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}
+            yield {"content": "", "thinking": "", "tool_calls": [], "finish_reason": "tool_calls"}
+
+    provider = PartialToolProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+
+    events = _stream_json_events(asyncio.run(collect()))
+    tool_events = [event for event in events if event.get("choices") and event["choices"][0].get("delta", {}).get("tool_calls")]
+
+    assert [event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] for event in tool_events] == [
+        '{"command"',
+        ':"pwd"',
+        "}",
+    ]
+
+
+def test_stream_done_is_only_synthesized_when_missing():
+    provider = StreamOrderProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+
+    chunks = asyncio.run(collect())
+
+    assert chunks.count("data: [DONE]\n\n") == 1
 
 
 def test_stream_preserves_upstream_finish_reason_from_internal_chunk():
