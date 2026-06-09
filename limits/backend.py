@@ -156,15 +156,14 @@ class RedisLimitBackend:
 
     @classmethod
     async def set_account_cooldown(cls, provider: str, username: str, seconds: int, reason: str = "") -> None:
-        """记账号限频冷却到 Redis，TTL 即剩余冷却时间，重启可恢复。"""
+        """记账号限频冷却到 Redis；TTL 即剩余冷却时间，value 仅保存冷却原因。"""
         redis = cls.redis()
         if redis is None or seconds <= 0:
             return
         try:
-            until = int(time.time() + seconds)
             await redis.set(
                 f"limit:cooldown:{provider}:{username}",
-                json.dumps({"until": until, "reason": reason or ""}, ensure_ascii=False),
+                reason or "",
                 ex=seconds,
             )
         except Exception:
@@ -172,28 +171,35 @@ class RedisLimitBackend:
 
     @classmethod
     async def get_account_cooldown_info(cls, provider: str, username: str) -> dict | None:
-        """读取账号冷却信息；兼容旧版只保存时间戳的 Redis 值。"""
+        """读取账号冷却信息；TTL 是权威剩余时间，value 为原因；兼容旧版时间戳/JSON 值。"""
         redis = cls.redis()
         if redis is None:
             return None
+        key = f"limit:cooldown:{provider}:{username}"
         try:
-            raw = await redis.get(f"limit:cooldown:{provider}:{username}")
-            if not raw:
+            raw = await redis.get(key)
+            ttl = await redis.ttl(key)
+            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
+            if remaining <= 0:
                 return None
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
-            ttl = await redis.ttl(f"limit:cooldown:{provider}:{username}")
-            if isinstance(raw, str) and raw.strip().startswith("{"):
-                data = json.loads(raw)
-                until = float(data.get("until") or 0)
-                reason = str(data.get("reason") or "")
+            value = str(raw or "")
+            reason = value
+            # 兼容旧格式：value 是 JSON({until, reason}) 或纯 until 时间戳。
+            if value.strip().startswith("{"):
+                try:
+                    data = json.loads(value)
+                    reason = str(data.get("reason") or "")
+                except Exception:
+                    reason = ""
             else:
-                until = float(raw)
-                reason = ""
-            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else max(0, int(until - time.time()))
-            if remaining <= 0:
-                return None
-            return {"until": until, "remaining": remaining, "reason": reason}
+                try:
+                    float(value)
+                    reason = ""
+                except (TypeError, ValueError):
+                    pass
+            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason}
         except Exception:
             return None
 
