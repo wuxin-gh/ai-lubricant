@@ -53,6 +53,44 @@ class CustomProvider(BaseProvider):
         },
     }
 
+    OPENAI_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
+        "metadata", "service_tier", "container", "context_management", "mcp_servers",
+        "frequency_penalty", "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
+        "auto_thinking", "thinking_format", "thinking_budget", "auto_search", "research_mode",
+        "parallel_tool_calls", "store", "include", "truncation", "previous_response_id", "reasoning",
+        "user", "stream_options", "prompt_cache_key", "client_metadata",
+    )
+
+    OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "user",
+    )
+
+    OPENAI_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "metadata", "user",
+    )
+
+    ANTHROPIC_FROM_OPENAI_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
+        "metadata", "thinking_enabled", "thinking_budget",
+    )
+
+    ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p", "metadata",
+    )
+
+    RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "user",
+    )
+
+    RESPONSES_FROM_OPENAI_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "store", "user",
+    )
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.protocol = kwargs.get("protocol", "openai").lower()
@@ -240,7 +278,8 @@ class CustomProvider(BaseProvider):
                 yield chunk
             return
         if self.protocol == "responses":
-            async for chunk in self._responses_stream_chat(model_id, messages, **kwargs):
+            response_kwargs = kwargs if kwargs.get("_from_anthropic") else {**kwargs, "_from_openai": True}
+            async for chunk in self._responses_stream_chat(model_id, messages, **response_kwargs):
                 yield chunk
             return
 
@@ -292,7 +331,8 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        request_headers = self._headers(apply_preset=not (kwargs.get("_from_anthropic") or kwargs.get("_from_responses")))
+        async for event in self.send_sse_request("POST", self._chat_url(), request_headers, json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if self.is_sse_comment_only(event):
                 continue
             self._check_openai_sse_error(event)
@@ -327,13 +367,15 @@ class CustomProvider(BaseProvider):
         if self.protocol == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
         if self.protocol == "responses":
-            return await self._responses_non_stream_chat(model_id, messages, **kwargs)
+            response_kwargs = kwargs if kwargs.get("_from_anthropic") else {**kwargs, "_from_openai": True}
+            return await self._responses_non_stream_chat(model_id, messages, **response_kwargs)
 
         data = self._build_openai_payload(model_id, messages, False, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._headers(apply_preset=not (kwargs.get("_from_anthropic") or kwargs.get("_from_responses")))
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -391,7 +433,11 @@ class CustomProvider(BaseProvider):
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
             return data
-        return self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, stream, **kwargs))
+        if kwargs.get("_from_responses"):
+            payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS if kwargs.get(k) is not None}
+        else:
+            payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_OPENAI_PAYLOAD_KEYS if kwargs.get(k) is not None}
+        return self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, stream, **payload_kwargs, _skip_client_preset_body=True))
 
     async def _anthropic_passthrough_stream(self, model_id: str, body: dict, **kwargs):
         """同协议原始 SSE 直通（流式）。
@@ -535,7 +581,8 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        request_headers = self._anthropic_headers(data, apply_preset=not kwargs.get("_from_responses"))
+        async for event in self.send_sse_request("POST", self._chat_url(), request_headers, json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -592,8 +639,9 @@ class CustomProvider(BaseProvider):
     async def _anthropic_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         data = self._build_anthropic_payload(model_id, messages, False, **kwargs)
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._anthropic_headers(data, apply_preset=not kwargs.get("_from_responses"))
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._anthropic_headers(data), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -711,7 +759,7 @@ class CustomProvider(BaseProvider):
         }
 
     async def _responses_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
-        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, True, kwargs)
+        data = self._build_responses_payload(model_id, messages, True, **kwargs)
         await self.record_router_request_body(data, kwargs)
         started = False
         cumulative_usage = {}
@@ -723,8 +771,10 @@ class CustomProvider(BaseProvider):
             except Exception as e:
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
+        response_apply_preset = not (kwargs.get("_from_anthropic") or kwargs.get("_from_openai"))
+        request_headers = self._headers(apply_preset=response_apply_preset)
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers(), json=data,
+            "POST", self._chat_url(), request_headers, json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
@@ -775,10 +825,12 @@ class CustomProvider(BaseProvider):
             yield {"content": "", "thinking": "", "tool_calls": [], "usage": responses_usage_to_openai_usage(cumulative_usage)}
 
     async def _responses_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
-        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, False, kwargs)
+        data = self._build_responses_payload(model_id, messages, False, **kwargs)
         await self.record_router_request_body(data, kwargs)
+        response_apply_preset = not (kwargs.get("_from_anthropic") or kwargs.get("_from_openai"))
+        request_headers = self._headers(apply_preset=response_apply_preset)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -806,16 +858,26 @@ class CustomProvider(BaseProvider):
             "messages": messages,
             "stream": stream,
         }
-        for key in (
-            "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
-            "metadata", "service_tier", "container", "context_management", "mcp_servers",
-            "frequency_penalty", "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
-            "auto_thinking", "thinking_format", "thinking_budget", "auto_search", "research_mode"
-        ):
+        if kwargs.get("_from_anthropic"):
+            payload_keys = self.OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS
+        elif kwargs.get("_from_responses"):
+            payload_keys = self.OPENAI_FROM_RESPONSES_PAYLOAD_KEYS
+        else:
+            payload_keys = self.OPENAI_PAYLOAD_KEYS
+        for key in payload_keys:
             val = kwargs.get(key)
             if val is not None:
                 payload[key] = val
         return payload
+
+    def _build_responses_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        if kwargs.get("_from_anthropic"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
+        elif kwargs.get("_from_openai"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_OPENAI_PAYLOAD_KEYS if kwargs.get(k) is not None}
+        else:
+            payload_kwargs = kwargs
+        return openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, payload_kwargs)
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
         system_parts = []
@@ -879,7 +941,7 @@ class CustomProvider(BaseProvider):
             return {"type": tool_choice}
         return tool_choice
 
-    def _headers(self) -> dict:
+    def _headers(self, apply_preset: bool = True) -> dict:
         headers = {
             "Content-Type": "application/json",
         }
@@ -888,6 +950,8 @@ class CustomProvider(BaseProvider):
             headers["anthropic-version"] = "2023-06-01"
         else:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        if not apply_preset:
+            return headers
         preset = self.CLIENT_PRESETS.get(self.client_preset) or {}
         for k, v in preset.items():
             if k.lower() == "anthropic-beta" and headers.get("anthropic-beta"):
@@ -916,8 +980,8 @@ class CustomProvider(BaseProvider):
             flags.append("code-execution-2025-05-22")
         return ",".join(flags)
 
-    def _anthropic_headers(self, data: dict) -> dict:
-        headers = self._headers()
+    def _anthropic_headers(self, data: dict, apply_preset: bool = True) -> dict:
+        headers = self._headers(apply_preset=apply_preset)
         if self.protocol != "anthropic":
             return headers
         beta = self._anthropic_beta_for_payload(data)
