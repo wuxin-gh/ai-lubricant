@@ -1452,8 +1452,10 @@ async function renderChannelsPage() {
   const modelValues = channelModelValues();
   const protocolOptions = channelProtocolOptions();
   document.getElementById('content').innerHTML = `<div class="card"><div class="card-header"><h3>渠道 <span id="channelCount" class="meta" style="margin-left:6px;font-weight:400"></span></h3>
-    <button class="btn sm" onclick="showQuickCustomChannel()">快捷添加</button>
-    <button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+      <button class="btn primary sm" onclick="showQuickCustomChannel()">快捷添加</button>
+      <button class="btn primary sm" onclick="navTo('custom-channel-create')">+ 添加自定义渠道</button>
+    </div>
   </div><div class="card-body">
     <div class="toolbar-panel">
       <div class="channel-filters">
@@ -6115,7 +6117,7 @@ function quickCustomChannelPayload() {
     image_path: '/v1/images/generations',
     video_path: '/v1/videos/generations',
     supports_stream: true,
-    auto_update_models: true,
+    auto_update_models: false,
     timeout: 600,
     accounts: (parsed.accounts || []).map(a => ({...a})),
   };
@@ -6158,8 +6160,9 @@ async function showQuickCustomChannel() {
   openModal('快捷添加自定义渠道', `
     <div class="form-group"><label>粘贴 NewAPI 连接、base_url 和 API Key</label><textarea id="quickCcRaw" rows="7" style="width:100%;font-family:var(--fontM)" placeholder='{"_type":"newapi_channel_conn","key":"sk-...","url":"https://api.example.com"}&#10;&#10;或：&#10;https://api.example.com&#10;sk-...&#10;sk-...'></textarea><div class="form-hint">支持 NewAPI 连接 JSON、JSON 数组、JSON Lines，也支持 URL + 多行 sk；base_url 只会去掉最后一个 /，路径会保留。</div></div>
     <div id="quickCcDetectResult" class="form-hint" style="margin-bottom:12px">点击“识别”后，如果已有渠道会直接打开添加账号；如果是新渠道会跳转到自定义渠道页面并填入参数。</div>
-    <div style="display:flex;justify-content:flex-end"><button id="quickCcDetectBtn" class="btn primary" onclick="runQuickCustomChannelDetect()">识别</button></div>
   `, null);
+  const footer = document.querySelector('#modalContainer .modal-footer');
+  if (footer) footer.insertAdjacentHTML('afterbegin', '<button id="quickCcDetectBtn" class="btn primary" onclick="runQuickCustomChannelDetect()">识别</button>');
 }
 
 async function fetchQuickModelsForCustomPage(payload) {
