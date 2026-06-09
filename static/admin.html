@@ -1679,9 +1679,8 @@ function renderChannelConfig(name, p, viewType, ctx) {
 function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   const cloudflareAutoUpdate = name === 'cloudflare' ? `<div class="kv-col">
-      <span class="key">定时更新模型列表</span>
+      <span class="key">定时更新模型列表<span class="hint-tip" data-tip="开启后定时从 Cloudflare 拉取上游模型列表；关闭后仅使用已配置模型。">?</span></span>
       <div style="margin-top:4px">${toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')}</div>
-      <div class="form-hint">开启后定时从 Cloudflare 拉取上游模型列表；关闭后仅使用已配置模型。</div>
     </div>` : '';
   return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">

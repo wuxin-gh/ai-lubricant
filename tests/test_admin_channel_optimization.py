@@ -143,6 +143,8 @@ def test_cloudflare_auto_update_toggle_is_editable_in_builtin_card():
     body = function_body(admin_html(), "buildBuiltinChannelConfig")
 
     assert "autoUpdateModelsToggle" in body
+    assert "hint-tip" in body
+    assert "开启后定时从 Cloudflare 拉取上游模型列表" in body
     assert "toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')" in body
     assert "cfg.auto_update_models" in function_body(admin_html(), "doSaveChannelConfig")
 
