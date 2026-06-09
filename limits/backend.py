@@ -155,23 +155,24 @@ class RedisLimitBackend:
             return None
 
     @classmethod
-    async def set_account_cooldown(cls, provider: str, username: str, seconds: int) -> None:
+    async def set_account_cooldown(cls, provider: str, username: str, seconds: int, reason: str = "") -> None:
         """记账号限频冷却到 Redis，TTL 即剩余冷却时间，重启可恢复。"""
         redis = cls.redis()
         if redis is None or seconds <= 0:
             return
         try:
+            until = int(time.time() + seconds)
             await redis.set(
                 f"limit:cooldown:{provider}:{username}",
-                int(time.time() + seconds),
+                json.dumps({"until": until, "reason": reason or ""}, ensure_ascii=False),
                 ex=seconds,
             )
         except Exception:
             pass
 
     @classmethod
-    async def get_account_cooldown_until(cls, provider: str, username: str) -> float | None:
-        """读取账号冷却到期时间戳；不在冷却中返回 None。"""
+    async def get_account_cooldown_info(cls, provider: str, username: str) -> dict | None:
+        """读取账号冷却信息；兼容旧版只保存时间戳的 Redis 值。"""
         redis = cls.redis()
         if redis is None:
             return None
@@ -181,9 +182,26 @@ class RedisLimitBackend:
                 return None
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
-            return float(raw)
+            ttl = await redis.ttl(f"limit:cooldown:{provider}:{username}")
+            if isinstance(raw, str) and raw.strip().startswith("{"):
+                data = json.loads(raw)
+                until = float(data.get("until") or 0)
+                reason = str(data.get("reason") or "")
+            else:
+                until = float(raw)
+                reason = ""
+            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else max(0, int(until - time.time()))
+            if remaining <= 0:
+                return None
+            return {"until": until, "remaining": remaining, "reason": reason}
         except Exception:
             return None
+
+    @classmethod
+    async def get_account_cooldown_until(cls, provider: str, username: str) -> float | None:
+        """读取账号冷却到期时间戳；不在冷却中返回 None。"""
+        info = await cls.get_account_cooldown_info(provider, username)
+        return float(info["until"]) if info else None
 
     @classmethod
     async def clear_account_cooldown(cls, provider: str, username: str) -> None:
@@ -199,14 +217,8 @@ class RedisLimitBackend:
     @classmethod
     async def get_account_cooldown_remaining(cls, provider: str, username: str) -> int:
         """直接以 Redis TTL 作为剩余冷却秒数；非冷却或无 Redis 返回 0。"""
-        redis = cls.redis()
-        if redis is None:
-            return 0
-        try:
-            ttl = await redis.ttl(f"limit:cooldown:{provider}:{username}")
-            return int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
-        except Exception:
-            return 0
+        info = await cls.get_account_cooldown_info(provider, username)
+        return int(info["remaining"]) if info else 0
 
     @staticmethod
     def calendar_window_id(calendar: str, now: datetime | None = None) -> tuple[str, int]:

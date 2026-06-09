@@ -1,9 +1,7 @@
 """主应用"""
-import asyncpg as aa
 import asyncio
 import json
 import re
-import sys
 import time
 import traceback
 import uuid
@@ -11,21 +9,19 @@ from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
-
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
-
 import config
 import model_metadata
-
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider
+from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
-from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response
+from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
 from db import PostgresClient
 from usage_utils import normalize_usage, usage_value
@@ -81,7 +77,8 @@ async def lifespan(_app: FastAPI):
 
     await PostgresClient.init()
     logger.debug(f"postgres db init success")
-    await config.Config.initialize_store()
+    if hasattr(config.CONFIG_STORE, "init"):
+        await config.CONFIG_STORE.init()
     await JdbcClient.ping()
     logger.debug(f"redis db init success")
     await model_metadata.init_cache()
@@ -97,8 +94,10 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("tabbit", TabbitProvider)
     ModelClientPool.register_provider("modelscope", ModelScopeProvider)
     ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
+    ModelClientPool.register_provider("cloudflare", CloudflareProvider)
+    ModelClientPool.register_provider("edgeone-ai", EdgeOneAIProvider)
 
-    provider_configs = config.Config.get_providers()
+    provider_configs = await config.Config.get_providers()
     provider_configs.setdefault("kimi-ai", {
         "enabled": True,
         "type": "builtin",
@@ -111,9 +110,38 @@ async def lifespan(_app: FastAPI):
         "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
         "accounts": [],
     })
+    provider_configs.setdefault("cloudflare", {
+        "enabled": True,
+        "type": "builtin",
+        "remark": "Cloudflare Workers AI",
+        "protocol": "openai",
+        "base_url": "",
+        "chat_path": "/chat/completions",
+        "models_path": "",
+        "supports_stream": True,
+        "auto_update_models": True,
+        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
+        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+        "accounts": [],
+    })
+
+    provider_configs.setdefault("edgeone-ai", {
+        "enabled": True,
+        "type": "builtin",
+        "remark": "EdgeOne AI",
+        "protocol": "openai",
+        "base_url": "",
+        "chat_path": "/v1/chat/completions",
+        "models_path": "",
+        "supports_stream": True,
+        "auto_update_models": False,
+        "health_check": {"enabled": False, "interval_minutes": 30, "test_model": "deepseek-v4-flash"},
+        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+        "accounts": [],
+    })
 
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai", "cloudflare", "edgeone-ai"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
@@ -124,7 +152,7 @@ async def lifespan(_app: FastAPI):
     for provider_name, provider_config in provider_configs.items():
         if provider_config.get("enabled", True):
             accounts = provider_config.get("accounts", [])
-            ModelClientPool.add_accounts(provider_name, accounts)
+            await ModelClientPool.add_accounts(provider_name, accounts)
 
     # 初始化账号与模型管理器
     asyncio.create_task(
@@ -185,7 +213,7 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
     if not api_key:
         raise HTTPException(status_code=401, detail="缺少 API Key")
 
-    apikey = config.Config.get_api_key_config(api_key, include_disabled=True)
+    apikey = await config.Config.get_api_key_config(api_key, include_disabled=True)
     if not apikey:
         raise HTTPException(status_code=401, detail="无效的 API Key")
 
@@ -240,13 +268,48 @@ def _error_message_from_detail(detail) -> str:
     return str(detail)
 
 
+def _openai_error_type_for_status(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code >= 500:
+        return "server_error"
+    return "invalid_request_error"
+
+
+def _anthropic_error_type_for_status(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code >= 500:
+        return "api_error"
+    return "invalid_request_error"
+
+
 @app.exception_handler(HTTPException)
-async def openai_http_exception_handler(_request: Request, exc: HTTPException):
+async def openai_http_exception_handler(request: Request, exc: HTTPException):
     detail = exc.detail
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
         return JSONResponse(detail, status_code=exc.status_code, headers=exc.headers)
+    message = _error_message_from_detail(detail)
+    if request.url.path in ("/v1/messages", "/messages"):
+        return JSONResponse(
+            {"type": "error", "error": {"type": _anthropic_error_type_for_status(exc.status_code), "message": message}},
+            status_code=exc.status_code,
+            headers=exc.headers,
+        )
     return JSONResponse(
-        _openai_error(_error_message_from_detail(detail), "invalid_request_error", None),
+        _openai_error(message, _openai_error_type_for_status(exc.status_code), None),
         status_code=exc.status_code,
         headers=exc.headers,
     )
@@ -291,6 +354,25 @@ def _anthropic_context_parts(body: dict) -> list[tuple[str, object]]:
         ("tools", body.get("tools")),
         ("tool_choice", body.get("tool_choice")),
         ("thinking", body.get("thinking")),
+        ("metadata", body.get("metadata")),
+        ("stop_sequences", body.get("stop_sequences")),
+    ]
+
+
+def _upstream_context_parts(body: dict) -> list[tuple[str, object]]:
+    return [
+        ("system", body.get("system")),
+        ("messages", body.get("messages")),
+        ("input", body.get("input")),
+        ("instructions", body.get("instructions")),
+        ("tools", body.get("tools")),
+        ("functions", body.get("functions")),
+        ("tool_choice", body.get("tool_choice")),
+        ("function_call", body.get("function_call")),
+        ("thinking", body.get("thinking")),
+        ("text", body.get("text")),
+        ("response_format", body.get("response_format")),
+        ("prediction", body.get("prediction")),
     ]
 
 
@@ -308,8 +390,41 @@ def _requested_output_tokens(body: dict, model_info: dict) -> int:
         return 0
 
 
-def _validate_context_budget(model: str, body: dict, endpoint: str = "chat") -> None:
-    model_info = ModelClientPool.get_model_info(model) or {}
+async def _maybe_await(value):
+    if hasattr(value, "__await__"):
+        return await value
+    return value
+
+
+def _default_max_tokens() -> int:
+    try:
+        return max(0, int(model_metadata.FALLBACK_DEFAULT_MODEL_METADATA.get("max_tokens") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _effective_route_max_tokens(route_info: dict, requested_max_tokens) -> int:
+    try:
+        route_max_tokens = int(route_info.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        route_max_tokens = 0
+    if route_max_tokens > 0:
+        return route_max_tokens
+    try:
+        requested = int(requested_max_tokens or 0)
+    except (TypeError, ValueError):
+        requested = 0
+    if requested > 0:
+        return 0
+    return _default_max_tokens()
+
+
+async def _get_model_info(model: str) -> dict:
+    return await _maybe_await(ModelClientPool.get_model_info(model)) or {}
+
+
+async def _validate_context_budget(model: str, body: dict, endpoint: str = "chat") -> None:
+    model_info = await _get_model_info(model)
     _validate_context_budget_for_parts(model, body, model_info, endpoint)
 
 
@@ -329,6 +444,8 @@ def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict,
         parts = _responses_context_parts(body)
     elif endpoint == "anthropic":
         parts = _anthropic_context_parts(body)
+    elif endpoint == "upstream":
+        parts = _upstream_context_parts(body)
     else:
         parts = _chat_context_parts(body)
 
@@ -375,7 +492,7 @@ def _request_max_tokens(body: dict) -> int:
     return value
 
 
-def _validate_chat_request(body: dict, api_key: str | None = None):
+async def _validate_chat_request(body: dict, api_key: str | None = None):
     """校验 chat 请求的 model、messages、max_tokens 参数，返回 (model, messages)"""
     model = body.get("model")
     if not model:
@@ -387,22 +504,22 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
         logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
-    api_key_name = _api_key_name(api_key)
-    if config.Config.is_model_group(model):
-        if not config.Config.model_group_allows_api_key(model, api_key, api_key_name):
+    api_key_name = await _api_key_name(api_key)
+    if await config.Config.is_model_group(model):
+        if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
             raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
-        if not model_metadata.has_explicit_metadata(model):
+        if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
-        if not ModelClientPool.get_model_group_available_members(model):
+        if not await ModelClientPool.get_model_group_available_members(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
     else:
         if not ModelClientPool.get_model_routes(model):
             raise HTTPException(status_code=404, detail=f"模型 '{model}' 不存在")
-        if not model_metadata.has_explicit_metadata(model):
+        if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
 
     requested_max_tokens = _request_max_tokens(body)
-    model_info = ModelClientPool.get_model_info(model) or {}
+    model_info = await _get_model_info(model)
     if requested_max_tokens and model_info:
         model_max_tokens = model_info.get("max_tokens")
         if model_max_tokens and requested_max_tokens > model_max_tokens:
@@ -413,9 +530,90 @@ def _validate_chat_request(body: dict, api_key: str | None = None):
                 detail=f"max_tokens ({requested_max_tokens}) 超过模型上限 ({model_max_tokens})"
             )
 
-    _validate_context_budget(model, body, "chat")
+    await _validate_context_budget(model, body, "chat")
 
     return model, messages
+
+
+def _actual_model_from_route(route_info: dict, fallback: str) -> str:
+    return route_info.get("public_model_id") or route_info.get("routed_model") or fallback
+
+
+def _extract_response_model(payload) -> str:
+    if isinstance(payload, str):
+        for line in payload.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                model = _extract_response_model(json.loads(data))
+            except json.JSONDecodeError:
+                continue
+            if model:
+                return model
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    model = payload.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    response = payload.get("response")
+    if isinstance(response, dict):
+        model = response.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    message = payload.get("message")
+    if isinstance(message, dict):
+        model = message.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    return ""
+
+
+def _response_with_public_model(payload, public_model: str):
+    if not isinstance(payload, dict) or not public_model:
+        return payload
+    result = dict(payload)
+    if isinstance(result.get("model"), str):
+        result["model"] = public_model
+    return result
+
+
+def _stream_chunk_with_public_model(chunk, public_model: str):
+    if not public_model:
+        return chunk
+    if isinstance(chunk, dict):
+        return _response_with_public_model(chunk, public_model)
+    if not isinstance(chunk, str):
+        return chunk
+    parts = []
+    changed = False
+    for line in chunk.splitlines(keepends=True):
+        stripped = line.lstrip()
+        prefix_len = len(line) - len(stripped)
+        if not stripped.startswith("data:"):
+            parts.append(line)
+            continue
+        data = stripped[5:].strip()
+        if not data or data == "[DONE]":
+            parts.append(line)
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            parts.append(line)
+            continue
+        updated = _response_with_public_model(payload, public_model)
+        if updated is payload:
+            parts.append(line)
+            continue
+        newline = "\n" if line.endswith("\n") else ""
+        parts.append(f"{line[:prefix_len]}data: {json.dumps(updated, ensure_ascii=False)}{newline}")
+        changed = True
+    return "".join(parts) if changed else chunk
 
 
 async def _log_request(data: dict):
@@ -426,8 +624,38 @@ async def _log_request(data: dict):
         return None
 
 
+async def _update_request_log(log_id: int, data: dict):
+    try:
+        await PostgresClient.update_request_log(log_id, data)
+    except Exception as e:
+        logger.warning(f"更新请求日志失败: {e}")
+
+
+def _schedule_update_request_log(log_id: int, data: dict):
+    asyncio.create_task(_update_request_log(log_id, data))
+
+
+async def _finalize_after_route_log_id(route_info: dict, data: dict):
+    log_id = await _ensure_route_log_id(route_info)
+    if log_id:
+        await _update_request_log(log_id, data)
+    else:
+        await _log_request(data)
+
+
+def _schedule_finalize_request_log(route_info: dict, data: dict):
+    log_id = route_info.get("log_id")
+    if log_id:
+        _schedule_update_request_log(log_id, data)
+        return
+    if route_info.get("log_id_task") is not None:
+        asyncio.create_task(_finalize_after_route_log_id(route_info, data))
+        return
+    _schedule_log_request(data)
+
+
 def _schedule_log_request(data: dict):
-    asyncio.create_task(_log_request(data))
+    return asyncio.create_task(_log_request(data))
 
 
 def _new_request_id() -> str:
@@ -458,9 +686,18 @@ def _build_channel_attempt_log(
     response_body: dict | None,
     error: str,
     usage: dict | None = None,
+    client_request_path: str | None = None,
+    client_request_body: dict | None = None,
 ) -> dict:
     provider_name = route_info.get("provider")
     username = route_info.get("account")
+    client_type = route_info.get("client_type") or _detect_client_type(None, request_headers, client_request_path)
+    if isinstance(client_request_body, dict):
+        request_body = dict(client_request_body)
+    elif messages:
+        request_body = {"model": model, "messages": messages, "stream": stream, "path": client_request_path, "client_type": client_type}
+    else:
+        request_body = {"model": model, "stream": stream, "path": client_request_path, "client_type": client_type}
     log_data = {
         "request_id": request_id,
         "parent_log_id": parent_log_id,
@@ -470,14 +707,18 @@ def _build_channel_attempt_log(
         "provider_name": provider_name,
         "account_username": username,
         "model": model,
-        "endpoint": _channel_attempt_endpoint(provider_name, username),
+        "actual_model": _actual_model_from_route(route_info, model),
+        "upstream_returned_model": route_info.get("upstream_returned_model") or "",
+        "endpoint": client_request_path or "",
+        "client_type": client_type,
         "success": success,
         "status": status,
         "stream": stream,
         "duration_ms": duration_ms,
         "first_token_ms": route_info.get("ttft_ms"),
-        "request_body": {"model": model, "messages": messages, "stream": stream},
+        "request_body": request_body,
         "router_request_body": route_info.get("router_request_body"),
+        "router_request_headers": route_info.get("router_request_headers"),
         "router_response_body": route_info.get("router_response_body"),
         "response_body": response_body,
         "request_headers": request_headers,
@@ -487,6 +728,23 @@ def _build_channel_attempt_log(
     }
     log_data.update(usage or _zero_usage())
     return log_data
+
+
+async def _ensure_route_log_id(route_info: dict) -> int | None:
+    if route_info.get("log_id"):
+        return route_info["log_id"]
+    task = route_info.get("log_id_task")
+    if task is not None:
+        try:
+            log_id = await task
+        except Exception as e:
+            logger.warning(f"等待请求日志写入失败: {e}")
+            log_id = None
+        route_info.pop("log_id_task", None)
+        if log_id:
+            route_info["log_id"] = log_id
+            return log_id
+    return None
 
 
 async def _finalize_channel_attempt_log(
@@ -506,6 +764,8 @@ async def _finalize_channel_attempt_log(
     response_body: dict | None,
     error: str,
     usage: dict | None = None,
+    client_request_path: str | None = None,
+    client_request_body: dict | None = None,
 ) -> None:
     if not request_id or not route_info.get("provider"):
         return
@@ -526,17 +786,16 @@ async def _finalize_channel_attempt_log(
         response_body=response_body,
         error=error,
         usage=usage,
+        client_request_path=client_request_path,
+        client_request_body=client_request_body,
     )
-    if route_info.get("log_id"):
-        await PostgresClient.update_request_log(route_info["log_id"], log_data)
-    else:
-        _schedule_log_request(log_data)
+    _schedule_finalize_request_log(route_info, log_data)
 
 
-def _api_key_name(api_key: str | None) -> str:
+async def _api_key_name(api_key: str | None) -> str:
     if not api_key:
         return ""
-    cfg = config.Config.get_api_key_config(api_key) or {}
+    cfg = await config.Config.get_api_key_config(api_key) or {}
     return cfg.get("name") or cfg.get("remark") or api_key[:12]
 
 
@@ -551,6 +810,175 @@ def _sanitize_headers(headers) -> dict:
 
 def _json_response_headers() -> dict:
     return {"content-type": "application/json"}
+
+
+def _detect_header_client_type(headers: dict | None) -> str | None:
+    normalized = {str(key).lower(): str(value) for key, value in (headers or {}).items()}
+    user_agent = normalized.get("user-agent", "").lower()
+
+    if "claude-cli/" in user_agent or user_agent == "claude-code":
+        return "claude-code"
+    if "codex desktop" in user_agent or "codex_cli" in user_agent:
+        return "codex-cli"
+    if "opencode/" in user_agent or user_agent.startswith("opencode "):
+        return "opencode"
+    if "cursor" in user_agent:
+        return "cursor"
+    if "cline" in user_agent:
+        return "cline"
+    if "roo-code" in user_agent:
+        return "roo-code"
+    if "geminicli" in user_agent or "gemini" in user_agent:
+        return "gemini-cli"
+    return None
+
+
+def _content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return " ".join(parts)
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if isinstance(content.get("content"), str):
+            return content["content"]
+    return ""
+
+
+def _detect_message_client_type(body: dict | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    first_message = messages[0]
+    if not isinstance(first_message, dict) or first_message.get("role") != "system":
+        return None
+    text = _content_text(first_message.get("content")).strip().lower()
+    if text.startswith("you are claude code") or "anthropic's official cli for claude" in text:
+        return "claude-code"
+    if text.startswith("you are codex") or "coding agent based on gpt-5" in text:
+        return "codex-cli"
+    if text.startswith("you are a title generator") and "you output only a thread title" in text:
+        return "opencode"
+    return None
+
+
+def _detect_body_client_type(body: dict | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    for key in ("client_type", "client_preset"):
+        value = body.get(key)
+        if value:
+            return str(value).lower()
+    return None
+
+
+def _detect_client_type(headers_or_body: dict | None, request_headers: dict | None = None, path: str | None = None) -> str:
+    body = headers_or_body if request_headers is not None else None
+    headers = request_headers if request_headers is not None else headers_or_body
+    client_type = _detect_header_client_type(headers) or _detect_body_client_type(body) or _detect_message_client_type(body)
+    if client_type:
+        return client_type
+    if path and "messages" in path:
+        return "anthropic"
+    if path and "responses" in path:
+        return "responses"
+    return "openai" if path else "unknown"
+
+
+def _client_label(client_type: str | None) -> str:
+    if not client_type or client_type == "unknown":
+        return "未知"
+    return CLIENT_PRESET_LABELS.get(client_type, client_type)
+
+
+async def _api_key_thinking_config(api_key: str | None) -> dict:
+    if not api_key:
+        return {}
+    cfg = await PostgresClient.get_api_key_by_key(api_key) or {}
+    thinking = cfg.get("thinking_config") or {}
+    return thinking if isinstance(thinking, dict) and thinking.get("enabled") else {}
+
+
+def _thinking_config_supports_client(thinking: dict, client_type: str) -> bool:
+    client_scope = thinking.get("client_scope") or thinking.get("scope")
+    clients = thinking.get("client_types")
+    if clients is None:
+        clients = thinking.get("clients") or []
+    if client_scope == "all":
+        return True
+    if client_scope == "selected":
+        return client_type in clients
+    return not clients or client_type in clients
+
+
+def _thinking_config_mode(thinking: dict) -> str:
+    mode = str(thinking.get("thinking_mode") or thinking.get("mode") or "").strip().lower()
+    if mode in {"auto", "thinking", "none"}:
+        return mode
+    return "thinking" if thinking.get("enabled") is True else ""
+
+
+def _apply_thinking_mode(body: dict, mode: str, max_thinking_tokens: int) -> dict:
+    body = dict(body)
+    if mode == "none":
+        body["thinking"] = {"type": "disabled"}
+        body["thinking_mode"] = "Fast"
+        body["thinking_enabled"] = False
+        body["auto_thinking"] = False
+    elif mode == "auto":
+        body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
+        body["thinking_mode"] = "Auto"
+        body["thinking_enabled"] = True
+        body["auto_thinking"] = True
+        body["thinking_budget"] = max_thinking_tokens
+    elif mode == "thinking":
+        body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
+        body["thinking_mode"] = "Thinking"
+        body["thinking_enabled"] = True
+        body["auto_thinking"] = False
+        body["thinking_budget"] = max_thinking_tokens
+    return body
+
+
+def _apply_responses_thinking_mode(body: dict, mode: str, max_thinking_tokens: int) -> dict:
+    body = dict(body)
+    if mode == "none":
+        body["reasoning"] = {"effort": "minimal"}
+    elif mode == "auto":
+        body["reasoning"] = {"effort": "medium", "max_tokens": max_thinking_tokens}
+    elif mode == "thinking":
+        body["reasoning"] = {"effort": "high", "max_tokens": max_thinking_tokens}
+    return body
+
+
+def _apply_api_key_thinking(body: dict, thinking: dict, client_type: str) -> dict:
+    if not thinking or thinking.get("enabled") is not True or not _thinking_config_supports_client(thinking, client_type):
+        return body
+    if body.get("reasoning_effort") is not None or body.get("thinking") is not None or body.get("thinking_mode") is not None or body.get("thinking_enabled") is not None:
+        return body
+    mode = _thinking_config_mode(thinking)
+    if not mode:
+        return body
+    max_thinking_tokens = int(thinking.get("max_thinking_tokens") or thinking.get("thinking_max_tokens") or thinking.get("budget_tokens") or 1024)
+    return _apply_thinking_mode(body, mode, max_thinking_tokens)
+
+
+async def _prepare_client_request_body(body: dict, api_key: str | None, headers: dict | None, endpoint: str) -> tuple[dict, str]:
+    client_type = _detect_client_type(body, headers, endpoint)
+    body = _apply_api_key_thinking(body, await _api_key_thinking_config(api_key), client_type)
+    return body, client_type
 
 
 def _has_first_token_content(chunk):
@@ -580,18 +1008,47 @@ def _has_first_token_content(chunk):
     if isinstance(chunk, dict):
         for choice in chunk.get("choices", []) or []:
             delta = choice.get("delta") or {}
-            if delta.get("content") or delta.get("text"):
-                return True
+            if isinstance(delta, str):
+                if delta.strip():
+                    return True
+            elif isinstance(delta, dict):
+                if delta.get("content") or delta.get("text") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or delta.get("thinking_delta") or delta.get("tool_calls") or delta.get("function_call"):
+                    return True
             message = choice.get("message") or {}
-            if message.get("content"):
+            if isinstance(message, str):
+                if message.strip():
+                    return True
+            elif isinstance(message, dict) and (message.get("content") or message.get("tool_calls") or message.get("function_call")):
                 return True
             text = choice.get("text")
             if text:
                 return True
-        delta = chunk.get("delta") or {}
-        if delta.get("content") or delta.get("text"):
+        if chunk.get("type") == "content_block_start":
+            content_block = chunk.get("content_block") or {}
+            if isinstance(content_block, dict) and content_block.get("type") in ("text", "thinking", "tool_use"):
+                return True
+        if chunk.get("type") == "content_block_delta":
+            delta_obj = chunk.get("delta") or {}
+            if isinstance(delta_obj, str):
+                if delta_obj.strip():
+                    return True
+            elif isinstance(delta_obj, dict) and (delta_obj.get("text") or delta_obj.get("thinking") or delta_obj.get("partial_json") or delta_obj.get("input_json_delta")):
+                return True
+        if chunk.get("type") == "response.output_item.added":
+            item = chunk.get("item") or {}
+            if isinstance(item, dict) and item.get("type") in ("message", "function_call"):
+                return True
+        if chunk.get("type") == "text_delta" and chunk.get("text"):
             return True
-        if chunk.get("text") or chunk.get("content"):
+        if chunk.get("type") == "thinking_delta" and chunk.get("thinking"):
+            return True
+        delta = chunk.get("delta") or {}
+        if isinstance(delta, str):
+            if delta.strip():
+                return True
+        elif isinstance(delta, dict) and (delta.get("content") or delta.get("text") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or delta.get("thinking_delta") or delta.get("tool_calls") or delta.get("function_call")):
+            return True
+        if chunk.get("text") or chunk.get("content") or chunk.get("tool_calls") or chunk.get("function_call"):
             return True
         return False
     return bool(chunk)
@@ -791,7 +1248,7 @@ def _estimate_usage(request_body: dict | None, response_body: dict | None) -> di
 
     prompt = _estimate_tokens_from_text(prompt_text)
     completion = _estimate_tokens_from_text(completion_text)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0, "cache_creation_tokens": 0}
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
 
 
 def _normalize_usage(usage: dict | None) -> dict:
@@ -805,13 +1262,36 @@ def _usage_value(usage: dict, *keys: str) -> int:
 def _usage(result: dict, request_body: dict | None = None, estimate: bool = True) -> dict:
     usage = result.get("usage") or {}
     normalized = normalize_usage(usage)
-    if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] <= 0 and estimate and request_body is not None:
+    if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0 and estimate and request_body is not None:
         return _estimate_usage(request_body, result)
     return normalized
 
 
+UPSTREAM_ZERO_COMPLETION_MESSAGE = "upstream response usage reports zero completion tokens"
+
+
+def _usage_has_zero_completion(usage: dict | None) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    normalized = normalize_usage(usage)
+    return normalized["completion_tokens"] <= 0
+
+
+def _raise_zero_completion_usage(stream: bool) -> None:
+    if stream:
+        raise IncompleteStreamError(UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage")
+    raise EmptyNonStreamResponseError(UPSTREAM_ZERO_COMPLETION_MESSAGE)
+
+
+def _validate_upstream_usage_payload(payload, stream: bool = False) -> None:
+    for data in _stream_payloads(payload):
+        usage = _extract_usage_payload(data)
+        if usage is not None and _usage_has_zero_completion(usage):
+            _raise_zero_completion_usage(stream)
+
+
 def _zero_usage() -> dict:
-    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0}
+    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
 
 
 def _stream_payloads(chunk) -> list[dict]:
@@ -819,27 +1299,42 @@ def _stream_payloads(chunk) -> list[dict]:
         return [chunk]
     if not isinstance(chunk, str):
         return []
-    payloads = []
-    for line in chunk.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            payloads.append(json.loads(payload))
-        except json.JSONDecodeError:
-            continue
-    return payloads
+    return [payload for payload in iter_sse_payloads(chunk) if isinstance(payload, dict)]
+
+
+def _merge_usage_dict(current: dict | None, incoming: dict | None) -> dict:
+    merged = dict(current or {})
+    if not isinstance(incoming, dict):
+        return merged
+    for key, value in incoming.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_usage_dict(merged.get(key), value)
+        elif value is not None:
+            merged[key] = value
+    return merged
+
+
+def _extract_usage_payload(data: dict) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("usage"), dict):
+        return data["usage"]
+    response = data.get("response")
+    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+        return response["usage"]
+    message = data.get("message")
+    if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+        return message["usage"]
+    return None
 
 
 def _usage_from_stream_chunk(chunk) -> dict | None:
+    usage = {}
     for data in _stream_payloads(chunk):
-        usage = data.get("usage")
-        if usage:
-            return usage
-    return None
+        payload = _extract_usage_payload(data)
+        if payload:
+            usage = _merge_usage_dict(usage, payload)
+    return usage or None
 
 
 def _new_stream_summary() -> dict:
@@ -936,7 +1431,7 @@ async def _collect_non_stream_result(stream_gen):
 @app.get("/models")
 async def list_models():
     """获取模型列表 —— 直接返回内存里聚合好的 _models，id 即 provider_models.model_id。"""
-    return ModelClientPool.get_models_response()
+    return await ModelClientPool.get_models_response()
 
 
 def _build_openai_kwargs(body: dict) -> dict:
@@ -1002,7 +1497,9 @@ def _build_openai_kwargs(body: dict) -> dict:
     for key in (
         'tool_choice', 'top_p', 'top_k', 'stop', 'metadata', 'service_tier', 'container',
         'context_management', 'mcp_servers', 'frequency_penalty', 'presence_penalty',
-        'repetition_penalty', 'min_p', 'top_a'
+        'repetition_penalty', 'min_p', 'top_a', 'parallel_tool_calls', 'store', 'include',
+        'truncation', 'previous_response_id', 'reasoning', 'user', 'stream_options',
+        'prompt_cache_key', 'client_metadata'
     ):
         val = body.get(key)
         if val is not None:
@@ -1010,18 +1507,62 @@ def _build_openai_kwargs(body: dict) -> dict:
     return kwargs
 
 
-def _validate_responses_request(body: dict, api_key: str | None = None):
+def _responses_access_error(message: str, status_code: int, code: str) -> HTTPException:
+    return HTTPException(
+        status_code=status_code,
+        detail=_openai_error(message, _openai_error_type_for_status(status_code), code, "model"),
+    )
+
+
+async def _has_configured_model_route(model: str) -> bool:
+    routes = await _maybe_await(config.Config.get_model_routes())
+    return any(
+        isinstance(route, dict) and route.get("enabled", True) and route.get("model") == model
+        for route in routes
+    )
+
+
+async def _raise_responses_route_error(model: str, api_key: str | None, api_key_name: str | None, reason: str) -> None:
+    is_group = await config.Config.is_model_group(model)
+    has_configured_route = await _has_configured_model_route(model)
+    has_runtime_route = bool(ModelClientPool.get_model_routes(model))
+    has_info = bool(ModelClientPool.get_model_info(model))
+    has_metadata = await model_metadata.has_explicit_metadata(model)
+    if config.Config.system_debug_enabled():
+        logger.warning(
+            f"[/v1/responses] route error: model={model}, "
+            f"reason={reason}, is_group={is_group}, has_configured_route={has_configured_route}, "
+            f"has_runtime_route={has_runtime_route}, has_info={has_info}, has_metadata={has_metadata}"
+        )
+    if not is_group and not has_configured_route and not has_runtime_route and not has_info and not has_metadata:
+        raise _responses_access_error(f"The model '{model}' does not exist.", 404, "model_not_found")
+    raise _responses_access_error(f"You do not have access to model '{model}'.", 403, "model_access_denied")
+
+
+async def _validate_responses_request(body: dict, api_key: str | None = None):
     model = body.get("model")
     if not model:
         raise HTTPException(status_code=400, detail="缺少 model 参数")
     if "input" not in body:
         raise HTTPException(status_code=400, detail="缺少 input 参数")
-    if api_key and not config.Config.is_model_allowed_for_key(api_key, model):
-        raise HTTPException(status_code=403, detail=f"API Key 无权访问模型: {model}")
+    if api_key:
+        api_key_name = await _api_key_name(api_key)
+        if await config.Config.is_model_group(model):
+            if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
+                await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model_group")
+            if not await model_metadata.has_explicit_metadata(model):
+                raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
+            if not await ModelClientPool.get_model_group_available_members(model):
+                raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
+        else:
+            if not await config.Config.resolve_model_route(model, api_key, api_key_name):
+                await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model")
+            if not await model_metadata.has_explicit_metadata(model):
+                raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
     if not openai_messages:
         raise HTTPException(status_code=400, detail="input 不能为空")
-    _validate_context_budget(model, body, "responses")
+    await _validate_context_budget(model, body, "responses")
     return model, openai_messages, kwargs
 
 
@@ -1034,7 +1575,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, messages = _validate_chat_request(body, api_key)
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    model, messages = await _validate_chat_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
     stream = body.get("stream", False)
@@ -1043,8 +1585,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     request_id = _new_request_id()
     kwargs["request_id"] = request_id
     kwargs["request_headers"] = request_headers
+    kwargs["client_request_path"] = request.url.path
+    kwargs["client_type"] = client_type
+    kwargs["client_request_body"] = body
     start_time = time.time()
-    stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), **kwargs)
+    api_key_name = await _api_key_name(api_key)
+    stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=api_key_name, **kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
@@ -1180,12 +1726,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
     传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
     """
-    route = config.Config.resolve_model_route(model, api_key, api_key_name)
+    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
     route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
     route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
     model_providers = ModelClientPool.get_model_providers(model)
-    if not model_providers and config.Config.is_model_group(model):
-        for group_model in config.Config.get_model_group_models(model):
+    if not model_providers and await config.Config.is_model_group(model):
+        for group_model in await config.Config.get_model_group_models(model):
             model_providers = ModelClientPool.get_model_providers(group_model)
             if model_providers:
                 break
@@ -1196,8 +1742,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     last_error = None
     request_id = kwargs.get("request_id")
     first_attempt_log_id = None
+    first_attempt_log_task = None
     last_route_info = {}
     request_headers = kwargs.pop("request_headers", None)
+    client_request_path = kwargs.pop("client_request_path", None)
+    client_type = kwargs.pop("client_type", "unknown")
+    client_request_body = kwargs.pop("client_request_body", None)
 
     client = None
     account_client = None
@@ -1205,6 +1755,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
         provider_name = None
         username = None
         route_info = {}
+        if first_attempt_log_id is None and first_attempt_log_task is not None:
+            try:
+                first_attempt_log_id = await first_attempt_log_task
+            except Exception as e:
+                logger.warning(f"等待首个请求日志写入失败: {e}")
+            first_attempt_log_task = None
         attempt_parent_log_id = first_attempt_log_id
         try:
             client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key)
@@ -1214,6 +1770,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             route_info.setdefault("account", username)
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
+            route_info["client_type"] = client_type
             route_info["retry"] = retry_count
             attempt_start = time.time()
             ttft_recorded = False
@@ -1222,6 +1779,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             attempt_response_body = None
             attempt_usage_body = None
             attempt_stream_summary = _new_stream_summary() if stream else None
+            attempt_client_response_body = _new_stream_log_body() if stream else None
 
             def response_headers_callback(headers):
                 upstream_headers.clear()
@@ -1231,6 +1789,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     route_info["upstream_status"] = str(status)
                 route_info["response_headers"] = dict(upstream_headers)
 
+            def router_request_headers_callback(headers):
+                route_info["router_request_headers"] = _sanitize_headers(headers)
+
             def router_request_body_callback(payload):
                 route_info["router_request_body"] = payload
 
@@ -1238,11 +1799,45 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 _append_limited_router_response(route_info, payload)
 
             attempt_kwargs = dict(kwargs)
+            effective_max_tokens = _effective_route_max_tokens(route_info, attempt_kwargs.get("max_tokens"))
+            if effective_max_tokens > 0:
+                attempt_kwargs["max_tokens"] = effective_max_tokens
+                raw_responses = attempt_kwargs.get("_raw_responses_body")
+                if isinstance(raw_responses, dict):
+                    raw_responses = dict(raw_responses)
+                    raw_responses["max_output_tokens"] = effective_max_tokens
+                    raw_responses.pop("max_tokens", None)
+                    attempt_kwargs["_raw_responses_body"] = raw_responses
+                raw_anthropic = attempt_kwargs.get("_raw_anthropic_body")
+                if isinstance(raw_anthropic, dict):
+                    raw_anthropic = dict(raw_anthropic)
+                    raw_anthropic["max_tokens"] = effective_max_tokens
+                    attempt_kwargs["_raw_anthropic_body"] = raw_anthropic
+            route_thinking_mode = (route_info.get("thinking_mode") or "").strip()
+            if route_thinking_mode:
+                max_thinking_tokens = int(route_info.get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or 0) or int(attempt_kwargs.get("thinking_budget") or 1024)
+                mapped_body = _apply_thinking_mode({}, route_thinking_mode, max_thinking_tokens)
+                raw_responses = attempt_kwargs.get("_raw_responses_body")
+                raw_anthropic = attempt_kwargs.get("_raw_anthropic_body")
+                if isinstance(raw_responses, dict):
+                    attempt_kwargs["_raw_responses_body"] = _apply_responses_thinking_mode(raw_responses, route_thinking_mode, max_thinking_tokens)
+                if isinstance(raw_anthropic, dict):
+                    attempt_kwargs["_raw_anthropic_body"] = _apply_thinking_mode(raw_anthropic, route_thinking_mode, max_thinking_tokens)
+                for key in ("thinking", "thinking_mode", "thinking_enabled", "auto_thinking", "thinking_budget"):
+                    if key in mapped_body:
+                        attempt_kwargs[key] = mapped_body[key]
             attempt_kwargs["response_headers_callback"] = response_headers_callback
+            attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
+            attempt_kwargs["client_type"] = client_type
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
+            chat_callable = getattr(client, chat_method)
+            public_model_id = route_info.get("routed_model") or model
+            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
             pending_log = _build_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -1259,16 +1854,19 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 status="requesting",
                 response_body=None,
                 error="",
+                client_request_path=client_request_path,
+                client_request_body=client_request_body,
             )
-            route_info["log_id"] = await _log_request(pending_log)
-            if first_attempt_log_id is None:
-                first_attempt_log_id = route_info["log_id"]
-            chat_callable = getattr(client, chat_method)
-            public_model_id = route_info.get("routed_model") or model
-            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
-            route_info["public_model_id"] = public_model_id
-            route_info["upstream_model_id"] = upstream_model_id
+            route_info["log_id_task"] = _schedule_log_request(pending_log)
+            if first_attempt_log_id is None and first_attempt_log_task is None:
+                first_attempt_log_task = route_info["log_id_task"]
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
+                raw_chunk = chunk
+                _validate_upstream_usage_payload(raw_chunk, stream=stream)
+                upstream_model = _extract_response_model(raw_chunk)
+                if upstream_model:
+                    route_info["upstream_returned_model"] = upstream_model
+                chunk = _stream_chunk_with_public_model(raw_chunk, public_model_id)
                 if isinstance(chunk, dict):
                     if not any(key in chunk for key in ("_passthrough_done", "_last_route_info")):
                         attempt_response_body = chunk
@@ -1281,6 +1879,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
                     ttft_recorded = True
+                if attempt_client_response_body is not None and isinstance(chunk, str):
+                    _append_stream_log_body(attempt_client_response_body, chunk)
                 yield chunk
             if upstream_headers:
                 route_info["response_headers"] = dict(upstream_headers)
@@ -1299,10 +1899,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 api_key=api_key,
                 api_key_name=api_key_name,
                 request_headers=request_headers,
+                client_request_path=client_request_path,
+                client_request_body=client_request_body,
                 attempt_start=attempt_start,
                 success=True,
                 status="ok",
-                response_body=attempt_response_body or route_info.get("router_response_body") or {},
+                response_body=attempt_client_response_body or attempt_response_body or {},
                 error="",
                 usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False) if attempt_usage_body else None,
             )
@@ -1338,6 +1940,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=client_request_body,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1378,6 +1982,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=client_request_body,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1415,6 +2021,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=client_request_body,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1432,11 +2040,19 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     "error": str(e.detail),
                             "upstream_status": str(e.status_code),
                 }
-            is_rate_limit = e.status_code == 429 or (provider_name and e.status_code in config.Config.get_rate_limit_status_codes(provider_name))
+            rate_codes = await config.Config.get_rate_limit_status_codes(provider_name) if provider_name else []
+            is_rate_limit = e.status_code == 429 or e.status_code in rate_codes
             if _is_non_retryable_upstream_error(e) and not is_rate_limit:
                 yield {"_last_route_info": last_route_info}
                 logger.info(f"[重试调度._chat_with_retry] 上游返回不可重试请求错误，直接返回客户端，不冻结账号: provider={provider_name}, account={username}, status={e.status_code}, error={e.detail}")
                 raise _attach_last_route(e, last_route_info)
+            if e.status_code == 403 and config.Config.system_debug_enabled():
+                logger.warning(
+                    f"[重试调度._chat_with_retry] 上游 403: provider={provider_name}, account={username}, "
+                    f"requested_model={model}, routed_model={route_info.get('routed_model')}, "
+                    f"upstream_model={route_info.get('upstream_model_id')}, detail={e.detail}, "
+                    f"headers={route_info.get('response_headers')}, body={route_info.get('router_response_body')}"
+                )
             if client is not None:
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
@@ -1471,6 +2087,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     api_key=api_key,
                     api_key_name=api_key_name,
                     request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=client_request_body,
                     attempt_start=attempt_start,
                     success=False,
                     status="error",
@@ -1497,7 +2115,6 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     route_info["error"] = "stream cancelled before upstream completed"
                     if route_info:
                         last_route_info = dict(route_info)
-                    setattr(stream_gen, "_last_route_info", last_route_info)
                     cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
                     await _finalize_channel_attempt_log(
                         parent_log_id=attempt_parent_log_id,
@@ -1509,6 +2126,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                         api_key=api_key,
                         api_key_name=api_key_name,
                         request_headers=request_headers,
+                        client_request_path=client_request_path,
+                        client_request_body=client_request_body,
                         attempt_start=attempt_start,
                         success=False,
                         status="cancelled",
@@ -1530,7 +2149,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             if _is_non_retryable_upstream_error(last_error):
                 raise _attach_last_route(last_error, last_route_info)
             last_provider = _last_route_field(last_route_info, "provider")
-            rate_codes = set(config.Config.get_rate_limit_status_codes(last_provider)) | {429}
+            rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
             is_rate_limit = last_error.status_code in rate_codes
             detail = {
                         "upstream_status": last_error.status_code,
@@ -1551,7 +2170,8 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, openai_messages, response_kwargs = _validate_responses_request(body, api_key)
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    model, openai_messages, response_kwargs = await _validate_responses_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
     full_kwargs = dict(response_kwargs)
@@ -1561,13 +2181,17 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
+    full_kwargs["client_request_path"] = request.url.path
+    full_kwargs["client_type"] = client_type
+    full_kwargs["client_request_body"] = body
     start_time = time.time()
+    api_key_name = await _api_key_name(api_key)
     responses_stream = _chat_with_retry(
         model,
         openai_messages,
         stream,
         api_key=api_key,
-        api_key_name=_api_key_name(api_key),
+        api_key_name=api_key_name,
         chat_method="chat_responses",
         **full_kwargs,
     )
@@ -1673,8 +2297,9 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    model, _ = _validate_chat_request(body, api_key)
-    _validate_context_budget(model, body, "anthropic")
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    model, _ = await _validate_chat_request(body, api_key)
+    await _validate_context_budget(model, body, "anthropic")
     await _acquire_api_key_limit(request, api_key)
 
     # 客户端原始请求统计
@@ -1710,10 +2335,14 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
+    full_kwargs["client_request_path"] = request.url.path
+    full_kwargs["client_type"] = client_type
+    full_kwargs["client_request_body"] = body
     start_time = time.time()
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
-    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=_api_key_name(api_key), chat_method="chat_anthropic", **full_kwargs)
+    api_key_name = await _api_key_name(api_key)
+    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method="chat_anthropic", **full_kwargs)
 
     if stream:
         response_headers = _stream_response_headers()
@@ -1827,7 +2456,7 @@ async def billing_usage(authorization: Optional[str] = Header(None)):
         api_key = authorization[7:]
 
     # 如果没有有效 API Key，返回空统计
-    if not api_key or not config.Config.get_api_key_config(api_key):
+    if not api_key or not await config.Config.get_api_key_config(api_key):
         api_key = "anonymous"
 
     stats = await PostgresClient.billing_usage(api_key)
@@ -1880,47 +2509,297 @@ async def token_count(request: Request, authorization: Optional[str] = Header(No
     }
 
 
-@app.post("/v1/images/generations")
-@app.post("/images/generations")
-async def images_generations(request: Request, authorization: Optional[str] = Header(None)):
-    """OpenAI 图片生成接口"""
+def _media_generation_kwargs(body: dict, kind: str) -> dict:
+    keys = ["size", "n", "response_format", "user"]
+    if kind == "image":
+        keys.extend(["quality", "style", "input_image", "input_image_mime_type", "image"])
+    else:
+        keys.extend(["duration", "seconds", "fps", "resolution", "quality", "image", "input_image", "input_image_mime_type"])
+    kwargs = {key: body[key] for key in keys if body.get(key) is not None}
+    extra_body = body.get("extra_body")
+    if isinstance(extra_body, dict):
+        kwargs.update(extra_body)
+    if kind == "image":
+        kwargs.setdefault("size", "1024x1024")
+        kwargs.setdefault("quality", "standard")
+        kwargs.setdefault("n", 1)
+        kwargs.setdefault("response_format", "url")
+    else:
+        kwargs.setdefault("size", "1280x720")
+        kwargs.setdefault("seconds", body.get("seconds") or body.get("duration") or 8)
+        kwargs.setdefault("n", 1)
+        kwargs.setdefault("response_format", "url")
+    return kwargs
 
-    # 提取 API Key
+
+async def _media_generation_with_retry(
+    *,
+    kind: str,
+    model: str,
+    prompt: str,
+    body: dict,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    client_request_path: str,
+    client_type: str,
+) -> dict:
+    operation = "image_generation" if kind == "image" else "video_generation"
+    method_name = "generate_image" if kind == "image" else "generate_video"
+    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
+    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
+    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    model_providers = ModelClientPool.get_model_providers(model)
+    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
+    total_attempts = max_retries + 1
+    tried_accounts = []
+    last_error = None
+    request_id = _new_request_id()
+    first_attempt_log_id = None
+    first_attempt_log_task = None
+    media_kwargs = _media_generation_kwargs(body, kind)
+
+    for retry_count in range(total_attempts):
+        provider_name = None
+        username = None
+        account_client = None
+        route_info = {}
+        if first_attempt_log_id is None and first_attempt_log_task is not None:
+            try:
+                first_attempt_log_id = await first_attempt_log_task
+            except Exception as e:
+                logger.warning(f"等待首个媒体请求日志写入失败: {e}")
+            first_attempt_log_task = None
+        attempt_parent_log_id = first_attempt_log_id
+        attempt_start = time.time()
+        try:
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
+                model,
+                tried_accounts,
+                None,
+                route,
+                api_key,
+                operation=operation,
+            )
+            username = getattr(client, "username", None)
+            route_info = dict(getattr(account_client, "last_route_info", {}) or {})
+            route_info.setdefault("provider", provider_name)
+            route_info.setdefault("account", username)
+            route_info.setdefault("requested_model", model)
+            route_info.setdefault("routed_model", model)
+            route_info["client_type"] = client_type
+            route_info["retry"] = retry_count
+            public_model_id = route_info.get("routed_model") or model
+            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
+
+            def response_headers_callback(headers):
+                sanitized = _sanitize_headers(headers)
+                status = sanitized.get(":status") or (headers or {}).get(":status")
+                if status:
+                    route_info["upstream_status"] = str(status)
+                route_info["response_headers"] = sanitized
+
+            def router_request_headers_callback(headers):
+                route_info["router_request_headers"] = _sanitize_headers(headers)
+
+            def router_request_body_callback(payload):
+                route_info["router_request_body"] = payload
+
+            def router_response_body_callback(payload):
+                _append_limited_router_response(route_info, payload)
+
+            attempt_kwargs = dict(media_kwargs)
+            attempt_kwargs["response_headers_callback"] = response_headers_callback
+            attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
+            attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_response_body_callback"] = router_response_body_callback
+            attempt_kwargs["client_type"] = client_type
+
+            pending_log = _build_channel_attempt_log(
+                parent_log_id=attempt_parent_log_id,
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                start_time=attempt_start,
+                duration_ms=0,
+                success=False,
+                status="requesting",
+                response_body=None,
+                error="",
+                client_request_path=client_request_path,
+                client_request_body=body,
+            )
+            route_info["log_id_task"] = _schedule_log_request(pending_log)
+            if first_attempt_log_id is None and first_attempt_log_task is None:
+                first_attempt_log_task = route_info["log_id_task"]
+
+            result = await getattr(client, method_name)(upstream_model_id, prompt, **attempt_kwargs)
+            if not isinstance(result, dict):
+                result = {"created": int(time.time()), "data": [{"url": result}]}
+            route_info["status"] = "success"
+            await _finalize_channel_attempt_log(
+                parent_log_id=attempt_parent_log_id,
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                client_request_path=client_request_path,
+                client_request_body=body,
+                attempt_start=attempt_start,
+                success=True,
+                status="ok",
+                response_body=result,
+                error="",
+                usage=_zero_usage(),
+            )
+            return result
+        except HTTPException as e:
+            last_error = e
+            if provider_name:
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
+                route_info["status"] = "error"
+                route_info["error"] = str(e.detail)
+                route_info["upstream_status"] = str(e.status_code)
+                ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                await _finalize_channel_attempt_log(
+                    parent_log_id=attempt_parent_log_id,
+                    request_id=request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=[],
+                    stream=False,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=body,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": e.detail},
+                    error=str(e.detail),
+                )
+            rate_codes = await config.Config.get_rate_limit_status_codes(provider_name) if provider_name else []
+            retryable = e.status_code == 429 or e.status_code in rate_codes or e.status_code >= 500
+            if not retryable:
+                raise e
+            if provider_name and username:
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool:
+                    pool.handle_response_error(username, e.status_code, str(e.detail))
+            continue
+        except Exception as e:
+            last_error = e
+            if provider_name:
+                error_text = str(e)
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
+                route_info["status"] = "error"
+                route_info["error"] = error_text
+                ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                await _finalize_channel_attempt_log(
+                    parent_log_id=attempt_parent_log_id,
+                    request_id=request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=[],
+                    stream=False,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=body,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": error_text},
+                    error=error_text,
+                )
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool:
+                    pool.mark_account_exception(username, reason=error_text)
+            continue
+        finally:
+            if account_client is not None:
+                await account_client.release()
+
+    if isinstance(last_error, HTTPException):
+        raise last_error
+    if last_error is not None:
+        raise last_error
+    raise HTTPException(status_code=503, detail="所有账号均不可用")
+
+
+async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
     api_key = await _extract_api_key(request, authorization)
-
+    request_headers = _sanitize_headers(request.headers)
     body = await request.json()
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
 
     model = body.get("model")
     if not model:
         raise HTTPException(status_code=400, detail="缺少 model 参数")
-
-
     prompt = body.get("prompt")
     if not prompt:
         raise HTTPException(status_code=400, detail="缺少 prompt 参数")
 
-    # 获取可用客户端
     await _acquire_api_key_limit(request, api_key)
-    client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, api_key=api_key)
-
+    start_time = time.time()
+    api_key_name = await _api_key_name(api_key)
     try:
-        # 提取图片生成参数
-        kwargs = {
-            "size": body.get("size", "1024x1024"),
-            "quality": body.get("quality", "standard"),
-            "n": body.get("n", 1),
-            "response_format": body.get("response_format", "url"),
-        }
-
-        # 调用渠道 generate_image 方法
-        if hasattr(client, 'generate_image'):
-            result = await client.generate_image(model, prompt, **kwargs)
-            return JSONResponse(result)
-        else:
-            raise HTTPException(status_code=400, detail=f"渠道 {provider_name} 不支持图片生成")
+        result = await _media_generation_with_retry(
+            kind=kind,
+            model=model,
+            prompt=prompt,
+            body=body,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=request.url.path,
+            client_type=client_type,
+        )
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "ok", duration_ms=_duration_ms(start_time))
+        return JSONResponse(result)
+    except Exception as e:
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "error", duration_ms=_duration_ms(start_time), error=str(e))
+        raise
     finally:
-        await account_client.release()
         await _release_api_key_limit(request)
+
+
+@app.post("/v1/images/generations")
+@app.post("/images/generations")
+async def images_generations(request: Request, authorization: Optional[str] = Header(None)):
+    return await _media_generation_endpoint("image", request, authorization)
+
+
+@app.post("/v1/videos/generations")
+@app.post("/videos/generations")
+async def videos_generations(request: Request, authorization: Optional[str] = Header(None)):
+    return await _media_generation_endpoint("video", request, authorization)
 
 
 if __name__ == "__main__":

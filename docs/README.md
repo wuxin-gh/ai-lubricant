@@ -7,14 +7,16 @@
 1. [项目文档中枢](./project-system/README.md)
 2. [平台说明](./platform.md)
 3. [系统架构](./architecture.md)
-4. [系统模块索引](./modules/README.md)
-5. [渠道文档索引](./providers/README.md)
-6. [统一问题与改进清单](./issues.md)
-7. [新对话交接指南](./guides/new-chat-handoff.md)
+4. [架构与数据流整改设计](./architecture-data-flows.md)
+5. [系统模块索引](./modules/README.md)
+6. [渠道文档索引](./providers/README.md)
+7. [统一问题与改进清单](./issues.md)
+8. [新对话交接指南](./guides/new-chat-handoff.md)
 
 ## 系统结构
 
 - [公共 API 与应用入口](./modules/main-app.md)：`main.py`，OpenAI/Anthropic 兼容入口和公共接口。
+- [架构与数据流整改设计](./architecture-data-flows.md)：按接口、数据流、缓存、DB、定时任务整理当前逻辑与整改方向。
 - [管理端](./modules/admin.md)：`admin.py`、`static/admin.html`，配置、账号、模型和观测页面。
 - [Provider 层](./modules/providers-layer.md)：`providers/`，所有上游渠道适配器。
 - [路由、限流和账号池](./modules/routing-rate-limit.md)：`rate_limiter.py`，模型注册、账号池、重试和定时任务。

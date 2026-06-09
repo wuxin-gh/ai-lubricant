@@ -4,6 +4,7 @@ OpenAI API 测试脚本
 """
 import asyncio
 import json
+import os
 import traceback
 
 from openai import OpenAI
@@ -12,8 +13,8 @@ from openai import OpenAI
 # 配置
 # Kimi Code	Open AI 兼容： https://api.kimi.com/coding/v1
 # Anthropic 兼容：https://api.kimi.com/coding/
-BASE_URL = "https://ai.hhhl.cc/v1"
-API_KEY = "sk-QjvYzKVLgcbuWTXLUOG583RS2gd0OUdy"
+BASE_URL = "https://ai2.hhhl.cc/v1"
+API_KEY = 'sk-tOPuzIDONIayly4tD8SyzOiDYbvmn3r5'
 MODEL = "gpt-5.5"  # 根据实际可用模型调整
 
 

@@ -404,9 +404,14 @@ class QwenProvider(BaseProvider):
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "reasoning_tokens": int((usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}).get("reasoning_tokens") or usage.get("reasoning_tokens") or 0),
         }
+        if usage.get("prompt_tokens_details"):
+            normalized["prompt_tokens_details"] = usage["prompt_tokens_details"]
         if usage.get("input_tokens_details"):
             normalized["prompt_tokens_details"] = usage["input_tokens_details"]
+        if usage.get("completion_tokens_details"):
+            normalized["completion_tokens_details"] = usage["completion_tokens_details"]
         if usage.get("output_tokens_details"):
             normalized["completion_tokens_details"] = usage["output_tokens_details"]
         normalized["input_tokens"] = prompt_tokens

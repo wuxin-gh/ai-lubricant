@@ -48,26 +48,31 @@ def test_model_group_row_reads_selection_strategy():
 
 
 import config
+import pytest
 
 
-def test_get_model_group_strategy_falls_back_to_sequential():
-    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True}}
-    assert config.Config.get_model_group_strategy("g1") == "sequential"
+def test_get_model_group_strategy_falls_back_to_sequential(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True}})))
+    import asyncio
+    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "sequential"
 
 
-def test_get_model_group_strategy_returns_stored_value():
-    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "random_member"}}
-    assert config.Config.get_model_group_strategy("g1") == "random_member"
+def test_get_model_group_strategy_returns_stored_value(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "random_member"}})))
+    import asyncio
+    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "random_member"
 
 
-def test_get_model_group_strategy_normalizes_invalid_value():
-    config.Config._model_groups = {"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "garbage"}}
-    assert config.Config.get_model_group_strategy("g1") == "sequential"
+def test_get_model_group_strategy_normalizes_invalid_value(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "garbage"}})))
+    import asyncio
+    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "sequential"
 
 
-def test_get_model_group_strategy_for_missing_group():
-    config.Config._model_groups = {}
-    assert config.Config.get_model_group_strategy("missing") == "sequential"
+def test_get_model_group_strategy_for_missing_group(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({})))
+    import asyncio
+    assert asyncio.run(config.Config.get_model_group_strategy("missing")) == "sequential"
 
 
 import pytest
@@ -79,9 +84,9 @@ import admin
 def test_validate_model_routing_rejects_invalid_selection_strategy(monkeypatch):
     routes = []
     groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "garbage"}}
-    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {})
+    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: set())
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
     monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
     monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
 
@@ -96,9 +101,9 @@ def test_validate_model_routing_rejects_invalid_selection_strategy(monkeypatch):
 def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
     routes = []
     groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "random_all"}}
-    monkeypatch.setattr(admin.config.Config, "get_providers", lambda: {})
+    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: set())
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
     monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
     monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
 
@@ -106,19 +111,21 @@ def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
     asyncio.run(admin._validate_model_routing(routes, groups))
 
 
-async def _async_return(value):
-    return value
+def _async_return(value):
+    async def _coro():
+        return value
+    return _coro()
 
 
 from rate_limiter import ModelClientPool
 
 
 def _patch_group(monkeypatch, strategy):
-    monkeypatch.setattr(config.Config, "is_model_group", lambda model: model == "g1")
-    monkeypatch.setattr(config.Config, "get_model_group_models", lambda model: ["m1", "m2"] if model == "g1" else [])
-    monkeypatch.setattr(config.Config, "get_model_group_strategy", lambda model: strategy)
-    monkeypatch.setattr(config.Config, "get_model_group_provider_filter", lambda model: (set(), set()))
-    monkeypatch.setattr(config.Config, "get_api_key_provider_filter", lambda api_key: (set(), set()))
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, model: _async_return(model == "g1")))
+    monkeypatch.setattr(config.Config, "get_model_group_models", classmethod(lambda cls, model: _async_return(["m1", "m2"] if model == "g1" else [])))
+    monkeypatch.setattr(config.Config, "get_model_group_strategy", classmethod(lambda cls, model: _async_return(strategy)))
+    monkeypatch.setattr(config.Config, "get_model_group_provider_filter", classmethod(lambda cls, model: _async_return((set(), set()))))
+    monkeypatch.setattr(config.Config, "get_api_key_provider_filter", classmethod(lambda cls, api_key: _async_return((set(), set()))))
 
 
 def test_pick_start_index_for_sequential():
@@ -175,7 +182,8 @@ class _StubAccountClient:
 def _setup_two_members_two_accounts(monkeypatch, strategy):
     _patch_group(monkeypatch, strategy)
     import rate_limiter
-    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: True)
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
     monkeypatch.setattr(ModelClientPool, "_model_routes", {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
@@ -186,7 +194,7 @@ def _setup_two_members_two_accounts(monkeypatch, strategy):
     pool.clients = [a1, a2]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
     monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
-    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
     return a1, a2
 
@@ -195,7 +203,37 @@ async def _async_true():
     return True
 
 
-def test_sequential_strategy_picks_first_member_first(monkeypatch):
+def test_media_operation_filters_chat_only_provider(monkeypatch):
+    _patch_group(monkeypatch, "sequential")
+    import rate_limiter
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({"output_modalities": ["image"], "capabilities": {"image_generation": True}}, True)))
+    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+        "m2": [{"provider": "p2", "upstream_model_id": "m2"}],
+    })
+    pool1 = type("Pool", (), {})()
+    pool2 = type("Pool", (), {})()
+    chat_only = _StubAccountClient("u1")
+    image_account = _StubAccountClient("u2")
+    chat_only.provider = type("ChatOnly", (), {"PROVIDER_NAME": "p1"})()
+    image_account.provider = type("ImageProvider", (), {"PROVIDER_NAME": "p2", "supports_image_generation": True, "generate_image": lambda self: None})()
+    pool1.clients = [chat_only]
+    pool2.clients = [image_account]
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool1, "p2": pool2})
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+    monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
+    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
+
+    import asyncio
+    _, provider_name, client = asyncio.run(
+        ModelClientPool._get_available_client_with_provider("g1", messages=[], operation="image_generation")
+    )
+
+    assert provider_name == "p2"
+    assert client.username == "u2"
+
     a1, a2 = _setup_two_members_two_accounts(monkeypatch, "sequential")
     monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 0))
     monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))

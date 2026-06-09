@@ -23,7 +23,9 @@ from message_utils import (
     _merge_tool_calls,
     convert_stream_to_responses,
     openai_to_responses_response,
+    iter_sse_payloads,
 )
+from usage_utils import normalize_usage
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
 from limits import ProviderLimitState
 
@@ -62,9 +64,10 @@ def format_aiohttp_error(e: Exception, url: str = "") -> str:
 
 
 class IncompleteStreamError(Exception):
-    def __init__(self, message: str = "upstream stream ended before completion"):
+    def __init__(self, message: str = "upstream stream ended before completion", code: str = "upstream_incomplete_stream", upstream_error=None):
         super().__init__(message)
-        self.code = "upstream_incomplete_stream"
+        self.code = code
+        self.upstream_error = upstream_error
 
 
 class EmptyNonStreamResponseError(Exception):
@@ -84,6 +87,8 @@ class BaseProvider(ABC):
     # 周期任务是否拉取该渠道的上游模型列表。非自定义渠道默认 True，
     # 自定义渠道由 CustomProvider.__init__ 从配置读取（默认 False）。
     auto_update_models: bool = True
+    is_custom_providers: bool = False
+    channel_protocol: str = "openai"
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
@@ -141,6 +146,14 @@ class BaseProvider(ABC):
         if inspect.isawaitable(result):
             await result
 
+    async def record_router_request_headers(self, headers, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("router_request_headers_callback")
+        if not callback:
+            return
+        result = callback(dict(headers or {}))
+        if inspect.isawaitable(result):
+            await result
+
     async def record_router_request_body(self, body, kwargs: dict | None = None) -> None:
         callback = (kwargs or {}).get("router_request_body_callback")
         if not callback:
@@ -172,6 +185,72 @@ class BaseProvider(ABC):
             val = kwargs.get(key)
             if val is not None:
                 payload[key_map.get(key, key)] = val
+
+    def get_channel_protocol(self) -> str:
+        if self.is_custom_providers:
+            return str(getattr(self, "protocol", None) or self.channel_protocol or "openai").lower()
+        return str(self.channel_protocol or "openai").lower()
+
+    def same_channel_protocol(self, protocol: str, raw_body: dict | None, marker: str) -> bool:
+        return self.get_channel_protocol() == protocol and isinstance(raw_body, dict) and raw_body.get(marker) is not None
+
+    def format_channel_usage(self, usage: dict | None) -> dict | None:
+        if self.get_channel_protocol() == "openai":
+            return self.format_openai_usage(usage)
+        return usage if isinstance(usage, dict) else None
+
+    def format_channel_response(self, response: dict | None) -> dict | None:
+        if self.is_custom_providers or self.get_channel_protocol() != "openai":
+            return response
+        return self.format_openai_response(response)
+
+    def format_channel_stream_chunk(self, chunk):
+        if self.is_custom_providers or self.get_channel_protocol() != "openai":
+            return chunk
+        return self.format_openai_stream_chunk(chunk)
+
+    def format_openai_usage(self, usage: dict | None) -> dict | None:
+        if not isinstance(usage, dict):
+            return None
+        normalized = normalize_usage(usage)
+        if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0:
+            return dict(usage) if self.is_custom_providers else None
+        result = {
+            "prompt_tokens": normalized["prompt_tokens"],
+            "completion_tokens": normalized["completion_tokens"],
+            "total_tokens": normalized["total_tokens"],
+        }
+        if normalized["cached_tokens"] or normalized["cache_creation_tokens"]:
+            result["prompt_tokens_details"] = {
+                "cached_tokens": normalized["cached_tokens"],
+                "cache_creation_input_tokens": normalized["cache_creation_tokens"],
+            }
+        if normalized["reasoning_tokens"]:
+            result["completion_tokens_details"] = {"reasoning_tokens": normalized["reasoning_tokens"]}
+        result["cached_tokens"] = normalized["cached_tokens"]
+        result["cache_creation_tokens"] = normalized["cache_creation_tokens"]
+        result["reasoning_tokens"] = normalized["reasoning_tokens"]
+        return result
+
+    def format_openai_response(self, response: dict | None) -> dict | None:
+        if not isinstance(response, dict) or self.is_custom_providers:
+            return response
+        result = dict(response)
+        usage = self.format_openai_usage(result.get("usage"))
+        if usage is not None:
+            result["usage"] = usage
+        return result
+
+    def format_openai_stream_chunk(self, chunk):
+        if self.is_custom_providers or not isinstance(chunk, dict):
+            return chunk
+        result = dict(chunk)
+        usage = self.format_openai_usage(result.get("usage"))
+        if usage is not None:
+            result["usage"] = usage
+        elif "usage" in result:
+            result.pop("usage", None)
+        return result
 
     # ==================== 认证相关 ====================
     @abstractmethod
@@ -213,6 +292,12 @@ class BaseProvider(ABC):
         if raw is not None:
             item["raw"] = raw
         return item
+
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持图片生成")
+
+    async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持视频生成")
 
     # ==================== 聊天接口 ====================
     async def chat(
@@ -285,6 +370,7 @@ class BaseProvider(ABC):
                         yield role_chunk
 
                     chunk_count += 1
+                    chunk = self.format_channel_stream_chunk(chunk)
                     if isinstance(chunk, dict):
                         thinking = chunk.get("thinking", "")
                         content = chunk.get("content", "")
@@ -480,7 +566,7 @@ class BaseProvider(ABC):
 
         else:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
-            yield result
+            yield self.format_channel_response(result)
 
     @abstractmethod
     async def _do_stream_chat(
@@ -533,11 +619,7 @@ class BaseProvider(ABC):
             - 单个 ``{"_passthrough_anthropic": True, "body": {...}, "usage": {...}, "message_id": "..."}``
         """
         raw_body = kwargs.get("_raw_anthropic_body")
-        same_protocol = (
-            getattr(self, "protocol", None) == "anthropic"
-            and isinstance(raw_body, dict)
-            and raw_body.get("messages") is not None
-        )
+        same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
 
         if same_protocol:
             passthrough_stream = getattr(self, "_anthropic_passthrough_stream", None)
@@ -553,7 +635,6 @@ class BaseProvider(ABC):
 
         # 跨协议：openai 链路 + 转换
         from message_utils import convert_stream_to_anthropic, openai_to_anthropic_response
-        kwargs = {**kwargs, "_from_anthropic": True}
 
         if stream:
             usage_capture: dict = {"value": None}
@@ -614,11 +695,7 @@ class BaseProvider(ABC):
         **kwargs
     ):
         raw_body = kwargs.get("_raw_responses_body")
-        same_protocol = (
-            getattr(self, "protocol", None) == "responses"
-            and isinstance(raw_body, dict)
-            and raw_body.get("input") is not None
-        )
+        same_protocol = self.same_channel_protocol("responses", raw_body, "input")
 
         if same_protocol:
             passthrough_stream = getattr(self, "_responses_passthrough_stream", None)
@@ -637,7 +714,7 @@ class BaseProvider(ABC):
             response_id_capture: dict = {"value": None}
 
             async def _intercept_openai():
-                async for chunk in self.chat(model_id, messages, stream=True, **{**kwargs, "_from_responses": True}):
+                async for chunk in self.chat(model_id, messages, stream=True, **kwargs):
                     if isinstance(chunk, str):
                         try:
                             for line in chunk.split("\n"):
@@ -668,7 +745,7 @@ class BaseProvider(ABC):
                 "response_id": response_id_capture["value"],
             }
         else:
-            result = await self._do_non_stream_chat(model_id, messages, **{**kwargs, "_from_responses": True})
+            result = await self._do_non_stream_chat(model_id, messages, **kwargs)
             responses_body = openai_to_responses_response(result, model_id) if isinstance(result, dict) else result
             usage = result.get("usage") if isinstance(result, dict) else None
             yield {
@@ -689,8 +766,11 @@ class BaseProvider(ABC):
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
         response_headers_callback = kwargs.pop('response_headers_callback', None)
+        router_request_headers_callback = kwargs.pop('router_request_headers_callback', None)
         router_request_body_callback = kwargs.pop('router_request_body_callback', None)
         router_response_body_callback = kwargs.pop('router_response_body_callback', None)
+        if router_request_headers_callback:
+            await self.record_router_request_headers(headers, {"router_request_headers_callback": router_request_headers_callback})
         if router_request_body_callback:
             request_body = {k: v for k, v in kwargs.items() if k in ("json", "data", "params")}
             await self.record_router_request_body(request_body, {"router_request_body_callback": router_request_body_callback})
@@ -766,21 +846,14 @@ class BaseProvider(ABC):
 
     @staticmethod
     def openai_sse_completed(event_str: str) -> bool:
-        try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
-                    continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]":
+        for event in iter_sse_payloads(event_str):
+            if event == "[DONE]":
+                return True
+            if not isinstance(event, dict):
+                continue
+            for choice in event.get("choices", []) or []:
+                if choice.get("finish_reason"):
                     return True
-                if not line_data:
-                    continue
-                event = json.loads(line_data)
-                for choice in event.get("choices", []) or []:
-                    if choice.get("finish_reason"):
-                        return True
-        except (AttributeError, json.JSONDecodeError, ValueError):
-            return False
         return False
 
     @staticmethod
@@ -801,14 +874,9 @@ class BaseProvider(ABC):
         tool_calls = []
 
         try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
+            for event in iter_sse_payloads(event_str):
+                if event == "[DONE]" or not isinstance(event, dict):
                     continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]" or not line_data:
-                    continue
-
-                event = json.loads(line_data)
 
                 # Qwen 格式
                 if "data" in event and isinstance(event["data"], dict):
@@ -842,19 +910,18 @@ class BaseProvider(ABC):
 
     @staticmethod
     def parse_sse_usage(event_str: str) -> dict | None:
-        """从 OpenAI 兼容 SSE 事件中提取 usage（若存在）。"""
+        """从 SSE 事件中提取 usage（OpenAI 顶层或 Responses/Anthropic 嵌套）。"""
         try:
-            for line in event_str.strip().split('\n'):
-                if not line.startswith("data:"):
-                    continue
-                line_data = line[5:].strip()
-                if line_data == "[DONE]" or not line_data:
-                    continue
-                event = json.loads(line_data)
-                usage = event.get("usage")
-                if usage:
+            _, payload = parse_sse_event(event_str)
+            if isinstance(payload, dict):
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
                     return usage
-        except json.JSONDecodeError:
+                for key in ("response", "message"):
+                    value = payload.get(key)
+                    if isinstance(value, dict) and isinstance(value.get("usage"), dict):
+                        return value["usage"]
+        except (AttributeError, json.JSONDecodeError, ValueError):
             pass
         return None
 

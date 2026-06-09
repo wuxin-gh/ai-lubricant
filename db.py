@@ -5,10 +5,7 @@ import os
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Any
-
 from loguru import logger
-import asyncpg
-
 DEFAULT_DB_CONFIG = {
     "host": "127.0.0.1",
     "port": 15432,
@@ -39,12 +36,15 @@ def get_db_config() -> dict:
 
 
 class PostgresClient:
-    pool: asyncpg.Pool | None = None
+    pool = None
 
     @classmethod
     async def init(cls):
         if cls.pool:
             return
+        logger.debug("import asyncpg")
+        import asyncpg
+        logger.debug("asyncpg import success")
         cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
         await cls.create_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
@@ -104,6 +104,8 @@ class PostgresClient:
                     provider_name TEXT,
                     account_username TEXT,
                     model TEXT,
+                    actual_model TEXT,
+                    upstream_returned_model TEXT,
                     endpoint TEXT,
                     success BOOLEAN NOT NULL DEFAULT false,
                     status TEXT,
@@ -115,11 +117,14 @@ class PostgresClient:
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    client_type TEXT,
                     request_body JSONB,
                     router_request_body JSONB,
                     router_response_body JSONB,
                     response_body JSONB,
                     request_headers JSONB,
+                    router_request_headers JSONB,
                     response_headers JSONB,
                     upstream_status TEXT,
                     error TEXT
@@ -128,12 +133,17 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS reasoning_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_status TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS actual_model TEXT")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS client_type TEXT")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS retry_path")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_parent_log_id ON request_logs(parent_log_id)")
@@ -155,6 +165,7 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key)")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS thinking_config JSONB NOT NULL DEFAULT '{}'::jsonb")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS operation_logs (
                     id BIGSERIAL PRIMARY KEY,
@@ -215,9 +226,23 @@ class PostgresClient:
                     provider TEXT NOT NULL,
                     upstream_model_id TEXT NOT NULL,
                     model_id TEXT NOT NULL,
+                    max_tokens INTEGER,
+                    account_tpm INTEGER,
+                    thinking_mode TEXT,
+                    thinking_max_tokens INTEGER,
+                    extra_config JSONB NOT NULL DEFAULT '{}'::jsonb,
                     PRIMARY KEY (provider, upstream_model_id)
                 )
             """)
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS max_tokens INTEGER")
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS account_tpm INTEGER")
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS thinking_mode TEXT")
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS thinking_max_tokens INTEGER")
+            await conn.execute("ALTER TABLE provider_models ALTER COLUMN max_tokens DROP NOT NULL")
+            await conn.execute("ALTER TABLE provider_models ALTER COLUMN account_tpm DROP NOT NULL")
+            await conn.execute("ALTER TABLE provider_models ALTER COLUMN thinking_mode DROP NOT NULL")
+            await conn.execute("ALTER TABLE provider_models ALTER COLUMN thinking_max_tokens DROP NOT NULL")
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS extra_config JSONB NOT NULL DEFAULT '{}'::jsonb")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
 
             await conn.execute("""
@@ -874,12 +899,12 @@ class PostgresClient:
                 """
                 INSERT INTO request_logs(
                     request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, account_username,
-                    model, endpoint, success, status, stream, duration_ms, first_token_ms,
-                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                    model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
+                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
                     request_body, router_request_body, router_response_body, response_body,
-                    request_headers, response_headers, upstream_status, error
+                    request_headers, router_request_headers, upstream_status, response_headers, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25::jsonb,$26,$27
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30,$31::jsonb,$32
                 )
                 RETURNING id
                 """,
@@ -887,18 +912,21 @@ class PostgresClient:
                 parent_log_id,
                 created_at,
                 data.get("api_key"), data.get("api_key_name"),
-                data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("endpoint"),
+                data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
-                data.get("first_token_ms"),
+                data.get("first_token_ms"), data.get("client_type"),
                 int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
                 int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
+                int(data.get("reasoning_tokens") or 0),
                 cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
+                cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
+                cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else data.get("upstream_status"),
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
-                data.get("upstream_status"), data.get("error"),
+                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else data.get("error"),
             )
             return row["id"] if row else None
 
@@ -912,24 +940,31 @@ class PostgresClient:
                 UPDATE request_logs SET
                     success=$2,
                     status=$3,
-                    duration_ms=$4,
-                    first_token_ms=$5,
-                    prompt_tokens=$6,
-                    completion_tokens=$7,
-                    total_tokens=$8,
-                    cached_tokens=$9,
-                    cache_creation_tokens=$10,
-                    router_request_body=$11::jsonb,
-                    router_response_body=$12::jsonb,
-                    response_body=$13::jsonb,
-                    response_headers=$14::jsonb,
-                    upstream_status=$15,
-                    error=$16
+                    actual_model=$4,
+                    upstream_returned_model=$5,
+                    duration_ms=$6,
+                    first_token_ms=$7,
+                    prompt_tokens=$8,
+                    completion_tokens=$9,
+                    total_tokens=$10,
+                    cached_tokens=$11,
+                    cache_creation_tokens=$12,
+                    reasoning_tokens=$13,
+                    router_request_body=$14::jsonb,
+                    router_response_body=$15::jsonb,
+                    response_body=$16::jsonb,
+                    router_request_headers=$17::jsonb,
+                    response_headers=$18::jsonb,
+                    upstream_status=$19,
+                    client_type=$20,
+                    error=$21
                 WHERE id=$1
                 """,
                 log_id,
                 bool(data.get("success")),
                 data.get("status"),
+                data.get("actual_model"),
+                data.get("upstream_returned_model"),
                 int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"),
                 int(data.get("prompt_tokens") or 0),
@@ -937,12 +972,15 @@ class PostgresClient:
                 int(data.get("total_tokens") or 0),
                 int(data.get("cached_tokens") or 0),
                 int(data.get("cache_creation_tokens") or 0),
+                int(data.get("reasoning_tokens") or 0),
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
+                cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
                 data.get("upstream_status"),
-                data.get("error"),
+                data.get("client_type"),
+                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else data.get("error"),
             )
 
     @classmethod
@@ -978,8 +1016,8 @@ class PostgresClient:
             rows = await conn.fetch(
                 f"""
                 SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
-                       account_username, model, model AS requested_model, model AS actual_model,
-                       endpoint, success, status, stream, duration_ms, first_token_ms,
+                       account_username, model, model AS requested_model, coalesce(actual_model, model) AS actual_model, upstream_returned_model,
+                       endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
                        upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        error IS NOT NULL AND error <> '' AS has_error,
@@ -1354,15 +1392,16 @@ class PostgresClient:
             data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
             data["response_body"] = cls._loads_json(data.get("response_body"), {})
             data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
+            data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})
             data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
 
             attempt_rows = await conn.fetch(
                 """
                 SELECT id, request_id, extract(epoch from created_at)::float AS time,
-                       provider_name, account_username, model, endpoint, success, status, stream,
-                       duration_ms, first_token_ms, upstream_status,
+                       provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
+                       duration_ms, first_token_ms, client_type, upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                       request_body, router_request_body, router_response_body, response_body, response_headers,
+                       request_body, router_request_body, router_response_body, response_body, router_request_headers, response_headers,
                        error IS NOT NULL AND error <> '' AS has_error,
                        CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
                 FROM request_logs
@@ -1378,13 +1417,14 @@ class PostgresClient:
             item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
             item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
             item["response_body"] = cls._loads_json(item.get("response_body"), {})
+            item["router_request_headers"] = cls._loads_json(item.get("router_request_headers"), {})
             item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
             attempts.append(item)
         data["attempts"] = attempts
         data["requested_model"] = data.get("model")
-        actual_model = data.get("model")
+        actual_model = data.get("actual_model") or data.get("model")
         if attempts:
-            actual_model = attempts[-1].get("model") or actual_model
+            actual_model = attempts[-1].get("actual_model") or attempts[-1].get("model") or actual_model
         data["actual_model"] = actual_model
         return data
 
@@ -1519,7 +1559,7 @@ class PostgresClient:
             rows = await conn.fetch(
                 """
                 SELECT extract(epoch from created_at) AS time, api_key, api_key_name, model, endpoint,
-                       status, prompt_tokens, completion_tokens, total_tokens, duration_ms, error
+                       status, prompt_tokens, completion_tokens, total_tokens, duration_ms, error, client_type
                 FROM request_logs
                 WHERE parent_log_id IS NULL
                 ORDER BY created_at DESC
@@ -1592,7 +1632,7 @@ class PostgresClient:
     @classmethod
     async def list_api_keys(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
+            rows = await conn.fetch("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
         return [cls._api_key_row(r) for r in rows]
 
     @classmethod
@@ -1600,7 +1640,7 @@ class PostgresClient:
         if row is None:
             return None
         d = dict(row)
-        for fld in ("rate_limit",):
+        for fld in ("rate_limit", "thinking_config"):
             d[fld] = json.loads(d[fld]) if isinstance(d.get(fld), str) else dict(d.get(fld) or {})
         for fld in ("provider_whitelist", "provider_blacklist"):
             raw = d.get(fld)
@@ -1610,19 +1650,20 @@ class PostgresClient:
     @classmethod
     async def get_api_key_by_key(cls, key: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled FROM api_keys WHERE key=$1", key)
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config, disabled FROM api_keys WHERE key=$1", key)
         return cls._api_key_row(row) if row else None
 
     @classmethod
     async def add_api_key(cls, data: dict) -> dict:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
+                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config, disabled",
                 f"sk-{secrets.token_urlsafe(32)}",
                 data.get("name", ""),
                 cls._dumps(data.get("rate_limit", {})),
                 cls._dumps(data.get("provider_whitelist", [])),
                 cls._dumps(data.get("provider_blacklist", [])),
+                cls._dumps(data.get("thinking_config", {})),
             )
         return cls._api_key_row(row)
 
@@ -1630,11 +1671,12 @@ class PostgresClient:
     async def update_api_key(cls, key_id: int, data: dict) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE api_keys SET name=$1, rate_limit=$2::jsonb, provider_whitelist=$3::jsonb, provider_blacklist=$4::jsonb WHERE id=$5 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
+                "UPDATE api_keys SET name=$1, rate_limit=$2::jsonb, provider_whitelist=$3::jsonb, provider_blacklist=$4::jsonb, thinking_config=$5::jsonb WHERE id=$6 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config, disabled",
                 data.get("name", ""),
                 cls._dumps(data.get("rate_limit", {})),
                 cls._dumps(data.get("provider_whitelist", [])),
                 cls._dumps(data.get("provider_blacklist", [])),
+                cls._dumps(data.get("thinking_config", {})),
                 key_id,
             )
         return cls._api_key_row(row) if row else None
@@ -1659,6 +1701,7 @@ class PostgresClient:
                 "rate_limit": key.get("rate_limit", {}),
                 "provider_whitelist": whitelist,
                 "provider_blacklist": blacklist,
+                "thinking_config": key.get("thinking_config", {}),
             })
             changed += 1
         return changed
@@ -1667,7 +1710,7 @@ class PostgresClient:
     async def toggle_api_key_disabled(cls, key_id: int, disabled: bool) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, disabled",
+                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, thinking_config, disabled",
                 disabled, key_id,
             )
         return cls._api_key_row(row) if row else None
@@ -1786,33 +1829,95 @@ class PostgresClient:
     # ==================== Provider Models ====================
 
     @classmethod
+    def _provider_model_payload(cls, item: dict | tuple | list) -> dict:
+        if isinstance(item, dict):
+            upstream_id = (item.get("upstream_model_id") or item.get("upstream") or "").strip()
+            model_id = (item.get("model_id") or item.get("model") or upstream_id).strip()
+            extra_config = item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {}
+            return {
+                "upstream_model_id": upstream_id,
+                "model_id": model_id or upstream_id,
+                "max_tokens": cls._optional_int(item.get("max_tokens")),
+                "account_tpm": cls._optional_int(item.get("account_tpm")),
+                "thinking_mode": (str(item.get("thinking_mode") or "").strip() or None),
+                "thinking_max_tokens": cls._optional_int(item.get("thinking_max_tokens")),
+                "extra_config": extra_config,
+            }
+        upstream_id = str(item[0] if len(item) > 0 else "").strip()
+        model_id = str(item[1] if len(item) > 1 else upstream_id).strip() or upstream_id
+        return {
+            "upstream_model_id": upstream_id,
+            "model_id": model_id,
+            "max_tokens": None,
+            "account_tpm": None,
+            "thinking_mode": None,
+            "thinking_max_tokens": None,
+            "extra_config": {},
+        }
+
+    @staticmethod
+    def _optional_int(value) -> int | None:
+        if value in (None, ""):
+            return None
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return None
+        return n if n > 0 else None
+
+    @classmethod
     async def list_provider_models(cls, provider: str | None = None) -> list[dict]:
         if not cls.pool:
             return []
+        fields = "provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config"
         async with cls.pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
-                    "SELECT provider, upstream_model_id, model_id FROM provider_models ORDER BY provider, upstream_model_id"
+                    f"SELECT {fields} FROM provider_models ORDER BY provider, upstream_model_id"
                 )
             else:
                 rows = await conn.fetch(
-                    "SELECT provider, upstream_model_id, model_id FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
+                    f"SELECT {fields} FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
                     provider,
                 )
         return [dict(r) for r in rows]
 
     @classmethod
-    async def upsert_provider_model(cls, provider: str, upstream_model_id: str, model_id: str) -> None:
+    async def upsert_provider_model(
+        cls,
+        provider: str,
+        upstream_model_id: str,
+        model_id: str,
+        *,
+        max_tokens: int | None = None,
+        account_tpm: int | None = None,
+        thinking_mode: str | None = None,
+        thinking_max_tokens: int | None = None,
+        extra_config: dict | None = None,
+    ) -> None:
         if not cls.pool:
             return
         async with cls.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO provider_models(provider, upstream_model_id, model_id)
-                VALUES($1, $2, $3)
-                ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id
+                INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config)
+                VALUES($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
+                    model_id=EXCLUDED.model_id,
+                    max_tokens=EXCLUDED.max_tokens,
+                    account_tpm=EXCLUDED.account_tpm,
+                    thinking_mode=EXCLUDED.thinking_mode,
+                    thinking_max_tokens=EXCLUDED.thinking_max_tokens,
+                    extra_config=EXCLUDED.extra_config
                 """,
-                provider, upstream_model_id, model_id,
+                provider,
+                upstream_model_id,
+                model_id,
+                cls._optional_int(max_tokens),
+                cls._optional_int(account_tpm),
+                (str(thinking_mode or "").strip() or None),
+                cls._optional_int(thinking_max_tokens),
+                cls._dumps(extra_config or {}),
             )
 
     @classmethod
@@ -1827,23 +1932,45 @@ class PostgresClient:
         return result.endswith("1")
 
     @classmethod
-    async def bulk_replace_provider_models(cls, provider: str, rows: list[tuple[str, str]]) -> int:
-        """事务内整覆盖某渠道的模型行。rows: [(upstream_model_id, model_id)]"""
+    async def bulk_replace_provider_models(cls, provider: str, rows: list[dict | tuple[str, str]]) -> int:
+        """事务内整覆盖某渠道的模型行。rows 支持 dict 或 (upstream_model_id, model_id)。"""
         if not cls.pool:
             return 0
+        payloads = []
+        seen = set()
+        for item in rows:
+            payload = cls._provider_model_payload(item)
+            upstream_id = payload["upstream_model_id"]
+            if not upstream_id or upstream_id in seen:
+                continue
+            seen.add(upstream_id)
+            payloads.append(payload)
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("DELETE FROM provider_models WHERE provider=$1", provider)
-                for upstream_id, model_id in rows:
-                    upstream_id = (upstream_id or "").strip()
-                    model_id = (model_id or "").strip() or upstream_id
-                    if not upstream_id:
-                        continue
+                for payload in payloads:
                     await conn.execute(
-                        "INSERT INTO provider_models(provider, upstream_model_id, model_id) VALUES($1, $2, $3) ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id",
-                        provider, upstream_id, model_id,
+                        """
+                        INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config)
+                        VALUES($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                        ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
+                            model_id=EXCLUDED.model_id,
+                            max_tokens=EXCLUDED.max_tokens,
+                            account_tpm=EXCLUDED.account_tpm,
+                            thinking_mode=EXCLUDED.thinking_mode,
+                            thinking_max_tokens=EXCLUDED.thinking_max_tokens,
+                            extra_config=EXCLUDED.extra_config
+                        """,
+                        provider,
+                        payload["upstream_model_id"],
+                        payload["model_id"],
+                        payload["max_tokens"],
+                        payload["account_tpm"],
+                        payload["thinking_mode"],
+                        payload["thinking_max_tokens"],
+                        cls._dumps(payload["extra_config"]),
                     )
-        return len(rows)
+        return len(payloads)
 
     @classmethod
     async def count_provider_models(cls, provider: str) -> int:

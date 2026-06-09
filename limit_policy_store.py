@@ -18,6 +18,20 @@ def _int_value(value, default: int = 0) -> int:
         return default
 
 
+def _parse_cooldown_seconds(value, default: int = 0, *, strict: bool = False) -> int:
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("冷却秒数必须是整数")
+        return default
+    if seconds < -2:
+        if strict:
+            raise ValueError("冷却秒数只能为 -2、-1 或大于等于 0")
+        return default
+    return seconds
+
+
 def normalize_cooldown_policy(policy: dict | None) -> dict[str, str]:
     raw = policy if isinstance(policy, dict) else {}
     normalized: dict[str, str] = {}
@@ -26,7 +40,7 @@ def normalize_cooldown_policy(policy: dict | None) -> dict[str, str]:
         if not key_s:
             continue
         if key_s == "error":
-            normalized["error"] = str(_int_value(value, 60))
+            normalized["error"] = str(_parse_cooldown_seconds(value, 60))
             continue
         codes = []
         valid = True
@@ -42,7 +56,7 @@ def normalize_cooldown_policy(policy: dict | None) -> dict[str, str]:
                 break
             codes.append(str(code))
         if valid and codes:
-            normalized[",".join(codes)] = str(_int_value(value, 0))
+            normalized[",".join(codes)] = str(_parse_cooldown_seconds(value, 0))
     if "error" not in normalized:
         normalized["error"] = "60"
     if not any("429" in key.split(",") for key in normalized if key != "error"):
@@ -55,6 +69,8 @@ def validate_cooldown_policy(policy: dict | None) -> dict[str, str]:
         raise ValueError("冷却策略必须是 JSON 对象")
     if "error" not in {str(k).strip().lower() for k in policy.keys()}:
         raise ValueError("冷却策略必须包含不可删除的 error")
+    for value in policy.values():
+        _parse_cooldown_seconds(value, strict=True)
     return normalize_cooldown_policy(policy)
 
 
@@ -75,13 +91,19 @@ def match_cooldown(status_code: int | None, policy: dict | None) -> dict:
             if code_s in {part.strip() for part in key.split(",")}:
                 matched.append(_int_value(value, 0))
     source = "status" if matched else "error"
-    raw_seconds = -1 if -1 in matched else (max(matched) if matched else _int_value(normalized.get("error"), 60))
-    seconds = seconds_until_today_end() if raw_seconds == -1 else max(0, raw_seconds)
-    return {"seconds": seconds, "raw_seconds": raw_seconds, "source": source, "policy": normalized}
+    if -2 in matched:
+        raw_seconds = -2
+    elif -1 in matched:
+        raw_seconds = -1
+    else:
+        raw_seconds = max(matched) if matched else _int_value(normalized.get("error"), 60)
+    disable_account = raw_seconds == -2
+    seconds = 0 if disable_account else (seconds_until_today_end() if raw_seconds == -1 else max(0, raw_seconds))
+    return {"seconds": seconds, "raw_seconds": raw_seconds, "source": source, "policy": normalized, "disable_account": disable_account}
 
 
-def _legacy_effective_policy(provider_name: str) -> dict:
-    provider_config = config.Config.get_providers().get(provider_name, {})
+async def _legacy_effective_policy(provider_name: str) -> dict:
+    provider_config = (await config.Config.get_providers()).get(provider_name, {})
     rate_limit = provider_config.get("rate_limit") or {}
     balance = provider_config.get("balance") or {}
     cooldown_policy = {
@@ -124,7 +146,7 @@ async def get_effective_provider_policy(provider_name: str, *, refresh: bool = F
     except Exception:
         policy = None
     if not policy:
-        policy = _legacy_effective_policy(provider_name)
+        policy = await _legacy_effective_policy(provider_name)
     else:
         policy = dict(policy)
         policy["cooldown_policy"] = normalize_cooldown_policy(policy.get("cooldown_policy"))
@@ -142,7 +164,22 @@ def get_effective_provider_policy_sync(provider_name: str) -> dict:
     cached = _policy_cache.get(provider_name)
     if cached and time.time() - cached[0] < 30:
         return dict(cached[1])
-    return _legacy_effective_policy(provider_name)
+    return {
+        "provider_name": provider_name,
+        "name": "default",
+        "enabled": True,
+        "account_rpm": 0,
+        "account_tpm": 0,
+        "model_tpm": 0,
+        "account_concurrent": 0,
+        "balance_enabled": False,
+        "balance_method_id": None,
+        "balance_min_value": None,
+        "balance_cache_ttl_seconds": 300,
+        "cooldown_policy": normalize_cooldown_policy(DEFAULT_COOLDOWN_POLICY),
+        "extra": {},
+        "legacy_balance": {},
+    }
 
 
 def clear_policy_cache(provider_name: str | None = None):

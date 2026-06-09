@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from fastapi import HTTPException
 
@@ -11,18 +13,140 @@ class _FakeModelClientPool:
         return [{"provider": "test"}]
 
     @staticmethod
-    def get_model_info(model):
+    async def get_model_info(model):
         return {"id": model, "max_tokens": 16, "max_context_tokens": 20}
+
+
+async def _false_model_group(model):
+    return False
+
+
+async def _true_explicit_metadata(model):
+    return True
 
 
 @pytest.fixture(autouse=True)
 def patch_model_dependencies(monkeypatch):
-    monkeypatch.setattr(main.config.Config, "is_model_group", lambda model: False)
-    monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", lambda model: True)
+    monkeypatch.setattr(main.config.Config, "is_model_group", _false_model_group)
+    monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", _true_explicit_metadata)
     monkeypatch.setattr(main, "ModelClientPool", _FakeModelClientPool)
 
 
-def test_chat_request_rejects_tools_that_exceed_context_before_routing():
+def test_prepare_client_request_body_applies_matching_api_key_thinking(monkeypatch):
+    async def fake_get_api_key_by_key(api_key):
+        assert api_key == "sk-test"
+        return {
+            "thinking_config": {
+                "enabled": True,
+                "budget_tokens": 2048,
+                "client_types": ["claude-code"],
+            }
+        }
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", fake_get_api_key_by_key)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    prepared, client_type = asyncio.run(main._prepare_client_request_body(
+        body,
+        "sk-test",
+        {"user-agent": "claude-code"},
+        "/v1/messages",
+    ))
+
+    assert client_type == "claude-code"
+    assert prepared["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert "thinking" not in body
+
+
+def test_prepare_client_request_body_skips_disabled_api_key_thinking(monkeypatch):
+    async def fake_get_api_key_by_key(api_key):
+        return {"thinking_config": {"enabled": False, "budget_tokens": 2048}}
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", fake_get_api_key_by_key)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    prepared, _ = asyncio.run(main._prepare_client_request_body(
+        body,
+        "sk-test",
+        {"user-agent": "claude-code"},
+        "/v1/messages",
+    ))
+
+    assert prepared is body
+    assert "thinking" not in prepared
+
+
+def test_prepare_client_request_body_skips_unmatched_api_key_thinking(monkeypatch):
+    async def fake_get_api_key_by_key(api_key):
+        return {
+            "thinking_config": {
+                "enabled": True,
+                "budget_tokens": 2048,
+                "client_types": ["cursor"],
+            }
+        }
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", fake_get_api_key_by_key)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    prepared, client_type = asyncio.run(main._prepare_client_request_body(
+        body,
+        "sk-test",
+        {"user-agent": "claude-code"},
+        "/v1/messages",
+    ))
+
+def test_api_key_thinking_selected_scope_requires_matching_client(monkeypatch):
+    async def fake_get_api_key_by_key(api_key):
+        return {
+            "thinking_config": {
+                "enabled": True,
+                "budget_tokens": 2048,
+                "client_scope": "selected",
+                "client_types": [],
+            }
+        }
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", fake_get_api_key_by_key)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    prepared, client_type = asyncio.run(main._prepare_client_request_body(
+        body,
+        "sk-test",
+        {"user-agent": "claude-code"},
+        "/v1/messages",
+    ))
+
+    assert client_type == "claude-code"
+    assert prepared is body
+    assert "thinking" not in prepared
+
+
+def test_api_key_thinking_all_scope_ignores_client_type(monkeypatch):
+    async def fake_get_api_key_by_key(api_key):
+        return {
+            "thinking_config": {
+                "enabled": True,
+                "budget_tokens": 2048,
+                "client_scope": "all",
+                "client_types": ["cursor"],
+            }
+        }
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", fake_get_api_key_by_key)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    prepared, client_type = asyncio.run(main._prepare_client_request_body(
+        body,
+        "sk-test",
+        {"user-agent": "claude-code"},
+        "/v1/messages",
+    ))
+
+    assert client_type == "claude-code"
+    assert prepared["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+
+
     body = {
         "model": "test-model",
         "messages": [{"role": "user", "content": "hi"}],
@@ -43,7 +167,7 @@ def test_chat_request_rejects_tools_that_exceed_context_before_routing():
     }
 
     with pytest.raises(HTTPException) as exc:
-        main._validate_chat_request(body)
+        asyncio.run(main._validate_chat_request(body))
 
     detail = exc.value.detail
     assert exc.value.status_code == 400
@@ -66,7 +190,7 @@ def test_chat_request_counts_independent_system_field():
     }
 
     with pytest.raises(HTTPException) as exc:
-        main._validate_chat_request(body)
+        asyncio.run(main._validate_chat_request(body))
 
     assert exc.value.status_code == 400
     assert exc.value.detail["error"]["code"] == "context_too_large"
@@ -126,3 +250,18 @@ def test_tokenizer_custom_rule_priority(monkeypatch):
         "chars_per_token": 10,
     }])
     assert main._estimate_request_part_tokens("gpt-5.5", "x" * 100) == 10
+
+
+def test_upstream_responses_payload_counts_input_not_messages():
+    body = {
+        "model": "test-model",
+        "input": "x" * 200,
+        "max_tokens": 1,
+    }
+
+    with pytest.raises(HTTPException) as exc:
+        main.validate_upstream_context_budget("test-model", body, {"max_context_tokens": 20})
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error"]["code"] == "context_too_large"
+    assert "input" in exc.value.detail["error"]["param"]

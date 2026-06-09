@@ -51,7 +51,7 @@ def test_cross_protocol_openai_headers_skip_client_preset():
         "Content-Type": "application/json",
         "Authorization": "Bearer sk-test",
     }
-    assert provider._headers()["User-Agent"] == "claude-cli/1.0.60 (external, cli)"
+    assert provider._headers()["User-Agent"] == "claude-cli/2.1.168 (external, cli)"
 
 
 def test_anthropic_to_responses_payload_drops_non_responses_fields():

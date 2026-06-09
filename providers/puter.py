@@ -120,6 +120,7 @@ class PuterProvider(BaseProvider):
 
         result = resp.get("result", {})
         message = result.get("message", {})
+        usage = result.get("usage") or message.get("usage") or resp.get("usage")
         content = message.get("content", "") or ""
         thinking = message.get("reasoning", "") or ""
         tool_calls = self._convert_tool_calls(message.get("tool_calls", []))
@@ -128,13 +129,16 @@ class PuterProvider(BaseProvider):
         if parsed_tool_calls:
             tool_calls.extend(parsed_tool_calls)
 
-        return self.build_openai_response(
+        response = self.build_openai_response(
             generate_completion_id(),
             model_id,
             cleaned_content,
             thinking=thinking,
             tool_calls=tool_calls or None,
         )
+        if usage:
+            response["usage"] = usage
+        return response
 
     def _build_chat_request(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         args = {
@@ -172,7 +176,11 @@ class PuterProvider(BaseProvider):
             return
 
         event_type = event.get("type")
-        if event_type == "reasoning":
+        if event.get("usage"):
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": event["usage"]}
+        elif event_type == "usage":
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": event.get("usage") or event}
+        elif event_type == "reasoning":
             reasoning = event.get("reasoning", "")
             if reasoning:
                 yield {"content": "", "thinking": reasoning, "tool_calls": []}

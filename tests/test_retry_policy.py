@@ -1,8 +1,14 @@
+import asyncio
+import json
+
 from fastapi import HTTPException
 
 import main
 from db import PostgresClient
-from message_utils import openai_messages_to_responses_payload
+from message_utils import openai_messages_to_responses_payload, parse_sse_event, responses_usage_to_openai_usage, convert_stream_to_responses, iter_sse_payloads
+from providers.base import BaseProvider
+from providers.custom import CustomProvider
+from providers.xiaomi import XiaomiProvider
 from usage_utils import normalize_usage
 
 
@@ -22,6 +28,7 @@ def test_normalize_usage_keeps_cache_tokens_as_input_details():
         "total_tokens": 130,
         "cached_tokens": 40,
         "cache_creation_tokens": 10,
+        "reasoning_tokens": 0,
     }
 
 
@@ -41,6 +48,7 @@ def test_usage_normalization_keeps_cache_tokens_as_input_details():
         "total_tokens": 130,
         "cached_tokens": 40,
         "cache_creation_tokens": 10,
+        "reasoning_tokens": 0,
     }
     assert normalize_usage({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4}) == {
         "prompt_tokens": 10,
@@ -48,7 +56,464 @@ def test_usage_normalization_keeps_cache_tokens_as_input_details():
         "total_tokens": 15,
         "cached_tokens": 4,
         "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
     }
+
+
+def test_normalize_usage_extracts_openai_cache_and_reasoning_tokens():
+    usage = normalize_usage({
+        "prompt_tokens": 9679,
+        "completion_tokens": 106,
+        "total_tokens": 9785,
+        "prompt_tokens_details": {"cached_tokens": 7936},
+        "completion_tokens_details": {"reasoning_tokens": 93},
+    })
+
+    assert usage == {
+        "prompt_tokens": 9679,
+        "completion_tokens": 106,
+        "total_tokens": 9785,
+        "cached_tokens": 7936,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 93,
+    }
+
+
+def test_normalize_usage_extracts_xiaomi_native_usage():
+    usage = normalize_usage({
+        "promptTokens": 3098,
+        "completionTokens": 175,
+        "totalTokens": 3273,
+        "nativeUsage": {
+            "completion_tokens": 175,
+            "prompt_tokens": 3098,
+            "total_tokens": 3273,
+            "prompt_tokens_details": {"cached_tokens": 3072},
+            "completion_tokens_details": {"reasoning_tokens": 96},
+        },
+    })
+
+    assert usage == {
+        "prompt_tokens": 3098,
+        "completion_tokens": 175,
+        "total_tokens": 3273,
+        "cached_tokens": 3072,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 96,
+    }
+
+
+def test_base_formats_non_custom_provider_usage_to_openai_shape():
+    provider = XiaomiProvider.__new__(XiaomiProvider)
+    provider.is_custom_providers = False
+
+    assert provider.format_openai_usage({
+        "promptTokens": 3098,
+        "completionTokens": 175,
+        "totalTokens": 3273,
+        "nativeUsage": {
+            "prompt_tokens_details": {"cached_tokens": 3072},
+            "completion_tokens_details": {"reasoning_tokens": 96},
+        },
+    }) == {
+        "prompt_tokens": 3098,
+        "completion_tokens": 175,
+        "total_tokens": 3273,
+        "prompt_tokens_details": {"cached_tokens": 3072, "cache_creation_input_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 96},
+        "cached_tokens": 3072,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 96,
+    }
+
+
+def test_non_custom_provider_stream_chunk_formats_usage_before_upstream_consumers():
+    provider = XiaomiProvider.__new__(XiaomiProvider)
+    provider.is_custom_providers = False
+
+    chunk = provider.format_openai_stream_chunk({
+        "content": "",
+        "thinking": "",
+        "tool_calls": [],
+        "usage": {
+            "promptTokens": 3338,
+            "completionTokens": 40,
+            "totalTokens": 3378,
+            "nativeUsage": {
+                "prompt_tokens_details": {"cached_tokens": 3072},
+                "completion_tokens_details": {"reasoning_tokens": 16},
+            },
+        },
+    })
+
+    assert chunk["usage"] == {
+        "prompt_tokens": 3338,
+        "completion_tokens": 40,
+        "total_tokens": 3378,
+        "prompt_tokens_details": {"cached_tokens": 3072, "cache_creation_input_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 16},
+        "cached_tokens": 3072,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 16,
+    }
+
+
+def test_custom_provider_usage_is_not_rewritten_when_unknown():
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+    )
+    usage = {"vendorTokens": 12}
+
+    assert provider.format_openai_usage(usage) == usage
+
+
+def test_non_custom_provider_channel_protocol_defaults_to_openai():
+    provider = XiaomiProvider.__new__(XiaomiProvider)
+    provider.is_custom_providers = False
+
+    assert provider.get_channel_protocol() == "openai"
+    assert provider.same_channel_protocol("openai", {"messages": []}, "messages") is True
+    assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
+
+
+def test_custom_provider_channel_protocol_uses_configured_protocol():
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+    )
+
+    assert provider.get_channel_protocol() == "responses"
+    assert provider.same_channel_protocol("responses", {"input": []}, "input") is True
+    assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
+
+
+def test_normalize_usage_keeps_openai_cached_tokens_inside_prompt_total():
+    usage = normalize_usage({
+        "prompt_tokens": 81425,
+        "completion_tokens": 127,
+        "total_tokens": 81552,
+        "prompt_tokens_details": {"cached_tokens": 80896},
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    })
+
+    assert usage == {
+        "prompt_tokens": 81425,
+        "completion_tokens": 127,
+        "total_tokens": 81552,
+        "cached_tokens": 80896,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+def test_parse_sse_event_supports_event_and_data_on_same_line():
+    event_type, payload = parse_sse_event('event: response.completed data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}')
+
+    assert event_type == "response.completed"
+    assert payload["response"]["usage"] == {"input_tokens": 7, "output_tokens": 3}
+    assert BaseProvider.parse_sse_usage('event: response.completed data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}') == {"input_tokens": 7, "output_tokens": 3}
+
+
+def test_index_prefixed_sse_done_and_finish_reason_are_detected():
+    chunk = '''data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":9905,"completion_tokens":11,"total_tokens":9916}}
+8: "data: [DONE] "'''
+
+    payloads = list(iter_sse_payloads(chunk))
+    assert payloads[0]["choices"][0]["finish_reason"] == "stop"
+    assert payloads[1] == "[DONE]"
+    assert BaseProvider.openai_sse_completed(chunk) is True
+    assert main._usage_from_stream_chunk(chunk) == {"prompt_tokens": 9905, "completion_tokens": 11, "total_tokens": 9916}
+
+
+def test_responses_usage_to_openai_usage_keeps_cache_and_reasoning_out_of_total():
+    assert responses_usage_to_openai_usage({
+        "input_tokens": 20097,
+        "input_tokens_details": {"cached_tokens": 3584},
+        "output_tokens": 52,
+        "output_tokens_details": {"reasoning_tokens": 9},
+        "total_tokens": 20149,
+    }) == {
+        "prompt_tokens": 20097,
+        "completion_tokens": 52,
+        "total_tokens": 20149,
+        "cached_tokens": 3584,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 9,
+        "prompt_tokens_details": {"cached_tokens": 3584, "cache_creation_input_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 9},
+    }
+
+
+def test_stream_payloads_extracts_usage_with_text_before_json():
+    chunk = 'event: response.completed data: prefix-before-json {"type":"response.completed","response":{"usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":5}}}} trailing'
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 11,
+        "completion_tokens": 2,
+        "total_tokens": 13,
+        "cached_tokens": 5,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def test_stream_payloads_prefers_latest_usage_when_large_response_contains_tool_usage():
+    chunk = 'event: response.completed data: {"type":"response.completed","response":{"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0}},"usage":{"input_tokens":20268,"input_tokens_details":{"cached_tokens":0},"output_tokens":91,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":20359}},"sequence_number":9}'
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 20268,
+        "completion_tokens": 91,
+        "total_tokens": 20359,
+        "cached_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def test_stream_payloads_extracts_single_quoted_usage_chunk_with_done_suffix():
+    chunk = '''"data: {"id":"resp_0c715927f5cf5552016a229bcbaaf88199ad5f15b235c53e84","object":"chat.completion.chunk","created":1780653003,"model":"gpt-5.5","choices":[],"usage":{"prompt_tokens":20072,"completion_tokens":112,"total_tokens":20184,"prompt_tokens_details":{"cached_tokens":3584},"completion_tokens_details":{"reasoning_tokens":35}}} "
+59: "data: [DONE]'''
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 20072,
+        "completion_tokens": 112,
+        "total_tokens": 20184,
+        "cached_tokens": 3584,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 35,
+    }
+
+
+def test_stream_usage_merges_missing_fields_from_multiple_usage_shapes():
+    chunk = '''data: {"usage":{"completion_tokens":14,"total_tokens":14}}
+data: {"usage":{"prompt_tokens":78,"prompt_tokens_details":{"cached_tokens":10}}}
+data: {"usage":{"completion_tokens_details":{"reasoning_tokens":3}}}'''
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 78,
+        "completion_tokens": 14,
+        "total_tokens": 92,
+        "cached_tokens": 10,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 3,
+    }
+
+
+def test_stream_payloads_extracts_quoted_sse_usage_chunk():
+    chunk = '"data: {"id":"resp_1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":19585,"completion_tokens":207,"total_tokens":19792,"prompt_tokens_details":{"cached_tokens":3584}}} "'
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 19585,
+        "completion_tokens": 207,
+        "total_tokens": 19792,
+        "cached_tokens": 3584,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+def test_stream_payloads_extracts_index_prefixed_quoted_usage_chunk():
+    chunk = '13: "data: {"id":"resp_1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":189865,"completion_tokens":47,"total_tokens":189912,"prompt_tokens_details":{"cached_tokens":162304},"completion_tokens_details":{"reasoning_tokens":22}}} "'
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 189865,
+        "completion_tokens": 47,
+        "total_tokens": 189912,
+        "cached_tokens": 162304,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 22,
+    }
+
+
+def test_stream_payloads_extracts_usage_from_indexed_event_list_text():
+    chunk = '''0: "data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]} "
+1: "data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"0"},"finish_reason":null}]} "
+16: "data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]} "
+17: "data: {"id":"resp_1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":19895,"completion_tokens":19,"total_tokens":19914,"prompt_tokens_details":{"cached_tokens":3584}}} "
+18: "data: [DONE] "'''
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 19895,
+        "completion_tokens": 19,
+        "total_tokens": 19914,
+        "cached_tokens": 3584,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def test_stream_payloads_extracts_usage_from_raw_indexed_event_list_without_data_split():
+    chunk = '''data: {"id":"resp_2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]} "
+1: "data: {"id":"resp_2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"0"},"finish_reason":null}]} "
+19: "data: {"id":"resp_2","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":19928,"completion_tokens":21,"total_tokens":19949,"prompt_tokens_details":{"cached_tokens":3584}}} "
+20: "data: [DONE] "'''
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 19928,
+        "completion_tokens": 21,
+        "total_tokens": 19949,
+        "cached_tokens": 3584,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def test_stream_payloads_extracts_responses_event_usage():
+    chunk = 'event: response.created data: {"type":"response.created","response":{"usage":{"input_tokens":20097,"input_tokens_details":{"cached_tokens":0},"output_tokens":52,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":20149}},"sequence_number":55}'
+
+    assert main._usage({"usage": main._usage_from_stream_chunk(chunk)}, estimate=False) == {
+        "prompt_tokens": 20097,
+        "completion_tokens": 52,
+        "total_tokens": 20149,
+        "cached_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def test_responses_stream_extracts_usage_from_completed_response_event():
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+    )
+
+    payload = {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 30, "cache_creation_tokens": 4},
+            },
+        },
+    }
+
+    assert provider._extract_usage(payload) == payload["response"]["usage"]
+
+
+def test_converted_responses_stream_ends_with_done_after_completed():
+    async def source():
+        yield 'data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+        yield 'data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        yield 'data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}\n\n'
+        yield 'data: [DONE]\n\n'
+
+    async def collect():
+        return [chunk async for chunk in convert_stream_to_responses(source(), "m")]
+
+    chunks = asyncio.run(collect())
+    string_chunks = [chunk for chunk in chunks if isinstance(chunk, str)]
+
+    assert string_chunks[-1] == "data: [DONE]\n\n"
+    assert string_chunks[-2].startswith("event: response.completed\n")
+    assert sum(1 for chunk in string_chunks if chunk == "data: [DONE]\n\n") == 1
+
+    event_type, completed = parse_sse_event(string_chunks[-2])
+    assert event_type == "response.completed"
+    assert completed["type"] == "response.completed"
+    response = completed["response"]
+    assert response["status"] == "completed"
+    assert response["output_text"] == "hi"
+    assert response["usage"]["input_tokens"] == 7
+    assert response["usage"]["output_tokens"] == 2
+    assert response["usage"]["total_tokens"] == 9
+
+
+def test_converted_responses_created_and_completed_wrap_response_payloads():
+    async def source():
+        yield 'data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
+
+    async def collect():
+        return [chunk async for chunk in convert_stream_to_responses(source(), "m")]
+
+    chunks = [chunk for chunk in asyncio.run(collect()) if isinstance(chunk, str)]
+    created_type, created = parse_sse_event(chunks[0])
+    completed_type, completed = parse_sse_event(chunks[-2])
+
+    assert created_type == "response.created"
+    assert created["type"] == "response.created"
+    assert created["response"]["object"] == "response"
+    assert completed_type == "response.completed"
+    assert completed["type"] == "response.completed"
+    assert completed["response"]["object"] == "response"
+
+
+def test_responses_passthrough_stream_does_not_append_done(monkeypatch):
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+    )
+    upstream_events = [
+        'event: response.created\ndata: {"id":"resp_1","type":"response.created"}\n\n',
+        'event: response.completed\ndata: {"id":"resp_1","type":"response.completed","usage":{"input_tokens":3,"output_tokens":1}}\n\n',
+    ]
+
+    async def fake_send_sse_request(*args, **kwargs):
+        for event in upstream_events:
+            yield event
+
+    monkeypatch.setattr(provider, "send_sse_request", fake_send_sse_request)
+
+    async def collect():
+        return [chunk async for chunk in provider._responses_passthrough_stream("m", {"input": "hi"})]
+
+    chunks = asyncio.run(collect())
+    string_chunks = [chunk for chunk in chunks if isinstance(chunk, str)]
+
+    assert string_chunks == upstream_events
+    assert "data: [DONE]\n\n" not in string_chunks
+
+
+def test_stream_attempt_log_response_body_is_client_stream_not_router_response():
+    source = open("main.py", encoding="utf-8").read()
+    body = source[source.index("async def _chat_with_retry"):source.index("@app.post(\"/v1/responses\")", source.index("async def _chat_with_retry"))]
+
+    assert "attempt_client_response_body = _new_stream_log_body() if stream else None" in body
+    assert "_append_stream_log_body(attempt_client_response_body, chunk)" in body
+    assert "response_body=attempt_client_response_body or attempt_response_body or {}" in body
+    assert "response_body=attempt_response_body or route_info.get(\"router_response_body\") or {}" not in body
+
+
+def test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary():
+    source = open("main.py", encoding="utf-8").read()
+    body = source[source.index("async def _chat_with_retry"):source.index("@app.post(\"/v1/responses\")", source.index("async def _chat_with_retry"))]
+
+    assert 'if attempt_stream_summary is not None and attempt_usage_body is None:' in body
+    assert 'summary_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)' not in body
+    assert 'usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False)' in body
+
+
+def test_channel_attempt_log_endpoint_uses_client_request_path():
+    log_data = main._build_channel_attempt_log(
+        parent_log_id=None,
+        request_id="req_1",
+        route_info={"provider": "p1", "account": "a1", "routed_model": "m1"},
+        model="m1",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        start_time=100.0,
+        duration_ms=1,
+        success=True,
+        status="ok",
+        response_body={},
+        error="",
+        client_request_path="/v1/chat/completions",
+    )
+
+    assert log_data["endpoint"] == "/v1/chat/completions"
+    assert log_data["request_body"]["path"] == "/v1/chat/completions"
+
 
 def test_query_request_logs_lists_all_rows_not_filtered_by_parent_log_id():
     source = open("db.py", encoding="utf-8").read()
@@ -80,8 +545,59 @@ def test_insert_request_log_writes_parent_log_id_column():
     body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
 
     assert "parent_log_id" in body
+    assert "upstream_returned_model" in body
     assert "parent_request_id" not in body
     assert "retry_path" not in body
+
+
+def test_request_log_schema_and_writer_include_router_request_headers():
+    source = open("db.py", encoding="utf-8").read()
+    insert_body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
+    update_body = source[source.index("async def update_request_log"):source.index("    @classmethod", source.index("async def update_request_log") + 1)]
+    detail_body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
+
+    assert "router_request_headers JSONB" in source
+    assert "upstream_returned_model TEXT" in source
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_headers JSONB" in source
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT" in source
+    assert "router_request_headers" in insert_body
+    assert "router_request_headers" in update_body
+    assert 'data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})' in detail_body
+    assert 'item["router_request_headers"] = cls._loads_json(item.get("router_request_headers"), {})' in detail_body
+
+
+def test_insert_request_log_serializes_structured_error(monkeypatch):
+    import asyncio
+    import json
+
+    captured = {}
+
+    class FakeAcquire:
+        async def __aenter__(self):
+            class FakeConn:
+                async def fetchrow(self, query, *args):
+                    captured["args"] = args
+                    return {"id": 1}
+
+            return FakeConn()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakePool:
+        def acquire(self):
+            return FakeAcquire()
+
+    monkeypatch.setattr(PostgresClient, "pool", FakePool())
+
+    asyncio.run(PostgresClient.insert_request_log({
+        "request_id": "req_structured_error",
+        "error": {"message": "upstream returned HTML", "type": "invalid_response"},
+        "upstream_status": {"status": 500},
+    }))
+
+    assert json.loads(captured["args"][-1]) == {"message": "upstream returned HTML", "type": "invalid_response"}
+    assert json.loads(captured["args"][-3]) == {"status": 500}
 
 
 def test_get_request_log_detail_loads_attempts_via_parent_log_id():
@@ -127,6 +643,61 @@ def test_admin_test_request_writes_parent_log_id_null():
     assert "retry_path" not in test_body
 
 
+def test_admin_test_account_error_detail_is_display_string():
+    import admin
+
+    assert admin._format_admin_error({
+        "error": {
+            "message": "Expecting value: line 1 column 1 (char 0)",
+            "type": "invalid_response",
+        }
+    }) == "上游响应无法解析为 JSON：响应体为空或 SSE data 后没有有效 JSON（原始错误：Expecting value: line 1 column 1 (char 0)）"
+
+
+def test_admin_test_account_ui_formats_structured_error():
+    source = open("static/admin.html", encoding="utf-8").read()
+    body = source[source.index("async function runTestAndShowResult"):source.index("async function addCustomModel")]
+
+    assert "formatLogError(result.error)" in body
+    assert "statusCode + error" in body
+
+
+def test_admin_test_account_overwrites_header_status_with_exception_status(monkeypatch):
+    import asyncio
+    import admin
+
+    logs = []
+
+    async def fake_require_admin(token):
+        return None
+
+    async def fake_insert_request_log(data):
+        logs.append(data)
+        return 1
+
+    class FakeProvider:
+        async def chat(self, model, messages, stream=False, **kwargs):
+            kwargs["router_request_headers_callback"]({"Authorization": "Bearer sk-test", "x-app": "cli"})
+            kwargs["response_headers_callback"]({":status": "200"})
+            raise HTTPException(status_code=502, detail={"error": {"message": "upstream returned non JSON"}})
+            yield
+
+    account = type("Account", (), {"username": "u1", "provider": FakeProvider()})()
+    pool = type("Pool", (), {"clients": [account]})()
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
+    monkeypatch.setattr(admin.PostgresClient, "insert_request_log", fake_insert_request_log)
+
+    result = asyncio.run(admin.test_provider_accounts("zero_bug", {"username": "u1", "model": "m1", "test_type": "chat"}, token="t"))
+
+    assert result["results"][0]["status_code"] == 502
+    assert result["results"][0]["error"] == "upstream returned non JSON"
+    assert logs[0]["response_headers"][":status"] == "200"
+    assert logs[0]["router_request_headers"] == {"Authorization": "***", "x-app": "cli"}
+    assert logs[0]["upstream_status"] == "502"
+
+
 def test_build_channel_attempt_log_uses_parent_log_id():
     route_info = {"provider": "p1", "account": "a1", "retry": 0}
 
@@ -155,6 +726,30 @@ def test_build_channel_attempt_log_uses_parent_log_id():
     assert log["duration_ms"] == 0
     assert "retry_path" not in log
     assert "parent_request_id" not in log
+
+
+def test_build_channel_attempt_log_includes_router_request_headers():
+    route_info = {"provider": "p1", "account": "a1", "router_request_headers": {"Authorization": "***", "x-app": "cli"}}
+
+    log = main._build_channel_attempt_log(
+        parent_log_id=42,
+        request_id="req_parent",
+        route_info=route_info,
+        model="m1",
+        messages=[],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        start_time=100.0,
+        duration_ms=0,
+        success=False,
+        status="requesting",
+        response_body=None,
+        error="",
+    )
+
+    assert log["router_request_headers"] == {"Authorization": "***", "x-app": "cli"}
 
 
 def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
@@ -331,7 +926,116 @@ def test_context_too_large_is_not_retryable():
     assert main._is_non_retryable_upstream_error(error)
 
 
-def test_openai_to_responses_conversion_drops_metadata():
+def test_responses_route_error_uses_openai_not_found_shape_for_unknown_model(monkeypatch):
+    async def false_async(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
+    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
+    monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
+    monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", false_async)
+    monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
+
+    try:
+        asyncio.run(main._raise_responses_route_error("gpt-missing", "sk", "codex", "api_key_not_allowed_for_model"))
+    except HTTPException as exc:
+        assert exc.status_code == 404
+        assert exc.detail == {
+            "error": {
+                "message": "The model 'gpt-missing' does not exist.",
+                "type": "not_found_error",
+                "code": "model_not_found",
+                "param": "model",
+            }
+        }
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_responses_route_error_uses_openai_permission_shape_for_denied_model(monkeypatch):
+    async def false_async(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
+    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: [{"model": "gpt-denied", "enabled": True, "use_all_api_keys": False, "api_key_names": ["other"]}]))
+    monkeypatch.setattr(main.config.Config, "resolve_model_route", classmethod(lambda cls, *args, **kwargs: None))
+    monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
+    monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
+    monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", false_async)
+    monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
+
+    try:
+        asyncio.run(main._raise_responses_route_error("gpt-denied", "sk", "codex", "api_key_not_allowed_for_model"))
+    except HTTPException as exc:
+        assert exc.status_code == 403
+        assert exc.detail["error"]["message"] == "You do not have access to model 'gpt-denied'."
+        assert exc.detail["error"]["type"] == "permission_error"
+        assert exc.detail["error"]["code"] == "model_access_denied"
+        assert exc.detail["error"]["param"] == "model"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_responses_route_error_treats_metadata_only_model_as_access_denied(monkeypatch):
+    async def false_async(*args, **kwargs):
+        return False
+
+    async def true_async(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
+    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.config.Config, "resolve_model_route", classmethod(lambda cls, *args, **kwargs: None))
+    monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
+    monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
+    monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", true_async)
+    monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
+
+    try:
+        asyncio.run(main._raise_responses_route_error("gpt-metadata-only", "sk", "codex", "api_key_not_allowed_for_model"))
+    except HTTPException as exc:
+        assert exc.status_code == 403
+        assert exc.detail == {
+            "error": {
+                "message": "You do not have access to model 'gpt-metadata-only'.",
+                "type": "permission_error",
+                "code": "model_access_denied",
+                "param": "model",
+            }
+        }
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_http_exception_handler_maps_status_to_protocol_error_type():
+    import types
+
+    async def check(path, status, expected_type):
+        req = types.SimpleNamespace(url=types.SimpleNamespace(path=path))
+        resp = await main.openai_http_exception_handler(req, HTTPException(status_code=status, detail="boom"))
+        body = json.loads(resp.body.decode("utf-8"))
+        return body["error"]["type"]
+
+    assert asyncio.run(check("/v1/responses", 404, "not_found_error")) == "not_found_error"
+    assert asyncio.run(check("/v1/responses", 403, "permission_error")) == "permission_error"
+
+
+def test_effective_route_max_tokens_falls_back_to_global_when_request_and_route_missing(monkeypatch):
+    monkeypatch.setitem(main.model_metadata.FALLBACK_DEFAULT_MODEL_METADATA, "max_tokens", 1234)
+
+    assert main._effective_route_max_tokens({}, None) == 1234
+    assert main._effective_route_max_tokens({"max_tokens": None}, "") == 1234
+
+
+def test_effective_route_max_tokens_keeps_request_and_route_precedence(monkeypatch):
+    monkeypatch.setitem(main.model_metadata.FALLBACK_DEFAULT_MODEL_METADATA, "max_tokens", 1234)
+
+    assert main._effective_route_max_tokens({"max_tokens": 99}, None) == 99
+    assert main._effective_route_max_tokens({}, 8) == 0
+
+
+def test_openai_to_responses_conversion_preserves_metadata():
     payload = openai_messages_to_responses_payload(
         "test-model",
         [{"role": "user", "content": "hi"}],
@@ -339,7 +1043,7 @@ def test_openai_to_responses_conversion_drops_metadata():
         {"metadata": {"trace_id": "abc"}, "max_tokens": 8},
     )
 
-    assert "metadata" not in payload
+    assert payload["metadata"] == {"trace_id": "abc"}
 
 
 def test_provider_retry_count_uses_global_retry_even_when_provider_has_retry_count(monkeypatch):
