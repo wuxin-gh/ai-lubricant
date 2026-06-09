@@ -2546,7 +2546,10 @@ async def _media_generation_with_retry(
 ) -> dict:
     operation = "image_generation" if kind == "image" else "video_generation"
     method_name = "generate_image" if kind == "image" else "generate_video"
-    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
+    routes = await config.Config.resolve_model_routes(model, api_key, api_key_name)
+    route, route_diagnostics = await ModelClientPool.pick_operation_compatible_route(model, routes, operation)
+    if route_diagnostics:
+        logger.info(f"媒体生成路由筛选 model={model} operation={operation}: {' | '.join(route_diagnostics)}")
     route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
     route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
     model_providers = ModelClientPool.get_model_providers(model)

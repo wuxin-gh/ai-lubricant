@@ -24,18 +24,8 @@ from providers.base import BaseProvider
 
 
 _MEDIA_OPERATION_CONFIG = {
-    "image_generation": {
-        "support_flag": "supports_image_generation",
-        "method": "generate_image",
-        "modality": "image",
-        "capability": "image_generation",
-    },
-    "video_generation": {
-        "support_flag": "supports_video_generation",
-        "method": "generate_video",
-        "modality": "video",
-        "capability": "video_generation",
-    },
+    "image_generation": {"method": "generate_image", "modality": "image"},
+    "video_generation": {"method": "generate_video", "modality": "video"},
 }
 
 
@@ -1612,15 +1602,16 @@ class ModelClientPool:
         return [{"provider": provider, "account": (route.get("account") or route.get("username") or "").strip()}]
 
     @classmethod
-    def _provider_supports_operation(cls, provider: BaseProvider, provider_name: str, operation: str | None) -> bool:
+    def _operation_spec(cls, operation: str | None) -> dict | None:
         if not operation or operation == "chat":
-            return True
-        spec = _MEDIA_OPERATION_CONFIG.get(operation)
+            return None
+        return _MEDIA_OPERATION_CONFIG.get(operation)
+
+    @classmethod
+    def _provider_supports_operation(cls, provider: BaseProvider, provider_name: str, operation: str | None) -> bool:
+        spec = cls._operation_spec(operation)
         if not spec:
             return True
-        flag = getattr(provider, spec["support_flag"], None)
-        if flag is not None:
-            return bool(flag)
         method_name = spec["method"]
         provider_method = getattr(type(provider), method_name, None)
         base_method = getattr(BaseProvider, method_name, None)
@@ -1634,32 +1625,92 @@ class ModelClientPool:
         if not spec:
             return True
         metadata = metadata or {}
-        capabilities = metadata.get("capabilities") if isinstance(metadata.get("capabilities"), dict) else {}
-        cap_value = capabilities.get(spec["capability"])
         output_modalities = metadata.get("output_modalities")
-        has_explicit_cap = cap_value is not None
-        has_explicit_modalities = isinstance(output_modalities, list) and bool(output_modalities)
-        if has_explicit_cap:
-            return bool(cap_value)
-        if has_explicit_modalities:
+        if isinstance(output_modalities, list) and output_modalities:
             return spec["modality"] in output_modalities
         return True
 
     @classmethod
     async def _route_supports_operation(cls, model_route: dict, routed_model: str, operation: str | None) -> bool:
-        if not operation or operation == "chat":
+        spec = cls._operation_spec(operation)
+        if not spec:
             return True
         extra = model_route.get("extra_config") if isinstance(model_route.get("extra_config"), dict) else {}
-        spec = _MEDIA_OPERATION_CONFIG.get(operation)
-        if spec:
-            extra_cap = extra.get(spec["capability"])
-            if extra_cap is not None and not bool(extra_cap):
-                return False
-            modalities = extra.get("output_modalities") or extra.get("modalities")
-            if isinstance(modalities, list) and modalities and spec["modality"] not in modalities:
-                return False
-        metadata, explicit = await get_model_metadata(routed_model)
-        return cls._metadata_allows_operation(metadata, operation) if explicit else True
+        modalities = extra.get("output_modalities") or extra.get("modalities")
+        if isinstance(modalities, list) and modalities and spec["modality"] not in modalities:
+            return False
+        metadata, is_default_only = await get_model_metadata(routed_model)
+        return True if is_default_only else cls._metadata_allows_operation(metadata, operation)
+
+    @classmethod
+    def _format_skip_reasons(cls, reasons: dict[str, int], limit: int = 6) -> str:
+        labels = {
+            "no_model_route": "模型未配置 provider_models 路由",
+            "entry_provider_missing": "专用线路 provider 不在模型路由中",
+            "model_tpm_limited": "模型达到 TPM 限制",
+            "operation_mismatch": "output_modalities 不匹配当前媒体操作",
+            "group_provider_filtered": "模型组 provider 白/黑名单过滤",
+            "api_key_provider_filtered": "API Key provider 白/黑名单过滤",
+            "provider_quota_limited": "provider 模型配额不足",
+            "provider_pool_missing": "provider 未启用或账号池不存在",
+            "provider_method_missing": "provider 未实现媒体生成方法",
+            "system_model_unsupported": "provider 不支持该模型",
+            "entry_account_mismatch": "专用线路账号不匹配",
+            "excluded_account": "账号已在重试中排除",
+            "account_unavailable": "账号限流、冷却、未初始化或不可接收请求",
+            "candidate_score_zero": "候选账号权重或余量为 0",
+        }
+        items = [(key, count) for key, count in reasons.items() if count > 0]
+        if not items:
+            return ""
+        items.sort(key=lambda item: item[1], reverse=True)
+        return "；".join(f"{labels.get(key, key)} x{count}" for key, count in items[:limit])
+
+    @classmethod
+    def _media_unavailable_detail(cls, model_id: str, operation: str | None, reasons: dict[str, int], prefix: str | None = None) -> str:
+        if not operation or operation == "chat":
+            return prefix or f"模型 '{model_id}' 所有账号不可用"
+        spec = cls._operation_spec(operation) or {}
+        modality = spec.get("modality") or operation
+        reason_text = cls._format_skip_reasons(reasons)
+        base = prefix or f"模型 '{model_id}' 没有可用于 {operation} 的账号"
+        detail = f"{base}：已按 output_modalities={modality} 筛选"
+        if reason_text:
+            detail += f"；{reason_text}"
+        return detail
+
+    @classmethod
+    async def pick_operation_compatible_route(cls, model_id: str, routes: list[dict], operation: str | None) -> tuple[dict | None, list[str]]:
+        if not routes or not cls._operation_spec(operation):
+            return (routes[0] if routes else None), []
+        diagnostics = []
+        for route in routes:
+            entries = cls._route_entries(route)
+            if not entries:
+                diagnostics.append(f"route {route.get('id') or '*'} 无有效 provider entry")
+                continue
+            route_reasons = []
+            for entry in entries:
+                provider = entry.get("provider")
+                matched_model_routes = [r for r in (cls._model_routes.get(model_id) or []) if r.get("provider") == provider]
+                if not matched_model_routes:
+                    route_reasons.append(f"{provider}: 模型未配置到该 provider")
+                    continue
+                operation_routes = [r for r in matched_model_routes if await cls._route_supports_operation(r, model_id, operation)]
+                if not operation_routes:
+                    route_reasons.append(f"{provider}: output_modalities 不匹配 {operation}")
+                    continue
+                pool = cls._provider_pools.get(provider)
+                if not pool or not pool.clients:
+                    route_reasons.append(f"{provider}: provider 未启用或无账号")
+                    continue
+                if not any(cls._provider_supports_operation(c.provider, provider, operation) for c in pool.clients):
+                    method = (cls._operation_spec(operation) or {}).get("method") or operation
+                    route_reasons.append(f"{provider}: provider 未实现 {method}")
+                    continue
+                return route, diagnostics
+            diagnostics.append(f"route {route.get('id') or '*'} 跳过：" + "；".join(route_reasons))
+        return None, diagnostics
 
     @classmethod
     async def _get_available_client_with_provider(
@@ -1692,57 +1743,74 @@ class ModelClientPool:
 
         key_whitelist, key_blacklist = await config.Config.get_api_key_provider_filter(api_key)
 
-        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str]]:
+        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str], dict[str, int]]:
             entry_provider = entry.get("provider") if entry else None
             entry_account = entry.get("account") if entry else None
             candidates = []
             tpm_limited_models = []
+            skip_reasons: dict[str, int] = defaultdict(int)
             for routed_model in ordered_candidates:
                 routes = cls._model_routes.get(routed_model) or []
                 if not routes:
+                    skip_reasons["no_model_route"] += 1
                     continue
                 if entry_provider and not any(route.get("provider") == entry_provider for route in routes):
+                    skip_reasons["entry_provider_missing"] += 1
                     continue
                 if not await cls._model_tpm_available(routed_model):
                     tpm_limited_models.append(routed_model)
+                    skip_reasons["model_tpm_limited"] += 1
                     continue
 
                 for model_route in routes:
                     if not await cls._route_supports_operation(model_route, routed_model, operation):
+                        skip_reasons["operation_mismatch"] += 1
                         continue
                     provider_name = model_route.get("provider")
                     upstream_model_id = model_route.get("upstream_model_id") or routed_model
                     if entry_provider and provider_name != entry_provider:
                         continue
                     if group_whitelist and provider_name not in group_whitelist:
+                        skip_reasons["group_provider_filtered"] += 1
                         continue
                     if group_blacklist and provider_name in group_blacklist:
+                        skip_reasons["group_provider_filtered"] += 1
                         continue
                     if key_whitelist and provider_name not in key_whitelist:
+                        skip_reasons["api_key_provider_filtered"] += 1
                         continue
                     if key_blacklist and provider_name in key_blacklist:
+                        skip_reasons["api_key_provider_filtered"] += 1
                         continue
                     if not cls._model_provider_quota_available(routed_model, provider_name):
+                        skip_reasons["provider_quota_limited"] += 1
                         continue
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
+                        skip_reasons["provider_pool_missing"] += 1
                         continue
 
                     for account_client in pool.clients:
                         if not cls._provider_supports_operation(account_client.provider, provider_name, operation):
+                            skip_reasons["provider_method_missing"] += 1
                             continue
                         supports_system_model = getattr(account_client.provider, "supports_system_model", None)
                         if supports_system_model and not supports_system_model(routed_model):
+                            skip_reasons["system_model_unsupported"] += 1
                             continue
                         if entry_account and account_client.username != entry_account:
+                            skip_reasons["entry_account_mismatch"] += 1
                             continue
                         if (provider_name, account_client.username) in exclude_accounts:
+                            skip_reasons["excluded_account"] += 1
                             continue
                         if not await account_client.can_accept(routed_model, messages):
+                            skip_reasons["account_unavailable"] += 1
                             continue
 
                         route_info = cls._candidate_weight(provider_name, account_client, routed_model)
                         if route_info["score"] <= 0:
+                            skip_reasons["candidate_score_zero"] += 1
                             continue
                         if route:
                             route_info["score"] = account_client.weight / (1 + max(0, account_client.priority))
@@ -1771,7 +1839,7 @@ class ModelClientPool:
                             "upstream_model_id": upstream_model_id,
                             "route_info": route_info,
                         })
-            return candidates, tpm_limited_models
+            return candidates, tpm_limited_models, dict(skip_reasons)
 
         async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
             while candidates:
@@ -1787,19 +1855,23 @@ class ModelClientPool:
             return None
 
         if route:
+            merged_reasons: dict[str, int] = defaultdict(int)
             for entry in route_entries:
-                candidates, _ = await collect_candidates(entry)
+                candidates, _, reasons = await collect_candidates(entry)
+                for key, count in reasons.items():
+                    merged_reasons[key] += count
                 reserved = await reserve_from_candidates(candidates)
                 if reserved:
                     return reserved
             entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
-            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 专用线路不可用: {entries_desc}")
+            prefix = f"模型 '{model_id}' 专用线路不可用: {entries_desc}"
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons), prefix))
 
-        candidates, tpm_limited_models = await collect_candidates()
+        candidates, tpm_limited_models, reasons = await collect_candidates()
         if not candidates:
             if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
-            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 所有账号不可用")
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
 
         reserved = await reserve_from_candidates(candidates)
         if reserved:

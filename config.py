@@ -195,12 +195,14 @@ class Config:
         return bool(group and await cls._api_key_scope_matches(group, api_key, api_key_name))
 
     @classmethod
-    async def resolve_model_route(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> dict | None:
+    async def resolve_model_routes(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> list[dict]:
         routes = [r for r in await cls.get_model_routes() if isinstance(r, dict) and r.get("enabled", True) and r.get("model") == model]
-        for route in routes:
-            if await cls._api_key_scope_matches(route, api_key, api_key_name):
-                return dict(route)
-        return None
+        return [dict(route) for route in routes if await cls._api_key_scope_matches(route, api_key, api_key_name)]
+
+    @classmethod
+    async def resolve_model_route(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> dict | None:
+        routes = await cls.resolve_model_routes(model, api_key, api_key_name)
+        return routes[0] if routes else None
 
     @classmethod
     def get_tokenizer_rules(cls) -> list[dict]:
