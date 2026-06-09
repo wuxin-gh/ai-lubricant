@@ -333,6 +333,7 @@ class BaseProvider(ABC):
             full_tool_calls = []
             stream_tool_calls = []
             full_usage = None  # 收集 usage 信息
+            upstream_finish_reason = None  # 保留上游明确返回的结束原因
             pending_content = ""   # 内容缓冲，用于处理跨 chunk 的工具调用起始标签
             chunk_count = 0  # 统计从渠道收到的 chunk 数
             role_sent = False
@@ -376,6 +377,9 @@ class BaseProvider(ABC):
                         content = chunk.get("content", "")
                         tool_calls = chunk.get("tool_calls", [])
                         usage = chunk.get("usage")  # 获取 usage 信息
+                        chunk_finish_reason = chunk.get("finish_reason")
+                        if chunk_finish_reason:
+                            upstream_finish_reason = str(chunk_finish_reason)
 
                         full_thinking += thinking
 
@@ -535,33 +539,30 @@ class BaseProvider(ABC):
                     yield tc
 
             # 结束 chunk
-            finish_reason = "tool_calls" if full_tool_calls else "stop"
+            finish_reason = upstream_finish_reason or ("tool_calls" if full_tool_calls else "stop")
             logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}, chunk_count_from_provider={chunk_count}, "
                         f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}")
 
-            # OpenAI SDK 期望结束 chunk 里仍然带有 choices[0]
-            # usage 信息单独通过额外 chunk 返回，同时保持 choices 结构存在
+            finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
+            yield finish_chunk
+
+            # usage 必须在 finish_reason 之后返回；部分客户端会把 usage chunk 当作结束统计，
+            # 若先于 finish_reason 会导致漏掉 tool_calls/stop 等最终结束信号。
             if full_usage:
                 usage_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": int(time.time()),
                     "model": model_id,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": None
-                    }],
+                    "choices": [],
                     "usage": full_usage
                 }
                 usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
                 logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={full_usage}")
                 yield usage_str
 
-            finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
-            yield finish_chunk
             yield "data: [DONE]\n\n"
 
         else:

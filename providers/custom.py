@@ -417,7 +417,7 @@ class CustomProvider(BaseProvider):
             if not has_output and finish_reason == "stop" and _completion_tokens(pending_usage) <= 0:
                 raise IncompleteStreamError("upstream stream completed with empty output and zero completion tokens")
         if pending_usage:
-            yield {"content": "", "thinking": "", "tool_calls": [], "usage": pending_usage}
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": pending_usage, "finish_reason": finish_reason}
 
     def _parse_json_response(self, text: str):
         try:

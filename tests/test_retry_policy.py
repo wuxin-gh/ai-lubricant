@@ -179,6 +179,89 @@ def test_non_custom_provider_channel_protocol_defaults_to_openai():
     assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
 
 
+class StreamOrderProvider(BaseProvider):
+    PROVIDER_NAME = "stream-order-test"
+    is_custom_providers = True
+
+    async def init_auth(self, is_check: bool = False) -> bool:
+        return True
+
+    async def check_auth(self) -> bool:
+        return True
+
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        return []
+
+    async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        return {}
+
+    async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+        yield {
+            "content": "",
+            "thinking": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command":"pwd"}'},
+            }],
+        }
+        yield {
+            "content": "",
+            "thinking": "",
+            "tool_calls": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            "finish_reason": "tool_calls",
+        }
+
+
+def _stream_json_events(chunks):
+    events = []
+    for chunk in chunks:
+        if isinstance(chunk, str) and chunk.startswith("data: {"):
+            events.append(json.loads(chunk[len("data: "):].strip()))
+    return events
+
+
+def test_stream_finish_reason_is_emitted_before_usage_chunk():
+    provider = StreamOrderProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+
+    events = _stream_json_events(asyncio.run(collect()))
+    finish_index = next(
+        i for i, event in enumerate(events)
+        if event.get("choices") and event["choices"][0].get("finish_reason") == "tool_calls"
+    )
+    usage_index = next(i for i, event in enumerate(events) if event.get("usage"))
+
+    assert finish_index < usage_index
+    assert events[usage_index]["choices"] == []
+
+
+def test_stream_preserves_upstream_finish_reason_from_internal_chunk():
+    class LengthProvider(StreamOrderProvider):
+        async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+            yield {"content": "partial", "thinking": "", "tool_calls": []}
+            yield {
+                "content": "",
+                "thinking": "",
+                "tool_calls": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                "finish_reason": "length",
+            }
+
+    provider = LengthProvider("u", "p")
+
+    async def collect():
+        return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+
+    events = _stream_json_events(asyncio.run(collect()))
+    finish_events = [event for event in events if event.get("choices") and event["choices"][0].get("finish_reason")]
+
+    assert finish_events[-1]["choices"][0]["finish_reason"] == "length"
+
+
 def test_custom_provider_channel_protocol_uses_configured_protocol():
     provider = CustomProvider(
         "u",
