@@ -222,6 +222,16 @@ def _stream_json_events(chunks):
     return events
 
 
+def test_request_stream_enabled_normalizes_string_false_values():
+    false_values = [False, None, 0, 0.0, "", "false", "False", "  false  ", "0", "no", "off", "null", "none"]
+    for value in false_values:
+        assert main._request_stream_enabled({"stream": value}) is False
+
+    true_values = [True, 1, 1.0, "true", "True", "  true  ", "1", "yes", "on", "unexpected-non-empty"]
+    for value in true_values:
+        assert main._request_stream_enabled({"stream": value}) is True
+
+
 def test_stream_finish_reason_and_usage_order_follows_internal_chunk_order():
     provider = StreamOrderProvider("u", "p")
 

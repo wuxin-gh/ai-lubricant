@@ -812,6 +812,32 @@ def _json_response_headers() -> dict:
     return {"content-type": "application/json"}
 
 
+def _request_stream_enabled(body: dict | None) -> bool:
+    """Return a strict boolean for client stream flag.
+
+    Some clients/proxies send JSON-like booleans as strings ("false", "0").
+    Treating those with Python truthiness routes a non-stream request into the
+    streaming path, which can later be logged as cancelled when the client reads
+    it as a normal JSON response.
+    """
+    if not isinstance(body, dict):
+        return False
+    value = body.get("stream", False)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("", "0", "false", "no", "off", "null", "none"):
+            return False
+        if normalized in ("1", "true", "yes", "on"):
+            return True
+    return bool(value)
+
+
 def _detect_header_client_type(headers: dict | None) -> str | None:
     normalized = {str(key).lower(): str(value) for key, value in (headers or {}).items()}
     user_agent = normalized.get("user-agent", "").lower()
@@ -1579,7 +1605,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     model, messages = await _validate_chat_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
-    stream = body.get("stream", False)
+    stream = _request_stream_enabled(body)
     kwargs = _build_openai_kwargs(body)
 
     request_id = _new_request_id()
@@ -2177,7 +2203,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     full_kwargs = dict(response_kwargs)
     full_kwargs["_raw_responses_body"] = body
 
-    stream = body.get("stream", False)
+    stream = _request_stream_enabled(body)
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
     full_kwargs["request_headers"] = request_headers
@@ -2322,7 +2348,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
     full_kwargs["_raw_anthropic_body"] = body
 
-    stream = body.get("stream", False)
+    stream = _request_stream_enabled(body)
 
     # 转换后的实际请求统计
     actual_msg_count = len(openai_messages)
