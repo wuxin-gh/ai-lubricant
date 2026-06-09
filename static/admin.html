@@ -1680,7 +1680,8 @@ function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   const cloudflareAutoUpdate = name === 'cloudflare' ? `<div class="kv-col">
       <span class="key">定时更新模型列表</span>
-      <span class="val">${p.auto_update_models === true ? '已开启' : '已关闭'}</span>
+      <div style="margin-top:4px">${toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')}</div>
+      <div class="form-hint">开启后定时从 Cloudflare 拉取上游模型列表；关闭后仅使用已配置模型。</div>
     </div>` : '';
   return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">
@@ -2149,6 +2150,8 @@ async function doSaveChannelConfig(name, viewType) {
       const cfg = await api(`/admin/config/providers/${name}`);
       cfg.account_priority = prio;
       cfg.account_weight = weight;
+      const autoUpdateToggle = document.getElementById('autoUpdateModelsToggle');
+      if (autoUpdateToggle) cfg.auto_update_models = autoUpdateToggle.querySelector('input')?.checked === true;
       await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
 
       const clearToggle = document.getElementById('clearConvToggle');

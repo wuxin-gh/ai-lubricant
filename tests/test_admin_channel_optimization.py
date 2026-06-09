@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,6 +137,29 @@ def test_builtin_default_config_does_not_include_retry_count():
 
     assert cfg is not None
     assert "retry_count" not in cfg
+
+
+def test_cloudflare_auto_update_toggle_is_editable_in_builtin_card():
+    body = function_body(admin_html(), "buildBuiltinChannelConfig")
+
+    assert "autoUpdateModelsToggle" in body
+    assert "toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')" in body
+    assert "cfg.auto_update_models" in function_body(admin_html(), "doSaveChannelConfig")
+
+
+def test_read_builtin_provider_config_merges_cloudflare_defaults(monkeypatch):
+    class Store:
+        async def read_provider_async(self, name):
+            assert name == "cloudflare"
+            return {"enabled": False, "accounts": []}
+
+    monkeypatch.setattr(admin, "CONFIG_STORE", Store())
+
+    cfg = asyncio.run(admin._read_provider_config("cloudflare"))
+
+    assert cfg["enabled"] is False
+    assert cfg["auto_update_models"] is True
+    assert cfg["chat_path"] == "/chat/completions"
 
 
 def test_create_custom_provider_source_does_not_write_retry_count():

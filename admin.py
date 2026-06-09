@@ -481,7 +481,12 @@ def _provider_updated_at_ts(cfg: dict) -> float:
 async def _read_provider_config(name: str) -> dict:
     builtin_cfg = _builtin_provider_default_config(name)
     try:
-        return await CONFIG_STORE.read_provider_async(name)
+        stored_cfg = await CONFIG_STORE.read_provider_async(name)
+        if builtin_cfg is not None:
+            merged = dict(builtin_cfg)
+            merged.update(stored_cfg or {})
+            return merged
+        return stored_cfg
     except (FileNotFoundError, AttributeError):
         if builtin_cfg is not None:
             return builtin_cfg
