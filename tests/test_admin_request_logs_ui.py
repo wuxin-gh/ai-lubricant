@@ -129,6 +129,16 @@ def test_request_log_detail_renders_model_formatter_result_in_model_row():
     body = function_body(admin_html(), "showRequestLogDetail")
 
     assert '<div class="kv-row"><span class="key">模型</span><span class="val" style="color:var(--blue)">${formatRequestLogModel(r)}</span></div>' in body
+    assert '上游返回模型' in body
+    assert 'extractUpstreamReturnedModel(resp, r.upstream_returned_model' in body
+
+
+def test_account_list_shows_freeze_and_cooldown_reasons():
+    body = function_body(admin_html(), "renderAccountList")
+
+    assert '冻结原因：' in body
+    assert '冷却原因：' in body
+    assert 'a.cooldown_reason' in body
 
 
 def test_cached_token_label_uses_cache_read_wording():

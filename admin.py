@@ -79,6 +79,67 @@ async def _del_admin_session(token: str):
         await redis.delete(key)
 
 
+def _admin_stream_payloads(chunk) -> list[dict]:
+    if isinstance(chunk, dict):
+        return [chunk]
+    if not isinstance(chunk, str):
+        return []
+    payloads = []
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            payloads.append(payload)
+    return payloads
+
+
+def _admin_extract_response_model(payload) -> str:
+    for data in _admin_stream_payloads(payload):
+        model = data.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        response = data.get("response")
+        if isinstance(response, dict) and isinstance(response.get("model"), str) and response["model"].strip():
+            return response["model"].strip()
+        message = data.get("message")
+        if isinstance(message, dict) and isinstance(message.get("model"), str) and message["model"].strip():
+            return message["model"].strip()
+    return ""
+
+
+def _admin_extract_usage_payload(data: dict) -> dict | None:
+    if isinstance(data.get("usage"), dict):
+        return data["usage"]
+    response = data.get("response")
+    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+        return response["usage"]
+    message = data.get("message")
+    if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+        return message["usage"]
+    return None
+
+
+UPSTREAM_ZERO_COMPLETION_MESSAGE = "upstream response usage reports zero completion tokens"
+
+
+def _admin_validate_upstream_usage_payload(payload) -> None:
+    for data in _admin_stream_payloads(payload):
+        usage = _admin_extract_usage_payload(data)
+        if usage is None:
+            continue
+        normalized = normalize_usage(usage)
+        if normalized["completion_tokens"] <= 0:
+            raise HTTPException(status_code=502, detail=UPSTREAM_ZERO_COMPLETION_MESSAGE)
+
+
 def _has_first_token_content(chunk):
     if chunk is None:
         return False
@@ -2411,12 +2472,18 @@ async def check_provider_accounts(name: str, authorization: Optional[str] = Head
 
 
 def _format_admin_error(error) -> str:
+    def _format_message(message) -> str:
+        text = str(message or "")
+        if text == "Expecting value: line 1 column 1 (char 0)":
+            return "上游响应无法解析为 JSON：响应体为空或 SSE data 后没有有效 JSON（原始错误：Expecting value: line 1 column 1 (char 0)）"
+        return text
+
     if isinstance(error, dict):
         nested = error.get("error")
         if isinstance(nested, dict):
-            return str(nested.get("message") or nested.get("detail") or nested)
-        return str(error.get("message") or error.get("detail") or error)
-    return str(error or "")
+            return _format_message(nested.get("message") or nested.get("detail") or nested)
+        return _format_message(error.get("message") or error.get("detail") or error)
+    return _format_message(error)
 
 
 @router.post("/providers/{name}/accounts/test")
@@ -2507,6 +2574,10 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     "router_response_body_callback": _router_response_body_callback,
                 }
                 async for chunk in c.provider.chat(model, test_messages, stream=stream, **chat_kwargs):
+                    _admin_validate_upstream_usage_payload(chunk)
+                    upstream_model = _admin_extract_response_model(chunk)
+                    if upstream_model:
+                        log_data["upstream_returned_model"] = upstream_model
                     if first_token_ms is None and _has_first_token_content(chunk):
                         first_token_ms = max(1, int((time.time() - start_time) * 1000))
                     if stream:

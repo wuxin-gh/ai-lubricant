@@ -105,6 +105,7 @@ class PostgresClient:
                     account_username TEXT,
                     model TEXT,
                     actual_model TEXT,
+                    upstream_returned_model TEXT,
                     endpoint TEXT,
                     success BOOLEAN NOT NULL DEFAULT false,
                     status TEXT,
@@ -140,6 +141,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS actual_model TEXT")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS client_type TEXT")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id")
@@ -897,12 +899,12 @@ class PostgresClient:
                 """
                 INSERT INTO request_logs(
                     request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, account_username,
-                    model, actual_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
+                    model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
                     prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
                     request_body, router_request_body, router_response_body, response_body,
                     request_headers, router_request_headers, upstream_status, response_headers, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,$24::jsonb,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29,$30::jsonb,$31
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30,$31::jsonb,$32
                 )
                 RETURNING id
                 """,
@@ -910,7 +912,7 @@ class PostgresClient:
                 parent_log_id,
                 created_at,
                 data.get("api_key"), data.get("api_key_name"),
-                data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("actual_model"), data.get("endpoint"),
+                data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"), data.get("client_type"),
                 int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
@@ -939,28 +941,30 @@ class PostgresClient:
                     success=$2,
                     status=$3,
                     actual_model=$4,
-                    duration_ms=$5,
-                    first_token_ms=$6,
-                    prompt_tokens=$7,
-                    completion_tokens=$8,
-                    total_tokens=$9,
-                    cached_tokens=$10,
-                    cache_creation_tokens=$11,
-                    reasoning_tokens=$12,
-                    router_request_body=$13::jsonb,
-                    router_response_body=$14::jsonb,
-                    response_body=$15::jsonb,
-                    router_request_headers=$16::jsonb,
-                    response_headers=$17::jsonb,
-                    upstream_status=$18,
-                    client_type=$19,
-                    error=$20
+                    upstream_returned_model=$5,
+                    duration_ms=$6,
+                    first_token_ms=$7,
+                    prompt_tokens=$8,
+                    completion_tokens=$9,
+                    total_tokens=$10,
+                    cached_tokens=$11,
+                    cache_creation_tokens=$12,
+                    reasoning_tokens=$13,
+                    router_request_body=$14::jsonb,
+                    router_response_body=$15::jsonb,
+                    response_body=$16::jsonb,
+                    router_request_headers=$17::jsonb,
+                    response_headers=$18::jsonb,
+                    upstream_status=$19,
+                    client_type=$20,
+                    error=$21
                 WHERE id=$1
                 """,
                 log_id,
                 bool(data.get("success")),
                 data.get("status"),
                 data.get("actual_model"),
+                data.get("upstream_returned_model"),
                 int(data.get("duration_ms") or 0),
                 data.get("first_token_ms"),
                 int(data.get("prompt_tokens") or 0),
@@ -1012,7 +1016,7 @@ class PostgresClient:
             rows = await conn.fetch(
                 f"""
                 SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
-                       account_username, model, model AS requested_model, coalesce(actual_model, model) AS actual_model,
+                       account_username, model, model AS requested_model, coalesce(actual_model, model) AS actual_model, upstream_returned_model,
                        endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
                        upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
@@ -1394,7 +1398,7 @@ class PostgresClient:
             attempt_rows = await conn.fetch(
                 """
                 SELECT id, request_id, extract(epoch from created_at)::float AS time,
-                       provider_name, account_username, model, actual_model, endpoint, success, status, stream,
+                       provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
                        duration_ms, first_token_ms, client_type, upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        request_body, router_request_body, router_response_body, response_body, router_request_headers, response_headers,

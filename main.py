@@ -539,6 +539,83 @@ def _actual_model_from_route(route_info: dict, fallback: str) -> str:
     return route_info.get("public_model_id") or route_info.get("routed_model") or fallback
 
 
+def _extract_response_model(payload) -> str:
+    if isinstance(payload, str):
+        for line in payload.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                model = _extract_response_model(json.loads(data))
+            except json.JSONDecodeError:
+                continue
+            if model:
+                return model
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    model = payload.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    response = payload.get("response")
+    if isinstance(response, dict):
+        model = response.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    message = payload.get("message")
+    if isinstance(message, dict):
+        model = message.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    return ""
+
+
+def _response_with_public_model(payload, public_model: str):
+    if not isinstance(payload, dict) or not public_model:
+        return payload
+    result = dict(payload)
+    if isinstance(result.get("model"), str):
+        result["model"] = public_model
+    return result
+
+
+def _stream_chunk_with_public_model(chunk, public_model: str):
+    if not public_model:
+        return chunk
+    if isinstance(chunk, dict):
+        return _response_with_public_model(chunk, public_model)
+    if not isinstance(chunk, str):
+        return chunk
+    parts = []
+    changed = False
+    for line in chunk.splitlines(keepends=True):
+        stripped = line.lstrip()
+        prefix_len = len(line) - len(stripped)
+        if not stripped.startswith("data:"):
+            parts.append(line)
+            continue
+        data = stripped[5:].strip()
+        if not data or data == "[DONE]":
+            parts.append(line)
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            parts.append(line)
+            continue
+        updated = _response_with_public_model(payload, public_model)
+        if updated is payload:
+            parts.append(line)
+            continue
+        newline = "\n" if line.endswith("\n") else ""
+        parts.append(f"{line[:prefix_len]}data: {json.dumps(updated, ensure_ascii=False)}{newline}")
+        changed = True
+    return "".join(parts) if changed else chunk
+
+
 async def _log_request(data: dict):
     try:
         return await PostgresClient.insert_request_log(data)
@@ -631,6 +708,7 @@ def _build_channel_attempt_log(
         "account_username": username,
         "model": model,
         "actual_model": _actual_model_from_route(route_info, model),
+        "upstream_returned_model": route_info.get("upstream_returned_model") or "",
         "endpoint": client_request_path or "",
         "client_type": client_type,
         "success": success,
@@ -1187,6 +1265,29 @@ def _usage(result: dict, request_body: dict | None = None, estimate: bool = True
     if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0 and estimate and request_body is not None:
         return _estimate_usage(request_body, result)
     return normalized
+
+
+UPSTREAM_ZERO_COMPLETION_MESSAGE = "upstream response usage reports zero completion tokens"
+
+
+def _usage_has_zero_completion(usage: dict | None) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    normalized = normalize_usage(usage)
+    return normalized["completion_tokens"] <= 0
+
+
+def _raise_zero_completion_usage(stream: bool) -> None:
+    if stream:
+        raise IncompleteStreamError(UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage")
+    raise EmptyNonStreamResponseError(UPSTREAM_ZERO_COMPLETION_MESSAGE)
+
+
+def _validate_upstream_usage_payload(payload, stream: bool = False) -> None:
+    for data in _stream_payloads(payload):
+        usage = _extract_usage_payload(data)
+        if usage is not None and _usage_has_zero_completion(usage):
+            _raise_zero_completion_usage(stream)
 
 
 def _zero_usage() -> dict:
@@ -1760,6 +1861,12 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             if first_attempt_log_id is None and first_attempt_log_task is None:
                 first_attempt_log_task = route_info["log_id_task"]
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
+                raw_chunk = chunk
+                _validate_upstream_usage_payload(raw_chunk, stream=stream)
+                upstream_model = _extract_response_model(raw_chunk)
+                if upstream_model:
+                    route_info["upstream_returned_model"] = upstream_model
+                chunk = _stream_chunk_with_public_model(raw_chunk, public_model_id)
                 if isinstance(chunk, dict):
                     if not any(key in chunk for key in ("_passthrough_done", "_last_route_info")):
                         attempt_response_body = chunk
@@ -1772,9 +1879,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                     ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
                     ttft_recorded = True
-                yield chunk
                 if attempt_client_response_body is not None and isinstance(chunk, str):
                     _append_stream_log_body(attempt_client_response_body, chunk)
+                yield chunk
             if upstream_headers:
                 route_info["response_headers"] = dict(upstream_headers)
             if attempt_stream_summary is not None and attempt_usage_body is None:

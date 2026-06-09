@@ -88,6 +88,7 @@ class BaseProvider(ABC):
     # 自定义渠道由 CustomProvider.__init__ 从配置读取（默认 False）。
     auto_update_models: bool = True
     is_custom_providers: bool = False
+    channel_protocol: str = "openai"
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
@@ -184,6 +185,29 @@ class BaseProvider(ABC):
             val = kwargs.get(key)
             if val is not None:
                 payload[key_map.get(key, key)] = val
+
+    def get_channel_protocol(self) -> str:
+        if self.is_custom_providers:
+            return str(getattr(self, "protocol", None) or self.channel_protocol or "openai").lower()
+        return str(self.channel_protocol or "openai").lower()
+
+    def same_channel_protocol(self, protocol: str, raw_body: dict | None, marker: str) -> bool:
+        return self.get_channel_protocol() == protocol and isinstance(raw_body, dict) and raw_body.get(marker) is not None
+
+    def format_channel_usage(self, usage: dict | None) -> dict | None:
+        if self.get_channel_protocol() == "openai":
+            return self.format_openai_usage(usage)
+        return usage if isinstance(usage, dict) else None
+
+    def format_channel_response(self, response: dict | None) -> dict | None:
+        if self.is_custom_providers or self.get_channel_protocol() != "openai":
+            return response
+        return self.format_openai_response(response)
+
+    def format_channel_stream_chunk(self, chunk):
+        if self.is_custom_providers or self.get_channel_protocol() != "openai":
+            return chunk
+        return self.format_openai_stream_chunk(chunk)
 
     def format_openai_usage(self, usage: dict | None) -> dict | None:
         if not isinstance(usage, dict):
@@ -346,7 +370,7 @@ class BaseProvider(ABC):
                         yield role_chunk
 
                     chunk_count += 1
-                    chunk = self.format_openai_stream_chunk(chunk)
+                    chunk = self.format_channel_stream_chunk(chunk)
                     if isinstance(chunk, dict):
                         thinking = chunk.get("thinking", "")
                         content = chunk.get("content", "")
@@ -542,7 +566,7 @@ class BaseProvider(ABC):
 
         else:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
-            yield self.format_openai_response(result)
+            yield self.format_channel_response(result)
 
     @abstractmethod
     async def _do_stream_chat(
@@ -595,11 +619,7 @@ class BaseProvider(ABC):
             - 单个 ``{"_passthrough_anthropic": True, "body": {...}, "usage": {...}, "message_id": "..."}``
         """
         raw_body = kwargs.get("_raw_anthropic_body")
-        same_protocol = (
-            getattr(self, "protocol", None) == "anthropic"
-            and isinstance(raw_body, dict)
-            and raw_body.get("messages") is not None
-        )
+        same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
 
         if same_protocol:
             passthrough_stream = getattr(self, "_anthropic_passthrough_stream", None)
@@ -675,11 +695,7 @@ class BaseProvider(ABC):
         **kwargs
     ):
         raw_body = kwargs.get("_raw_responses_body")
-        same_protocol = (
-            getattr(self, "protocol", None) == "responses"
-            and isinstance(raw_body, dict)
-            and raw_body.get("input") is not None
-        )
+        same_protocol = self.same_channel_protocol("responses", raw_body, "input")
 
         if same_protocol:
             passthrough_stream = getattr(self, "_responses_passthrough_stream", None)

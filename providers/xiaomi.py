@@ -246,6 +246,13 @@ class XiaomiProvider(BaseProvider):
                     })
                 return models
 
+    def format_openai_usage(self, usage: dict | None) -> dict | None:
+        if not isinstance(usage, dict):
+            return None
+        native_usage = usage.get("nativeUsage") if isinstance(usage.get("nativeUsage"), dict) else {}
+        merged = {**native_usage, **usage}
+        return super().format_openai_usage(merged)
+
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
         self,
@@ -395,6 +402,7 @@ class XiaomiProvider(BaseProvider):
 
         full_content = ""
         full_thinking = ""
+        full_usage = None
 
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
@@ -429,6 +437,8 @@ class XiaomiProvider(BaseProvider):
                             full_content += normal_part
                     else:
                         full_content += content
+            elif event_type == "usage":
+                full_usage = event_data
 
         await self._finish_conversation(conversation_id, combined_content)
         asyncio.create_task(self._delete_conversation(conversation_id))
@@ -440,11 +450,14 @@ class XiaomiProvider(BaseProvider):
                     f"tool_names={[tc['function']['name'] for tc in parsed_tool_calls]}")
 
         completion_id = generate_completion_id()
-        return self.build_openai_response(
+        result = self.build_openai_response(
             completion_id, model_id, cleaned_content,
             thinking=full_thinking,
             tool_calls=parsed_tool_calls if parsed_tool_calls else None
         )
+        if full_usage:
+            result["usage"] = full_usage
+        return result
 
     # ==================== 内部方法 ====================
     def _build_headers(self) -> dict:

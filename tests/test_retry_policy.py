@@ -127,6 +127,37 @@ def test_base_formats_non_custom_provider_usage_to_openai_shape():
     }
 
 
+def test_non_custom_provider_stream_chunk_formats_usage_before_upstream_consumers():
+    provider = XiaomiProvider.__new__(XiaomiProvider)
+    provider.is_custom_providers = False
+
+    chunk = provider.format_openai_stream_chunk({
+        "content": "",
+        "thinking": "",
+        "tool_calls": [],
+        "usage": {
+            "promptTokens": 3338,
+            "completionTokens": 40,
+            "totalTokens": 3378,
+            "nativeUsage": {
+                "prompt_tokens_details": {"cached_tokens": 3072},
+                "completion_tokens_details": {"reasoning_tokens": 16},
+            },
+        },
+    })
+
+    assert chunk["usage"] == {
+        "prompt_tokens": 3338,
+        "completion_tokens": 40,
+        "total_tokens": 3378,
+        "prompt_tokens_details": {"cached_tokens": 3072, "cache_creation_input_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 16},
+        "cached_tokens": 3072,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 16,
+    }
+
+
 def test_custom_provider_usage_is_not_rewritten_when_unknown():
     provider = CustomProvider(
         "u",
@@ -137,6 +168,28 @@ def test_custom_provider_usage_is_not_rewritten_when_unknown():
     usage = {"vendorTokens": 12}
 
     assert provider.format_openai_usage(usage) == usage
+
+
+def test_non_custom_provider_channel_protocol_defaults_to_openai():
+    provider = XiaomiProvider.__new__(XiaomiProvider)
+    provider.is_custom_providers = False
+
+    assert provider.get_channel_protocol() == "openai"
+    assert provider.same_channel_protocol("openai", {"messages": []}, "messages") is True
+    assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
+
+
+def test_custom_provider_channel_protocol_uses_configured_protocol():
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+    )
+
+    assert provider.get_channel_protocol() == "responses"
+    assert provider.same_channel_protocol("responses", {"input": []}, "input") is True
+    assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
 
 
 def test_normalize_usage_keeps_openai_cached_tokens_inside_prompt_total():
@@ -492,6 +545,7 @@ def test_insert_request_log_writes_parent_log_id_column():
     body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
 
     assert "parent_log_id" in body
+    assert "upstream_returned_model" in body
     assert "parent_request_id" not in body
     assert "retry_path" not in body
 
@@ -503,7 +557,9 @@ def test_request_log_schema_and_writer_include_router_request_headers():
     detail_body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
 
     assert "router_request_headers JSONB" in source
+    assert "upstream_returned_model TEXT" in source
     assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_headers JSONB" in source
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT" in source
     assert "router_request_headers" in insert_body
     assert "router_request_headers" in update_body
     assert 'data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})' in detail_body
@@ -595,7 +651,7 @@ def test_admin_test_account_error_detail_is_display_string():
             "message": "Expecting value: line 1 column 1 (char 0)",
             "type": "invalid_response",
         }
-    }) == "Expecting value: line 1 column 1 (char 0)"
+    }) == "上游响应无法解析为 JSON：响应体为空或 SSE data 后没有有效 JSON（原始错误：Expecting value: line 1 column 1 (char 0)）"
 
 
 def test_admin_test_account_ui_formats_structured_error():
