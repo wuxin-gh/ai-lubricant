@@ -327,6 +327,41 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_limit_policies_provider ON provider_limit_policies(provider_name)")
 
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS relay_sites (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    framework TEXT NOT NULL DEFAULT 'generic',
+                    base_url TEXT NOT NULL DEFAULT '',
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    username TEXT NOT NULL DEFAULT '',
+                    password TEXT NOT NULL DEFAULT '',
+                    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    session JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    last_checkin JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    last_balance JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    linked_provider_name TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_sites_enabled ON relay_sites(enabled)")
+            await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS linked_provider_name TEXT NOT NULL DEFAULT ''")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS relay_site_tasks (
+                    id BIGSERIAL PRIMARY KEY,
+                    relay_site_id BIGINT NOT NULL REFERENCES relay_sites(id) ON DELETE CASCADE,
+                    task_type TEXT NOT NULL,
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                    last_run_at TIMESTAMPTZ,
+                    last_result JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(relay_site_id, task_type)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_tasks_due ON relay_site_tasks(enabled, task_type)")
+
     @classmethod
     async def _ensure_builtin_balance_methods(cls, conn):
         builtins = [
@@ -1627,6 +1662,174 @@ class PostgresClient:
                 *args,
             )
         return [{"model": r["model"], "count": int(r["count"] or 0)} for r in rows]
+
+    @classmethod
+    def _relay_task_row(cls, row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        d["last_result"] = cls._loads_json(d.get("last_result"), {}) or {}
+        if d.get("last_run_at"):
+            d["last_run_at"] = d["last_run_at"].timestamp()
+        return d
+
+    @classmethod
+    def _relay_site_row(cls, row, tasks: list[dict] | None = None) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        for fld in ("config", "session", "last_checkin", "last_balance"):
+            d[fld] = cls._loads_json(d.get(fld), {}) or {}
+        if d.get("created_at"):
+            d["created_at"] = d["created_at"].timestamp()
+        if d.get("updated_at"):
+            d["updated_at"] = d["updated_at"].timestamp()
+        if tasks is not None:
+            d["tasks"] = tasks
+        return d
+
+    @classmethod
+    async def list_relay_sites(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            site_rows = await conn.fetch("SELECT * FROM relay_sites ORDER BY updated_at DESC, id DESC")
+            task_rows = await conn.fetch("SELECT * FROM relay_site_tasks ORDER BY task_type")
+        tasks_by_site: dict[int, list[dict]] = {}
+        for row in task_rows:
+            task = cls._relay_task_row(row)
+            tasks_by_site.setdefault(int(row["relay_site_id"]), []).append(task)
+        return [cls._relay_site_row(row, tasks_by_site.get(int(row["id"]), [])) for row in site_rows]
+
+    @classmethod
+    async def get_relay_site(cls, site_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM relay_sites WHERE id=$1", int(site_id))
+            if not row:
+                return None
+            task_rows = await conn.fetch("SELECT * FROM relay_site_tasks WHERE relay_site_id=$1 ORDER BY task_type", int(site_id))
+        return cls._relay_site_row(row, [cls._relay_task_row(r) for r in task_rows])
+
+    @classmethod
+    async def upsert_relay_site(cls, data: dict) -> dict:
+        site_id = data.get("id")
+        config_data = data.get("config") or {}
+        tasks = data.get("tasks") or []
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO relay_sites(id, name, framework, base_url, enabled, username, password, config, session, last_checkin, last_balance, linked_provider_name, updated_at)
+                    VALUES(COALESCE($1, nextval('relay_sites_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9::jsonb, '{}'::jsonb), COALESCE($10::jsonb, '{}'::jsonb), COALESCE($11::jsonb, '{}'::jsonb), $12, now())
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=EXCLUDED.name,
+                        framework=EXCLUDED.framework,
+                        base_url=EXCLUDED.base_url,
+                        enabled=EXCLUDED.enabled,
+                        username=EXCLUDED.username,
+                        password=CASE WHEN EXCLUDED.password = '__KEEP__' THEN relay_sites.password ELSE EXCLUDED.password END,
+                        config=EXCLUDED.config,
+                        linked_provider_name=EXCLUDED.linked_provider_name,
+                        updated_at=now()
+                    RETURNING *
+                    """,
+                    int(site_id) if site_id else None,
+                    str(data.get("name") or "").strip(),
+                    str(data.get("framework") or "generic").strip().lower(),
+                    str(data.get("base_url") or "").strip().rstrip("/"),
+                    bool(data.get("enabled", True)),
+                    str(data.get("username") or "").strip(),
+                    str(data.get("password") if data.get("password") is not None else ""),
+                    cls._dumps(config_data),
+                    cls._dumps(data.get("session") or {}),
+                    cls._dumps(data.get("last_checkin") or {}),
+                    cls._dumps(data.get("last_balance") or {}),
+                    str(data.get("linked_provider_name") or "").strip(),
+                )
+                actual_id = int(row["id"])
+                for task in tasks:
+                    task_type = str(task.get("task_type") or task.get("type") or "").strip()
+                    if task_type not in {"checkin", "balance"}:
+                        continue
+                    await conn.execute(
+                        """
+                        INSERT INTO relay_site_tasks(relay_site_id, task_type, enabled, interval_minutes, updated_at)
+                        VALUES($1, $2, $3, $4, now())
+                        ON CONFLICT(relay_site_id, task_type) DO UPDATE SET
+                            enabled=EXCLUDED.enabled,
+                            interval_minutes=EXCLUDED.interval_minutes,
+                            updated_at=now()
+                        """,
+                        actual_id,
+                        task_type,
+                        bool(task.get("enabled", True)),
+                        max(1, int(task.get("interval_minutes") or 1440)),
+                    )
+        return await cls.get_relay_site(int(row["id"]))
+
+    @classmethod
+    async def delete_relay_site(cls, site_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_sites WHERE id=$1", int(site_id))
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def update_relay_site_session(cls, site_id: int, session: dict) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE relay_sites SET session=$1::jsonb, updated_at=now() WHERE id=$2 RETURNING *",
+                cls._dumps(session or {}), int(site_id),
+            )
+        return cls._relay_site_row(row) if row else None
+
+    @classmethod
+    async def update_relay_site_result(cls, site_id: int, result_type: str, result: dict) -> dict | None:
+        column = "last_checkin" if result_type == "checkin" else "last_balance"
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE relay_sites SET {column}=$1::jsonb, updated_at=now() WHERE id=$2 RETURNING *",
+                cls._dumps(result or {}), int(site_id),
+            )
+        return cls._relay_site_row(row) if row else None
+
+    @classmethod
+    async def update_relay_task_result(cls, site_id: int, task_type: str, result: dict) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_tasks(relay_site_id, task_type, enabled, interval_minutes, last_run_at, last_result, updated_at)
+                VALUES($1, $2, false, 1440, now(), $3::jsonb, now())
+                ON CONFLICT(relay_site_id, task_type) DO UPDATE SET
+                    last_run_at=now(),
+                    last_result=EXCLUDED.last_result,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(site_id), str(task_type), cls._dumps(result or {}),
+            )
+        return cls._relay_task_row(row)
+
+    @classmethod
+    async def list_due_relay_tasks(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.*, s.name, s.framework, s.base_url, s.enabled AS site_enabled, s.username, s.password,
+                       s.config, s.session, s.linked_provider_name
+                FROM relay_site_tasks t
+                JOIN relay_sites s ON s.id=t.relay_site_id
+                WHERE t.enabled=true AND s.enabled=true
+                  AND (t.last_run_at IS NULL OR t.last_run_at <= now() - (t.interval_minutes || ' minutes')::interval)
+                ORDER BY t.last_run_at NULLS FIRST, t.id
+                """
+            )
+        result = []
+        for row in rows:
+            d = dict(row)
+            for fld in ("config", "session", "last_result"):
+                d[fld] = cls._loads_json(d.get(fld), {}) or {}
+            if d.get("last_run_at"):
+                d["last_run_at"] = d["last_run_at"].timestamp()
+            result.append(d)
+        return result
 
     # ==================== API Keys ====================
     @classmethod
