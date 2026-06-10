@@ -11,5 +11,6 @@ from providers.tabbit import TabbitProvider
 from providers.custom import CustomProvider
 from providers.modelscope import ModelScopeProvider
 from providers.kimi_ai import KimiAiProvider
+from providers.hhhl import HhhlProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "ModelScopeProvider", "KimiAiProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "ModelScopeProvider", "KimiAiProvider", "HhhlProvider"]

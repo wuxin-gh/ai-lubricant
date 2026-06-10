@@ -22,7 +22,8 @@ import config
 import model_metadata
 
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider, HhhlProvider
+from providers.hhhl import default_hhhl_config
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response
@@ -97,8 +98,10 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("tabbit", TabbitProvider)
     ModelClientPool.register_provider("modelscope", ModelScopeProvider)
     ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
+    ModelClientPool.register_provider("hhhl", HhhlProvider)
 
     provider_configs = config.Config.get_providers()
+    provider_configs.setdefault("hhhl", default_hhhl_config())
     provider_configs.setdefault("kimi-ai", {
         "enabled": True,
         "type": "builtin",
@@ -113,7 +116,7 @@ async def lifespan(_app: FastAPI):
     })
 
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai", "hhhl"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue

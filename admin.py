@@ -19,7 +19,8 @@ from fastapi.responses import FileResponse, JSONResponse
 import config
 from balance_checker import BalanceService
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy
-from providers import CustomProvider, ModelScopeProvider, KimiAiProvider
+from providers import CustomProvider, ModelScopeProvider, KimiAiProvider, HhhlProvider
+from providers.hhhl import default_hhhl_config
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
 from db import PostgresClient
@@ -162,6 +163,7 @@ async def _write_json_async(path: Path, data: dict):
 
 def _builtin_provider_default_config(name: str) -> dict | None:
     defaults = {
+        "hhhl": default_hhhl_config(),
         "kimi-ai": {
             "enabled": True,
             "type": "builtin",
@@ -446,6 +448,7 @@ def _get_provider_class(name: str):
     mapping = {
         "modelscope": ModelScopeProvider,
         "kimi-ai": KimiAiProvider,
+        "hhhl": HhhlProvider,
     }
     return mapping.get(name, CustomProvider)
 
@@ -516,6 +519,7 @@ _PROVIDER_HOT_ATTRS = {
     "client_preset": "client_preset",
     "remark": "channel_remark",
     "balance": "balance_config",
+    "hhhl_key_refresh": "hhhl_key_refresh",
 }
 
 # 任一改动需要刷新一次模型列表的字段
@@ -545,8 +549,18 @@ def _hot_update_custom_provider(provider_name: str, cfg: dict, changed_keys: set
 
         # provider 实例属性 — 仅在对应字段实际出现在本次变更里时才覆盖
         for cfg_key, attr_name in _PROVIDER_HOT_ATTRS.items():
-            if cfg_key in changed_keys:
-                setattr(provider, attr_name, cfg.get(cfg_key))
+            if cfg_key not in changed_keys:
+                continue
+            if cfg_key == "hhhl_key_refresh":
+                if provider_name != "hhhl":
+                    continue
+                update_refresh = getattr(provider, "update_key_refresh_config", None)
+                if update_refresh:
+                    update_refresh(cfg.get("hhhl_key_refresh") or {})
+                else:
+                    setattr(provider, attr_name, cfg.get(cfg_key))
+                continue
+            setattr(provider, attr_name, cfg.get(cfg_key))
 
         # AccountClient 限额 — 只改阈值，不动 _requests / _token_usages / _in_flight / _cooldown_until
         if rpm_changed:
@@ -1307,8 +1321,9 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
 
 def _provider_names() -> list[str]:
     names = set(config.Config.get_providers().keys())
-    if _builtin_provider_default_config("kimi-ai") is not None:
-        names.add("kimi-ai")
+    for builtin_name in ("kimi-ai", "hhhl"):
+        if _builtin_provider_default_config(builtin_name) is not None:
+            names.add(builtin_name)
     names.update(ModelClientPool.get_provider_names())
     return sorted(names)
 
@@ -1329,7 +1344,7 @@ def _provider_models(name: str) -> list[dict]:
 
 
 def _provider_base_response(name: str, cfg: dict) -> dict:
-    return {
+    response = {
         "name": name,
         "enabled": cfg.get("enabled", True),
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
@@ -1351,6 +1366,9 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "client_preset": cfg.get("client_preset", "none"),
         "models": _provider_models(name),
     }
+    if name == "hhhl":
+        response["hhhl_key_refresh"] = cfg.get("hhhl_key_refresh", {})
+    return response
 
 
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
@@ -1927,6 +1945,9 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         if key in data:
             cfg[key] = data[key]
             changed_keys.add(key)
+    if name == "hhhl" and "hhhl_key_refresh" in data:
+        cfg["hhhl_key_refresh"] = data.get("hhhl_key_refresh") or {}
+        changed_keys.add("hhhl_key_refresh")
     await _write_provider_config(name, cfg)
 
     # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池

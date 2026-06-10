@@ -1534,6 +1534,48 @@ function renderChannelConfig(name, p, viewType, ctx) {
   }
 }
 
+function hhhlRefreshConfig(p) {
+  return p.hhhl_key_refresh || {};
+}
+
+function renderHhhlBuiltinFields(p) {
+  if (p.name !== 'hhhl') return '';
+  const refresh = hhhlRefreshConfig(p);
+  return `
+    <div class="kv-col">
+      <span class="key">OpenAI 上游地址</span>
+      <input id="hhhlBaseUrl" value="${escAttr(p.base_url || 'https://ai2.hhhl.cc')}" style="width:100%;margin-top:4px" placeholder="https://ai2.hhhl.cc">
+    </div>
+    <div class="kv-col">
+      <span class="key">Key 查询地址</span>
+      <input id="hhhlNotesUrl" value="${escAttr(refresh.notes_url || 'https://dc.hhhl.cc/api/users/notes')}" style="width:100%;margin-top:4px" placeholder="https://dc.hhhl.cc/api/users/notes">
+    </div>
+    <div class="kv-col">
+      <span class="key">Notes User ID</span>
+      <input id="hhhlNotesUserId" value="${escAttr(refresh.notes_user_id || 'amkmz9pb9u')}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">Notes Bearer</span>
+      <input id="hhhlNotesBearer" type="password" value="${escAttr(refresh.notes_bearer || '')}" style="width:100%;margin-top:4px" autocomplete="off">
+    </div>
+    <div class="kv-col">
+      <span class="key">查询条数</span>
+      <input id="hhhlNotesLimit" type="number" min="1" value="${refresh.notes_limit || 10}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">失效消息标记</span>
+      <input id="hhhlInvalidMarker" value="${escAttr(refresh.invalid_room_marker || '/chat/room/amlc1bekzi')}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">冻结秒数</span>
+      <input id="hhhlFreezeSeconds" type="number" min="60" value="${refresh.key_freeze_seconds || 86400}" style="width:100%;margin-top:4px">
+    </div>
+    <div class="kv-col">
+      <span class="key">Key 查询间隔（分钟）</span>
+      <input id="hhhlHealthInterval" type="number" min="1" value="${p.health_check?.interval_minutes || 5}" style="width:100%;margin-top:4px">
+    </div>`;
+}
+
 function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
@@ -1571,6 +1613,7 @@ function buildBuiltinChannelConfig(name, p, ctx) {
       <span class="key">过期对话清理阈值（小时）</span>
       <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:100%;margin-top:4px" placeholder="小时">
     </div>
+    ${renderHhhlBuiltinFields(p)}
   </div></div>`;
 }
 
@@ -1917,6 +1960,19 @@ async function doSaveChannelConfig(name, viewType) {
       const cfg = await api(`/admin/config/providers/${name}`);
       cfg.account_priority = prio;
       cfg.account_weight = weight;
+      if (name === 'hhhl') {
+        cfg.base_url = document.getElementById('hhhlBaseUrl')?.value.trim() || cfg.base_url;
+        cfg.health_check = {...(cfg.health_check || {}), enabled: true, interval_minutes: parseIntField('hhhlHealthInterval', 5)};
+        cfg.hhhl_key_refresh = {
+          ...(cfg.hhhl_key_refresh || {}),
+          notes_url: document.getElementById('hhhlNotesUrl')?.value.trim() || '',
+          notes_user_id: document.getElementById('hhhlNotesUserId')?.value.trim() || '',
+          notes_bearer: document.getElementById('hhhlNotesBearer')?.value || '',
+          notes_limit: parseIntField('hhhlNotesLimit', 10),
+          invalid_room_marker: document.getElementById('hhhlInvalidMarker')?.value.trim() || '/chat/room/amlc1bekzi',
+          key_freeze_seconds: parseIntField('hhhlFreezeSeconds', 86400),
+        };
+      }
       await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
 
       const clearToggle = document.getElementById('clearConvToggle');
@@ -2426,7 +2482,7 @@ function modelOptionList() {
 function apiKeyScopeHtml(item) {
   const keys = ((window._modelRoutingMeta || {}).api_keys || []);
   const selectedIds = new Set((item.api_key_ids || []).map(String));
-  return `<div class="api-key-scope form-group" style="grid-column:span 2"><label>可使用 API Key</label><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select><div class="form-hint">勾选"全部"时此处禁用。名称为空时显示脱敏 Key。</div></div>`;
+  return `<div class="api-key-scope form-group" style="grid-column:span 2"><label>可使用 API Key</label><div class="api-key-scope-actions"><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select></div><div class="form-hint">勾选"全部"时此处禁用。名称为空时显示脱敏 Key。</div></div>`;
 }
 
 function readApiKeyScope() {
