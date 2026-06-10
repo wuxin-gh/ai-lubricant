@@ -2312,8 +2312,7 @@ function renderAccountList(name) {
             ${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${a.last_balance}</span>` : ''}
             ${a.balance_disabled ? '<span class="tag err">余额禁用</span>' : ''}
             ${a.disable_reason ? `<span class="truncate-tooltip freeze-reason" title="${escAttr(a.disable_reason)}">冻结原因：${esc(a.disable_reason)}</span>` : ''}
-            ${!a.cooldown && !a.disabled && a.cooldown_reason ? `<span class="truncate-tooltip freeze-reason" style="color:var(--yellow)" title="${escAttr(a.cooldown_reason)}">冷却原因：${esc(a.cooldown_reason)}</span>` : ''}
-            ${a.cooldown ? `<span class="cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${a.cooldown_until || (Math.floor(Date.now()/1000) + (a.cooldown_remaining || 0))}" data-cooldown-reason="${escAttr(a.cooldown_reason || a.disable_reason || '')}" title="${escAttr(((a.cooldown_reason || a.disable_reason || '点击解冻') + ' · 点击解冻'))}" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">冷却 ${formatCooldownRemaining(a.cooldown_remaining)}${(a.cooldown_reason || a.disable_reason) ? ' · ' + esc(a.cooldown_reason || a.disable_reason) : ''}</span>` : ''}
+            ${a.cooldown ? `<span class="cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${a.cooldown_until || (Math.floor(Date.now()/1000) + (a.cooldown_remaining || 0))}" data-cooldown-reason="${escAttr(a.cooldown_reason || '')}" title="${escAttr(((a.cooldown_reason || '点击解冻') + ' · 点击解冻'))}" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">冷却 ${formatCooldownRemaining(a.cooldown_remaining)}${a.cooldown_reason ? ' · ' + esc(a.cooldown_reason) : ''}</span>` : ''}
           </div>
         </div>
       </div>
