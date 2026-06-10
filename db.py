@@ -215,10 +215,19 @@ class PostgresClient:
                     provider TEXT NOT NULL,
                     upstream_model_id TEXT NOT NULL,
                     model_id TEXT NOT NULL,
+                    max_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_level TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (provider, upstream_model_id)
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
+            has_max_token = await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns WHERE table_name='provider_models' AND column_name='max_token'"
+            )
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS max_tokens INTEGER NOT NULL DEFAULT 0")
+            if has_max_token:
+                await conn.execute("UPDATE provider_models SET max_tokens=max_token WHERE COALESCE(max_tokens, 0)=0 AND max_token IS NOT NULL")
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS thinking_level TEXT NOT NULL DEFAULT ''")
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_routes (
@@ -1792,27 +1801,42 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
-                    "SELECT provider, upstream_model_id, model_id FROM provider_models ORDER BY provider, upstream_model_id"
+                    "SELECT provider, upstream_model_id, model_id, max_tokens, thinking_level FROM provider_models ORDER BY provider, upstream_model_id"
                 )
             else:
                 rows = await conn.fetch(
-                    "SELECT provider, upstream_model_id, model_id FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
+                    "SELECT provider, upstream_model_id, model_id, max_tokens, thinking_level FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
                     provider,
                 )
         return [dict(r) for r in rows]
 
     @classmethod
-    async def upsert_provider_model(cls, provider: str, upstream_model_id: str, model_id: str) -> None:
+    async def upsert_provider_model(
+        cls,
+        provider: str,
+        upstream_model_id: str,
+        model_id: str,
+        max_tokens: int | None = 0,
+        thinking_level: str | None = "",
+    ) -> None:
         if not cls.pool:
             return
+        try:
+            token_limit = int(max_tokens or 0)
+        except (TypeError, ValueError):
+            token_limit = 0
+        thinking = str(thinking_level or "").strip()
         async with cls.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO provider_models(provider, upstream_model_id, model_id)
-                VALUES($1, $2, $3)
-                ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id
+                INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, thinking_level)
+                VALUES($1, $2, $3, $4, $5)
+                ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
+                    model_id=EXCLUDED.model_id,
+                    max_tokens=EXCLUDED.max_tokens,
+                    thinking_level=EXCLUDED.thinking_level
                 """,
-                provider, upstream_model_id, model_id,
+                provider, upstream_model_id, model_id, token_limit, thinking,
             )
 
     @classmethod
@@ -1827,21 +1851,26 @@ class PostgresClient:
         return result.endswith("1")
 
     @classmethod
-    async def bulk_replace_provider_models(cls, provider: str, rows: list[tuple[str, str]]) -> int:
-        """事务内整覆盖某渠道的模型行。rows: [(upstream_model_id, model_id)]"""
+    async def bulk_replace_provider_models(cls, provider: str, rows: list[tuple]) -> int:
+        """事务内整覆盖某渠道的模型行。rows: [(upstream_model_id, model_id[, max_tokens[, thinking_level]])]"""
         if not cls.pool:
             return 0
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("DELETE FROM provider_models WHERE provider=$1", provider)
-                for upstream_id, model_id in rows:
-                    upstream_id = (upstream_id or "").strip()
-                    model_id = (model_id or "").strip() or upstream_id
+                for row in rows:
+                    upstream_id = str(row[0] if len(row) > 0 and row[0] is not None else "").strip()
+                    model_id = str(row[1] if len(row) > 1 and row[1] is not None else "").strip() or upstream_id
+                    try:
+                        token_limit = int((row[2] if len(row) > 2 else 0) or 0)
+                    except (TypeError, ValueError):
+                        token_limit = 0
+                    thinking = str((row[3] if len(row) > 3 else "") or "").strip()
                     if not upstream_id:
                         continue
                     await conn.execute(
-                        "INSERT INTO provider_models(provider, upstream_model_id, model_id) VALUES($1, $2, $3) ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id",
-                        provider, upstream_id, model_id,
+                        "INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, thinking_level) VALUES($1, $2, $3, $4, $5) ON CONFLICT(provider, upstream_model_id) DO UPDATE SET model_id=EXCLUDED.model_id, max_tokens=EXCLUDED.max_tokens, thinking_level=EXCLUDED.thinking_level",
+                        provider, upstream_id, model_id, token_limit, thinking,
                     )
         return len(rows)
 

@@ -1201,6 +1201,8 @@ class ModelClientPool:
             routes.setdefault(model_id, []).append({
                 "provider": provider,
                 "upstream_model_id": upstream_model_id,
+                "max_tokens": r.get("max_tokens") or 0,
+                "thinking_level": r.get("thinking_level") or "",
             })
             if provider not in by_model.setdefault(model_id, []):
                 by_model[model_id].append(provider)

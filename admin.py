@@ -1322,6 +1322,8 @@ def _provider_models(name: str) -> list[dict]:
             "created": int(time.time()),
             "owned_by": "model-api",
             "upstream_model_id": route.get("upstream_model_id"),
+            "max_tokens": route.get("max_tokens") or 0,
+            "thinking_level": route.get("thinking_level") or "",
         }
         if item["id"]:
             models.append(item)
@@ -1807,8 +1809,10 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
     payload = data.get("models")
     if not isinstance(payload, list):
         raise HTTPException(status_code=400, detail="models 必须是数组")
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple] = []
     seen: set[str] = set()
+    existing_rows = await PostgresClient.list_provider_models(name)
+    existing_by_upstream = {r.get("upstream_model_id"): r for r in existing_rows if r.get("upstream_model_id")}
     for item in payload:
         if not isinstance(item, dict):
             continue
@@ -1816,8 +1820,21 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
         if not upstream_id or upstream_id in seen:
             continue
         seen.add(upstream_id)
+        existing = existing_by_upstream.get(upstream_id) or {}
         model_id = (item.get("model_id") or "").strip() or upstream_id
-        rows.append((upstream_id, model_id))
+        if "max_tokens" in item or "max_token" in item:
+            raw_max_tokens = item.get("max_tokens", item.get("max_token"))
+        else:
+            raw_max_tokens = existing.get("max_tokens")
+        try:
+            max_tokens = int(raw_max_tokens or 0)
+        except (TypeError, ValueError):
+            max_tokens = 0
+        if "thinking_level" in item:
+            thinking_level = str(item.get("thinking_level") or "").strip()
+        else:
+            thinking_level = str(existing.get("thinking_level") or "").strip()
+        rows.append((upstream_id, model_id, max_tokens, thinking_level))
     await PostgresClient.bulk_replace_provider_models(name, rows)
     asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True, "count": len(rows)}
@@ -1831,7 +1848,21 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
     if not upstream_id:
         raise HTTPException(status_code=400, detail="upstream_model_id 必填")
     model_id = (data.get("model_id") or "").strip() or upstream_id
-    await PostgresClient.upsert_provider_model(name, upstream_id, model_id)
+    existing_rows = await PostgresClient.list_provider_models(name)
+    existing = next((r for r in existing_rows if r.get("upstream_model_id") == upstream_id), {})
+    if "max_tokens" in data or "max_token" in data:
+        raw_max_tokens = data.get("max_tokens", data.get("max_token"))
+    else:
+        raw_max_tokens = existing.get("max_tokens")
+    try:
+        max_tokens = int(raw_max_tokens or 0)
+    except (TypeError, ValueError):
+        max_tokens = 0
+    if "thinking_level" in data:
+        thinking_level = str(data.get("thinking_level") or "").strip()
+    else:
+        thinking_level = str(existing.get("thinking_level") or "").strip()
+    await PostgresClient.upsert_provider_model(name, upstream_id, model_id, max_tokens, thinking_level)
     asyncio.create_task(ModelClientPool.refresh_models())
     return {"ok": True}
 

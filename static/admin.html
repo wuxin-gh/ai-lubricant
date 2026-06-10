@@ -1853,6 +1853,18 @@ async function clearAccountBalanceCache(name, username) {
   toast('余额缓存已清除', 'success');
 }
 
+function thinkingLevelOptions(selected='') {
+  const options = [
+    ['', '默认'],
+    ['fast', '关闭 / Fast'],
+    ['low', '低 / Low'],
+    ['medium', '中 / Medium'],
+    ['high', '高 / High'],
+    ['auto', '自动 / Auto'],
+  ];
+  return options.map(([value, label]) => `<option value="${escAttr(value)}" ${String(selected||'').toLowerCase()===value?'selected':''}>${esc(label)}</option>`).join('');
+}
+
 function renderModelConfig(name, p, viewType, ctx) {
   const rows = Array.isArray(p.provider_models) ? p.provider_models : [];
   const runtimeModels = (p.models || []).length ? (p.models || []) : rows.map(r => ({id: r.model_id || r.upstream_model_id || '', upstream_model_id: r.upstream_model_id || ''})).filter(m => m.id);
@@ -1866,15 +1878,19 @@ function renderModelConfig(name, p, viewType, ctx) {
     <div style="height:320px;max-height:320px;overflow-y:auto;overflow-x:auto;flex:1;min-height:0">
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed">
         <colgroup>
-          <col style="width:calc(50% - 67px)">
+          <col style="width:30%">
           <col style="width:24px">
-          <col style="width:calc(50% - 67px)">
+          <col style="width:30%">
+          <col style="width:110px">
+          <col style="width:130px">
           <col style="width:110px">
         </colgroup>
         <thead><tr style="border-bottom:1px solid var(--border)">
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">上游模型 ID</th>
           <th></th>
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">对外模型 ID（重命名，留空 = 同上游）</th>
+          <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">max_tokens</th>
+          <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">思考等级</th>
           <th style="text-align:left;padding:8px;color:var(--textH);font-weight:600">操作</th>
         </tr></thead>
         <tbody>
@@ -1882,17 +1898,23 @@ function renderModelConfig(name, p, viewType, ctx) {
             const upstream = r.upstream_model_id || '';
             const modelId = r.model_id || upstream;
             const aliasDisplay = (modelId !== upstream) ? modelId : '';
+            const maxTokens = Number(r.max_tokens || 0) || '';
+            const thinkingLevel = r.thinking_level || '';
             return `<tr style="border-bottom:1px solid rgba(255,255,255,.03)" data-upstream-id="${escAttr(upstream)}">
               <td style="padding:8px"><input class="model-input-id" value="${esc(upstream)}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="上游模型 ID"></td>
               <td style="padding:4px 0;text-align:center;font-size:14px;color:var(--blue)">→</td>
               <td style="padding:8px"><input class="model-input-alias" value="${esc(aliasDisplay)}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="对外模型 ID（留空 = 与上游同名）"></td>
+              <td style="padding:8px"><input class="model-input-max-tokens" type="number" min="0" value="${escAttr(maxTokens)}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="默认"></td>
+              <td style="padding:8px"><select class="model-input-thinking-level" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box">
+                ${thinkingLevelOptions(thinkingLevel)}
+              </select></td>
               <td style="padding:8px;white-space:nowrap">
                 <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
                 <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
               </td>
             </tr>`;
           }).join('')}
-          ${rows.length === 0 ? `<tr class="empty-row"><td colspan="4" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"添加一行"或"从上游同步"</td></tr>` : ''}
+          ${rows.length === 0 ? `<tr class="empty-row"><td colspan="6" style="padding:12px;text-align:center;color:var(--text2)">暂无模型，点击"添加一行"或"从上游同步"</td></tr>` : ''}
         </tbody>
       </table>
     </div>
@@ -1948,11 +1970,15 @@ function collectProviderModels(name) {
   tbody.querySelectorAll('tr:not(.empty-row)').forEach(tr => {
     const idInput = tr.querySelector('.model-input-id');
     const aliasInput = tr.querySelector('.model-input-alias');
+    const maxTokensInput = tr.querySelector('.model-input-max-tokens');
+    const thinkingInput = tr.querySelector('.model-input-thinking-level');
     const upstream = idInput?.value.trim();
     if (!upstream || seen.has(upstream)) return;
     seen.add(upstream);
     const aliasVal = aliasInput?.value.trim();
-    rows.push({upstream_model_id: upstream, model_id: aliasVal || upstream});
+    const maxTokens = parseInt(maxTokensInput?.value || '0', 10) || 0;
+    const thinkingLevel = (thinkingInput?.value || '').trim();
+    rows.push({upstream_model_id: upstream, model_id: aliasVal || upstream, max_tokens: maxTokens, thinking_level: thinkingLevel});
   });
   return rows;
 }
@@ -4356,6 +4382,8 @@ function addModelRow(name) {
     <td style="padding:8px"><input class="model-input-id" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="上游模型 ID"></td>
     <td style="padding:4px 0;text-align:center;font-size:14px;color:var(--blue)">→</td>
     <td style="padding:8px"><input class="model-input-alias" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="对外模型 ID（留空 = 与上游同名）"></td>
+    <td style="padding:8px"><input class="model-input-max-tokens" type="number" min="0" value="" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="默认"></td>
+    <td style="padding:8px"><select class="model-input-thinking-level" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box">${thinkingLevelOptions('')}</select></td>
     <td style="padding:8px;white-space:nowrap">
       <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
       <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>
@@ -4369,6 +4397,8 @@ function copyModelRow(btn) {
   if (!tr) return;
   const idInput = tr.querySelector('.model-input-id');
   const aliasInput = tr.querySelector('.model-input-alias');
+  const maxTokensInput = tr.querySelector('.model-input-max-tokens');
+  const thinkingInput = tr.querySelector('.model-input-thinking-level');
   const tbody = tr.parentElement;
   const newTr = document.createElement('tr');
   newTr.style.cssText = 'border-bottom:1px solid rgba(255,255,255,.03)';
@@ -4376,6 +4406,8 @@ function copyModelRow(btn) {
     <td style="padding:8px"><input class="model-input-id" value="${idInput ? idInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="上游模型 ID"></td>
     <td style="padding:4px 0;text-align:center;font-size:14px;color:var(--blue)">→</td>
     <td style="padding:8px"><input class="model-input-alias" value="${aliasInput ? aliasInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="对外模型 ID（留空 = 与上游同名）"></td>
+    <td style="padding:8px"><input class="model-input-max-tokens" type="number" min="0" value="${maxTokensInput ? maxTokensInput.value : ''}" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box" placeholder="默认"></td>
+    <td style="padding:8px"><select class="model-input-thinking-level" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;color:var(--textH);font-size:12px;width:100%;outline:none;box-sizing:border-box">${thinkingLevelOptions(thinkingInput ? thinkingInput.value : '')}</select></td>
     <td style="padding:8px;white-space:nowrap">
       <button class="btn sm ghost" onclick="copyModelRow(this)" title="复制">📋</button>
       <button class="btn sm danger" onclick="this.closest('tr').remove()" title="删除">×</button>

@@ -29,6 +29,92 @@ from message_utils import anthropic_to_openai_messages, openai_to_anthropic_resp
 from rd import JdbcClient
 from db import PostgresClient
 from usage_utils import normalize_usage, usage_value
+from model_metadata import get_model_metadata
+
+
+def _merge_default_request_params(*sources: dict | None) -> dict:
+    """Merge default upstream request parameters, later sources winning."""
+    merged: dict = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if value is not None:
+                canonical_key = "max_tokens" if key in ("max_token", "max_completion_tokens") else key
+                merged[canonical_key] = value
+    return merged
+
+
+def _request_defaults_from_metadata(model: str) -> dict:
+    metadata, _ = get_model_metadata(model)
+    defaults = metadata.get("default_parameters") or metadata.get("parameters") or {}
+    defaults = _merge_default_request_params(defaults if isinstance(defaults, dict) else {})
+    try:
+        max_tokens = int(metadata.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        max_tokens = 0
+    if max_tokens > 0 and defaults.get("max_tokens") is None:
+        defaults = {**defaults, "max_tokens": max_tokens}
+    return dict(defaults)
+
+
+def _thinking_defaults_from_level(level: str | None) -> dict:
+    raw = str(level or "").strip()
+    if not raw:
+        return {}
+    normalized = raw.lower()
+    aliases = {
+        "none": "fast",
+        "off": "fast",
+        "disable": "fast",
+        "disabled": "fast",
+        "false": "fast",
+        "0": "fast",
+        "enabled": "thinking",
+        "think": "thinking",
+    }
+    normalized = aliases.get(normalized, normalized)
+    if normalized in ("low", "medium", "high", "auto"):
+        return {"reasoning_effort": normalized, **map_reasoning_effort_to_qwen(normalized)}
+    thinking_mode = normalize_legacy_thinking_mode(normalized)
+    return {
+        "thinking_enabled": thinking_mode != "Fast",
+        "thinking_mode": thinking_mode,
+        "auto_thinking": derive_auto_thinking_from_mode(thinking_mode),
+    }
+
+
+def _route_request_defaults(route_info: dict | None) -> dict:
+    route_info = route_info or {}
+    defaults: dict = {}
+    try:
+        max_tokens = int(route_info.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        max_tokens = 0
+    if max_tokens > 0:
+        defaults["max_tokens"] = max_tokens
+    defaults.update(_thinking_defaults_from_level(route_info.get("thinking_level")))
+    return defaults
+
+
+def _apply_request_defaults(kwargs: dict, defaults: dict | None) -> dict:
+    if not isinstance(defaults, dict) or not defaults:
+        return kwargs
+    thinking_keys = {"reasoning_effort", "thinking_enabled", "thinking_mode", "auto_thinking"}
+    thinking_explicit = bool(kwargs.get("_thinking_explicit"))
+    for key, value in defaults.items():
+        if value is None:
+            continue
+        if key in thinking_keys:
+            if not thinking_explicit:
+                kwargs[key] = value
+        elif kwargs.get(key) is None:
+            kwargs[key] = value
+    return kwargs
+
+
+def _apply_global_request_defaults(model: str, kwargs: dict) -> dict:
+    return _apply_request_defaults(kwargs, _request_defaults_from_metadata(model))
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -977,9 +1063,17 @@ def _build_openai_kwargs(body: dict) -> dict:
         thinking_enabled = explicit_thinking_enabled if explicit_thinking_enabled is not None else thinking_mode != "Fast"
         auto_thinking = explicit_auto_thinking if explicit_auto_thinking is not None else derive_auto_thinking_from_mode(thinking_mode)
 
+    thinking_explicit = (
+        (reasoning_effort is not None and str(reasoning_effort).strip() != "")
+        or thinking_config is not None
+        or any(key in body for key in ("thinking_mode", "thinking_enabled", "auto_thinking", "thinking_budget"))
+        or any(key in message_feature_config for key in ("thinking_mode", "thinking_enabled", "auto_thinking", "thinking_budget"))
+    )
+
+    max_tokens = body.get("max_tokens") if body.get("max_tokens") is not None else body.get("max_completion_tokens")
     kwargs = {
         "temperature": body.get("temperature"),
-        "max_tokens": body.get("max_tokens"),
+        "max_tokens": max_tokens,
         "tools": body.get("tools"),
         "thinking_enabled": thinking_enabled,
         "auto_thinking": auto_thinking,
@@ -994,6 +1088,8 @@ def _build_openai_kwargs(body: dict) -> dict:
         kwargs["reasoning_effort"] = reasoning_effort
     if thinking_budget is not None:
         kwargs["thinking_budget"] = thinking_budget
+    if thinking_explicit:
+        kwargs["_thinking_explicit"] = True
 
     if body.get("stop_sequences") is not None and body.get("stop") is None:
         kwargs["stop"] = body.get("stop_sequences")
@@ -1019,6 +1115,9 @@ def _validate_responses_request(body: dict, api_key: str | None = None):
     if api_key and not config.Config.is_model_allowed_for_key(api_key, model):
         raise HTTPException(status_code=403, detail=f"API Key 无权访问模型: {model}")
     openai_messages, kwargs = responses_to_openai_messages(body)
+    if body.get("reasoning") is not None:
+        kwargs["_thinking_explicit"] = True
+    _apply_global_request_defaults(model, kwargs)
     if not openai_messages:
         raise HTTPException(status_code=400, detail="input 不能为空")
     _validate_context_budget(model, body, "responses")
@@ -1039,6 +1138,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     stream = body.get("stream", False)
     kwargs = _build_openai_kwargs(body)
+    _apply_global_request_defaults(model, kwargs)
 
     request_id = _new_request_id()
     kwargs["request_id"] = request_id
@@ -1238,6 +1338,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 _append_limited_router_response(route_info, payload)
 
             attempt_kwargs = dict(kwargs)
+            _apply_request_defaults(attempt_kwargs, _route_request_defaults(route_info))
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
@@ -1555,6 +1656,9 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     await _acquire_api_key_limit(request, api_key)
 
     full_kwargs = dict(response_kwargs)
+    _apply_global_request_defaults(model, full_kwargs)
+    if body.get("reasoning") is not None:
+        full_kwargs["_thinking_explicit"] = True
     full_kwargs["_raw_responses_body"] = body
 
     stream = body.get("stream", False)
@@ -1693,6 +1797,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     # 用 _build_openai_kwargs 补全 anthropic_to_openai_messages 缺失的参数
     full_kwargs = _build_openai_kwargs(body)
     full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools、thinking 等已正确转换）
+    _apply_global_request_defaults(model, full_kwargs)
 
     # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
     full_kwargs["_raw_anthropic_body"] = body
