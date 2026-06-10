@@ -27,6 +27,47 @@ from db import PostgresClient
 from usage_utils import normalize_usage, usage_value
 from relay_admin import RelayTaskScheduler
 
+
+def _merge_default_request_params(*sources: dict | None) -> dict:
+    merged: dict = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if value is None:
+                continue
+            canonical_key = "max_tokens" if key in ("max_token", "max_completion_tokens", "max_output_tokens") else key
+            merged[canonical_key] = value
+    return merged
+
+
+async def _request_defaults_from_metadata(model: str) -> dict:
+    metadata, _ = await model_metadata.get_model_metadata(model)
+    defaults = metadata.get("default_parameters") or metadata.get("parameters") or {}
+    defaults = _merge_default_request_params(defaults if isinstance(defaults, dict) else {})
+    try:
+        max_tokens = int(metadata.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        max_tokens = 0
+    if max_tokens > 0 and defaults.get("max_tokens") is None:
+        defaults = {**defaults, "max_tokens": max_tokens}
+    return dict(defaults)
+
+
+def _apply_request_defaults(kwargs: dict, defaults: dict | None) -> dict:
+    if not isinstance(defaults, dict) or not defaults:
+        return kwargs
+    for key, value in defaults.items():
+        if value is None or str(key).startswith("_"):
+            continue
+        if kwargs.get(key) is None:
+            kwargs[key] = value
+    return kwargs
+
+
+async def _apply_global_request_defaults(model: str, kwargs: dict) -> dict:
+    return _apply_request_defaults(kwargs, await _request_defaults_from_metadata(model))
+
 BASE_DIR = Path(__file__).resolve().parent
 
 
@@ -1589,6 +1630,9 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
             if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
+    if body.get("reasoning") is not None:
+        kwargs["_thinking_explicit"] = True
+    await _apply_global_request_defaults(model, kwargs)
     if not openai_messages:
         raise HTTPException(status_code=400, detail="input 不能为空")
     await _validate_context_budget(model, body, "responses")
@@ -1610,6 +1654,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     stream = _request_stream_enabled(body)
     kwargs = _build_openai_kwargs(body)
+    await _apply_global_request_defaults(model, kwargs)
 
     request_id = _new_request_id()
     kwargs["request_id"] = request_id
@@ -2204,6 +2249,9 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     await _acquire_api_key_limit(request, api_key)
 
     full_kwargs = dict(response_kwargs)
+    await _apply_global_request_defaults(model, full_kwargs)
+    if body.get("reasoning") is not None:
+        full_kwargs["_thinking_explicit"] = True
     full_kwargs["_raw_responses_body"] = body
 
     stream = _request_stream_enabled(body)
@@ -2347,6 +2395,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     # 用 _build_openai_kwargs 补全 anthropic_to_openai_messages 缺失的参数
     full_kwargs = _build_openai_kwargs(body)
     full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools、thinking 等已正确转换）
+    await _apply_global_request_defaults(model, full_kwargs)
 
     # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
     full_kwargs["_raw_anthropic_body"] = body
