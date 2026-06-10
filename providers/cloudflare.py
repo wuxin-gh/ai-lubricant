@@ -53,9 +53,30 @@ class CloudflareProvider(CustomProvider):
             logger.warning(f"[Cloudflare] fetch models exception: username={self.username} {self._last_fetch_models_error}")
             return []
 
+        raw_models = self._extract_raw_models(data)
+        models = self._normalize_models(raw_models)
+        if not models:
+            self._last_fetch_models_error = f"GET {models_url} 未返回可识别模型列表"
+            logger.warning(f"[Cloudflare] fetch models empty: username={self.username} {self._last_fetch_models_error}")
+            return []
         self._last_fetch_models_error = ""
-        raw_models = data.get("result") if isinstance(data, dict) else data
-        return self._normalize_models(raw_models or [])
+        return models
+
+    @staticmethod
+    def _extract_raw_models(data) -> list:
+        if isinstance(data, list):
+            return data
+        if not isinstance(data, dict):
+            return []
+        for key in ("result", "data", "models", "items"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+            if isinstance(value, dict):
+                nested = CloudflareProvider._extract_raw_models(value)
+                if nested:
+                    return nested
+        return []
 
     def _normalize_models(self, raw_models: list) -> list[dict]:
         models = []
@@ -90,3 +111,10 @@ class CloudflareProvider(CustomProvider):
             if value.startswith("@cf/"):
                 return value
         return str(item.get("name") or item.get("model") or item.get("id") or "").strip()
+
+    def _upstream_model_id(self, model_id: str) -> str:
+        try:
+            from rate_limiter import ModelClientPool
+            return ModelClientPool.resolve_upstream_id("cloudflare", model_id)
+        except Exception:
+            return model_id
