@@ -2,6 +2,7 @@
 import json
 import time
 import uuid
+from copy import deepcopy
 from typing import AsyncGenerator
 from urllib.parse import urljoin
 
@@ -9,7 +10,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from message_utils import generate_completion_id, openai_messages_to_responses_payload, responses_to_openai_response, responses_usage_to_openai_usage
+from message_utils import generate_completion_id, openai_messages_to_responses_payload, normalize_responses_tools, responses_to_openai_response, responses_usage_to_openai_usage, iter_sse_payloads
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 
 
@@ -18,19 +19,38 @@ class CustomProvider(BaseProvider):
 
     PROVIDER_NAME = "custom"
     SUPPORTS_MULTI_MESSAGES = True
+    is_custom_providers = True
 
     CLIENT_PRESETS: dict[str, dict[str, str]] = {
         "none": {},
         "claude-code": {
-            "User-Agent": "claude-cli/1.0.60 (external, cli)",
             "x-app": "cli",
-            "anthropic-beta": "claude-code-20250219,fine-grained-tool-streaming-2025-05-14,prompt-caching-2024-07-31",
+            "User-Agent": "claude-cli/2.1.168 (external, cli)",
+            "anthropic-beta": "claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05",
+            "x-stainless-os": "Windows",
+            "x-stainless-arch": "x64",
+            "x-stainless-lang": "js",
+            "x-stainless-runtime": "node",
+            "x-stainless-timeout": "60",
+            "x-stainless-retry-count": "0",
+            "x-claude-code-session-id": "9f4c3161-6498-4770-96c1-e13d9f9f1198",
+            "x-stainless-package-version": "0.94.0",
+            "x-stainless-runtime-version": "v24.3.0",
             "anthropic-dangerous-direct-browser-access": "true",
         },
         "codex-cli": {
-            "User-Agent": "codex_cli_rs/0.20.0",
-            "originator": "codex_cli_rs",
-            "OpenAI-Beta": "responses=experimental",
+            "originator": "Codex Desktop",
+            "User-Agent": "Codex Desktop/0.137.0-alpha.4 (Windows 10.0.26200; x86_64) unknown (Codex Desktop; 26.602.40724)",
+            "x-codex-window-id": "019ea213-658d-78a1-97bb-cf61a69729d8:0",
+            "x-client-request-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "thread-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "session-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "x-codex-beta-features": "terminal_resize_reflow",
+            "x-codex-turn-metadata": '{"session_id":"019ea213-658d-78a1-97bb-cf61a69729d8","thread_id":"019ea213-658d-78a1-97bb-cf61a69729d8","thread_source":"user","turn_id":"019ea2bd-a57f-7f11-9f4b-9001bfc8cc9c","sandbox":"windows_elevated","turn_started_at_unix_ms":1780846798451,"workspace_kind":"projectless","request_kind":"turn","window_id":"019ea213-658d-78a1-97bb-cf61a69729d8:0"}',
+        },
+        "opencode": {
+            "User-Agent": "opencode/1.16.2 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
+            "x-session-affinity": "ses_15d3045e0ffeMENYCSJKGFbI37",
         },
         "cursor": {
             "User-Agent": "Cursor/0.42.3 (darwin arm64)",
@@ -53,6 +73,88 @@ class CustomProvider(BaseProvider):
         },
     }
 
+    PROTOCOL_DEFAULTS: dict[str, dict] = {
+        "responses": {
+            "text": {"verbosity": "low"},
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "reasoning": {"effort": "medium"},
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+        },
+        "chat": {},
+        "openai": {},
+        "anthropic": {},
+    }
+
+    CLIENT_BODY_DEFAULTS: dict[str, dict[str, dict]] = {
+        "codex-cli": {
+            "responses": {
+                "instructions": "",
+                "text": {"verbosity": "low"},
+                "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "medium"},
+                "tool_choice": "auto",
+                "client_metadata": {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"},
+                "prompt_cache_key": "019ea213-658d-78a1-97bb-cf61a69729d8",
+                "parallel_tool_calls": True,
+            },
+        },
+        "claude-code": {
+            "anthropic": {
+                "metadata": {"user_id": '{"device_id":"9983ac5288c1eb28d96c89e358bd42c8fb10d7cd2c7a9b136a53871a1c204be3","account_uuid":"","session_id":"9f4c3161-6498-4770-96c1-e13d9f9f1198"}'},
+                "thinking": {"type": "disabled"},
+                "max_tokens": 64,
+                "stop_sequences": ["</block>"],
+            },
+        },
+        "opencode": {
+            "chat": {
+                "max_tokens": 32000,
+                "stream_options": {"include_usage": True},
+            },
+            "openai": {
+                "max_tokens": 32000,
+                "stream_options": {"include_usage": True},
+            },
+        },
+    }
+
+    OPENAI_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
+        "metadata", "service_tier", "container", "context_management", "mcp_servers",
+        "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
+        "reasoning_effort", "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
+        "thinking_budget", "auto_search", "research_mode", "parallel_tool_calls", "store", "include",
+        "truncation", "previous_response_id", "reasoning", "user", "stream_options",
+        "prompt_cache_key", "client_metadata",
+    )
+
+    OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "user",
+    )
+
+    OPENAI_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "temperature", "max_tokens", "tools", "tool_choice", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "parallel_tool_calls", "user",
+    )
+
+    ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+    )
+
+    RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "user",
+    )
+
+    RESPONSES_FROM_OPENAI_PAYLOAD_KEYS = (
+        "max_tokens", "tools", "tool_choice", "temperature", "top_p",
+        "parallel_tool_calls", "store", "user",
+    )
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.protocol = kwargs.get("protocol", "openai").lower()
@@ -60,6 +162,10 @@ class CustomProvider(BaseProvider):
         self.base_url = (kwargs.get("base_url") or "").rstrip("/")
         self.chat_path = kwargs.get("chat_path")
         self.models_path = kwargs.get("models_path") or "/v1/models"
+        self.image_path = kwargs.get("image_path") or "/v1/images/generations"
+        self.video_path = kwargs.get("video_path") or "/v1/videos/generations"
+        self.supports_image_generation = bool(kwargs.get("supports_image_generation", False))
+        self.supports_video_generation = bool(kwargs.get("supports_video_generation", False))
         self.supports_stream = kwargs.get("supports_stream", True)
         self.auto_update_models = kwargs.get("auto_update_models", True)
         self.channel_remark = kwargs.get("remark", "")
@@ -100,11 +206,15 @@ class CustomProvider(BaseProvider):
         }
         if self.protocol == "anthropic":
             payload = self._openai_request_to_anthropic(payload)
+            request_headers = self._anthropic_headers(payload)
         elif self.protocol == "responses":
-            payload = openai_messages_to_responses_payload(model_id, [{"role": "user", "content": "hi"}], False, {"max_tokens": 1})
+            payload = self._build_protocol_payload("responses", model_id, [{"role": "user", "content": "hi"}], False, max_tokens=1)
+            request_headers = self._headers("responses")
+        else:
+            request_headers = self._headers("openai")
 
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=payload, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=payload, proxy=self.proxy) as response:
                 if response.status != 200:
                     return False
                 text = await response.text()
@@ -244,7 +354,7 @@ class CustomProvider(BaseProvider):
                 yield chunk
             return
 
-        data = self._build_openai_payload(model_id, messages, True, **kwargs)
+        data = self._build_protocol_payload("openai", model_id, messages, True, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         completed = False
@@ -266,20 +376,13 @@ class CustomProvider(BaseProvider):
             return 0
 
         def _finish_reason(event_str: str) -> str | None:
-            try:
-                for line in event_str.strip().split("\n"):
-                    if not line.startswith("data:"):
-                        continue
-                    line_data = line[5:].strip()
-                    if not line_data or line_data == "[DONE]":
-                        continue
-                    obj = json.loads(line_data)
-                    for choice in obj.get("choices", []) or []:
-                        reason = choice.get("finish_reason")
-                        if reason:
-                            return str(reason)
-            except (AttributeError, json.JSONDecodeError, ValueError):
-                return None
+            for obj in iter_sse_payloads(event_str):
+                if obj == "[DONE]" or not isinstance(obj, dict):
+                    continue
+                for choice in obj.get("choices", []) or []:
+                    reason = choice.get("finish_reason")
+                    if reason:
+                        return str(reason)
             return None
 
         async def _on_headers(headers):
@@ -292,7 +395,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers("openai"), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if self.is_sse_comment_only(event):
                 continue
             self._check_openai_sse_error(event)
@@ -302,19 +405,28 @@ class CustomProvider(BaseProvider):
             if self.openai_sse_completed(event):
                 completed = True
             content, thinking, tool_calls = self.parse_sse_data(event)
-            if content or thinking or tool_calls:
-                has_output = True
-                yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
             usage = self.parse_sse_usage(event)
             if usage:
                 pending_usage = usage
+            done = any(payload == "[DONE]" for payload in iter_sse_payloads(event))
+            if done:
+                completed = True
+            if content or thinking or tool_calls or usage or reason or done:
+                if content or thinking or tool_calls:
+                    has_output = True
+                yield {
+                    "content": content,
+                    "thinking": thinking,
+                    "tool_calls": tool_calls,
+                    "usage": usage,
+                    "finish_reason": reason,
+                    "done": done,
+                }
         if kwargs.get("stream_incomplete_error_enabled", True):
             if not completed:
                 raise IncompleteStreamError("upstream stream ended before [DONE] or finish_reason")
             if not has_output and finish_reason == "stop" and _completion_tokens(pending_usage) <= 0:
                 raise IncompleteStreamError("upstream stream completed with empty output and zero completion tokens")
-        if pending_usage:
-            yield {"content": "", "thinking": "", "tool_calls": [], "usage": pending_usage}
 
     def _parse_json_response(self, text: str):
         try:
@@ -329,11 +441,13 @@ class CustomProvider(BaseProvider):
         if self.protocol == "responses":
             return await self._responses_non_stream_chat(model_id, messages, **kwargs)
 
-        data = self._build_openai_payload(model_id, messages, False, **kwargs)
+        data = self._build_protocol_payload("openai", model_id, messages, False, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._headers("openai")
+        await self.record_router_request_headers(request_headers, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -390,8 +504,16 @@ class CustomProvider(BaseProvider):
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
-            return data
-        return self._openai_request_to_anthropic(self._build_openai_payload(model_id, messages, stream, **kwargs))
+            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=False)
+        if kwargs.get("_from_responses"):
+            payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        else:
+            payload_kwargs = kwargs
+            apply_defaults = True
+        openai_payload = self._build_openai_payload(model_id, messages, stream, **payload_kwargs, _skip_client_preset_body=True)
+        data = self._openai_request_to_anthropic({**openai_payload, "_skip_client_preset_body": True})
+        return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=apply_defaults)
 
     async def _anthropic_passthrough_stream(self, model_id: str, body: dict, **kwargs):
         """同协议原始 SSE 直通（流式）。
@@ -427,6 +549,7 @@ class CustomProvider(BaseProvider):
             "POST", self._chat_url(), self._anthropic_headers(data), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -464,8 +587,10 @@ class CustomProvider(BaseProvider):
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = False
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._anthropic_headers(data)
+        await self.record_router_request_headers(request_headers, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._anthropic_headers(data), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -492,14 +617,7 @@ class CustomProvider(BaseProvider):
     def _anthropic_usage_to_openai(usage: dict) -> dict:
         """把 anthropic usage 转换成统一计费字段。
 
-        本仓库管理后台/统计将以下 token 视为不相交集合：
-            total = prompt + completion + cached + cache_creation
-
-        anthropic → 内部字段：
-        - input_tokens               → prompt_tokens       （未命中缓存的新输入）
-        - cache_creation_input_tokens → cache_creation_tokens（写入缓存的新输入，单独计费档）
-        - cache_read_input_tokens     → cached_tokens       （命中缓存读取）
-        - output_tokens              → completion_tokens
+        total 只等于 input_tokens + output_tokens；缓存读/缓存写是输入 token 明细，不额外计入 total。
         """
         if not isinstance(usage, dict):
             return {}
@@ -510,7 +628,7 @@ class CustomProvider(BaseProvider):
         return {
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens + cache_read + cache_creation,
+            "total_tokens": input_tokens + output_tokens,
             "cached_tokens": cache_read,
             "cache_creation_tokens": cache_creation,
             "prompt_tokens_details": {"cached_tokens": cache_read, "cache_creation_input_tokens": cache_creation},
@@ -535,7 +653,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -592,8 +710,10 @@ class CustomProvider(BaseProvider):
     async def _anthropic_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         data = self._build_anthropic_payload(model_id, messages, False, **kwargs)
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._anthropic_headers(data)
+        await self.record_router_request_headers(request_headers, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._anthropic_headers(data), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -639,10 +759,23 @@ class CustomProvider(BaseProvider):
             response["usage"] = self._anthropic_usage_to_openai(upstream_usage)
         return response
 
+    @staticmethod
+    def _extract_usage(payload: dict) -> dict | None:
+        if not isinstance(payload, dict):
+            return None
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            return usage
+        response = payload.get("response")
+        if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+            return response["usage"]
+        return None
+
     async def _responses_passthrough_stream(self, model_id: str, body: dict, **kwargs):
         data = dict(body) if isinstance(body, dict) else {}
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = True
+        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"))
         await self.record_router_request_body(data, kwargs)
         cumulative_usage = {}
         response_id = None
@@ -655,9 +788,10 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers(), json=data,
+            "POST", self._chat_url(), self._headers("responses"), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -670,8 +804,9 @@ class CustomProvider(BaseProvider):
             if isinstance(payload, dict):
                 if payload.get("id") and not response_id:
                     response_id = payload.get("id")
-                if payload.get("usage"):
-                    cumulative_usage = payload.get("usage") or cumulative_usage
+                usage = self._extract_usage(payload)
+                if usage:
+                    cumulative_usage = usage
                 if payload.get("error"):
                     self._raise_upstream_error(payload.get("error"))
             yield event
@@ -685,9 +820,12 @@ class CustomProvider(BaseProvider):
         data = dict(body) if isinstance(body, dict) else {}
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = False
+        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"))
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._headers("responses")
+        await self.record_router_request_headers(request_headers, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -711,7 +849,8 @@ class CustomProvider(BaseProvider):
         }
 
     async def _responses_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
-        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, True, kwargs)
+        data = self._build_protocol_payload("responses", model_id, messages, True, **kwargs)
+        self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         started = False
         cumulative_usage = {}
@@ -724,9 +863,10 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers(), json=data,
+            "POST", self._chat_url(), self._headers("responses"), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -768,17 +908,20 @@ class CustomProvider(BaseProvider):
                 if delta:
                     yield {"content": "", "thinking": "", "tool_calls": [{"index": tool_idx, "function": {"arguments": delta}}]}
             elif event_type == "response.completed":
-                usage = payload.get("usage")
+                usage = self._extract_usage(payload)
                 if isinstance(usage, dict):
                     cumulative_usage = usage
         if cumulative_usage:
             yield {"content": "", "thinking": "", "tool_calls": [], "usage": responses_usage_to_openai_usage(cumulative_usage)}
 
     async def _responses_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
-        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, False, kwargs)
+        data = self._build_protocol_payload("responses", model_id, messages, False, **kwargs)
+        self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
+        request_headers = self._headers("responses")
+        await self.record_router_request_headers(request_headers, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -800,22 +943,208 @@ class CustomProvider(BaseProvider):
         from providers.base import validate_upstream_context_budget
         validate_upstream_context_budget(model_id, payload, kwargs.get("model_info") or {})
 
+    def _effective_client_preset(self, endpoint: str | None = None) -> str:
+        if self.client_preset and self.client_preset != "none":
+            return self.client_preset
+        endpoint = (endpoint or self.protocol or "openai").lower()
+        if endpoint == "anthropic":
+            return "claude-code"
+        if endpoint == "responses":
+            return "codex-cli"
+        if endpoint in ("openai", "chat"):
+            return "opencode"
+        return "none"
+
+    @staticmethod
+    def _client_marker(client_preset: str) -> str:
+        markers = {
+            "claude-code": "You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent that helps users with software engineering tasks. ",
+            "codex-cli": "",
+            # opencode 的标题生成 system message 只属于它自身的会话命名请求，不能作为
+            # OpenAI 协议默认上游 system 注入，否则会把正常任务误导成“只生成标题”。
+            "opencode": "",
+            "cursor": "You are an AI coding assistant",
+            "cline": "You are Cline",
+            "roo-code": "You are Roo",
+            "gemini-cli": "You are Gemini CLI",
+        }
+        return markers.get(client_preset) or ""
+
+    @staticmethod
+    def _body_has_client_marker(payload: dict, marker: str, endpoint: str) -> bool:
+        if not marker or not isinstance(payload, dict):
+            return False
+        markers = [marker[:32]]
+        if marker.startswith("You are Claude Code"):
+            markers.append("You are Claude Code")
+        parts = [payload.get("system"), payload.get("instructions")]
+        for field in ("messages", "input"):
+            value = payload.get(field)
+            if isinstance(value, list):
+                for item in value[:4]:
+                    if isinstance(item, dict) and item.get("role") in ("system", "developer"):
+                        parts.append(item.get("content"))
+            elif isinstance(value, str):
+                parts.append(value)
+        return any(any(needle in str(part or "") for needle in markers if needle) for part in parts)
+
+    @staticmethod
+    def _prepend_system_message(messages: list[dict], marker: str) -> list[dict]:
+        if not marker:
+            return messages
+        next_messages = list(messages or [])
+        if next_messages and isinstance(next_messages[0], dict) and next_messages[0].get("role") in ("system", "developer"):
+            content = next_messages[0].get("content") or ""
+            if marker in str(content):
+                return next_messages
+            first = dict(next_messages[0])
+            first["content"] = f"{marker}\n\n{content}" if content else marker
+            next_messages[0] = first
+            return next_messages
+        return [{"role": "system", "content": marker}, *next_messages]
+
+    @staticmethod
+    def _prepend_system_text(value, marker: str):
+        if not marker:
+            return value
+        text = value or ""
+        if marker in str(text):
+            return value
+        return f"{marker}\n\n{text}" if text else marker
+
+    @staticmethod
+    def _deep_missing_merge(payload: dict, defaults: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(defaults, dict):
+            return payload
+        next_payload = dict(payload)
+        for key, value in defaults.items():
+            if next_payload.get(key) is None:
+                next_payload[key] = deepcopy(value)
+            elif isinstance(next_payload.get(key), dict) and isinstance(value, dict):
+                next_payload[key] = CustomProvider._deep_missing_merge(next_payload[key], value)
+        return next_payload
+
+    def _apply_protocol_defaults(self, payload: dict, endpoint: str) -> dict:
+        endpoint = (endpoint or self.protocol or "openai").lower()
+        defaults = self.PROTOCOL_DEFAULTS.get(endpoint) or {}
+        return self._deep_missing_merge(payload, defaults)
+
+    def _apply_client_body_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
+        preset_name = self._effective_client_preset(endpoint)
+        if client_type == preset_name:
+            return payload
+        defaults = (self.CLIENT_BODY_DEFAULTS.get(preset_name) or {}).get(endpoint) or {}
+        return self._deep_missing_merge(payload, defaults)
+
+    def _apply_protocol_and_client_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
+        payload = self._apply_protocol_defaults(payload, endpoint)
+        return self._apply_client_body_defaults(payload, endpoint, client_type)
+
+    def _apply_client_preset_body(self, payload: dict, endpoint: str, client_type: str | None = None, apply_defaults: bool = True) -> dict:
+        preset_name = self._effective_client_preset(endpoint)
+        marker = self._client_marker(preset_name)
+        if not isinstance(payload, dict):
+            return payload
+        if apply_defaults:
+            payload = self._apply_protocol_and_client_defaults(payload, endpoint, client_type)
+        if endpoint == "responses" and "tools" in payload:
+            payload = dict(payload)
+            payload["tools"] = normalize_responses_tools(payload.get("tools"))
+        if not marker or client_type == preset_name or self._body_has_client_marker(payload, marker, endpoint):
+            return payload
+        payload = dict(payload)
+        if endpoint == "anthropic":
+            payload["system"] = self._prepend_system_text(payload.get("system"), marker)
+        elif endpoint == "responses":
+            if payload.get("instructions"):
+                payload["instructions"] = self._prepend_system_text(payload.get("instructions"), marker)
+            else:
+                input_value = payload.get("input")
+                if isinstance(input_value, list) and input_value and isinstance(input_value[0], dict) and input_value[0].get("role") in ("system", "developer"):
+                    first = dict(input_value[0])
+                    first["content"] = self._prepend_system_text(first.get("content"), marker)
+                    payload["input"] = [first, *input_value[1:]]
+                else:
+                    payload["instructions"] = marker
+            if "tools" in payload:
+                payload["tools"] = normalize_responses_tools(payload.get("tools"))
+        else:
+            payload["messages"] = self._prepend_system_message(payload.get("messages") or [], marker)
+        return payload
+
+    @staticmethod
+    def _copy_present(source: dict, target: dict, keys: tuple[str, ...], key_map: dict | None = None) -> None:
+        key_map = key_map or {}
+        if not isinstance(source, dict):
+            return
+        for key in keys:
+            if source.get(key) is not None:
+                target[key_map.get(key, key)] = source.get(key)
+
+    @staticmethod
+    def _merge_anthropic_beta_headers(headers: dict, beta: str) -> dict:
+        if not beta:
+            return headers
+        existing_key = next((k for k in headers if str(k).lower() == "anthropic-beta"), "anthropic-beta")
+        merged = ",".join([s for s in [headers.get(existing_key, ""), beta] if s])
+        seen, parts = set(), []
+        for token in merged.split(","):
+            token = token.strip()
+            if token and token not in seen:
+                seen.add(token)
+                parts.append(token)
+        headers[existing_key] = ",".join(parts)
+        return headers
+
+    def _build_protocol_payload(self, endpoint: str, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        endpoint = (endpoint or self.protocol or "openai").lower()
+        if endpoint in ("openai", "chat"):
+            return self._build_openai_payload(model_id, messages, stream, **kwargs)
+        if endpoint == "anthropic":
+            payload = self._build_openai_payload(model_id, messages, stream, **{**kwargs, "_skip_client_preset_body": True})
+            data = self._openai_request_to_anthropic({**payload, "_skip_client_preset_body": True})
+            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"))
+        if endpoint == "responses":
+            return self._build_responses_payload(model_id, messages, stream, **kwargs)
+        raise ValueError(f"unsupported protocol endpoint: {endpoint}")
+
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         payload = {
             "model": self._upstream_model_id(model_id),
             "messages": messages,
             "stream": stream,
         }
-        for key in (
-            "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
-            "metadata", "service_tier", "container", "context_management", "mcp_servers",
-            "frequency_penalty", "presence_penalty", "stream", "reasoning_effort", "thinking_enabled", "thinking_mode",
-            "auto_thinking", "thinking_format", "thinking_budget", "auto_search", "research_mode"
-        ):
-            val = kwargs.get(key)
-            if val is not None:
-                payload[key] = val
-        return payload
+        if kwargs.get("_from_anthropic"):
+            payload_keys = self.OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS
+        elif kwargs.get("_from_responses"):
+            payload_keys = self.OPENAI_FROM_RESPONSES_PAYLOAD_KEYS
+        else:
+            payload_keys = self.OPENAI_PAYLOAD_KEYS
+        self._copy_present(kwargs, payload, payload_keys)
+        if kwargs.get("_skip_client_preset_body"):
+            return payload
+        if kwargs.get("_from_anthropic") or kwargs.get("_from_responses"):
+            return payload
+        return self._apply_client_preset_body(payload, "chat", kwargs.get("client_type"))
+
+    def _build_responses_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        raw_body = kwargs.get("_raw_responses_body")
+        if isinstance(raw_body, dict) and raw_body.get("input") is not None:
+            data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
+            data["model"] = self._upstream_model_id(model_id)
+            data["stream"] = stream
+            return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=False)
+        if kwargs.get("_from_anthropic"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        elif kwargs.get("_from_openai"):
+            payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_OPENAI_PAYLOAD_KEYS if kwargs.get(k) is not None}
+            apply_defaults = False
+        else:
+            payload_kwargs = kwargs
+            apply_defaults = True
+        data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, payload_kwargs)
+        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=apply_defaults)
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
         system_parts = []
@@ -839,14 +1168,17 @@ class CustomProvider(BaseProvider):
         data = {
             "model": payload.get("model"),
             "messages": messages,
-            "max_tokens": payload.get("max_tokens") or 4096,
             "stream": payload.get("stream", False),
         }
+        if payload.get("max_tokens") is not None:
+            data["max_tokens"] = payload.get("max_tokens")
         if system_parts:
             data["system"] = "\n\n".join(system_parts)
         for key in ("temperature", "top_p", "top_k", "metadata", "service_tier", "container", "context_management", "mcp_servers"):
             if payload.get(key) is not None:
                 data[key] = payload[key]
+        if payload.get("thinking") is not None:
+            data["thinking"] = payload["thinking"]
         if payload.get("stop") is not None:
             data["stop_sequences"] = payload["stop"] if isinstance(payload["stop"], list) else [payload["stop"]]
         if payload.get("tools"):
@@ -856,7 +1188,9 @@ class CustomProvider(BaseProvider):
         if payload.get("thinking_enabled"):
             thinking = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
             data["thinking"] = thinking
-        return data
+        if payload.get("_skip_client_preset_body"):
+            return data
+        return self._apply_client_preset_body(data, "anthropic", payload.get("client_type"))
 
     @staticmethod
     def _openai_tool_to_anthropic(tool: dict) -> dict:
@@ -879,7 +1213,30 @@ class CustomProvider(BaseProvider):
             return {"type": tool_choice}
         return tool_choice
 
-    def _headers(self) -> dict:
+    @staticmethod
+    def _codex_headers(headers: dict) -> dict:
+        session_id = headers.get("session-id") or headers.get("x-client-request-id") or "019ea213-658d-78a1-97bb-cf61a69729d8"
+        thread_id = headers.get("thread-id") or session_id
+        window_id = headers.get("x-codex-window-id") or f"{session_id}:0"
+        turn_metadata = {
+            "session_id": session_id,
+            "thread_id": thread_id,
+            "thread_source": "user",
+            "turn_id": "019ea2bd-a57f-7f11-9f4b-9001bfc8cc9c",
+            "sandbox": "windows_elevated",
+            "turn_started_at_unix_ms": 1780846798451,
+            "workspace_kind": "projectless",
+            "request_kind": "turn",
+            "window_id": window_id,
+        }
+        headers["x-client-request-id"] = session_id
+        headers["session-id"] = session_id
+        headers["thread-id"] = thread_id
+        headers["x-codex-window-id"] = window_id
+        headers["x-codex-turn-metadata"] = json.dumps(turn_metadata, ensure_ascii=False, separators=(",", ":"))
+        return headers
+
+    def _headers(self, endpoint: str | None = None, apply_preset: bool = True) -> dict:
         headers = {
             "Content-Type": "application/json",
         }
@@ -888,7 +1245,12 @@ class CustomProvider(BaseProvider):
             headers["anthropic-version"] = "2023-06-01"
         else:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        preset = self.CLIENT_PRESETS.get(self.client_preset) or {}
+        if not apply_preset:
+            return headers
+        preset_name = self._effective_client_preset(endpoint)
+        preset = dict(self.CLIENT_PRESETS.get(preset_name) or {})
+        if preset_name == "codex-cli":
+            preset = self._codex_headers(preset)
         for k, v in preset.items():
             if k.lower() == "anthropic-beta" and headers.get("anthropic-beta"):
                 merged = headers["anthropic-beta"] + "," + v
@@ -916,8 +1278,8 @@ class CustomProvider(BaseProvider):
             flags.append("code-execution-2025-05-22")
         return ",".join(flags)
 
-    def _anthropic_headers(self, data: dict) -> dict:
-        headers = self._headers()
+    def _anthropic_headers(self, data: dict, apply_preset: bool = True) -> dict:
+        headers = self._headers("anthropic", apply_preset=apply_preset)
         if self.protocol != "anthropic":
             return headers
         beta = self._anthropic_beta_for_payload(data)
@@ -939,14 +1301,69 @@ class CustomProvider(BaseProvider):
             connector=make_insecure_connector(),
         )
 
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        if not self.supports_image_generation:
+            raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME} 不支持图片生成")
+        payload = {
+            "model": self._upstream_model_id(model_id),
+            "prompt": prompt,
+        }
+        self._copy_present(kwargs, payload, (
+            "size", "quality", "n", "response_format", "style", "user", "image", "input_image", "input_image_mime_type",
+        ))
+        return await self._post_media(self._image_url(), payload, "image", kwargs)
+
+    async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
+        if not self.supports_video_generation:
+            raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME} 不支持视频生成")
+        payload = {
+            "model": self._upstream_model_id(model_id),
+            "prompt": prompt,
+        }
+        self._copy_present(kwargs, payload, (
+            "size", "duration", "seconds", "fps", "resolution", "quality", "n", "response_format", "user",
+            "image", "input_image", "input_image_mime_type",
+        ))
+        return await self._post_media(self._video_url(), payload, "video", kwargs)
+
+    async def _post_media(self, url: str, payload: dict, endpoint: str, kwargs: dict) -> dict:
+        headers = self._headers("openai")
+        await self.record_router_request_headers(headers, kwargs)
+        await self.record_router_request_body(payload, kwargs)
+        try:
+            async with self._make_session() as session:
+                async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
+                    await self.record_response_headers({**dict(response.headers), ":status": str(response.status)}, kwargs)
+                    text = await response.text()
+                    try:
+                        data = json.loads(text) if text else {}
+                    except (json.JSONDecodeError, ValueError):
+                        data = text
+                    await self.record_router_response_body(data, kwargs)
+                    if response.status >= 400:
+                        self._raise_upstream_error(data, response.status)
+                    if isinstance(data, dict):
+                        return data
+                    return {"created": int(time.time()), "data": [{"url": data}]}
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"{endpoint} generation upstream error: {format_aiohttp_error(e, url)}")
+
     def _chat_url(self) -> str:
         if self.chat_path:
             return self._url(self.chat_path)
         if self.protocol == "anthropic":
-            return self._url("/v1/messages")
+            return self._url(",,messages")
         if self.protocol == "responses":
             return self._url("/v1/responses")
         return self._url("/v1/chat/completions")
+
+    def _image_url(self) -> str:
+        return self._url(self.image_path or "/v1/images/generations")
+
+    def _video_url(self) -> str:
+        return self._url(self.video_path or "/v1/videos/generations")
 
     def _url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):
