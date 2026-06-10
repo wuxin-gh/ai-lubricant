@@ -29,6 +29,7 @@ from message_utils import anthropic_to_openai_messages, openai_to_anthropic_resp
 from rd import JdbcClient
 from db import PostgresClient
 from usage_utils import normalize_usage, usage_value
+from relay_admin import RelayTaskScheduler
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -132,10 +133,12 @@ async def lifespan(_app: FastAPI):
     )
 
     logger.info("服务启动完成")
+    RelayTaskScheduler.start()
 
     yield
 
     # 清理
+    await RelayTaskScheduler.stop()
     ModelClientPool.stop()
     await PostgresClient.close()
     logger.info("服务关闭")

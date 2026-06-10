@@ -25,6 +25,7 @@ from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
 from usage_utils import normalize_usage
+from relay_admin import build_relay_client
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
@@ -1757,7 +1758,221 @@ async def list_custom_providers(token: str = Header(None, alias="Authorization")
     ]
 
 
+
+
+def _scrub_relay_secret(value):
+    if isinstance(value, dict):
+        scrubbed = {}
+        for k, v in value.items():
+            key = str(k).lower()
+            if key in {"cookies", "_cookies"} or any(word in key for word in ("password", "token", "api_key", "apikey", "secret", "authorization")):
+                scrubbed[k] = _mask_secret(v) if not isinstance(v, (dict, list)) else "********"
+            else:
+                scrubbed[k] = _scrub_relay_secret(v)
+        return scrubbed
+    if isinstance(value, list):
+        return [_scrub_relay_secret(v) for v in value]
+    return value
+
+
+def _mask_relay_site(site: dict) -> dict:
+    data = dict(site or {})
+    if data.get("password"):
+        data["password"] = "********"
+    data["session"] = _scrub_relay_secret(data.get("session") or {})
+    return data
+
+
+async def _get_relay_site_or_404(site_id: int) -> dict:
+    site = await PostgresClient.get_relay_site(site_id)
+    if not site:
+        raise HTTPException(status_code=404, detail="中转站不存在")
+    return site
+
+
+async def _run_relay_action(site_id: int, action: str) -> dict:
+    site = await _get_relay_site_or_404(site_id)
+    client = build_relay_client(site)
+    if action == "login":
+        result = await client.login()
+    elif action == "checkin":
+        result = await client.checkin()
+        await PostgresClient.update_relay_site_result(site_id, "checkin", result.to_dict())
+        await PostgresClient.update_relay_task_result(site_id, "checkin", result.to_dict())
+    elif action == "balance":
+        result = await client.get_balance()
+        await PostgresClient.update_relay_site_result(site_id, "balance", result.to_dict())
+        await PostgresClient.update_relay_task_result(site_id, "balance", result.to_dict())
+    else:
+        raise HTTPException(status_code=400, detail="未知操作")
+    return {"ok": result.ok, "result": result.to_dict()}
+
+
+@router.get("/relay-sites")
+async def list_relay_sites(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return [_mask_relay_site(s) for s in await PostgresClient.list_relay_sites()]
+
+
+@router.post("/relay-sites")
+async def create_relay_site(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    payload = dict(data or {})
+    if not (payload.get("name") or "").strip():
+        raise HTTPException(status_code=400, detail="名称必填")
+    if not (payload.get("base_url") or "").strip():
+        raise HTTPException(status_code=400, detail="Base URL 必填")
+    site = await PostgresClient.upsert_relay_site(payload)
+    await _log_operation(token, "create_relay_site", "relay_site", site.get("name"), None, _mask_relay_site(site))
+    return {"ok": True, "site": _mask_relay_site(site)}
+
+
+@router.put("/relay-sites/{site_id}")
+async def update_relay_site(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_site = await _get_relay_site_or_404(site_id)
+    payload = dict(data or {})
+    payload["id"] = site_id
+    if payload.get("password") in (None, "", "********"):
+        payload["password"] = "__KEEP__"
+    site = await PostgresClient.upsert_relay_site(payload)
+    await _log_operation(token, "update_relay_site", "relay_site", site.get("name"), _mask_relay_site(old_site), _mask_relay_site(site))
+    return {"ok": True, "site": _mask_relay_site(site)}
+
+
+@router.delete("/relay-sites/{site_id}")
+async def delete_relay_site(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    old_site = await _get_relay_site_or_404(site_id)
+    ok = await PostgresClient.delete_relay_site(site_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="中转站不存在")
+    await _log_operation(token, "delete_relay_site", "relay_site", old_site.get("name"), _mask_relay_site(old_site), None)
+    return {"ok": True}
+
+
+@router.post("/relay-sites/{site_id}/login-test")
+async def relay_login_test(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return await _run_relay_action(site_id, "login")
+
+
+@router.post("/relay-sites/{site_id}/checkin")
+async def relay_checkin(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return await _run_relay_action(site_id, "checkin")
+
+
+@router.post("/relay-sites/{site_id}/check-balance")
+async def relay_check_balance(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return await _run_relay_action(site_id, "balance")
+
+
+@router.get("/relay-sites/{site_id}/groups")
+async def relay_groups(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    result = await build_relay_client(site).list_groups()
+    return {"ok": result.ok, "groups": result.data if result.ok else [], "result": result.to_dict()}
+
+
+@router.post("/relay-sites/{site_id}/api-keys")
+async def relay_create_api_key(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    result = await build_relay_client(site).create_api_key(data or {})
+    await _log_operation(token, "relay_create_api_key", "relay_site", site.get("name"), None, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
+    return {"ok": result.ok, "result": result.to_dict()}
+
+
+@router.get("/relay-sites/{site_id}/api-keys")
+async def relay_list_api_keys(site_id: int, page: int = 1, size: int = 10, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    result = await build_relay_client(site).list_api_keys(page=max(1, page), size=max(1, min(size, 100)))
+    data = result.data if result.ok else {}
+    return {"ok": result.ok, "tokens": (data or {}).get("items", []) if isinstance(data, dict) else [], "data": data, "result": result.to_dict()}
+
+
+@router.put("/relay-sites/{site_id}/api-keys/{relay_token_id}")
+async def relay_update_api_key(site_id: int, relay_token_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    result = await build_relay_client(site).update_api_key(relay_token_id, data or {})
+    await _log_operation(token, "relay_update_api_key", "relay_site", site.get("name"), {"relay_token_id": relay_token_id}, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
+    return {"ok": result.ok, "result": result.to_dict()}
+
+
+@router.delete("/relay-sites/{site_id}/api-keys/{relay_token_id}")
+async def relay_delete_api_key(site_id: int, relay_token_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    result = await build_relay_client(site).delete_api_key(relay_token_id)
+    await _log_operation(token, "relay_delete_api_key", "relay_site", site.get("name"), {"relay_token_id": relay_token_id}, {"ok": result.ok, "error": result.error})
+    return {"ok": result.ok, "result": result.to_dict()}
+
+
+@router.post("/relay-sites/{site_id}/link-channel")
+async def relay_link_channel(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    payload = data or {}
+    provider_name = (payload.get("provider_name") or site.get("linked_provider_name") or f"relay-{site_id}").strip()
+    _validate_provider_name(provider_name)
+    api_key = (payload.get("api_key") or payload.get("key") or "").strip()
+    if not api_key:
+        create_result = await build_relay_client(site).create_api_key({"name": payload.get("key_name") or provider_name, "group": payload.get("group") or "", "quota": payload.get("quota") or ""})
+        if not create_result.ok:
+            return {"ok": False, "result": create_result.to_dict()}
+        api_key = ((create_result.data or {}).get("api_key") or "").strip()
+        if not api_key:
+            message = (create_result.data or {}).get("message") if isinstance(create_result.data, dict) else ""
+            raise HTTPException(status_code=400, detail=message or "中转站未返回明文 API Key，请先在中转站令牌页面复制完整 Key，再粘贴到此处关联渠道")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="未获得可用于渠道的 API Key")
+
+    exists = await _provider_config_exists(provider_name)
+    old_cfg = await _read_provider_config(provider_name) if exists else None
+    account = {"username": payload.get("account_username") or site.get("username") or "relay", "password": api_key, "switch": True}
+    cfg = old_cfg or {
+        "enabled": True,
+        "type": "custom",
+        "custom_channel": True,
+        "protocol": "openai",
+        "chat_path": "",
+        "models_path": payload.get("models_path") or "/v1/models",
+        "supports_stream": True,
+        "auto_update_models": True,
+        "timeout": 600,
+        "account_priority": 0,
+        "account_weight": 1,
+        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": payload.get("test_model") or ""},
+        "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
+        "client_preset": "none",
+        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0},
+        "accounts": [],
+    }
+    cfg.update({
+        "remark": payload.get("remark") or f"中转站 {site.get('name')}",
+        "base_url": payload.get("base_url") or build_relay_client(site).channel_base_url(),
+        "relay_site_id": site_id,
+        "relay_framework": site.get("framework"),
+        "relay_group": payload.get("group") or "",
+    })
+    accounts = [a for a in (cfg.get("accounts") or []) if a.get("username") != account["username"]]
+    accounts.append(account)
+    cfg["accounts"] = accounts
+    await _write_provider_config(provider_name, cfg)
+    await _load_provider_runtime(provider_name, cfg)
+    site["linked_provider_name"] = provider_name
+    await PostgresClient.upsert_relay_site(site)
+    await _log_operation(token, "relay_link_channel", "provider", provider_name, old_cfg, cfg)
+    return {"ok": True, "provider_name": provider_name, "created": not exists}
+
+
 # ==================== Provider 操作 (热更新) ====================
+
 
 @router.put("/providers/{name}/enabled")
 async def toggle_provider(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
