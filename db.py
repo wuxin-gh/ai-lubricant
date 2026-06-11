@@ -143,6 +143,33 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
             await conn.execute("""
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id BIGSERIAL PRIMARY KEY,
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'unread',
+                    read_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    occurrence_count INTEGER NOT NULL DEFAULT 1,
+                    dedupe_key TEXT,
+                    request_log_id BIGINT REFERENCES request_logs(id) ON DELETE SET NULL,
+                    provider_name TEXT,
+                    account_username TEXT,
+                    model TEXT,
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_severity ON notifications(severity)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_dedupe_key ON notifications(dedupe_key)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_request_log_id ON notifications(request_log_id)")
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS api_keys (
                     id SERIAL PRIMARY KEY,
                     key TEXT UNIQUE NOT NULL,
@@ -1671,6 +1698,223 @@ class PostgresClient:
                 disabled, key_id,
             )
         return cls._api_key_row(row) if row else None
+
+    # ==================== Notifications ====================
+    @classmethod
+    def _notification_row(cls, row) -> dict | None:
+        if not row:
+            return None
+        data = dict(row)
+        for key in ("metadata",):
+            data[key] = cls._loads_json(data.get(key), {})
+        for key in ("created_at", "first_seen_at", "last_seen_at", "read_at"):
+            value = data.get(key)
+            if isinstance(value, datetime):
+                data[key] = value.timestamp()
+        return data
+
+    @classmethod
+    async def upsert_notification(cls, data: dict) -> dict | None:
+        if not cls.pool:
+            return None
+        severity = str(data.get("severity") or "info")[:32]
+        kind = str(data.get("kind") or "system")[:80]
+        source = str(data.get("source") or "system")[:120]
+        title = str(data.get("title") or "通知")[:240]
+        message = str(data.get("message") or "")[:4000]
+        dedupe_key = str(data.get("dedupe_key") or "")[:500] or None
+        try:
+            dedupe_window_seconds = max(0, int(data.get("dedupe_window_seconds") or 300))
+        except (TypeError, ValueError):
+            dedupe_window_seconds = 300
+        request_log_id = data.get("request_log_id")
+        if request_log_id is not None:
+            try:
+                request_log_id = int(request_log_id)
+            except (TypeError, ValueError):
+                request_log_id = None
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+
+        async with cls.pool.acquire() as conn:
+            existing_id = None
+            if dedupe_key:
+                existing_id = await conn.fetchval(
+                    """
+                    SELECT id FROM notifications
+                    WHERE dedupe_key=$1
+                      AND last_seen_at >= now() - ($2::int * interval '1 second')
+                    ORDER BY last_seen_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    dedupe_key,
+                    dedupe_window_seconds,
+                )
+            if existing_id:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE notifications SET
+                        severity=$2,
+                        kind=$3,
+                        source=$4,
+                        title=$5,
+                        message=$6,
+                        last_seen_at=now(),
+                        occurrence_count=occurrence_count + 1,
+                        request_log_id=COALESCE($7, request_log_id),
+                        provider_name=COALESCE($8, provider_name),
+                        account_username=COALESCE($9, account_username),
+                        model=COALESCE($10, model),
+                        metadata=$11::jsonb
+                    WHERE id=$1
+                    RETURNING *
+                    """,
+                    existing_id,
+                    severity,
+                    kind,
+                    source,
+                    title,
+                    message,
+                    request_log_id,
+                    data.get("provider_name"),
+                    data.get("account_username"),
+                    data.get("model"),
+                    cls._dumps(metadata),
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO notifications(
+                        severity, kind, source, title, message, dedupe_key, request_log_id,
+                        provider_name, account_username, model, metadata
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
+                    RETURNING *
+                    """,
+                    severity,
+                    kind,
+                    source,
+                    title,
+                    message,
+                    dedupe_key,
+                    request_log_id,
+                    data.get("provider_name"),
+                    data.get("account_username"),
+                    data.get("model"),
+                    cls._dumps(metadata),
+                )
+        return cls._notification_row(row)
+
+    @classmethod
+    async def query_notifications(cls, filters: dict | None = None, limit: int = 50, offset: int = 0) -> dict:
+        if not cls.pool:
+            return {"total": 0, "rows": [], "unread_count": 0}
+        filters = filters or {}
+        where = []
+        args = []
+
+        def add(cond, val):
+            args.append(val)
+            where.append(cond.format(len(args)))
+
+        status = filters.get("status")
+        if status and status != "all":
+            add("status=${}", status)
+        severity = filters.get("severity")
+        if severity and severity != "all":
+            add("severity=${}", severity)
+        kind = filters.get("kind")
+        if kind and kind != "all":
+            add("kind=${}", kind)
+        q = str(filters.get("q") or "").strip()
+        if q:
+            add("(coalesce(title,'') || ' ' || coalesce(message,'') || ' ' || coalesce(source,'') || ' ' || coalesce(provider_name,'') || ' ' || coalesce(account_username,'') || ' ' || coalesce(model,'')) ILIKE '%' || ${} || '%'", q)
+
+        where_sql = " WHERE " + " AND ".join(where) if where else ""
+        count_args = args.copy()
+        limit = max(1, min(int(limit or 50), 500))
+        offset = max(0, int(offset or 0))
+        args.extend([limit, offset])
+        async with cls.pool.acquire() as conn:
+            total = await conn.fetchval(f"SELECT count(*) FROM notifications {where_sql}", *count_args)
+            unread_count = await conn.fetchval("SELECT count(*) FROM notifications WHERE status='unread'")
+            rows = await conn.fetch(
+                f"""
+                SELECT * FROM notifications
+                {where_sql}
+                ORDER BY
+                    CASE WHEN status='unread' THEN 0 ELSE 1 END,
+                    CASE severity WHEN 'critical' THEN 0 WHEN 'error' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
+                    last_seen_at DESC,
+                    id DESC
+                LIMIT ${len(args)-1} OFFSET ${len(args)}
+                """,
+                *args,
+            )
+        return {"total": int(total or 0), "rows": [cls._notification_row(row) for row in rows], "unread_count": int(unread_count or 0)}
+
+    @classmethod
+    async def notification_summary(cls, latest_limit: int = 5) -> dict:
+        if not cls.pool:
+            return {"unread_count": 0, "critical_count": 0, "error_count": 0, "total": 0, "latest": []}
+        latest_limit = max(1, min(int(latest_limit or 5), 20))
+        async with cls.pool.acquire() as conn:
+            summary = await conn.fetchrow(
+                """
+                SELECT
+                    count(*) AS total,
+                    count(*) FILTER (WHERE status='unread') AS unread_count,
+                    count(*) FILTER (WHERE status='unread' AND severity='critical') AS critical_count,
+                    count(*) FILTER (WHERE status='unread' AND severity IN ('critical','error')) AS error_count
+                FROM notifications
+                """
+            )
+            latest_rows = await conn.fetch(
+                """
+                SELECT * FROM notifications
+                ORDER BY
+                    CASE WHEN status='unread' THEN 0 ELSE 1 END,
+                    last_seen_at DESC,
+                    id DESC
+                LIMIT $1
+                """,
+                latest_limit,
+            )
+        return {
+            "total": int(summary["total"] or 0),
+            "unread_count": int(summary["unread_count"] or 0),
+            "critical_count": int(summary["critical_count"] or 0),
+            "error_count": int(summary["error_count"] or 0),
+            "latest": [cls._notification_row(row) for row in latest_rows],
+        }
+
+    @classmethod
+    async def get_notification_detail(cls, notification_id: int) -> dict | None:
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM notifications WHERE id=$1", int(notification_id))
+        return cls._notification_row(row)
+
+    @classmethod
+    async def mark_notification_read(cls, notification_id: int) -> bool:
+        if not cls.pool:
+            return False
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE notifications SET status='read', read_at=COALESCE(read_at, now()) WHERE id=$1",
+                int(notification_id),
+            )
+        return not result.endswith(" 0")
+
+    @classmethod
+    async def mark_all_notifications_read(cls) -> int:
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("UPDATE notifications SET status='read', read_at=COALESCE(read_at, now()) WHERE status='unread'")
+        try:
+            return int(result.split()[-1])
+        except (IndexError, ValueError):
+            return 0
 
     # ==================== Operation Logs ====================
     @classmethod

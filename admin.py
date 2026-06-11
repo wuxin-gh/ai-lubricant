@@ -2291,6 +2291,64 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
     return {"ok": True, "count": len(data)}
 
 
+# ==================== 通知中心 ====================
+
+@router.get("/notifications")
+async def query_notifications(
+    page: int = 1,
+    page_size: int = 20,
+    status: str = "",
+    severity: str = "",
+    kind: str = "",
+    q: str = "",
+    token: str = Header(None, alias="Authorization"),
+):
+    await _require_admin(token)
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 20), 100))
+    offset = (page - 1) * page_size
+    filters = {"status": status, "severity": severity, "kind": kind, "q": q}
+    data = await PostgresClient.query_notifications(filters, page_size, offset)
+    return {
+        "items": data.get("rows") or [],
+        "total": data.get("total") or 0,
+        "page": page,
+        "page_size": page_size,
+        "unread_count": data.get("unread_count") or 0,
+    }
+
+
+@router.get("/notifications/summary")
+async def get_notifications_summary(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return await PostgresClient.notification_summary()
+
+
+@router.put("/notifications/read-all")
+async def mark_all_notifications_read(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    updated = await PostgresClient.mark_all_notifications_read()
+    return {"ok": True, "updated": updated}
+
+
+@router.get("/notifications/{notification_id}")
+async def get_notification_detail(notification_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    row = await PostgresClient.get_notification_detail(notification_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    return row
+
+
+@router.put("/notifications/{notification_id}/read")
+async def mark_notification_read(notification_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    ok = await PostgresClient.mark_notification_read(notification_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    return {"ok": True}
+
+
 # ==================== 最近请求日志 ====================
 
 @router.get("/recent-logs")

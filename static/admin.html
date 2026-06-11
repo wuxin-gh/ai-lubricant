@@ -51,7 +51,17 @@ body.theme-light .sidebar{background:#ffffff}
 .sidebar .nav-item.active{color:var(--blue);background:var(--tint);border-left-color:var(--blue);font-weight:700}
 .sidebar .nav-item svg{width:16px;height:16px;flex-shrink:0;opacity:.7}
 .sidebar .nav-item.active svg{opacity:1}
-.sidebar .footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;flex-direction:column;align-items:stretch;gap:8px;font-size:12px;color:var(--text2)}
+.sidebar .footer{padding:10px 12px;border-top:1px solid var(--border);font-size:12px;color:var(--text2);position:relative}
+.user-menu{position:relative}
+.user-trigger{width:100%;display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface2);color:var(--text);cursor:pointer;transition:all .12s;text-align:left}
+.user-trigger:hover{background:var(--hover);color:var(--textH)}
+.user-avatar{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,var(--blue),#8b5cf6);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0;box-shadow:0 8px 18px rgba(77,140,247,.22)}
+.user-trigger-main{min-width:0;flex:1}.user-trigger-title{font-size:12.5px;font-weight:750;color:var(--textH)}.user-trigger-sub{font-size:10.5px;color:var(--text2);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.user-trigger-caret{color:var(--text2);font-size:12px;transition:transform .12s}.user-menu.open .user-trigger-caret{transform:rotate(180deg)}
+.user-pop{display:none;position:absolute;left:0;right:0;bottom:calc(100% + 8px);padding:6px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radiusL);box-shadow:var(--shadow);z-index:450;backdrop-filter:blur(10px)}
+.user-menu.open .user-pop{display:block}
+.user-menu-item{width:100%;display:flex;align-items:center;gap:9px;padding:8px 9px;border:0;border-radius:var(--radius);background:transparent;color:var(--text);font-size:12px;cursor:pointer;text-align:left;transition:all .12s}
+.user-menu-item:hover{background:var(--hover);color:var(--textH)}
+.user-menu-item.danger{color:var(--red)}.user-menu-item .ico{width:16px;text-align:center;opacity:.85}.user-menu-sep{height:1px;background:var(--border);margin:5px 3px}
 .sidebar .footer .sidebar-tools-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .sidebar .footer span{cursor:pointer;transition:color .12s}
 .sidebar .footer span:hover{color:var(--textH)}
@@ -283,21 +293,27 @@ body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 .ss-option.hidden{display:none}
 .ss-empty{padding:8px 10px;font-size:12px;color:var(--text2)}
 
-.theme-menu{position:relative}
-.footer-theme-menu .btn{padding:0;color:var(--text2);font-size:12px}
-.footer-theme-menu .btn:hover{background:transparent;color:var(--textH);transform:none}
-.footer-theme-menu .theme-pop{left:0;right:auto;bottom:calc(100% + 8px);top:auto;z-index:2000}
-.theme-pop{display:none;position:absolute;right:0;top:calc(100% + 8px);z-index:320;width:180px;padding:6px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radiusL);box-shadow:var(--shadow)}
-.theme-menu.open .theme-pop{display:block}
-.theme-option{width:100%;display:flex;align-items:center;gap:8px;padding:8px 9px;border:0;border-radius:var(--radius);background:transparent;color:var(--text);font-size:12px;cursor:pointer;text-align:left}
-.theme-option:hover,.theme-option.active{background:var(--hover);color:var(--textH)}
 .theme-dot{width:13px;height:13px;border-radius:50%;border:1px solid var(--border)}
 .theme-dot.midnight{background:#0b0e14}.theme-dot.slate{background:#0f172a}.theme-dot.light{background:#f6f8fb}.theme-dot.emerald{background:#071412}
 /* ====== Toast ====== */
-.toast{position:fixed;top:18px;right:18px;z-index:200;padding:10px 18px;border-radius:var(--radius);font-size:13px;font-weight:500;animation:slideIn .25s ease;box-shadow:0 4px 20px rgba(0,0,0,.5);border:1px solid}
-.toast.success{background:rgba(38,183,82,.1);border-color:rgba(38,183,82,.3);color:var(--green)}
-.toast.error{background:rgba(229,72,77,.1);border-color:rgba(229,72,77,.3);color:var(--red)}
-@keyframes slideIn{from{transform:translateX(120%);opacity:0}to{transform:translateX(0);opacity:1}}
+#toastContainer{position:fixed;top:18px;right:18px;z-index:1200;display:flex;flex-direction:column;gap:10px;width:min(380px,calc(100vw - 32px));pointer-events:none}
+.toast{position:relative;display:grid;grid-template-columns:4px 1fr auto;gap:12px;align-items:start;padding:12px 12px 12px 0;border:1px solid var(--border);border-radius:var(--radiusL);background:var(--surface);color:var(--text);font-size:13px;line-height:1.45;box-shadow:0 16px 38px rgba(0,0,0,.28);backdrop-filter:blur(12px);animation:toastIn .22s ease;overflow:hidden;pointer-events:auto}
+.toast::before{content:'';width:4px;height:100%;background:var(--blue);border-radius:0 4px 4px 0}
+.toast.success::before{background:var(--green)}.toast.error::before{background:var(--red)}.toast.warning::before{background:var(--yellow)}.toast.info::before{background:var(--blue)}
+.toast .toast-title{font-weight:750;color:var(--textH);margin-bottom:2px}.toast .toast-msg{word-break:break-word;color:var(--text)}
+.toast .toast-close{border:0;background:transparent;color:var(--text2);font-size:18px;line-height:1;cursor:pointer;padding:0 2px}.toast .toast-close:hover{color:var(--textH)}
+.toast.removing{animation:toastOut .18s ease forwards}
+@keyframes toastIn{from{transform:translateX(110%);opacity:0}to{transform:translateX(0);opacity:1}}
+@keyframes toastOut{to{transform:translateX(110%);opacity:0}}
+.nav-badge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--red);color:#fff;font-size:10px;line-height:18px;text-align:center;font-weight:800;box-shadow:0 0 0 2px rgba(0,0,0,.12)}
+.nav-badge:empty{display:none}
+.notification-list{display:flex;flex-direction:column;gap:10px}
+.notification-card{border:1px solid var(--border);border-radius:var(--radiusL);background:var(--bg);padding:13px 14px;display:grid;grid-template-columns:1fr auto;gap:12px;box-shadow:0 8px 20px rgba(0,0,0,.1)}
+.notification-card.unread{border-color:rgba(77,140,247,.42);background:linear-gradient(180deg,rgba(77,140,247,.08),var(--bg))}
+.notification-card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.notification-card-title strong{color:var(--textH);font-size:14px}
+.notification-card-msg{color:var(--text);font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:60px;overflow:hidden}
+.notification-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--text2);font-size:11px}
+.notification-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
 
 /* ====== 统计卡片 ====== */
 .stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
@@ -552,21 +568,25 @@ th,td{text-align:center;vertical-align:middle}
       </div>
     </div>
     <div class="footer">
-      <div class="sidebar-tools-row">
-        <span onclick="window.open('/project-docs', '_blank')">文档</span>
-        <div class="theme-menu footer-theme-menu" id="themeMenu">
-          <button class="btn ghost" onclick="toggleThemeMenu(event)" title="切换主题">主题</button>
-          <div class="theme-pop" id="themePop">
-            <button class="theme-option" data-theme="midnight" onclick="setTheme('midnight')"><span class="theme-dot midnight"></span>深夜黑</button>
-            <button class="theme-option" data-theme="slate" onclick="setTheme('slate')"><span class="theme-dot slate"></span>蓝灰深色</button>
-            <button class="theme-option" data-theme="emerald" onclick="setTheme('emerald')"><span class="theme-dot emerald"></span>墨绿控制台</button>
-            <button class="theme-option" data-theme="light" onclick="setTheme('light')"><span class="theme-dot light"></span>明亮浅色</button>
-          </div>
+      <div class="user-menu" id="userMenu">
+        <button class="user-trigger" type="button" onclick="toggleUserMenu(event)">
+          <span class="user-avatar">A</span>
+          <span class="user-trigger-main"><span class="user-trigger-title">管理员</span><span class="user-trigger-sub">文档、通知与账户</span></span>
+          <span id="notificationBadge" class="nav-badge"></span>
+          <span class="user-trigger-caret">⌃</span>
+        </button>
+        <div class="user-pop">
+          <button class="user-menu-item" type="button" onclick="window.open('/project-docs', '_blank');closeUserMenu()"><span class="ico">📚</span>项目文档</button>
+          <button class="user-menu-item" type="button" onclick="navTo('notifications');closeUserMenu()"><span class="ico">🔔</span>通知中心 <span id="notificationMenuBadge" class="nav-badge"></span></button>
+          <div class="user-menu-sep"></div>
+          <button class="user-menu-item" type="button" onclick="setTheme('midnight');closeUserMenu()"><span class="ico">🌙</span>深夜黑</button>
+          <button class="user-menu-item" type="button" onclick="setTheme('slate');closeUserMenu()"><span class="ico">🔷</span>蓝灰深色</button>
+          <button class="user-menu-item" type="button" onclick="setTheme('emerald');closeUserMenu()"><span class="ico">🟢</span>墨绿控制台</button>
+          <button class="user-menu-item" type="button" onclick="setTheme('light');closeUserMenu()"><span class="ico">☀️</span>明亮浅色</button>
+          <div class="user-menu-sep"></div>
+          <button class="user-menu-item" type="button" onclick="showChangePwd();closeUserMenu()"><span class="ico">🔐</span>修改密码</button>
+          <button class="user-menu-item danger" type="button" onclick="doLogout();closeUserMenu()"><span class="ico">↩</span>退出登录</button>
         </div>
-      </div>
-      <div class="sidebar-tools-row">
-        <span onclick="showChangePwd()">修改密码</span>
-        <span onclick="doLogout()">退出</span>
       </div>
     </div>
   </div>
@@ -731,8 +751,8 @@ function showModelTpmUsage(username, usage, event) {
 
 
 // ==================== 全局状态 ====================
-const STATIC_PAGES = new Set(['dashboard','main-config','channels','custom-channel-create','balance-methods','request-logs','data-dashboard','api-keys','proxy-pool','model-routing','model-metadata','test-model','usage-guide']);
-const S = {token:'',providers:[],providerDetails:{},stats:null,page:'dashboard',filter:'all',search:'',channelFilters:{name:'',status:'',type:''},hideDisabledProviders: localStorage.getItem('hideDisabledProviders')==='1'};
+const STATIC_PAGES = new Set(['dashboard','main-config','channels','custom-channel-create','balance-methods','request-logs','notifications','data-dashboard','api-keys','proxy-pool','model-routing','model-metadata','test-model','usage-guide']);
+const S = {token:'',providers:[],providerDetails:{},stats:null,page:'dashboard',filter:'all',search:'',channelFilters:{name:'',status:'',type:''},notificationSummary:null,notificationFilters:{status:'',severity:'',kind:'',q:''},hideDisabledProviders: localStorage.getItem('hideDisabledProviders')==='1'};
 
 function pageToPath(page) {
   const key = String(page || 'dashboard');
@@ -769,6 +789,27 @@ async function loadProviders() {
     return cached ? {...cached, ...p, accounts: cached.accounts || []} : p;
   });
   return S.providers;
+}
+
+function updateNotificationBadge(summary=S.notificationSummary) {
+  const count = Number(summary?.unread_count || 0);
+  ['notificationBadge','notificationMenuBadge'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = count > 99 ? '99+' : count > 0 ? String(count) : '';
+  });
+}
+
+async function loadNotificationSummary() {
+  if (!S.token) return null;
+  try {
+    const summary = await api('/admin/notifications/summary');
+    S.notificationSummary = summary;
+    updateNotificationBadge(summary);
+    return summary;
+  } catch (e) {
+    console.warn('load notification summary failed', e);
+    return null;
+  }
 }
 
 async function loadProviderDetail(name) {
@@ -814,20 +855,19 @@ function applyTheme(){
   document.body.classList.remove('light','theme-midnight','theme-slate','theme-light','theme-emerald');
   document.body.classList.add('theme-' + theme);
   document.body.classList.toggle('light', theme === 'light');
-  $$('.theme-option').forEach(btn => btn.classList.toggle('active', btn.dataset.theme === theme));
 }
 function setTheme(theme){
   localStorage.setItem('adminTheme', theme);
-  document.getElementById('themeMenu')?.classList.remove('open');
   applyTheme();
   const names = {midnight:'深夜黑', slate:'蓝灰深色', emerald:'墨绿控制台', light:'明亮浅色'};
   toast('已切换到' + (names[theme] || theme) + '主题', 'success');
 }
-function toggleThemeMenu(e){
+function toggleUserMenu(e){
   e?.stopPropagation();
-  document.getElementById('themeMenu')?.classList.toggle('open');
+  document.getElementById('userMenu')?.classList.toggle('open');
 }
-document.addEventListener('click', e => { if (!e.target.closest?.('#themeMenu')) document.getElementById('themeMenu')?.classList.remove('open'); });
+function closeUserMenu(){ document.getElementById('userMenu')?.classList.remove('open'); }
+document.addEventListener('click', e => { if (!e.target.closest?.('#userMenu')) closeUserMenu(); });
 function toggleTheme(){
   const seq = ['light','slate','midnight','emerald'];
   const cur = localStorage.getItem('adminTheme') || 'light';
@@ -869,11 +909,23 @@ async function api(url, opts={}) {
 
 // ==================== Toast ====================
 function toast(msg, type='success') {
+  const container = document.getElementById('toastContainer');
+  if (!container) return;
+  const normalized = ['success','error','warning','info'].includes(type) ? type : 'info';
+  const titles = {success:'操作成功', error:'发生错误', warning:'需要注意', info:'提示'};
+  while (container.children.length >= 5) container.firstElementChild?.remove();
   const el = document.createElement('div');
-  el.className = `toast ${type}`;
-  el.textContent = msg;
-  document.getElementById('toastContainer').appendChild(el);
-  setTimeout(() => el.remove(), 2500);
+  el.className = `toast ${normalized}`;
+  el.innerHTML = `<div><div class="toast-title">${esc(titles[normalized])}</div><div class="toast-msg">${esc(msg || '')}</div></div><button class="toast-close" type="button" aria-label="关闭">×</button>`;
+  const remove = () => {
+    if (!el.parentNode || el.classList.contains('removing')) return;
+    el.classList.add('removing');
+    setTimeout(() => el.remove(), 180);
+  };
+  el.querySelector('.toast-close').onclick = remove;
+  container.appendChild(el);
+  const timeout = normalized === 'error' ? 6000 : normalized === 'warning' ? 4500 : 3200;
+  setTimeout(remove, timeout);
 }
 
 // ==================== 弹窗 ====================
@@ -1191,9 +1243,11 @@ if (_authChannel) {
 
 function _localClearLoginState() {
   S.token = '';
+  S.notificationSummary = null;
   localStorage.removeItem('adminToken');
   localStorage.removeItem('adminRemember');
   sessionStorage.removeItem('adminToken');
+  updateNotificationBadge({unread_count:0});
   goHomeUrl();
   document.getElementById('loginPage').style.display = 'flex';
   document.getElementById('mainApp').style.display = 'none';
@@ -1208,6 +1262,7 @@ async function enterApp(page=pathToPage(), replaceUrl=true) {
   document.getElementById('loginPage').style.display = 'none';
   document.getElementById('mainApp').style.display = 'flex';
   await loadProviderNav();
+  loadNotificationSummary();
   navTo(page, {replaceUrl});
 }
 
@@ -1271,7 +1326,7 @@ function navTo(page, opts={}) {
   $$('.nav-item').forEach(e => e.classList.remove('active'));
   const navItem = document.querySelector(`.nav-item[data-page="${page}"]`);
   if (navItem) navItem.classList.add('active');
-  const titles = {dashboard:['仪表盘','服务概览 & 渠道状态'],'main-config':['主配置','config.json'],'channels':['渠道','渠道列表、状态与管理'],'custom-channel-create':['创建自定义渠道','创建后会作为独立渠道出现在列表中'],'balance-methods':['余额方式','余额查询方式与解析规则'],'request-logs':['请求日志','请求、响应、重试与异常详情'],'data-dashboard':['数据看板','调用与消耗分布'],'api-keys':['API Keys','密钥管理'],'proxy-pool':['代理池','代理服务器管理'],'model-routing':['模型路由/分组','模型专用线路、API Key 线路与模型组'],'model-metadata':['模型广场','模型可用性、渠道映射与元数据管理'],'test-model':['测试模型','选择模型与测试类型进行调用测试'],'usage-guide':['使用方法','接口、入参与可用模型']};
+  const titles = {dashboard:['仪表盘','服务概览 & 渠道状态'],'main-config':['主配置','config.json'],'channels':['渠道','渠道列表、状态与管理'],'custom-channel-create':['创建自定义渠道','创建后会作为独立渠道出现在列表中'],'balance-methods':['余额方式','余额查询方式与解析规则'],'request-logs':['请求日志','请求、响应、重试与异常详情'],'notifications':['通知中心','运行错误、告警与处理状态'],'data-dashboard':['数据看板','调用与消耗分布'],'api-keys':['API Keys','密钥管理'],'proxy-pool':['代理池','代理服务器管理'],'model-routing':['模型路由/分组','模型专用线路、API Key 线路与模型组'],'model-metadata':['模型广场','模型可用性、渠道映射与元数据管理'],'test-model':['测试模型','选择模型与测试类型进行调用测试'],'usage-guide':['使用方法','接口、入参与可用模型']};
   const [t,s] = titles[page]||[page,''];
   document.getElementById('pageTitle').textContent = t;
   document.getElementById('pageSub').textContent = s;
@@ -1282,6 +1337,7 @@ function navTo(page, opts={}) {
     case 'custom-channel-create': renderCustomCreatePage(); break;
     case 'balance-methods': renderBalanceMethodsPage(); break;
     case 'request-logs': renderRequestLogsShell(); break;
+    case 'notifications': renderNotificationsShell(); break;
     case 'data-dashboard': renderDataDashboardPage(); break;
     case 'api-keys': renderApiKeys(); break;
     case 'proxy-pool': renderProxyPoolPage(); break;
@@ -3679,6 +3735,157 @@ async function showRequestLogDetail(id) {
   document.getElementById('modalSaveBtn').style.display = 'none';
 }
 
+function notificationTimeText(ts) {
+  if (!ts) return '-';
+  return new Date(Number(ts) * 1000).toLocaleString();
+}
+
+function renderNotificationSeverityTag(severity) {
+  const s = String(severity || 'info');
+  if (s === 'critical') return '<span class="tag err">严重</span>';
+  if (s === 'error') return '<span class="tag err">错误</span>';
+  if (s === 'warning') return '<span class="tag warn">告警</span>';
+  return '<span class="tag on">信息</span>';
+}
+
+function renderNotificationStatusTag(status) {
+  return status === 'read' ? '<span class="tag off">已读</span>' : '<span class="tag on">未读</span>';
+}
+
+function renderNotificationKind(kind) {
+  const map = {request_failed:'请求失败', retry_exhausted:'重试失败', no_available_account:'无可用账号', provider_error:'渠道异常'};
+  return map[kind] || kind || '-';
+}
+
+function notificationFiltersHtml() {
+  const f = S.notificationFilters || {status:'',severity:'',kind:'',q:''};
+  return `<div class="card"><div class="card-header"><h3>筛选</h3><div class="meta">后端持久化错误与告警</div></div><div class="card-body">
+    <div class="toolbar-panel">
+      <div class="form-row" style="flex:1;margin-bottom:0">
+        <div class="form-group"><label>状态</label><select id="nfStatus"><option value="" ${!f.status?'selected':''}>全部</option><option value="unread" ${f.status==='unread'?'selected':''}>未读</option><option value="read" ${f.status==='read'?'selected':''}>已读</option></select></div>
+        <div class="form-group"><label>级别</label><select id="nfSeverity"><option value="" ${!f.severity?'selected':''}>全部</option><option value="critical" ${f.severity==='critical'?'selected':''}>严重</option><option value="error" ${f.severity==='error'?'selected':''}>错误</option><option value="warning" ${f.severity==='warning'?'selected':''}>告警</option><option value="info" ${f.severity==='info'?'selected':''}>信息</option></select></div>
+        <div class="form-group"><label>类型</label><select id="nfKind"><option value="" ${!f.kind?'selected':''}>全部</option><option value="no_available_account" ${f.kind==='no_available_account'?'selected':''}>无可用账号</option><option value="retry_exhausted" ${f.kind==='retry_exhausted'?'selected':''}>重试失败</option><option value="request_failed" ${f.kind==='request_failed'?'selected':''}>请求失败</option></select></div>
+        <div class="form-group" style="flex:1"><label>关键词</label><input id="nfQ" value="${escAttr(f.q||'')}" placeholder="标题、内容、渠道、账号、模型" onkeydown="if(event.key==='Enter')renderNotificationsPage(1)"></div>
+      </div>
+      <button type="button" class="btn primary toolbar-query-btn" onclick="renderNotificationsPage(1)">查询</button>
+      <button type="button" class="btn" onclick="renderNotificationsPage(window._nfPage||1)">刷新</button>
+      <button type="button" class="btn" onclick="markAllNotificationsRead()">全部已读</button>
+    </div>
+  </div></div>`;
+}
+
+function renderNotificationsShell() {
+  document.getElementById('content').innerHTML = notificationFiltersHtml() + '<div id="notificationsBody" class="card"><div class="card-body"><div class="empty">正在加载通知...</div></div></div>';
+  renderNotificationsPage(1, window._nfPageSize || 20);
+}
+
+async function renderNotificationsPage(page=1, pageSize=20) {
+  window._nfPage = Number(page) || 1;
+  window._nfPageSize = Number(pageSize) || 20;
+  const statusEl = document.getElementById('nfStatus');
+  const severityEl = document.getElementById('nfSeverity');
+  const kindEl = document.getElementById('nfKind');
+  const qEl = document.getElementById('nfQ');
+  const f = {
+    status: statusEl ? statusEl.value : (S.notificationFilters?.status || ''),
+    severity: severityEl ? severityEl.value : (S.notificationFilters?.severity || ''),
+    kind: kindEl ? kindEl.value : (S.notificationFilters?.kind || ''),
+    q: qEl ? qEl.value.trim() : (S.notificationFilters?.q || ''),
+  };
+  S.notificationFilters = f;
+  const qs = new URLSearchParams({page:String(window._nfPage), page_size:String(window._nfPageSize)});
+  if (f.status) qs.set('status', f.status);
+  if (f.severity) qs.set('severity', f.severity);
+  if (f.kind) qs.set('kind', f.kind);
+  if (f.q) qs.set('q', f.q);
+  let data;
+  try {
+    data = await api('/admin/notifications?' + qs.toString());
+  } catch (e) {
+    toast('加载通知失败: ' + e.message, 'error');
+    const body = document.getElementById('notificationsBody');
+    if (body) body.innerHTML = '<div class="card-body"><div class="empty">通知加载失败</div></div>';
+    return;
+  }
+  const items = data.items || [];
+  const total = Number(data.total || 0);
+  S.notificationSummary = {...(S.notificationSummary || {}), unread_count: data.unread_count || 0, total};
+  updateNotificationBadge(S.notificationSummary);
+  const totalPages = Math.max(1, Math.ceil(total / window._nfPageSize));
+  const cards = items.map(n => {
+    const meta = [];
+    if (n.provider_name) meta.push(`渠道 ${esc(n.provider_name)}`);
+    if (n.account_username) meta.push(`账号 ${esc(n.account_username)}`);
+    if (n.model) meta.push(`模型 ${esc(n.model)}`);
+    meta.push(`出现 ${Number(n.occurrence_count || 1)} 次`);
+    meta.push(`最后 ${notificationTimeText(n.last_seen_at || n.created_at)}`);
+    const reqBtn = n.request_log_id ? `<button class="btn sm" onclick="showRequestLogDetail(${n.request_log_id})">请求日志</button>` : '';
+    const readBtn = n.status === 'read' ? '' : `<button class="btn sm" onclick="markNotificationRead(${n.id})">标记已读</button>`;
+    return `<div class="notification-card ${n.status === 'unread' ? 'unread' : ''}">
+      <div style="min-width:0">
+        <div class="notification-card-title">${renderNotificationSeverityTag(n.severity)}${renderNotificationStatusTag(n.status)}<strong>${esc(n.title || '')}</strong><span class="tag off">${esc(renderNotificationKind(n.kind))}</span></div>
+        <div class="notification-card-msg">${esc(formatLogError(n.message || ''))}</div>
+        <div class="notification-meta">${meta.map(x => `<span>${x}</span>`).join('')}</div>
+      </div>
+      <div class="notification-actions"><button class="btn sm" onclick="showNotificationDetail(${n.id})">详情</button>${reqBtn}${readBtn}</div>
+    </div>`;
+  }).join('') || '<div class="empty">暂无通知</div>';
+  let pageBtns = '';
+  for (let i = 1; i <= totalPages; i++) {
+    if (i === 1 || i === totalPages || (i >= window._nfPage - 2 && i <= window._nfPage + 2)) {
+      pageBtns += `<button class="${i===window._nfPage?'active':''}" onclick="renderNotificationsPage(${i},${window._nfPageSize})">${i}</button>`;
+    } else if (i === window._nfPage - 3 || i === window._nfPage + 3) pageBtns += '<button disabled>...</button>';
+  }
+  const startIdx = total > 0 ? (window._nfPage - 1) * window._nfPageSize + 1 : 0;
+  const endIdx = Math.min(window._nfPage * window._nfPageSize, total);
+  document.getElementById('content').innerHTML = notificationFiltersHtml() + `<div class="stat-grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:14px">
+    <div class="stat-card"><div class="num" style="color:var(--red)">${data.unread_count || 0}</div><div class="label">未读通知</div></div>
+    <div class="stat-card"><div class="num" style="color:var(--yellow)">${items.filter(x => ['critical','error'].includes(x.severity)).length}</div><div class="label">本页错误/严重</div></div>
+    <div class="stat-card"><div class="num">${total}</div><div class="label">通知总数</div></div>
+  </div><div id="notificationsBody" class="card"><div class="card-header"><h3>通知列表</h3><span class="meta">${total} 条</span></div><div class="card-body"><div class="notification-list">${cards}</div></div>
+  <div class="pagination"><div class="info">显示 ${startIdx}-${endIdx} / ${total} 条</div><div class="pages"><button ${window._nfPage<=1?'disabled':''} onclick="renderNotificationsPage(${window._nfPage-1},${window._nfPageSize})">上一页</button>${pageBtns}<button ${window._nfPage>=totalPages?'disabled':''} onclick="renderNotificationsPage(${window._nfPage+1},${window._nfPageSize})">下一页</button></div><div style="display:flex;align-items:center;gap:6px"><span style="color:var(--text2)">每页</span><select onchange="renderNotificationsPage(1,this.value)" style="background:var(--bg3);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);padding:3px 6px;font-size:12px"><option value="10" ${window._nfPageSize==10?'selected':''}>10</option><option value="20" ${window._nfPageSize==20?'selected':''}>20</option><option value="50" ${window._nfPageSize==50?'selected':''}>50</option></select></div></div></div>`;
+}
+
+async function showNotificationDetail(id) {
+  const n = await api(`/admin/notifications/${id}`);
+  const metadata = n.metadata || {};
+  const reqBtn = n.request_log_id ? `<button class="btn primary" onclick="showRequestLogDetail(${n.request_log_id})">查看请求日志 #${n.request_log_id}</button>` : '';
+  const readBtn = n.status === 'read' ? '' : `<button class="btn" onclick="markNotificationRead(${n.id});closeModal()">标记已读</button>`;
+  openModal(`通知详情 #${n.id}`, `<div style="max-height:60vh;overflow-y:auto;padding-right:8px">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
+      <div class="kv-row"><span class="key">级别</span><span class="val">${renderNotificationSeverityTag(n.severity)}</span></div>
+      <div class="kv-row"><span class="key">状态</span><span class="val">${renderNotificationStatusTag(n.status)}</span></div>
+      <div class="kv-row"><span class="key">类型</span><span class="val">${esc(renderNotificationKind(n.kind))}</span></div>
+      <div class="kv-row"><span class="key">来源</span><span class="val" style="font-family:var(--fontM)">${esc(n.source || '-')}</span></div>
+      <div class="kv-row"><span class="key">首次出现</span><span class="val">${notificationTimeText(n.first_seen_at || n.created_at)}</span></div>
+      <div class="kv-row"><span class="key">最后出现</span><span class="val">${notificationTimeText(n.last_seen_at || n.created_at)}</span></div>
+      <div class="kv-row"><span class="key">出现次数</span><span class="val">${Number(n.occurrence_count || 1)}</span></div>
+      <div class="kv-row"><span class="key">模型</span><span class="val" style="color:var(--blue)">${esc(n.model || '-')}</span></div>
+      <div class="kv-row"><span class="key">渠道</span><span class="val">${n.provider_name ? providerLinkTag(n.provider_name) : '-'}</span></div>
+      <div class="kv-row"><span class="key">账号</span><span class="val">${esc(n.account_username || '-')}</span></div>
+    </div>
+    ${renderLogSection('标题', `<span style="color:var(--textH);font-weight:700">${esc(n.title || '')}</span>`, n.title || '')}
+    ${renderScrollableLogSection('内容', `<pre style="white-space:pre-wrap;margin:0;font-family:var(--fontM);font-size:12px;color:var(--text)">${esc(formatLogError(n.message || ''))}</pre>`, '260px', n.message || '')}
+    ${renderCollapsibleLogSection('元数据', renderLogJson(metadata), true, toCopyText(metadata))}
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">${reqBtn}${readBtn}</div>
+  </div>`, null);
+}
+
+async function markNotificationRead(id) {
+  await api(`/admin/notifications/${id}/read`, {method:'PUT'});
+  toast('已标记为已读', 'success');
+  await loadNotificationSummary();
+  if (S.page === 'notifications') renderNotificationsPage(window._nfPage || 1, window._nfPageSize || 20);
+}
+
+async function markAllNotificationsRead() {
+  const res = await api('/admin/notifications/read-all', {method:'PUT'});
+  toast(`已标记 ${res.updated || 0} 条通知`, 'success');
+  await loadNotificationSummary();
+  if (S.page === 'notifications') renderNotificationsPage(1, window._nfPageSize || 20);
+}
+
+
 function formatDashboardChartValue(value, decimals = 0) {
   const n = Number(value || 0);
   const abs = Math.abs(n);
@@ -5639,6 +5846,7 @@ async function deleteApiKey(keyId) {
 // ==================== 定时刷新 ====================
 setInterval(async () => {
   if (!S.token) return;
+  loadNotificationSummary();
   if (S.page === 'dashboard') {
     await renderDashboard();
     return;

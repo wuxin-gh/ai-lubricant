@@ -50,7 +50,8 @@ def test_request_log_ui_layout_and_theme_regressions():
     path_body = function_body(source, "renderAttemptsPath")
 
     assert 'sidebar-tools-row' in source
-    assert 'theme-menu footer-theme-menu' in source
+    assert 'user-menu' in source
+    assert 'user-trigger' in source
     assert 'toolbar-panel{position:relative;z-index:20;display:flex;align-items:flex-end' in source
     assert 'body.theme-light .log-block{background:#fff;color:var(--textH)}' in source
     assert 'class="log-block"' in source

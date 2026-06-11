@@ -430,6 +430,18 @@ def _schedule_log_request(data: dict):
     asyncio.create_task(_log_request(data))
 
 
+async def _log_notification(data: dict):
+    try:
+        return await PostgresClient.upsert_notification(data)
+    except Exception as e:
+        logger.warning(f"写入通知失败: {e}")
+        return None
+
+
+def _schedule_notification(data: dict):
+    asyncio.create_task(_log_notification(data))
+
+
 def _new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:12]}"
 
@@ -1310,7 +1322,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except NoAvailableAccountError:
-            # acquisition 阶段失败：没碰到上游，重试无意义；直接抛给客户端，不写日志
+            # acquisition 阶段失败：没碰到上游，重试无意义；直接抛给客户端，不写请求日志
             raise
         except IncompleteStreamError as e:
             last_error = e
