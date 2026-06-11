@@ -146,6 +146,33 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_model
 CREATE INDEX IF NOT EXISTS idx_request_logs_success
     ON request_logs(success);
 
+CREATE TABLE IF NOT EXISTS notifications (
+    id BIGSERIAL PRIMARY KEY,
+    severity TEXT NOT NULL DEFAULT 'info',
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'unread',
+    read_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    occurrence_count INTEGER NOT NULL DEFAULT 1,
+    dedupe_key TEXT,
+    request_log_id BIGINT REFERENCES request_logs(id) ON DELETE SET NULL,
+    provider_name TEXT,
+    account_username TEXT,
+    model TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status);
+CREATE INDEX IF NOT EXISTS idx_notifications_severity ON notifications(severity);
+CREATE INDEX IF NOT EXISTS idx_notifications_dedupe_key ON notifications(dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_notifications_request_log_id ON notifications(request_log_id);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id SERIAL PRIMARY KEY,
     key TEXT UNIQUE NOT NULL,
