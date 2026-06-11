@@ -1409,7 +1409,7 @@ class CustomProvider(BaseProvider):
     def _url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):
             return path
-        return urljoin(f"{self.base_url}/", path.lstrip("/"))
+        return f"{self.base_url}/{path.lstrip("/")}"
 
     def _upstream_model_id(self, model_id: str) -> str:
         # 重命名上移到 ModelClientPool.resolve_upstream_id；这里保持身份映射以兼容其它调用点。
