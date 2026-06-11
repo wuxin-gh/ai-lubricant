@@ -265,7 +265,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "base_url": "https://kimi-ai.chat",
             "chat_path": "",
             "models_path": "",
-            "supports_stream": True,
+            "upstream_stream": True,
             "auto_update_models": False,
             "timeout": 600,
             "account_priority": 0,
@@ -877,7 +877,7 @@ _PROVIDER_HOT_ATTRS = {
     "video_path": "video_path",
     "supports_image_generation": "supports_image_generation",
     "supports_video_generation": "supports_video_generation",
-    "supports_stream": "supports_stream",
+    "upstream_stream": "upstream_stream",
     "auto_update_models": "auto_update_models",
     "timeout": "timeout_seconds",
     "client_preset": "client_preset",
@@ -1736,7 +1736,7 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "supports_video_generation": cfg.get("supports_video_generation", False),
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
-        "supports_stream": cfg.get("supports_stream", True),
+        "upstream_stream": cfg.get("upstream_stream", cfg.get("supports_stream", True)),
         "auto_update_models": cfg.get("auto_update_models", False),
         "timeout": cfg.get("timeout", 600),
         "health_check": cfg.get("health_check", {}),
@@ -2126,7 +2126,9 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "models_path": data.get("models_path", "/v1/models"),
         "image_path": data.get("image_path", "/v1/images/generations"),
         "video_path": data.get("video_path", "/v1/videos/generations"),
-        "supports_stream": data.get("supports_stream", True),
+        "supports_image_generation": bool(data.get("supports_image_generation", False)),
+        "supports_video_generation": bool(data.get("supports_video_generation", False)),
+        "upstream_stream": data.get("upstream_stream", data.get("supports_stream", True)),
         "auto_update_models": data.get("auto_update_models", True),
         "timeout": data.get("timeout", 600),
         "account_priority": data.get("account_priority", 0),
@@ -2608,10 +2610,13 @@ async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Aut
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
+    if "supports_stream" in data and "upstream_stream" not in data:
+        data["upstream_stream"] = data["supports_stream"]
     changed_keys: set[str] = set()
     for key in (
         "remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path",
-        "account_priority", "account_weight", "supports_stream", "auto_update_models",
+        "supports_image_generation", "supports_video_generation",
+        "account_priority", "account_weight", "upstream_stream", "auto_update_models",
         "timeout", "health_check", "balance", "client_preset", "rate_limit"
     ):
         if key in data:

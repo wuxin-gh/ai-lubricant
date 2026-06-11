@@ -1809,8 +1809,8 @@ function buildBuiltinChannelConfig(name, p, ctx) {
       <input type="number" id="weightVal" value="${p.account_weight ?? 0}" style="width:100%;margin-top:4px">
     </div>
     <div class="kv-col">
-      <span class="key">流式支持</span>
-      <span class="val">${p.supports_stream === false ? '否' : '是'}</span>
+      <span class="key">上游请求流式</span>
+      <span class="val">${p.upstream_stream === false ? '否' : '是'}</span>
     </div>
     <div class="kv-col">
       <span class="key">自动清理过期对话</span>
@@ -1895,6 +1895,10 @@ function buildCustomChannelConfig(name, p, ctx) {
     <div class="kv-col">
       <span class="key">健康检查</span>
       <span class="val">${p.health_check?.enabled ? `每 ${esc(p.health_check.interval_minutes || 30)} 分钟` : '未启用'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">上游请求流式</span>
+      <span class="val">${p.upstream_stream === false ? '否' : '是'}</span>
     </div>
   </div></div>`;
 }
@@ -3288,6 +3292,7 @@ async function showCustomConfig(name) {
       <div class="form-group"><label>渠道备注</label><input id="ccRemark" value="${escAttr(cfg.remark || '')}" placeholder="如：DeepSeek 官方渠道"></div>
       <div class="form-row">
         <div class="form-group"><label>协议</label><select id="ccProtocol" onchange="syncCcChatPath()"><option value="openai" ${(cfg.protocol||'openai')==='openai'?'selected':''}>OpenAI 兼容</option><option value="anthropic" ${cfg.protocol==='anthropic'?'selected':''}>Anthropic 兼容</option><option value="responses" ${cfg.protocol==='responses'?'selected':''}>OpenAI Responses API</option></select></div>
+        <div class="form-group"><label>上游请求流式</label><select id="ccStream"><option value="true" ${(cfg.upstream_stream ?? cfg.supports_stream)!==false?'selected':''}>是</option><option value="false" ${(cfg.upstream_stream ?? cfg.supports_stream)===false?'selected':''}>否</option></select></div>
         <div class="form-group"><label>客户端伪装<span class="hint-tip" data-tip="为出向请求注入对应客户端的 User-Agent 等标识。">?</span></label><select id="ccClientPreset">${[['none','不伪装'],['claude-code','Claude Code'],['codex-cli','Codex CLI'],['cursor','Cursor'],['cline','Cline'],['roo-code','Roo Code'],['gemini-cli','Gemini CLI']].map(([v,l]) => `<option value="${v}" ${(cfg.client_preset||'none')===v?'selected':''}>${l}</option>`).join('')}</select></div>
       </div>
     </div>
@@ -3327,6 +3332,7 @@ async function showCustomConfig(name) {
     const data = {
       remark: document.getElementById('ccRemark').value.trim(),
       protocol: document.getElementById('ccProtocol').value,
+      upstream_stream: document.getElementById('ccStream').value === 'true',
       auto_update_models: document.getElementById('ccAutoUpdateModels')?.value === 'true',
       timeout: parseInt(document.getElementById('ccTimeout')?.value) || 600,
       base_url: document.getElementById('ccBaseUrl').value.trim(),
@@ -7060,7 +7066,7 @@ function readCustomChannelForm(requireName=false) {
     models_path: document.getElementById('ccModelsPath').value.trim(),
     image_path: document.getElementById('ccImagePath')?.value.trim() || '/v1/images/generations',
     video_path: document.getElementById('ccVideoPath')?.value.trim() || '/v1/videos/generations',
-    supports_stream: document.getElementById('ccStream').value === 'true',
+    upstream_stream: document.getElementById('ccStream').value === 'true',
     auto_update_models: document.getElementById('ccAutoUpdateModels')?.value === 'true',
     timeout: parseInt(document.getElementById('ccTimeout')?.value) || 600,
     account_priority: parseInt(document.getElementById('ccPriority')?.value) || 0,

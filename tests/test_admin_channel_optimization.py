@@ -362,6 +362,35 @@ def test_provider_accounts_reads_cooldown_reason_from_redis_info():
 
 
 
+def test_provider_base_response_exposes_upstream_stream_with_legacy_fallback():
+    assert admin._provider_base_response("example", {"upstream_stream": False})["upstream_stream"] is False
+    assert admin._provider_base_response("example", {"supports_stream": False})["upstream_stream"] is False
+
+
+
+def test_custom_channel_modal_edits_upstream_stream_setting():
+    html = admin_html()
+    body = function_body(html, "showCustomConfig")
+
+    assert "ccStream" in body
+    assert "上游请求流式" in body
+    assert "upstream_stream:" in body
+    assert "cfg.upstream_stream ?? cfg.supports_stream" in body
+
+
+
+def test_custom_channel_creation_posts_upstream_stream_not_supports_stream():
+    html = admin_html()
+    body = function_body(html, "readCustomChannelForm")
+
+    assert "upstream_stream:" in body
+    assert "supports_stream" not in body
+
+
+
+def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):
+    monkeypatch.setattr(admin, "_provider_models", lambda name: [])
+
     summary = admin._provider_summary_response(
         "p1",
         {

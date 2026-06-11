@@ -561,7 +561,9 @@ class BaseProvider(ABC):
         raw_body = kwargs.get("_raw_anthropic_body")
         same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
 
-        if same_protocol:
+        upstream_stream = bool(getattr(self, "upstream_stream", stream))
+
+        if same_protocol and stream == upstream_stream:
             passthrough_stream = getattr(self, "_anthropic_passthrough_stream", None)
             passthrough_nonstream = getattr(self, "_anthropic_passthrough_nonstream", None)
             if stream and passthrough_stream is not None:
@@ -573,7 +575,7 @@ class BaseProvider(ABC):
                 yield result
                 return
 
-        # 跨协议：openai 链路 + 转换
+        # 跨协议或客户端/上游 stream 模式不一致：走统一转换链路
         from message_utils import convert_stream_to_anthropic, openai_to_anthropic_response
 
         if stream:
@@ -637,7 +639,9 @@ class BaseProvider(ABC):
         raw_body = kwargs.get("_raw_responses_body")
         same_protocol = self.same_channel_protocol("responses", raw_body, "input")
 
-        if same_protocol:
+        upstream_stream = bool(getattr(self, "upstream_stream", stream))
+
+        if same_protocol and stream == upstream_stream:
             passthrough_stream = getattr(self, "_responses_passthrough_stream", None)
             passthrough_nonstream = getattr(self, "_responses_passthrough_nonstream", None)
             if stream and passthrough_stream is not None:
