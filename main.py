@@ -1949,6 +1949,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             route_info["log_id_task"] = _schedule_log_request(pending_log)
             if first_attempt_log_id is None and first_attempt_log_task is None:
                 first_attempt_log_task = route_info["log_id_task"]
+            attempt_kwargs["public_model_id"] = public_model_id
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 raw_chunk = chunk
                 _validate_upstream_usage_payload(raw_chunk, stream=stream)
