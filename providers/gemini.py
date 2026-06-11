@@ -310,6 +310,18 @@ class GeminiProvider(BaseProvider):
 
         return "\n\n".join(parts)
 
+    def format_openai_usage(self, usage: dict | None) -> dict | None:
+        if not isinstance(usage, dict):
+            return None
+        converted = dict(usage)
+        if "promptTokenCount" in converted:
+            converted["prompt_tokens"] = converted.get("promptTokenCount")
+        if "candidatesTokenCount" in converted:
+            converted["completion_tokens"] = converted.get("candidatesTokenCount")
+        if "totalTokenCount" in converted:
+            converted["total_tokens"] = converted.get("totalTokenCount")
+        return super().format_openai_usage(converted)
+
 
 # 兼容旧导入
 GeminiModel = GeminiProvider

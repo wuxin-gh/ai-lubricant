@@ -360,20 +360,70 @@ def make_openai_response(completion_id: str, model: str, content: str,
     }
 
 
+def iter_sse_data_values(event_str: str):
+    if not isinstance(event_str, str):
+        return
+    for line in event_str.strip().split('\n'):
+        stripped = line.strip()
+        marker = "data:"
+        idx = stripped.find(marker)
+        if idx < 0:
+            continue
+        yield stripped[idx + len(marker):].strip()
+
+
+def parse_sse_data_value(data_text: str):
+    text = str(data_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("[DONE]"):
+        return "[DONE]"
+    json_start = -1
+    for char in ("{", "["):
+        pos = text.find(char)
+        if pos >= 0 and (json_start < 0 or pos < json_start):
+            json_start = pos
+    if json_start < 0:
+        return None
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text[json_start:])
+        return value
+    except json.JSONDecodeError:
+        return None
+
+
+def iter_sse_payloads(event_str: str):
+    for data_text in iter_sse_data_values(event_str):
+        value = parse_sse_data_value(data_text)
+        if value == "[DONE]" or isinstance(value, dict):
+            yield value
+
+
 def parse_sse_event(event_str: str) -> tuple[str, dict]:
     """解析 SSE 事件，返回 (event_type, data)"""
     event_type = ""
     data = {}
 
     for line in event_str.strip().split('\n'):
-        if line.startswith("event:"):
-            event_type = line[6:].strip()
-        elif line.startswith("data:"):
-            try:
-                data = json.loads(line[5:].strip())
-            except json.JSONDecodeError:
-                pass
+        stripped = line.strip()
+        if stripped.startswith("event:"):
+            event_value = stripped[6:].strip()
+            data_marker = " data:"
+            data_idx = event_value.find(data_marker)
+            if data_idx >= 0:
+                event_type = event_value[:data_idx].strip()
+                payload = parse_sse_data_value(event_value[data_idx + 1:])
+                if isinstance(payload, dict):
+                    data = payload
+            else:
+                event_type = event_value
+        elif "data:" in stripped:
+            payload = parse_sse_data_value(stripped[stripped.find("data:"):])
+            if isinstance(payload, dict):
+                data = payload
 
+    if not event_type and isinstance(data, dict):
+        event_type = str(data.get("type") or "")
     return event_type, data
 
 
@@ -509,7 +559,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
     # 构建 kwargs
     kwargs = {
-        "max_tokens": body.get("max_tokens", 4096),
+        "max_tokens": body.get("max_tokens"),
         "tools": None,
     }
     if body.get("temperature") is not None:
@@ -541,7 +591,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
 
     if body.get("stop_sequences") is not None:
         kwargs["stop"] = body.get("stop_sequences")
-    for key in ("top_p", "top_k", "metadata", "service_tier", "container", "context_management", "mcp_servers"):
+    for key in ("top_p", "top_k", "metadata", "service_tier", "container", "context_management", "mcp_servers", "stream_options", "parallel_tool_calls", "user"):
         if body.get(key) is not None:
             kwargs[key] = body.get(key)
 
@@ -742,19 +792,26 @@ def _responses_text_from_content(content) -> str:
     return _json_dumps_compact(content)
 
 
-def _responses_tool_to_openai(tool: dict) -> dict:
+def _responses_tool_to_openai(tool: dict) -> dict | None:
     if not isinstance(tool, dict):
+        return None
+    if tool.get("type") != "function":
+        return None
+    if isinstance(tool.get("function"), dict):
+        function = tool.get("function") or {}
+        name = str(function.get("name") or "").strip()
+        if not name:
+            return None
         return tool
-    if tool.get("type") == "function":
-        if isinstance(tool.get("function"), dict):
-            return tool
-        function = {"name": tool.get("name", "")}
-        if tool.get("description") is not None:
-            function["description"] = tool.get("description")
-        if tool.get("parameters") is not None:
-            function["parameters"] = tool.get("parameters")
-        return {"type": "function", "function": function}
-    return tool
+    name = str(tool.get("name") or "").strip()
+    if not name:
+        return None
+    function = {"name": name}
+    if tool.get("description") is not None:
+        function["description"] = tool.get("description")
+    if tool.get("parameters") is not None:
+        function["parameters"] = tool.get("parameters")
+    return {"type": "function", "function": function}
 
 
 def _openai_tool_to_responses(tool: dict) -> dict:
@@ -790,10 +847,12 @@ def responses_usage_to_openai_usage(usage: dict) -> dict:
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
-        "total_tokens": prompt + completion + cached + cache_creation,
+        "total_tokens": prompt + completion,
         "cached_tokens": cached,
         "cache_creation_tokens": cache_creation,
+        "reasoning_tokens": int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or usage.get("reasoning_tokens") or 0),
         "prompt_tokens_details": {"cached_tokens": cached, "cache_creation_input_tokens": cache_creation},
+        "completion_tokens_details": {"reasoning_tokens": int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or usage.get("reasoning_tokens") or 0)},
     }
 
 
@@ -808,6 +867,23 @@ def openai_usage_to_responses_usage(usage: dict | None) -> dict:
             "cache_creation_tokens": normalized.get("cache_creation_tokens", 0),
         },
     }
+
+
+def normalize_responses_tools(tools) -> list:
+    normalized = []
+    if not isinstance(tools, list):
+        return normalized
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function":
+            converted = _openai_tool_to_responses(tool) if isinstance(tool.get("function"), dict) else dict(tool)
+            if str(converted.get("name") or "").strip():
+                normalized.append(converted)
+            continue
+        if str(tool.get("name") or "").strip():
+            normalized.append(tool)
+    return normalized
 
 
 def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
@@ -860,14 +936,18 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     kwargs: dict = {}
     if body.get("max_output_tokens") is not None:
         kwargs["max_tokens"] = body.get("max_output_tokens")
+    if body.get("text") is not None:
+        kwargs["text"] = body.get("text")
     for key in (
         "temperature", "top_p", "tool_choice", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "service_tier", "user",
+        "prompt_cache_key", "client_metadata", "metadata", "stream_options",
     ):
         if body.get(key) is not None:
             kwargs[key] = body.get(key)
     if body.get("tools") is not None:
-        kwargs["tools"] = [_responses_tool_to_openai(t) for t in (body.get("tools") or [])]
+        tools = [_responses_tool_to_openai(t) for t in (body.get("tools") or [])]
+        kwargs["tools"] = [t for t in tools if t]
     return messages, kwargs
 
 
@@ -957,11 +1037,14 @@ def openai_messages_to_responses_payload(model: str, messages: list[dict], strea
         payload["instructions"] = "\n".join(instruction_parts)
     if kwargs.get("max_tokens") is not None:
         payload["max_output_tokens"] = kwargs.get("max_tokens")
+    if kwargs.get("text") is not None:
+        payload["text"] = kwargs.get("text")
     if kwargs.get("tools") is not None:
-        payload["tools"] = [_openai_tool_to_responses(t) for t in (kwargs.get("tools") or [])]
+        payload["tools"] = normalize_responses_tools(kwargs.get("tools"))
     for key in (
         "temperature", "top_p", "tool_choice", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "service_tier", "user",
+        "prompt_cache_key", "client_metadata", "metadata", "stream_options",
     ):
         if kwargs.get(key) is not None:
             payload[key] = kwargs.get(key)
@@ -1048,8 +1131,8 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     created_at = int(time.time())
     response_base = {"id": response_id, "object": "response", "created_at": created_at, "status": "in_progress", "model": model, "output": []}
-    yield make_responses_sse_event("response.created", {**response_base, "status": "in_progress"})
-    yield make_responses_sse_event("response.in_progress", response_base)
+    yield make_responses_sse_event("response.created", {"type": "response.created", "response": {**response_base, "status": "in_progress"}})
+    yield make_responses_sse_event("response.in_progress", {"type": "response.in_progress", "response": response_base})
 
     item_started = False
     part_started = False
@@ -1124,7 +1207,8 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
     }
     if finish_reason:
         completed["finish_reason"] = finish_reason
-    yield make_responses_sse_event("response.completed", completed)
+    yield make_responses_sse_event("response.completed", {"type": "response.completed", "response": completed})
+    yield "data: [DONE]\n\n"
 
 
 def _merge_tool_calls(partial_tool_calls: list) -> list:
@@ -1303,17 +1387,12 @@ async def convert_stream_to_anthropic(
         })
         block_index += 1
 
-    # 无内容时发送空 text block
+    # 协议允许空 content_block_start；但不要再补空 text_delta，避免客户端把它当成空首字/首 token。
     if block_index == 0:
         yield make_anthropic_sse_event("content_block_start", {
             "type": "content_block_start",
             "index": 0,
             "content_block": {"type": "text", "text": ""}
-        })
-        yield make_anthropic_sse_event("content_block_delta", {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": ""}
         })
         yield make_anthropic_sse_event("content_block_stop", {
             "type": "content_block_stop",

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -138,6 +139,31 @@ def test_builtin_default_config_does_not_include_retry_count():
     assert "retry_count" not in cfg
 
 
+def test_cloudflare_auto_update_toggle_is_editable_in_builtin_card():
+    body = function_body(admin_html(), "buildBuiltinChannelConfig")
+
+    assert "autoUpdateModelsToggle" in body
+    assert "hint-tip" in body
+    assert "开启后定时从 Cloudflare 拉取上游模型列表" in body
+    assert "toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')" in body
+    assert "cfg.auto_update_models" in function_body(admin_html(), "doSaveChannelConfig")
+
+
+def test_read_builtin_provider_config_merges_cloudflare_defaults(monkeypatch):
+    class Store:
+        async def read_provider_async(self, name):
+            assert name == "cloudflare"
+            return {"enabled": False, "accounts": []}
+
+    monkeypatch.setattr(admin, "CONFIG_STORE", Store())
+
+    cfg = asyncio.run(admin._read_provider_config("cloudflare"))
+
+    assert cfg["enabled"] is False
+    assert cfg["auto_update_models"] is True
+    assert cfg["chat_path"] == "/chat/completions"
+
+
 def test_create_custom_provider_source_does_not_write_retry_count():
     source = Path(admin.__file__).read_text(encoding="utf-8")
     start = source.index("async def create_custom_provider")
@@ -167,6 +193,199 @@ def test_custom_channel_creation_no_longer_posts_retry_count():
 
     assert "retry_count" not in function_body(html, "createCustomChannelFromPage")
     assert "渠道未单独配置" not in html
+
+
+def test_anthropic_messages_awaits_async_chat_validation():
+    source = Path(admin.__file__).resolve().parent / "main.py"
+    body = source.read_text(encoding="utf-8")
+    start = body.index("async def anthropic_messages")
+    end = body.index("# 转换 Anthropic 格式", start)
+    endpoint_body = body[start:end]
+
+    assert "model, _ = await _validate_chat_request(body, api_key)" in endpoint_body
+    assert "model, _ = _validate_chat_request(body, api_key)" not in endpoint_body
+
+
+def test_custom_channel_preview_models_uses_unsaved_provider_endpoint():
+    html = admin_html()
+    body = function_body(html, "fetchCcModels")
+
+    assert "/admin/custom-providers/upstream-models" in body
+    assert "/admin/fetch-models" not in body
+    assert "readCustomChannelForm(false)" in body
+
+
+def test_custom_channel_creation_uses_channel_model_table_card():
+    html = admin_html()
+    create_body = function_body(html, "renderCustomCreatePage")
+    card_body = function_body(html, "renderCcModelConfigCard")
+
+    assert "custom-create-grid" in create_body
+    assert "renderCcModelConfigCard()" in create_body
+    assert "渠道模型列表" in card_body
+    assert "model-config-card" in card_body
+    assert "model-table-scroll" in card_body
+    assert "+ 添加一行" in card_body
+    assert "从上游同步" in card_body
+    assert "清空" in card_body
+    assert "ccModelTable" in card_body
+    assert "上游模型 ID" in card_body
+    assert "对外模型 ID" in card_body
+    assert "ccModelList" not in create_body
+    assert "ccRedirectList" not in create_body
+
+
+def test_model_table_height_uses_shared_scroll_class_not_320px_inline_height():
+    html = admin_html()
+
+    assert ".model-table-scroll{height:230px;max-height:230px" in html
+    assert "height:320px;max-height:320px" not in html
+    assert "model-config-table" in function_body(html, "renderModelConfig")
+    assert "model-config-table" in function_body(html, "renderCcModelConfigCard")
+
+
+def test_custom_channel_accounts_use_modal_list_not_inline_forms():
+    html = admin_html()
+    create_body = function_body(html, "renderCustomCreatePage")
+    add_body = function_body(html, "addCcAccount")
+    render_body = function_body(html, "renderCcAccounts")
+    read_body = function_body(html, "readCustomChannelForm")
+
+    assert "showCcAccountModal(null)" in add_body
+    assert "account-card" in render_body
+    assert "ccAccUser_" not in render_body
+    assert "ccAccProxyCustom" not in html
+    assert "_ccAccounts.map" in read_body
+    assert "ccAccUser_" not in read_body
+    assert "自动测试" in create_body
+    assert '<option value="false" selected>关闭</option>' in create_body
+
+
+def test_proxy_ui_forces_pool_binding_and_supports_credentials():
+    html = admin_html()
+
+    assert "pxUsername" in function_body(html, "proxyEditorHtml")
+    assert "pxPassword" in function_body(html, "proxyEditorHtml")
+    assert "proxy_id" in function_body(html, "showAddAccount")
+    assert "proxy_id" in function_body(html, "editAccount")
+    assert "acProxyCustom" not in html
+    assert "ef_proxy_custom" not in html
+    assert "手动输入代理" not in html
+
+
+def test_custom_channel_model_table_collects_redirect_names_for_create():
+    html = admin_html()
+    create_body = function_body(html, "createCustomChannelFromPage")
+    collect_body = function_body(html, "collectCcModelRowsFromDom")
+
+    assert "collectCcModelRowsFromDom()" in create_body
+    assert "modelRows" in create_body
+    assert "provider" in create_body and "/models" in create_body
+    assert "model-input-id" in collect_body
+    assert "model-input-alias" in collect_body
+    assert "model_id: aliasVal || upstream" in collect_body
+    assert "_ccModelRedirects" not in create_body
+
+
+def test_custom_channel_upstream_sync_modal_supports_alias_editing():
+    html = admin_html()
+    body = function_body(html, "fetchCcModels")
+
+    assert "fetchModelListBox" in body
+    assert "fetchAlias_" in body
+    assert "对外模型 ID" in body
+    assert "setCcModelRows(selected)" in body
+    assert "renderCcModelList()" in body
+
+
+def test_custom_channel_preview_models_endpoint_does_not_save_config():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("async def preview_custom_provider_upstream_models"):source.index("@router.get(\"/custom-providers\")")]
+
+    assert "_fetch_unsaved_custom_provider_models" in body
+    assert "_write_provider_config" not in body
+    assert "_load_provider_runtime" not in body
+
+
+def test_proxy_helpers_support_credentials_and_account_proxy_id(monkeypatch):
+    monkeypatch.setattr(admin, "_read_json", lambda path: {"proxies": [{"id": "p1", "name": "P1", "url": "http://127.0.0.1:7890", "username": "u s", "password": "p@ss"}]})
+
+    proxies = admin._read_proxies()
+
+    assert proxies[0]["id"] == "p1"
+    assert admin._proxy_effective_url(proxies[0]) == "http://u%20s:p%40ss@127.0.0.1:7890"
+    account = admin._normalize_account_proxy_ref({"username": "u", "password": "k", "proxy_id": "p1"}, proxies)
+    assert account["proxy_id"] == "p1"
+    assert "proxy" not in account
+    assert admin._runtime_accounts([account], proxies)[0]["proxy"] == "http://u%20s:p%40ss@127.0.0.1:7890"
+
+
+def test_model_test_page_infers_mode_without_type_selector():
+    html = admin_html()
+    render_body = function_body(html, "renderTestModelPage")
+    sync_body = function_body(html, "tmSyncMode")
+    mode_body = function_body(html, "tmCurrentMode")
+    run_body = function_body(html, "runTestModel")
+
+    assert "测试类型" not in render_body
+    assert 'id="tmMode"' not in render_body
+    assert "<select id=\"tmMode\"" not in render_body
+    assert "output_modalities" in function_body(html, "tmOutputModalities")
+    assert "caps.image_generation === true" in mode_body
+    assert "caps.video_generation === true" in mode_body
+    assert "tmSetDisplay('tmMediaSettings', mode !== 'chat')" in sync_body
+    assert "const mode = tmCurrentMode();" in run_body
+
+
+def test_model_test_media_parameter_settings_are_collapsible_labels():
+    html = admin_html()
+    render_body = function_body(html, "renderTestModelPage")
+
+    assert "<details id=\"tmMediaSettings\"" in render_body
+    assert "<summary>参数设置</summary>" in render_body
+    assert "tm-media-options" in render_body
+    assert "data-tip=\"图片常用 1024x1024" in render_body
+    assert "data-tip=\"一次返回几个结果" in render_body
+    assert "data-tip=\"url 返回图片链接" in render_body
+    assert "data-tip=\"生成视频的目标时长" in render_body
+    assert "url（返回图片链接）" not in render_body
+    assert 'form-hint' not in render_body[render_body.index('id="tmMediaOptions"'):render_body.index('class="tm-composer-actions"')]
+
+
+def test_provider_accounts_reads_cooldown_reason_from_redis_info():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("async def _provider_accounts_response"):source.index("def _provider_summary_response", source.index("async def _provider_accounts_response"))]
+
+    assert "get_account_cooldown_info" in body
+    assert "client.cooldown_reason" in body
+    assert 'cooldown_info.get("reason")' in body
+
+
+
+def test_provider_base_response_exposes_upstream_stream_with_legacy_fallback():
+    assert admin._provider_base_response("example", {"upstream_stream": False})["upstream_stream"] is False
+    assert admin._provider_base_response("example", {"supports_stream": False})["upstream_stream"] is False
+
+
+
+def test_custom_channel_modal_edits_upstream_stream_setting():
+    html = admin_html()
+    body = function_body(html, "showCustomConfig")
+
+    assert "ccStream" in body
+    assert "上游请求流式" in body
+    assert "upstream_stream:" in body
+    assert "cfg.upstream_stream ?? cfg.supports_stream" in body
+
+
+
+def test_custom_channel_creation_posts_upstream_stream_not_supports_stream():
+    html = admin_html()
+    body = function_body(html, "readCustomChannelForm")
+
+    assert "upstream_stream:" in body
+    assert "supports_stream" not in body
+
 
 
 def test_provider_summary_includes_numeric_updated_at_ts(monkeypatch):

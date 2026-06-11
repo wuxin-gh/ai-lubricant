@@ -58,9 +58,10 @@ class XiaomiProvider(BaseProvider):
 
     def _build_model_config(self, model_id: str, kwargs: dict) -> dict:
         upstream_model_id = self._upstream_model_id(model_id)
+        public_model_id = kwargs.get("public_model_id") or model_id
         config = {
             "enableThinking": kwargs.get('thinking_enabled', False),
-            "webSearchStatus": "enabled" if self._web_search_enabled(model_id, kwargs) else "disabled",
+            "webSearchStatus": "enabled" if self._web_search_enabled(public_model_id, kwargs) else "disabled",
             "model": upstream_model_id,
         }
         if kwargs.get('temperature') is not None:
@@ -229,22 +230,24 @@ class XiaomiProvider(BaseProvider):
                 models = []
                 for m in resp['data']['modelConfigListNg']:
                     model_id = m["model"]
-                    models.append({
-                        "id": model_id,
-                        "name": m.get("name", model_id),
-                        'owned_by': 'xiaomi',
-                        "created": int(time.time()),
-                        "object": "model",
-                    })
                     web_model_id = f"{model_id}-web"
                     models.append({
                         "id": web_model_id,
+                        "upstream_model_id": model_id,
+                        "model_id": web_model_id,
                         "name": f"{m.get('name', model_id)}-web",
                         'owned_by': 'xiaomi',
                         "created": int(time.time()),
                         "object": "model",
                     })
                 return models
+
+    def format_openai_usage(self, usage: dict | None) -> dict | None:
+        if not isinstance(usage, dict):
+            return None
+        native_usage = usage.get("nativeUsage") if isinstance(usage.get("nativeUsage"), dict) else {}
+        merged = {**native_usage, **usage}
+        return super().format_openai_usage(merged)
 
     # ==================== 聊天接口 ====================
     async def _do_stream_chat(
@@ -346,21 +349,12 @@ class XiaomiProvider(BaseProvider):
                     }
 
             elif event_type == "usage":
-                # 小米返回 token usage 信息
-                prompt_tokens = event_data.get("promptTokens", 0)
-                completion_tokens = event_data.get("completionTokens", 0)
-                total_tokens = event_data.get("totalTokens", 0)
-                logger.debug(f"[Xiaomi.usage] conv_id={conversation_id}, prompt={prompt_tokens}, "
-                             f"completion={completion_tokens}, total={total_tokens}")
+                logger.debug(f"[Xiaomi.usage] conv_id={conversation_id}, usage={event_data}")
                 yield {
                     "content": "",
                     "thinking": "",
                     "tool_calls": [],
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens
-                    }
+                    "usage": event_data,
                 }
 
         # 完成对话并异步删除
@@ -404,6 +398,7 @@ class XiaomiProvider(BaseProvider):
 
         full_content = ""
         full_thinking = ""
+        full_usage = None
 
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
@@ -438,6 +433,8 @@ class XiaomiProvider(BaseProvider):
                             full_content += normal_part
                     else:
                         full_content += content
+            elif event_type == "usage":
+                full_usage = event_data
 
         await self._finish_conversation(conversation_id, combined_content)
         asyncio.create_task(self._delete_conversation(conversation_id))
@@ -449,11 +446,14 @@ class XiaomiProvider(BaseProvider):
                     f"tool_names={[tc['function']['name'] for tc in parsed_tool_calls]}")
 
         completion_id = generate_completion_id()
-        return self.build_openai_response(
+        result = self.build_openai_response(
             completion_id, model_id, cleaned_content,
             thinking=full_thinking,
             tool_calls=parsed_tool_calls if parsed_tool_calls else None
         )
+        if full_usage:
+            result["usage"] = full_usage
+        return result
 
     # ==================== 内部方法 ====================
     def _build_headers(self) -> dict:

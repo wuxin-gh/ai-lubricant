@@ -175,7 +175,8 @@ def test_raw_anthropic_body_passthrough_preserves_messages_and_overrides_model_s
     assert payload["model"] == "routed-model"
     assert payload["stream"] is False
     assert payload["messages"] is raw["messages"]
-    assert payload["system"] is raw["system"]
+    assert "You are Claude Code" in payload["system"]
+    assert str(raw["system"]) in payload["system"]
     assert payload["tools"] is raw["tools"]
 
 
@@ -200,7 +201,7 @@ def test_openai_to_responses_payload_preserves_text_and_image_parts_without_meta
             {"type": "input_image", "image_url": "https://example.com/a.png"},
         ],
     }]
-    assert "metadata" not in payload
+    assert payload["metadata"] == {"trace_id": "abc"}
 
 
 def test_text_fallback_does_not_emit_python_list_repr():

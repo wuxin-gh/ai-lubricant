@@ -6,6 +6,7 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
+from contextlib import suppress
 from typing import Optional
 
 from fastapi import HTTPException
@@ -17,9 +18,15 @@ from db import PostgresClient
 from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
-from model_metadata import apply_model_metadata, get_model_metadata, has_explicit_metadata
+from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
 from notice import NoticeUtil
 from providers.base import BaseProvider
+
+
+_MEDIA_OPERATION_CONFIG = {
+    "image_generation": {"method": "generate_image", "modality": "image"},
+    "video_generation": {"method": "generate_video", "modality": "video"},
+}
 
 
 class NoAvailableAccountError(HTTPException):
@@ -38,7 +45,7 @@ class LegacyRateLimiter:
     @classmethod
     async def check(cls, api_key: str) -> bool:
         """检查速率限制"""
-        rate_config = config.Config.get_api_key_rate_limit(api_key)
+        rate_config = await config.Config.get_api_key_rate_limit(api_key)
         rpm = rate_config.get("requests_per_minute", 60)
         rpd = rate_config.get("requests_per_day", 1000)
 
@@ -77,7 +84,7 @@ class LegacyRateLimiter:
     @classmethod
     async def get_usage(cls, api_key: str) -> dict:
         """获取当前使用情况（不记录请求）"""
-        rate_config = config.Config.get_api_key_rate_limit(api_key)
+        rate_config = await config.Config.get_api_key_rate_limit(api_key)
         rpm = rate_config.get("requests_per_minute", 60)
         rpd = rate_config.get("requests_per_day", 1000)
         now = time.time()
@@ -225,8 +232,8 @@ class RateLimiter:
         return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:32]
 
     @classmethod
-    def _limits(cls, api_key: str) -> dict:
-        rate_config = config.Config.get_api_key_rate_limit(api_key)
+    async def _limits(cls, api_key: str) -> dict:
+        rate_config = await config.Config.get_api_key_rate_limit(api_key)
         return {
             "requests_per_minute": int(rate_config.get("requests_per_minute", rate_config.get("rpm", 60)) or 0),
             "requests_per_5h": int(rate_config.get("requests_per_5h", rate_config.get("requests_per_5_hours", 0)) or 0),
@@ -249,7 +256,7 @@ class RateLimiter:
     @classmethod
     async def check(cls, api_key: str) -> bool:
         """Check API Key limits without recording a new request."""
-        limits = cls._limits(api_key)
+        limits = await cls._limits(api_key)
         subject = cls._subject(api_key)
 
         for field, (_, window) in cls.REQUEST_WINDOWS.items():
@@ -300,7 +307,7 @@ class RateLimiter:
         if not await cls.check(api_key):
             raise HTTPException(status_code=429, detail="API Key rate limit exceeded")
 
-        limits = cls._limits(api_key)
+        limits = await cls._limits(api_key)
         subject = cls._subject(api_key)
         lease = {"subject": subject, "lease_id": f"api-key-lease:{uuid.uuid4().hex}", "concurrency_acquired": False}
         concurrent_limit = limits["concurrent_requests"]
@@ -355,7 +362,7 @@ class RateLimiter:
         tokens = int(total_tokens or 0)
         if not api_key or tokens <= 0:
             return
-        limits = cls._limits(api_key)
+        limits = await cls._limits(api_key)
         subject = cls._subject(api_key)
         now = time.time()
         for field, (_, window) in cls.TOKEN_WINDOWS.items():
@@ -372,7 +379,7 @@ class RateLimiter:
     @classmethod
     async def get_usage(cls, api_key: str) -> dict:
         """Return current API Key usage without recording a request."""
-        limits = cls._limits(api_key)
+        limits = await cls._limits(api_key)
         subject = cls._subject(api_key)
         now = time.time()
         result = {}
@@ -481,9 +488,10 @@ class AccountClient:
                 context={"account_client": self},
             )
 
-    def set_cooldown(self, seconds: int = 60):
+    def set_cooldown(self, seconds: int = 60, reason: str = ""):
         """设置冷却时间（429 后暂时不可用）"""
         self._cooldown_until = time.time() + seconds
+        self.cooldown_reason = reason or ""
 
     def _has_provider_quota(self) -> bool:
         """是否启用 provider-reported 每日限额检查 (仅 modelscope 等)"""
@@ -596,7 +604,7 @@ class ProviderPool:
 
             provider = self.client_class(
                 username=acc["username"],
-                password=acc["password"],
+                password=acc.get("password", ""),
                 proxy=acc.get("proxy"),
                 **extra
             )
@@ -671,8 +679,8 @@ class ProviderPool:
             return
         for client in self.clients:
             if client.username == username:
-                client.set_cooldown(seconds)
-                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds))
+                client.set_cooldown(seconds, reason)
+                asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds, reason))
                 suffix = f"，原因: {reason}" if reason else ""
                 logger.warning(f"[{self.provider_name}] 账号 {username} 已设置 {seconds} 秒冷却{suffix}")
                 break
@@ -680,13 +688,15 @@ class ProviderPool:
     def mark_account_429(self, username: str, cooldown_seconds: int | None = None):
         """标记账号遇到限频状态码，按渠道/全局配置或传入秒数设置冷却"""
         if cooldown_seconds is None:
-            cooldown_seconds = config.Config.get_rate_limit_cooldown(self.provider_name)
+            policy = get_effective_provider_policy_sync(self.provider_name)
+            cooldown_seconds = match_cooldown(429, policy.get("cooldown_policy"))["seconds"]
         self.mark_account_cooldown(username, cooldown_seconds, "rate_limit")
 
     def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = ""):
         """标记账号遇到非限频异常，按渠道/全局配置或传入秒数设置异常冷却"""
         if cooldown_seconds is None:
-            cooldown_seconds = config.Config.get_exception_cooldown(self.provider_name)
+            policy = get_effective_provider_policy_sync(self.provider_name)
+            cooldown_seconds = match_cooldown(None, policy.get("cooldown_policy"))["seconds"]
         self.mark_account_cooldown(username, cooldown_seconds, reason or "exception")
 
     def clear_account_cooldown(self, username: str):
@@ -694,6 +704,7 @@ class ProviderPool:
         for client in self.clients:
             if client.username == username:
                 client._cooldown_until = 0
+                client.cooldown_reason = ""
                 break
         asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
 
@@ -703,6 +714,7 @@ class ProviderPool:
         返回值：
         - ``"rate_limit"``: 命中限频状态码，已按限频冷却时间设置冷却
         - ``"exception"``: 其他错误，已按异常冷却时间设置冷却
+        - ``"disabled"``: 命中禁用策略，账号已直接禁用
         - ``""``: 未做任何处理（无 username 或状态码无效）
         """
         if not username:
@@ -713,6 +725,21 @@ class ProviderPool:
             return ""
         policy = get_effective_provider_policy_sync(self.provider_name)
         matched = match_cooldown(code, policy.get("cooldown_policy"))
+        if matched.get("disable_account"):
+            disable_reason = reason or f"HTTP {code} 命中禁用策略"
+            for client in self.clients:
+                if client.username == username:
+                    client.disabled = True
+                    client.disable_reason = disable_reason
+                    client.auth_ok = False
+                    client.auth_error = disable_reason
+                    client.auth_checked_at = time.time()
+                    client._cooldown_until = 0
+                    client.cooldown_reason = ""
+                    asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
+                    logger.warning(f"[{self.provider_name}] 账号 {username} 命中冷却策略 -2，已直接禁用，原因: {disable_reason}")
+                    break
+            return "disabled"
         self.mark_account_cooldown(username, matched["seconds"], reason or f"HTTP {code}")
         return "rate_limit" if matched.get("source") == "status" else "exception"
 
@@ -720,15 +747,21 @@ class ProviderPool:
         """初始化所有账号"""
         if len(self.clients) == 0:
             self.event.set()
+            logger.info(f"{self.provider_name} 账号池初始化完成")
+            return
         for c in self.clients:
             try:
-                # 每个账号初始化间隔随机化，避免突发限制
-                await c.provider.init_auth(True)
+                await asyncio.wait_for(c.provider.init_auth(True), timeout=30)
                 c.auth_ok = True
                 c.auth_checked_at = time.time()
                 c.auth_error = ""
                 if not self.event.is_set():
                     self.event.set()
+            except asyncio.TimeoutError:
+                c.auth_ok = False
+                c.auth_checked_at = time.time()
+                c.auth_error = "初始化超时"
+                logger.error(f"{self.provider_name} 账号 {c.username} 初始化超时")
             except Exception:
                 c.auth_ok = False
                 c.auth_checked_at = time.time()
@@ -836,13 +869,13 @@ class ModelClientPool:
         cls._provider_pools[provider_name] = ProviderPool(provider_name, client_class)
 
     @classmethod
-    def add_accounts(cls, provider_name: str, accounts: list[dict]):
+    async def add_accounts(cls, provider_name: str, accounts: list[dict]):
         """添加账号"""
         pool = cls._provider_pools.get(provider_name)
         if pool:
-            rpm = config.Config.get_provider_rpm_limit(provider_name)
-            provider_config = config.Config.get_providers().get(provider_name, {})
-            policy = get_effective_provider_policy_sync(provider_name)
+            rpm = await config.Config.get_provider_rpm_limit(provider_name)
+            provider_config = (await config.Config.get_providers()).get(provider_name, {})
+            policy = await get_effective_provider_policy(provider_name)
             provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({
                 "rate_limit": provider_config.get("rate_limit", {}),
@@ -861,15 +894,29 @@ class ModelClientPool:
         """根据 (provider, model_id) 查上游真实 id；找不到返回 model_id 本身。"""
         return cls._model_upstream_map.get((provider_name, model_id), model_id)
 
+    @staticmethod
+    def _provider_model_mapping(model: dict) -> tuple[str, str]:
+        upstream_id = (model.get("upstream_model_id") or model.get("id") or "").strip()
+        model_id = (model.get("model_id") or model.get("id") or upstream_id).strip()
+        return upstream_id, model_id or upstream_id
+
     @classmethod
     async def initialize(cls):
         """初始化"""
         for pool in cls._provider_pools.values():
             await pool.restore_cooldowns()
-        tasks = [pool.init_all() for pool in cls._provider_pools.values()]
-        asyncio.gather(*tasks)
-        for provider_pool in cls._provider_pools.values():
-            await provider_pool.event.wait()
+        init_tasks = [asyncio.create_task(pool.init_all()) for pool in cls._provider_pools.values()]
+        wait_tasks = [asyncio.create_task(pool.event.wait()) for pool in cls._provider_pools.values()]
+        if wait_tasks:
+            done, pending = await asyncio.wait(wait_tasks, timeout=30)
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with suppress(asyncio.CancelledError):
+                    await task
+            if pending:
+                ready = len(done)
+                logger.warning(f"账号池初始化等待超时: {ready}/{len(wait_tasks)} 个渠道已就绪，继续启动")
 
         await cls.refresh_models()
         logger.info(f"模型初始化完成，加载 {len(cls._models)} 个模型")
@@ -893,7 +940,7 @@ class ModelClientPool:
             try:
                 now = time.time()
                 for provider_name in list(cls._provider_pools.keys()):
-                    interval_minutes = config.Config.get_provider_check_interval(provider_name)
+                    interval_minutes = await config.Config.get_provider_check_interval(provider_name)
                     if now - last_check.get(provider_name, 0) < interval_minutes * 60:
                         continue
                     last_check[provider_name] = now
@@ -985,11 +1032,57 @@ class ModelClientPool:
             cls._check_task = None
 
     @classmethod
-    def _apply_group_member_min_tokens(cls, item: dict, members: list[str]) -> None:
+    def _metadata_for_model(cls, model_id: str, by_id: dict, groups_by_id: dict, default: dict) -> tuple[dict, bool]:
+        metadata = {**FALLBACK_DEFAULT_MODEL_METADATA, **(default or {})}
+        record = by_id.get(model_id) or groups_by_id.get(model_id)
+        if not record:
+            return metadata, True
+        metadata.update({k: v for k, v in record.items() if k != "model_id"})
+        return metadata, False
+
+    @classmethod
+    def _apply_metadata_from_indices(cls, item: dict, by_id: dict, groups_by_id: dict, default: dict) -> bool:
+        metadata, is_default_only = cls._metadata_for_model(item.get("id"), by_id, groups_by_id, default)
+        for key, value in metadata.items():
+            if item.get(key) is None:
+                item[key] = value
+        if "multimodal" not in item and "input_modalities" in item:
+            item["multimodal"] = item["input_modalities"]
+        return not is_default_only
+
+    @classmethod
+    def _groups_index_from_loaded_data(cls, by_id: dict, default: dict, enabled_groups: dict) -> dict:
+        try:
+            default_max = int(default.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            default_max = 0
+        groups_by_id: dict = {}
+        group_names = set(enabled_groups or {})
+        for name, group in (enabled_groups or {}).items():
+            best_record = None
+            best_max = None
+            members = [m for m in group.get("models", []) if isinstance(m, str) and m and m not in group_names]
+            for member in members:
+                record = by_id.get(member)
+                if not record:
+                    continue
+                try:
+                    eff = int(record.get("max_tokens") or default_max or 0)
+                except (TypeError, ValueError):
+                    eff = default_max
+                if best_record is None or eff < best_max:
+                    best_record = record
+                    best_max = eff
+            if best_record is not None:
+                groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
+        return groups_by_id
+
+    @classmethod
+    def _apply_group_member_min_tokens_from_indices(cls, item: dict, members: list[str], by_id: dict, groups_by_id: dict, default: dict) -> None:
         for field in ("max_tokens", "max_context_tokens"):
             values = []
             for member in members:
-                metadata, _ = get_model_metadata(member)
+                metadata, _ = cls._metadata_for_model(member, by_id, groups_by_id, default)
                 try:
                     value = int(metadata.get(field) or 0)
                 except (TypeError, ValueError):
@@ -1000,10 +1093,39 @@ class ModelClientPool:
                 item[field] = min(values)
 
     @classmethod
-    def _build_models_from_routes(cls) -> list[dict]:
+    async def _apply_group_member_min_tokens(cls, item: dict, members: list[str]) -> None:
+        for field in ("max_tokens", "max_context_tokens"):
+            values = []
+            for member in members:
+                metadata, _ = await get_model_metadata(member)
+                try:
+                    value = int(metadata.get(field) or 0)
+                except (TypeError, ValueError):
+                    value = 0
+                if value > 0:
+                    values.append(value)
+            if values:
+                item[field] = min(values)
+
+    @classmethod
+    async def _build_models_from_routes(cls) -> list[dict]:
         model_list: list[dict] = []
+        default = await PostgresClient.get_model_metadata_default() or {}
+        metadata_items = await PostgresClient.list_model_metadata() or []
+        by_id = {
+            (m.get("model_id") or m.get("id")): m
+            for m in metadata_items
+            if isinstance(m, dict) and (m.get("model_id") or m.get("id"))
+        }
+        all_groups = await config.Config.get_model_groups()
+        enabled_groups = {
+            name: group for name, group in (all_groups or {}).items()
+            if isinstance(group, dict) and group.get("enabled", True) and isinstance(group.get("models"), list) and group.get("models")
+        }
+        groups_by_id = cls._groups_index_from_loaded_data(by_id, default, enabled_groups)
+
         for model_id in cls._model_routes:
-            if not has_explicit_metadata(model_id):
+            if model_id not in by_id:
                 continue
             item = {
                 "id": model_id,
@@ -1011,13 +1133,15 @@ class ModelClientPool:
                 "created": int(time.time()),
                 "owned_by": "model-api",
             }
-            apply_model_metadata(None, item)
+            cls._apply_metadata_from_indices(item, by_id, groups_by_id, default)
             model_list.append(item)
 
-        for group_name, group in config.Config.get_enabled_model_groups().items():
-            if group_name in cls._model_routes or not has_explicit_metadata(group_name):
+        group_names = set(enabled_groups)
+        for group_name, group in enabled_groups.items():
+            if group_name in cls._model_routes or group_name not in groups_by_id:
                 continue
-            members = [m for m in config.Config.get_model_group_models(group_name) if has_explicit_metadata(m) and cls._model_routes.get(m)]
+            group_models = [m for m in group.get("models", []) if isinstance(m, str) and m and m not in group_names]
+            members = [m for m in group_models if m in by_id and cls._model_routes.get(m)]
             if not members:
                 continue
             item = {
@@ -1028,38 +1152,73 @@ class ModelClientPool:
                 "type": "model_group",
                 "models": members,
             }
-            remark = config.Config.get_model_group_remark(group_name)
+            remark = str(group.get("remark") or group.get("display_name") or "").strip()
             if remark:
                 item["remark"] = remark
                 item["name"] = remark
-            apply_model_metadata(None, item)
-            cls._apply_group_member_min_tokens(item, members)
+            cls._apply_metadata_from_indices(item, by_id, groups_by_id, default)
+            cls._apply_group_member_min_tokens_from_indices(item, members, by_id, groups_by_id, default)
             model_list.append(item)
         return model_list
 
     @classmethod
-    def rebuild_model_response_cache(cls) -> None:
-        cls._models = cls._build_models_from_routes()
+    async def rebuild_model_response_cache(cls) -> None:
+        cls._models = await cls._build_models_from_routes()
 
     @classmethod
-    def get_models_response(cls) -> dict:
-        """获取 OpenAI 格式模型列表"""
-        cls.rebuild_model_response_cache()
+    async def get_models_response(cls) -> dict:
+        """获取 OpenAI 格式模型列表。列表由 refresh/rebuild 路径维护，请求时不做重建。"""
         return {
             "object": "list",
-            "data": cls._models
+            "data": [dict(m) for m in cls._models]
         }
 
     @classmethod
-    def get_admin_models_response(cls) -> dict:
-        cls.rebuild_model_response_cache()
+    async def get_admin_models_response(cls) -> dict:
         return {
             "object": "list",
             "data": [
                 m for m in cls._models
-                if not (m.get("type") == "model_group" and config.Config.model_group_hidden_in_admin(m.get("id")))
+                if not (m.get("type") == "model_group" and await config.Config.model_group_hidden_in_admin(m.get("id")))
             ]
         }
+
+    @classmethod
+    async def get_admin_model_route_options(cls, enabled_groups: dict | None = None) -> list[dict]:
+        """轻量管理端模型选项：只用于路由/分组配置，不重建 /v1/models 元数据缓存。"""
+        options: list[dict] = []
+        for model_id in sorted(cls._model_routes):
+            if not model_id:
+                continue
+            options.append({
+                "id": model_id,
+                "object": "model",
+                "owned_by": "model-api",
+            })
+
+        groups = enabled_groups if enabled_groups is not None else await config.Config.get_enabled_model_groups()
+        route_model_ids = set(cls._model_routes)
+        for group_name, group in sorted((groups or {}).items()):
+            if not group_name or group_name in route_model_ids:
+                continue
+            if not isinstance(group, dict) or group.get("hidden_in_admin") or group.get("extra_cache"):
+                continue
+            members = [m for m in group.get("models", []) if isinstance(m, str) and m in route_model_ids]
+            if not members:
+                continue
+            item = {
+                "id": group_name,
+                "object": "model",
+                "owned_by": "model-group",
+                "type": "model_group",
+                "models": members,
+            }
+            remark = str(group.get("remark") or group.get("display_name") or "").strip()
+            if remark:
+                item["remark"] = remark
+                item["name"] = remark
+            options.append(item)
+        return options
 
     @classmethod
     def get_model_routes(cls, model_id: str) -> list[dict]:
@@ -1116,13 +1275,16 @@ class ModelClientPool:
 
         upstream_models = []
         for model in models:
-            upstream_id = (model.get("id") or "").strip()
+            upstream_id, public_model_id = cls._provider_model_mapping(model)
             if not upstream_id:
                 continue
-            current_model_id = tracked_map.get(upstream_id, upstream_id)
+            current_model_id = tracked_map.get(upstream_id)
+            if current_model_id is None or current_model_id == upstream_id:
+                current_model_id = public_model_id
             upstream_models.append({
                 "upstream_model_id": upstream_id,
-                "name": model.get("name") or upstream_id,
+                "model_id": public_model_id,
+                "name": model.get("name") or public_model_id or upstream_id,
                 "tracked": upstream_id in tracked_map,
                 "current_model_id": current_model_id,
                 "raw": model.get("raw"),
@@ -1145,50 +1307,62 @@ class ModelClientPool:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
 
     @classmethod
-    async def refresh_models(cls):
+    async def refresh_models(cls, sync_upstream: bool = True):
         """刷新所有模型列表。
 
         语义：
-        1. 每个 auto_update_models=True 的渠道：拉上游，信任渠道模型列表，将新 upstream 自动加入 provider_models。
+        1. sync_upstream=True 时，每个 auto_update_models=True 的渠道：拉上游，信任渠道模型列表，将新 upstream 自动加入 provider_models。
         2. 从 provider_models 全表重建运行时 _model_routes。
         3. /v1/models 响应只从 routes 中返回有显式 model_metadata 的模型。
         """
-        for provider_name in cls.get_provider_names():
-            pool = cls.get_provider_pool(provider_name)
-            if not pool or not pool.clients:
-                continue
-
-            any_provider = pool.clients[0].provider
-            if not getattr(any_provider, "auto_update_models", True):
-                logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
-                continue
-
-            try:
-                client = await pool.get_initialized_provider()
-                if client is None:
-                    logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
+        if sync_upstream:
+            for provider_name in cls.get_provider_names():
+                pool = cls.get_provider_pool(provider_name)
+                if not pool or not pool.clients:
                     continue
-                upstream = await client.fetch_upstream_model_list()
-            except Exception:
-                logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
-                continue
 
-            upstream_ids = {(m.get("id") or "").strip() for m in upstream if m.get("id")}
-            upstream_ids.discard("")
-            existing = await PostgresClient.list_provider_models(provider_name)
-            existing_ids = {r["upstream_model_id"] for r in existing}
-            to_add = upstream_ids - existing_ids
-            to_remove = existing_ids - upstream_ids
+                any_provider = pool.clients[0].provider
+                if not getattr(any_provider, "auto_update_models", True):
+                    logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
+                    continue
 
-            for uid in to_add:
-                await PostgresClient.upsert_provider_model(provider_name, uid, uid)
-            for uid in to_remove:
-                await PostgresClient.delete_provider_model(provider_name, uid)
+                try:
+                    client = await pool.get_initialized_provider()
+                    if client is None:
+                        logger.info(f"{provider_name} 没有可用账号，跳过模型刷新")
+                        continue
+                    upstream = await client.fetch_upstream_model_list()
+                except Exception:
+                    logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
+                    continue
 
-            logger.debug(
-                f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
-                f"新增 {len(to_add)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
-            )
+                upstream_map = {}
+                for model in upstream:
+                    upstream_id, public_model_id = cls._provider_model_mapping(model)
+                    if upstream_id:
+                        upstream_map[upstream_id] = public_model_id
+                upstream_ids = set(upstream_map)
+                existing = await PostgresClient.list_provider_models(provider_name)
+                existing_map = {r["upstream_model_id"]: r["model_id"] for r in existing}
+                existing_ids = set(existing_map)
+                to_add = upstream_ids - existing_ids
+                to_remove = existing_ids - upstream_ids
+                to_update = {
+                    uid for uid in (upstream_ids & existing_ids)
+                    if existing_map.get(uid) == uid
+                    and upstream_map.get(uid) != uid
+                    and upstream_map.get(uid) in existing_ids
+                }
+
+                for uid in to_add | to_update:
+                    await PostgresClient.upsert_provider_model(provider_name, uid, upstream_map[uid])
+                for uid in to_remove:
+                    await PostgresClient.delete_provider_model(provider_name, uid)
+
+                logger.debug(
+                    f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
+                    f"新增 {len(to_add)} 个，更新映射 {len(to_update)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
+                )
 
         rows = await PostgresClient.list_provider_models(None)
         routes: dict[str, list[dict]] = {}
@@ -1201,6 +1375,11 @@ class ModelClientPool:
             routes.setdefault(model_id, []).append({
                 "provider": provider,
                 "upstream_model_id": upstream_model_id,
+                "max_tokens": int(r.get("max_tokens") or 0),
+                "thinking_mode": r.get("thinking_mode") or "",
+                "thinking_max_tokens": int(r.get("thinking_max_tokens") or r.get("max_thinking_tokens") or 0),
+                "max_thinking_tokens": int(r.get("max_thinking_tokens") or r.get("thinking_max_tokens") or 0),
+                "extra_config": r.get("extra_config") if isinstance(r.get("extra_config"), dict) else {},
             })
             if provider not in by_model.setdefault(model_id, []):
                 by_model[model_id].append(provider)
@@ -1209,17 +1388,17 @@ class ModelClientPool:
         cls._model_routes = routes
         cls._model_providers = by_model
         cls._model_upstream_map = upstream_map
-        cls.rebuild_model_response_cache()
+        await cls.rebuild_model_response_cache()
 
     @classmethod
     async def clean_message(cls):
-        providers_config = config.Config.get_providers()
+        providers_config = await config.Config.get_providers()
         clean_task = []
         for provider_name, provider_config in providers_config.items():
             if not provider_config.get("enabled", True):
                 continue
 
-            clear_config = config.Config.get_provider_clear_conversation_config(provider_name)
+            clear_config = await config.Config.get_provider_clear_conversation_config(provider_name)
             if not clear_config.get("enabled", False):
                 continue
 
@@ -1236,7 +1415,7 @@ class ModelClientPool:
             policy = get_effective_provider_policy_sync(provider_name)
             limit = int(policy.get("model_tpm") or 0)
             if limit <= 0:
-                cfg = config.Config.get_providers().get(provider_name, {})
+                cfg = (await config.Config.get_providers()).get(provider_name, {})
                 limit = int(cfg.get("rate_limit", {}).get("tpm_per_model", 0) or 0)
             if limit > 0:
                 limits.append(limit)
@@ -1300,8 +1479,8 @@ class ModelClientPool:
 
     @classmethod
     def _score_enabled(cls, provider_name: str) -> bool:
-        provider_config = config.Config.get_providers().get(provider_name, {})
-        return provider_config.get("type") == "custom" or provider_config.get("custom_channel") is True
+        pool = cls._provider_pools.get(provider_name)
+        return bool(pool and pool.client_class.__name__ == "CustomProvider")
 
     @classmethod
     def get_channel_score(cls, provider_name: str) -> float:
@@ -1413,9 +1592,10 @@ class ModelClientPool:
         return candidates[-1]
 
     @classmethod
-    def _candidate_models(cls, model_id: str, route: dict | None = None) -> list[str]:
-        if config.Config.is_model_group(model_id):
-            return [m for m in config.Config.get_model_group_models(model_id) if has_explicit_metadata(m) and cls._model_routes.get(m)]
+    async def _candidate_models(cls, model_id: str, route: dict | None = None) -> list[str]:
+        if await config.Config.is_model_group(model_id):
+            group_models = await config.Config.get_model_group_models(model_id)
+            return [m for m in group_models if await has_explicit_metadata(m) and cls._model_routes.get(m)]
         return [model_id]
 
     @classmethod
@@ -1442,6 +1622,117 @@ class ModelClientPool:
         return [{"provider": provider, "account": (route.get("account") or route.get("username") or "").strip()}]
 
     @classmethod
+    def _operation_spec(cls, operation: str | None) -> dict | None:
+        if not operation or operation == "chat":
+            return None
+        return _MEDIA_OPERATION_CONFIG.get(operation)
+
+    @classmethod
+    def _provider_supports_operation(cls, provider: BaseProvider, provider_name: str, operation: str | None) -> bool:
+        spec = cls._operation_spec(operation)
+        if not spec:
+            return True
+        method_name = spec["method"]
+        provider_method = getattr(type(provider), method_name, None)
+        base_method = getattr(BaseProvider, method_name, None)
+        return provider_method is not None and provider_method is not base_method
+
+    @staticmethod
+    def _metadata_allows_operation(metadata: dict | None, operation: str | None) -> bool:
+        if not operation or operation == "chat":
+            return True
+        spec = _MEDIA_OPERATION_CONFIG.get(operation)
+        if not spec:
+            return True
+        metadata = metadata or {}
+        output_modalities = metadata.get("output_modalities")
+        if isinstance(output_modalities, list) and output_modalities:
+            return spec["modality"] in output_modalities
+        return True
+
+    @classmethod
+    async def _route_supports_operation(cls, model_route: dict, routed_model: str, operation: str | None) -> bool:
+        spec = cls._operation_spec(operation)
+        if not spec:
+            return True
+        extra = model_route.get("extra_config") if isinstance(model_route.get("extra_config"), dict) else {}
+        modalities = extra.get("output_modalities") or extra.get("modalities")
+        if isinstance(modalities, list) and modalities and spec["modality"] not in modalities:
+            return False
+        metadata, is_default_only = await get_model_metadata(routed_model)
+        return True if is_default_only else cls._metadata_allows_operation(metadata, operation)
+
+    @classmethod
+    def _format_skip_reasons(cls, reasons: dict[str, int], limit: int = 6) -> str:
+        labels = {
+            "no_model_route": "模型未配置 provider_models 路由",
+            "entry_provider_missing": "专用线路 provider 不在模型路由中",
+            "model_tpm_limited": "模型达到 TPM 限制",
+            "operation_mismatch": "output_modalities 不匹配当前媒体操作",
+            "group_provider_filtered": "模型组 provider 白/黑名单过滤",
+            "api_key_provider_filtered": "API Key provider 白/黑名单过滤",
+            "provider_quota_limited": "provider 模型配额不足",
+            "provider_pool_missing": "provider 未启用或账号池不存在",
+            "provider_method_missing": "provider 未实现媒体生成方法",
+            "system_model_unsupported": "provider 不支持该模型",
+            "entry_account_mismatch": "专用线路账号不匹配",
+            "excluded_account": "账号已在重试中排除",
+            "account_unavailable": "账号限流、冷却、未初始化或不可接收请求",
+            "candidate_score_zero": "候选账号权重或余量为 0",
+        }
+        items = [(key, count) for key, count in reasons.items() if count > 0]
+        if not items:
+            return ""
+        items.sort(key=lambda item: item[1], reverse=True)
+        return "；".join(f"{labels.get(key, key)} x{count}" for key, count in items[:limit])
+
+    @classmethod
+    def _media_unavailable_detail(cls, model_id: str, operation: str | None, reasons: dict[str, int], prefix: str | None = None) -> str:
+        if not operation or operation == "chat":
+            return prefix or f"模型 '{model_id}' 所有账号不可用"
+        spec = cls._operation_spec(operation) or {}
+        modality = spec.get("modality") or operation
+        reason_text = cls._format_skip_reasons(reasons)
+        base = prefix or f"模型 '{model_id}' 没有可用于 {operation} 的账号"
+        detail = f"{base}：已按 output_modalities={modality} 筛选"
+        if reason_text:
+            detail += f"；{reason_text}"
+        return detail
+
+    @classmethod
+    async def pick_operation_compatible_route(cls, model_id: str, routes: list[dict], operation: str | None) -> tuple[dict | None, list[str]]:
+        if not routes or not cls._operation_spec(operation):
+            return (routes[0] if routes else None), []
+        diagnostics = []
+        for route in routes:
+            entries = cls._route_entries(route)
+            if not entries:
+                diagnostics.append(f"route {route.get('id') or '*'} 无有效 provider entry")
+                continue
+            route_reasons = []
+            for entry in entries:
+                provider = entry.get("provider")
+                matched_model_routes = [r for r in (cls._model_routes.get(model_id) or []) if r.get("provider") == provider]
+                if not matched_model_routes:
+                    route_reasons.append(f"{provider}: 模型未配置到该 provider")
+                    continue
+                operation_routes = [r for r in matched_model_routes if await cls._route_supports_operation(r, model_id, operation)]
+                if not operation_routes:
+                    route_reasons.append(f"{provider}: output_modalities 不匹配 {operation}")
+                    continue
+                pool = cls._provider_pools.get(provider)
+                if not pool or not pool.clients:
+                    route_reasons.append(f"{provider}: provider 未启用或无账号")
+                    continue
+                if not any(cls._provider_supports_operation(c.provider, provider, operation) for c in pool.clients):
+                    method = (cls._operation_spec(operation) or {}).get("method") or operation
+                    route_reasons.append(f"{provider}: provider 未实现 {method}")
+                    continue
+                return route, diagnostics
+            diagnostics.append(f"route {route.get('id') or '*'} 跳过：" + "；".join(route_reasons))
+        return None, diagnostics
+
+    @classmethod
     async def _get_available_client_with_provider(
         cls,
         model_id: str,
@@ -1449,71 +1740,97 @@ class ModelClientPool:
         messages: list[dict] | None = None,
         route: dict | None = None,
         api_key: str | None = None,
+        operation: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
-        candidate_models = cls._candidate_models(model_id, route)
-        strategy = config.Config.get_model_group_strategy(model_id) if config.Config.is_model_group(model_id) else "sequential"
+        is_group = await config.Config.is_model_group(model_id)
+        candidate_models = await cls._candidate_models(model_id, route)
+        strategy = await config.Config.get_model_group_strategy(model_id) if is_group else "sequential"
         start_idx = cls._pick_start_index(strategy, len(candidate_models))
         ordered_candidates = list(candidate_models[start_idx:] + candidate_models[:start_idx])
         if strategy == "random_all":
             random.shuffle(ordered_candidates)
         route_entries = cls._route_entries(route)
-        route_type = "route" if route else ("model_group" if config.Config.is_model_group(model_id) else "smart")
+        route_type = "route" if route else ("model_group" if is_group else "smart")
 
         if not candidate_models:
             raise HTTPException(status_code=400, detail=f"模型 `{model_id}` 不存在或模型组为空")
 
         group_whitelist, group_blacklist = (set(), set())
-        if config.Config.is_model_group(model_id):
-            group_whitelist, group_blacklist = config.Config.get_model_group_provider_filter(model_id)
+        if is_group:
+            group_whitelist, group_blacklist = await config.Config.get_model_group_provider_filter(model_id)
 
-        key_whitelist, key_blacklist = config.Config.get_api_key_provider_filter(api_key)
+        key_whitelist, key_blacklist = await config.Config.get_api_key_provider_filter(api_key)
 
-        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str]]:
+        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str], dict[str, int]]:
             entry_provider = entry.get("provider") if entry else None
             entry_account = entry.get("account") if entry else None
             candidates = []
             tpm_limited_models = []
+            skip_reasons: dict[str, int] = defaultdict(int)
             for routed_model in ordered_candidates:
                 routes = cls._model_routes.get(routed_model) or []
                 if not routes:
+                    skip_reasons["no_model_route"] += 1
                     continue
                 if entry_provider and not any(route.get("provider") == entry_provider for route in routes):
+                    skip_reasons["entry_provider_missing"] += 1
                     continue
                 if not await cls._model_tpm_available(routed_model):
                     tpm_limited_models.append(routed_model)
+                    skip_reasons["model_tpm_limited"] += 1
                     continue
 
                 for model_route in routes:
+                    if not await cls._route_supports_operation(model_route, routed_model, operation):
+                        skip_reasons["operation_mismatch"] += 1
+                        continue
                     provider_name = model_route.get("provider")
                     upstream_model_id = model_route.get("upstream_model_id") or routed_model
                     if entry_provider and provider_name != entry_provider:
                         continue
                     if group_whitelist and provider_name not in group_whitelist:
+                        skip_reasons["group_provider_filtered"] += 1
                         continue
                     if group_blacklist and provider_name in group_blacklist:
+                        skip_reasons["group_provider_filtered"] += 1
                         continue
                     if key_whitelist and provider_name not in key_whitelist:
+                        skip_reasons["api_key_provider_filtered"] += 1
                         continue
                     if key_blacklist and provider_name in key_blacklist:
+                        skip_reasons["api_key_provider_filtered"] += 1
                         continue
                     if not cls._model_provider_quota_available(routed_model, provider_name):
+                        skip_reasons["provider_quota_limited"] += 1
                         continue
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
+                        skip_reasons["provider_pool_missing"] += 1
                         continue
 
                     for account_client in pool.clients:
+                        if not cls._provider_supports_operation(account_client.provider, provider_name, operation):
+                            skip_reasons["provider_method_missing"] += 1
+                            continue
+                        supports_system_model = getattr(account_client.provider, "supports_system_model", None)
+                        if supports_system_model and not supports_system_model(routed_model):
+                            skip_reasons["system_model_unsupported"] += 1
+                            continue
                         if entry_account and account_client.username != entry_account:
+                            skip_reasons["entry_account_mismatch"] += 1
                             continue
                         if (provider_name, account_client.username) in exclude_accounts:
+                            skip_reasons["excluded_account"] += 1
                             continue
                         if not await account_client.can_accept(routed_model, messages):
+                            skip_reasons["account_unavailable"] += 1
                             continue
 
                         route_info = cls._candidate_weight(provider_name, account_client, routed_model)
                         if route_info["score"] <= 0:
+                            skip_reasons["candidate_score_zero"] += 1
                             continue
                         if route:
                             route_info["score"] = account_client.weight / (1 + max(0, account_client.priority))
@@ -1525,6 +1842,11 @@ class ModelClientPool:
                             "public_model_id": routed_model,
                             "upstream_model_id": upstream_model_id,
                             "route_type": route_type,
+                            "operation": operation or "chat",
+                            "max_tokens": int((entry or {}).get("max_tokens") or route_info.get("max_tokens") or 0),
+                            "thinking_mode": (entry or {}).get("thinking_mode") or route_info.get("thinking_mode") or "",
+                            "thinking_max_tokens": int((entry or {}).get("thinking_max_tokens") or (entry or {}).get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or 0),
+                            "max_thinking_tokens": int((entry or {}).get("max_thinking_tokens") or (entry or {}).get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or 0),
                         })
                         if route:
                             route_info["route_id"] = route.get("id")
@@ -1537,7 +1859,7 @@ class ModelClientPool:
                             "upstream_model_id": upstream_model_id,
                             "route_info": route_info,
                         })
-            return candidates, tpm_limited_models
+            return candidates, tpm_limited_models, dict(skip_reasons)
 
         async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
             while candidates:
@@ -1553,24 +1875,28 @@ class ModelClientPool:
             return None
 
         if route:
+            merged_reasons: dict[str, int] = defaultdict(int)
             for entry in route_entries:
-                candidates, _ = await collect_candidates(entry)
+                candidates, _, reasons = await collect_candidates(entry)
+                for key, count in reasons.items():
+                    merged_reasons[key] += count
                 reserved = await reserve_from_candidates(candidates)
                 if reserved:
                     return reserved
             entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
-            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 专用线路不可用: {entries_desc}")
+            prefix = f"模型 '{model_id}' 专用线路不可用: {entries_desc}"
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons), prefix))
 
-        candidates, tpm_limited_models = await collect_candidates()
+        candidates, tpm_limited_models, reasons = await collect_candidates()
         if not candidates:
             if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
-            raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 所有账号不可用")
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
 
         reserved = await reserve_from_candidates(candidates)
         if reserved:
             return reserved
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation)
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
@@ -1594,15 +1920,17 @@ class ModelClientPool:
         messages: list[dict] | None = None,
         route: dict | None = None,
         api_key: str | None = None,
+        operation: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型客户端并保留账号并发占用，调用方需 release"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation)
 
     @classmethod
-    def get_model_group_available_members(cls, model_id: str) -> list[str]:
-        if not config.Config.is_model_group(model_id):
+    async def get_model_group_available_members(cls, model_id: str) -> list[str]:
+        if not await config.Config.is_model_group(model_id):
             return []
-        return [m for m in config.Config.get_model_group_models(model_id) if has_explicit_metadata(m) and cls._model_routes.get(m)]
+        group_models = await config.Config.get_model_group_models(model_id)
+        return [m for m in group_models if await has_explicit_metadata(m) and cls._model_routes.get(m)]
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:
