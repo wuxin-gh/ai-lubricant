@@ -9,7 +9,13 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from message_utils import generate_completion_id, openai_messages_to_responses_payload, responses_to_openai_response, responses_usage_to_openai_usage
+from message_utils import (
+    generate_completion_id,
+    openai_messages_to_anthropic_messages,
+    openai_messages_to_responses_payload,
+    responses_to_openai_response,
+    responses_usage_to_openai_usage,
+)
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 
 
@@ -818,23 +824,17 @@ class CustomProvider(BaseProvider):
         return payload
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
-        system_parts = []
-        messages = []
-        for msg in payload.get("messages", []):
-            role = msg.get("role")
-            content = msg.get("content", "")
-            if role == "system":
-                system_parts.append(content)
-            elif role in ("user", "assistant"):
-                if role == "assistant" and msg.get("reasoning_content"):
-                    blocks = [{"type": "thinking", "thinking": msg.get("reasoning_content", ""), "signature": ""}]
-                    if content:
-                        blocks.append({"type": "text", "text": content})
-                    messages.append({"role": role, "content": blocks})
-                else:
-                    messages.append({"role": role, "content": content})
-            elif role == "tool":
-                messages.append({"role": "user", "content": str(content)})
+        try:
+            system_parts, messages = openai_messages_to_anthropic_messages(payload.get("messages", []))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail={
+                "error": {
+                    "message": str(e),
+                    "type": "invalid_request_error",
+                    "code": "invalid_message_content",
+                    "param": "messages",
+                }
+            }) from e
 
         data = {
             "model": payload.get("model"),

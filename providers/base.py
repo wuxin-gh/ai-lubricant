@@ -23,6 +23,7 @@ from message_utils import (
     _merge_tool_calls,
     convert_stream_to_responses,
     openai_to_responses_response,
+    openai_content_to_text,
 )
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content, find_tool_call_start, extract_complete_tool_calls
 from limits import ProviderLimitState
@@ -887,7 +888,7 @@ class BaseProvider(ABC):
         # 找到最后一条 role=user 的消息
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content", "")
+                content = openai_content_to_text(msg.get("content", ""))
                 if tools_prompt:
                     return (
                         f"{MESSAGE_TAG_GUIDE}\n\n"

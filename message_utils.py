@@ -18,13 +18,242 @@ The conversation below is serialized with XML-style tags:
 </message_format>"""
 
 
+def _safe_image_url_preview(url: str) -> str:
+    if not url:
+        return ""
+    if url.startswith("data:"):
+        header = url.split(",", 1)[0]
+        return f"{header},..."
+    return url
+
+
+def _data_url_to_media_and_data(url: str) -> tuple[str, str]:
+    header, sep, data = url.partition(",")
+    if not sep:
+        raise ValueError("Invalid OpenAI image_url data URL: missing comma separator")
+    if not header.startswith("data:") or ";base64" not in header:
+        raise ValueError("Invalid OpenAI image_url data URL: expected data:<media_type>;base64,<data>")
+    media_type = header[5:].split(";", 1)[0]
+    if not media_type.startswith("image/"):
+        raise ValueError(f"Unsupported OpenAI image_url data media type: {media_type or 'unknown'}")
+    if not data:
+        raise ValueError("Invalid OpenAI image_url data URL: empty base64 data")
+    return media_type, data
+
+
+def _openai_image_url_value(image_url) -> str:
+    if isinstance(image_url, str):
+        return image_url
+    if isinstance(image_url, dict):
+        return str(image_url.get("url") or "")
+    return ""
+
+
+def openai_image_url_to_anthropic_source(image_url) -> dict:
+    """将 OpenAI Chat image_url part 转换为 Anthropic image source。"""
+    url = _openai_image_url_value(image_url)
+    if not url:
+        raise ValueError("OpenAI image_url content part is missing image_url.url")
+    if url.startswith("http://") or url.startswith("https://"):
+        return {"type": "url", "url": url}
+    if url.startswith("data:"):
+        media_type, data = _data_url_to_media_and_data(url)
+        return {"type": "base64", "media_type": media_type, "data": data}
+    raise ValueError(f"Unsupported OpenAI image_url scheme: {_safe_image_url_preview(url)}")
+
+
+def _openai_content_part_text(item: dict, *, include_image_urls: bool) -> str:
+    item_type = item.get("type")
+    if item_type in ("input_text", "output_text", "text"):
+        return str(item.get("text") or "")
+    if item_type == "image_url":
+        if not include_image_urls:
+            return ""
+        url = _openai_image_url_value(item.get("image_url"))
+        preview = _safe_image_url_preview(url)
+        return f"[image_url: {preview}]" if preview else "[image_url]"
+    if item_type == "input_image":
+        if not include_image_urls:
+            return ""
+        url = str(item.get("image_url") or item.get("url") or "")
+        preview = _safe_image_url_preview(url)
+        return f"[input_image: {preview}]" if preview else "[input_image]"
+    if item.get("text") is not None:
+        return str(item.get("text") or "")
+    if item.get("content") is not None:
+        return openai_content_to_text(item.get("content"), include_image_urls=include_image_urls)
+    return _json_dumps_compact(item)
+
+
+def openai_content_to_text(content, *, include_image_urls: bool = True) -> str:
+    """把 OpenAI Chat/Responses-ish content 降级为文本，避免 list/dict repr 污染 prompt。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = _openai_content_part_text(item, include_image_urls=include_image_urls)
+                if text:
+                    parts.append(text)
+            elif item is not None:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return _openai_content_part_text(content, include_image_urls=include_image_urls)
+    return str(content)
+
+
+def _require_openai_content_part_dict(item, index: int) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError(f"OpenAI content part at index {index} must be an object")
+    if not item.get("type"):
+        raise ValueError(f"OpenAI content part at index {index} is missing type")
+    return item
+
+
+def openai_content_to_anthropic_blocks(content, *, role: str = "user") -> list[dict]:
+    """将 OpenAI Chat content string/list 显式转换为 Anthropic content blocks。"""
+    if content is None or content == "":
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return [{"type": "text", "text": str(content)}]
+
+    blocks: list[dict] = []
+    for idx, raw_item in enumerate(content):
+        if isinstance(raw_item, str):
+            blocks.append({"type": "text", "text": raw_item})
+            continue
+        item = _require_openai_content_part_dict(raw_item, idx)
+        item_type = item.get("type")
+        if item_type in ("text", "input_text", "output_text"):
+            blocks.append({"type": "text", "text": str(item.get("text") or "")})
+        elif item_type == "image_url":
+            if role != "user":
+                raise ValueError("OpenAI image_url content parts can only be converted for user messages")
+            blocks.append({"type": "image", "source": openai_image_url_to_anthropic_source(item.get("image_url"))})
+        else:
+            raise ValueError(f"Unsupported OpenAI content part type for Anthropic conversion: {item_type}")
+    return blocks
+
+
+def _parse_openai_tool_arguments(arguments, tool_name: str):
+    if arguments is None or arguments == "":
+        return {}
+    if isinstance(arguments, dict):
+        return arguments
+    if not isinstance(arguments, str):
+        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} must be a JSON object")
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} are not valid JSON") from e
+    if not isinstance(parsed, dict):
+        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} must decode to a JSON object")
+    return parsed
+
+
+def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]:
+    """将 OpenAI assistant tool_calls 转换为 Anthropic tool_use blocks。"""
+    blocks: list[dict] = []
+    for tool_call in tool_calls or []:
+        if not isinstance(tool_call, dict):
+            raise ValueError("OpenAI tool_calls entries must be objects")
+        function = tool_call.get("function") or {}
+        if not isinstance(function, dict):
+            raise ValueError("OpenAI tool_call.function must be an object")
+        name = function.get("name") or ""
+        if not name:
+            raise ValueError("OpenAI tool_call.function.name is required")
+        blocks.append({
+            "type": "tool_use",
+            "id": tool_call.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
+            "name": name,
+            "input": _parse_openai_tool_arguments(function.get("arguments"), name),
+        })
+    return blocks
+
+
+def openai_tool_message_to_anthropic_block(message: dict) -> dict:
+    """将 OpenAI role=tool 消息转换为 Anthropic tool_result block。"""
+    tool_call_id = message.get("tool_call_id") or message.get("id")
+    if not tool_call_id:
+        raise ValueError("OpenAI tool message is missing tool_call_id")
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_call_id,
+        "content": openai_content_to_text(message.get("content", "")),
+    }
+
+
+def _openai_system_content_to_text(content) -> str:
+    if content is None or content == "":
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        content = [content]
+    if isinstance(content, list):
+        parts = []
+        for idx, raw_item in enumerate(content):
+            if isinstance(raw_item, str):
+                parts.append(raw_item)
+                continue
+            item = _require_openai_content_part_dict(raw_item, idx)
+            item_type = item.get("type")
+            if item_type in ("text", "input_text", "output_text"):
+                parts.append(str(item.get("text") or ""))
+            else:
+                raise ValueError(f"Unsupported OpenAI system content part type for Anthropic conversion: {item_type}")
+        return "\n".join([part for part in parts if part])
+    return str(content)
+
+
+def openai_messages_to_anthropic_messages(messages: list[dict]) -> tuple[list[str], list[dict]]:
+    """将 OpenAI Chat messages 显式转换为 Anthropic system parts 和 messages。"""
+    system_parts: list[str] = []
+    anthropic_messages: list[dict] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            raise ValueError("OpenAI messages entries must be objects")
+        role = msg.get("role") or "user"
+        content = msg.get("content", "")
+        if role in ("system", "developer"):
+            text = _openai_system_content_to_text(content)
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "tool":
+            anthropic_messages.append({"role": "user", "content": [openai_tool_message_to_anthropic_block(msg)]})
+            continue
+        if role not in ("user", "assistant"):
+            raise ValueError(f"Unsupported OpenAI message role for Anthropic conversion: {role}")
+
+        blocks: list[dict] = []
+        if role == "assistant" and msg.get("reasoning_content"):
+            blocks.append({"type": "thinking", "thinking": str(msg.get("reasoning_content") or ""), "signature": ""})
+        blocks.extend(openai_content_to_anthropic_blocks(content, role=role))
+        if role == "assistant" and msg.get("tool_calls"):
+            blocks.extend(openai_tool_calls_to_anthropic_blocks(msg.get("tool_calls") or []))
+        anthropic_messages.append({"role": role, "content": blocks if blocks else ""})
+    return system_parts, anthropic_messages
+
+
 def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
     """将多轮对话消息拼接成一条完整的对话上下文。"""
     if not messages:
         return tools_prompt
 
     if not tools_prompt and len(messages) == 1 and messages[0].get("role") == "user":
-        content = messages[0].get("content", "")
+        content = openai_content_to_text(messages[0].get("content", ""))
         if content:
             return content
 
@@ -41,7 +270,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
 
     for msg in messages:
         role = msg.get("role", "user")
-        content = msg.get("content", "")
+        content = openai_content_to_text(msg.get("content", ""))
         reasoning_content = ""
         if role == "assistant":
             reasoning_content = msg.get("reasoning_content") or msg.get("thinking") or ""
@@ -642,6 +871,54 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     return messages, kwargs
 
 
+def _openai_content_to_responses_parts(content, role: str) -> list[dict]:
+    text_type = "input_text" if role == "user" else "output_text"
+    if content is None or content == "":
+        return []
+    if isinstance(content, str):
+        return [{"type": text_type, "text": content}]
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return [{"type": text_type, "text": str(content)}]
+
+    parts: list[dict] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append({"type": text_type, "text": item})
+            continue
+        if not isinstance(item, dict):
+            if item is not None:
+                parts.append({"type": text_type, "text": str(item)})
+            continue
+        item_type = item.get("type")
+        if item_type in ("text", "input_text", "output_text"):
+            parts.append({"type": text_type, "text": str(item.get("text") or "")})
+        elif item_type == "image_url":
+            if role != "user":
+                parts.append({"type": text_type, "text": openai_content_to_text([item])})
+                continue
+            url = _openai_image_url_value(item.get("image_url"))
+            if url:
+                parts.append({"type": "input_image", "image_url": url})
+        elif item_type == "input_image":
+            if role != "user":
+                parts.append({"type": text_type, "text": openai_content_to_text([item])})
+                continue
+            url = item.get("image_url") or item.get("url")
+            part = {"type": "input_image"}
+            if url is not None:
+                part["image_url"] = url
+            if item.get("file_id") is not None:
+                part["file_id"] = item.get("file_id")
+            parts.append(part)
+        elif item.get("text") is not None or item.get("content") is not None:
+            parts.append({"type": text_type, "text": openai_content_to_text([item])})
+        else:
+            parts.append({"type": text_type, "text": _json_dumps_compact(item)})
+    return parts
+
+
 def openai_messages_to_responses_payload(model: str, messages: list[dict], stream: bool, kwargs: dict) -> dict:
     payload = {"model": model, "input": [], "stream": stream}
     instruction_parts = []
@@ -669,9 +946,12 @@ def openai_messages_to_responses_payload(model: str, messages: list[dict], strea
                     "arguments": function.get("arguments", ""),
                 })
         if content or role in ("user", "assistant"):
+            content_parts = _openai_content_to_responses_parts(content, role)
+            if not content_parts and role in ("user", "assistant"):
+                content_parts = [{"type": "input_text" if role == "user" else "output_text", "text": ""}]
             payload["input"].append({
                 "role": role,
-                "content": [{"type": "input_text" if role == "user" else "output_text", "text": _responses_text_from_content(content)}],
+                "content": content_parts,
             })
     if instruction_parts:
         payload["instructions"] = "\n".join(instruction_parts)
