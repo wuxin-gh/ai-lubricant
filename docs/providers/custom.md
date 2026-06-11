@@ -19,7 +19,7 @@ Custom 渠道是可配置的 OpenAI/Anthropic 兼容渠道，供管理端动态�
 - `custom_models`
 - `model_redirects` / `model_aliases`
 - `model_whitelist`
-- `supports_stream`
+- `upstream_stream`
 - `auto_update_models`
 - `test_model`
 - `advanced_headers`

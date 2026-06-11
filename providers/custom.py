@@ -9,7 +9,13 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from message_utils import generate_completion_id, openai_messages_to_responses_payload, responses_to_openai_response, responses_usage_to_openai_usage
+from message_utils import (
+    generate_completion_id,
+    openai_messages_to_responses_payload,
+    responses_to_openai_response,
+    responses_usage_to_openai_usage,
+    _merge_tool_calls,
+)
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 
 
@@ -60,7 +66,7 @@ class CustomProvider(BaseProvider):
         self.base_url = (kwargs.get("base_url") or "").rstrip("/")
         self.chat_path = kwargs.get("chat_path")
         self.models_path = kwargs.get("models_path") or "/v1/models"
-        self.supports_stream = kwargs.get("supports_stream", True)
+        self.upstream_stream = kwargs.get("upstream_stream", kwargs.get("supports_stream", True)) is not False
         self.auto_update_models = kwargs.get("auto_update_models", True)
         self.channel_remark = kwargs.get("remark", "")
         self.price_remark = kwargs.get("price_remark", "")
@@ -96,7 +102,7 @@ class CustomProvider(BaseProvider):
             "model": model_id,
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1,
-            "stream": False,
+            "stream": self.upstream_stream,
         }
         if self.protocol == "anthropic":
             payload = self._openai_request_to_anthropic(payload)
@@ -229,10 +235,15 @@ class CustomProvider(BaseProvider):
         return models
 
     async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> AsyncGenerator[dict, None]:
-        if not self.supports_stream:
+        if not self.upstream_stream:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
             message = (result.get("choices") or [{}])[0].get("message", {})
-            yield {"content": message.get("content", ""), "thinking": message.get("reasoning_content", ""), "tool_calls": message.get("tool_calls", [])}
+            yield {
+                "content": message.get("content", ""),
+                "thinking": message.get("reasoning_content", ""),
+                "tool_calls": message.get("tool_calls", []),
+                "usage": result.get("usage"),
+            }
             return
 
         if self.protocol == "anthropic":
@@ -323,7 +334,34 @@ class CustomProvider(BaseProvider):
             logger.warning(f"[{self.PROVIDER_NAME}] 上游返回非 JSON: body_len={len(text)}, error={type(e).__name__}")
             raise HTTPException(status_code=502, detail={"message": str(e), "text": text}) from e
 
+    async def _collect_stream_chat_result(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        full_content = ""
+        full_thinking = ""
+        stream_tool_calls = []
+        full_usage = None
+        async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
+            if not isinstance(chunk, dict):
+                continue
+            full_content += chunk.get("content", "") or ""
+            full_thinking += chunk.get("thinking", "") or ""
+            if chunk.get("tool_calls"):
+                stream_tool_calls.extend(chunk.get("tool_calls") or [])
+            if chunk.get("usage"):
+                full_usage = chunk.get("usage")
+        response = self.build_openai_response(
+            generate_completion_id(),
+            model_id,
+            full_content,
+            thinking=full_thinking,
+            tool_calls=_merge_tool_calls(stream_tool_calls) or None,
+        )
+        if full_usage:
+            response["usage"] = full_usage
+        return response
+
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        if self.upstream_stream:
+            return await self._collect_stream_chat_result(model_id, messages, **kwargs)
         if self.protocol == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
         if self.protocol == "responses":

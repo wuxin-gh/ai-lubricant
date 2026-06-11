@@ -105,7 +105,7 @@ async def lifespan(_app: FastAPI):
         "remark": "kimi-ai.chat",
         "protocol": "openai",
         "base_url": "https://kimi-ai.chat",
-        "supports_stream": True,
+        "upstream_stream": True,
         "auto_update_models": False,
         "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "kimi-k2-instruct-0905"},
         "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},

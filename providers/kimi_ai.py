@@ -40,7 +40,7 @@ class KimiAiProvider(CustomProvider):
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         kwargs.setdefault("base_url", "https://kimi-ai.chat")
         kwargs.setdefault("auto_update_models", False)
-        kwargs.setdefault("supports_stream", True)
+        kwargs.setdefault("upstream_stream", True)
         super().__init__(username, password, proxy, **kwargs)
         self.PROVIDER_NAME = "kimi-ai"
         self.upstream_url = kwargs.get("upstream_url") or UPSTREAM_URL
