@@ -1268,6 +1268,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
             route_info["public_model_id"] = public_model_id
             route_info["upstream_model_id"] = upstream_model_id
+            attempt_kwargs["public_model_id"] = public_model_id
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 if isinstance(chunk, dict):
                     if not any(key in chunk for key in ("_passthrough_done", "_last_route_info")):

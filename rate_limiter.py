@@ -861,6 +861,12 @@ class ModelClientPool:
         """根据 (provider, model_id) 查上游真实 id；找不到返回 model_id 本身。"""
         return cls._model_upstream_map.get((provider_name, model_id), model_id)
 
+    @staticmethod
+    def _provider_model_mapping(model: dict) -> tuple[str, str]:
+        upstream_id = (model.get("upstream_model_id") or model.get("id") or "").strip()
+        model_id = (model.get("model_id") or model.get("id") or upstream_id).strip()
+        return upstream_id, model_id or upstream_id
+
     @classmethod
     async def initialize(cls):
         """初始化"""
@@ -1116,13 +1122,16 @@ class ModelClientPool:
 
         upstream_models = []
         for model in models:
-            upstream_id = (model.get("id") or "").strip()
+            upstream_id, public_model_id = cls._provider_model_mapping(model)
             if not upstream_id:
                 continue
-            current_model_id = tracked_map.get(upstream_id, upstream_id)
+            current_model_id = tracked_map.get(upstream_id)
+            if current_model_id is None or current_model_id == upstream_id:
+                current_model_id = public_model_id
             upstream_models.append({
                 "upstream_model_id": upstream_id,
-                "name": model.get("name") or upstream_id,
+                "model_id": public_model_id,
+                "name": model.get("name") or public_model_id or upstream_id,
                 "tracked": upstream_id in tracked_map,
                 "current_model_id": current_model_id,
                 "raw": model.get("raw"),
@@ -1173,21 +1182,32 @@ class ModelClientPool:
                 logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
                 continue
 
-            upstream_ids = {(m.get("id") or "").strip() for m in upstream if m.get("id")}
-            upstream_ids.discard("")
+            upstream_map = {}
+            for model in upstream:
+                upstream_id, public_model_id = cls._provider_model_mapping(model)
+                if upstream_id:
+                    upstream_map[upstream_id] = public_model_id
+            upstream_ids = set(upstream_map)
             existing = await PostgresClient.list_provider_models(provider_name)
-            existing_ids = {r["upstream_model_id"] for r in existing}
+            existing_map = {r["upstream_model_id"]: r["model_id"] for r in existing}
+            existing_ids = set(existing_map)
             to_add = upstream_ids - existing_ids
             to_remove = existing_ids - upstream_ids
+            to_update = {
+                uid for uid in (upstream_ids & existing_ids)
+                if existing_map.get(uid) == uid
+                and upstream_map.get(uid) != uid
+                and upstream_map.get(uid) in existing_ids
+            }
 
-            for uid in to_add:
-                await PostgresClient.upsert_provider_model(provider_name, uid, uid)
+            for uid in to_add | to_update:
+                await PostgresClient.upsert_provider_model(provider_name, uid, upstream_map[uid])
             for uid in to_remove:
                 await PostgresClient.delete_provider_model(provider_name, uid)
 
             logger.debug(
                 f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
-                f"新增 {len(to_add)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
+                f"新增 {len(to_add)} 个，更新映射 {len(to_update)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
             )
 
         rows = await PostgresClient.list_provider_models(None)

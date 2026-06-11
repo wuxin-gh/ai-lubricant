@@ -58,9 +58,10 @@ class XiaomiProvider(BaseProvider):
 
     def _build_model_config(self, model_id: str, kwargs: dict) -> dict:
         upstream_model_id = self._upstream_model_id(model_id)
+        public_model_id = kwargs.get("public_model_id") or model_id
         config = {
             "enableThinking": kwargs.get('thinking_enabled', False),
-            "webSearchStatus": "enabled" if self._web_search_enabled(model_id, kwargs) else "disabled",
+            "webSearchStatus": "enabled" if self._web_search_enabled(public_model_id, kwargs) else "disabled",
             "model": upstream_model_id,
         }
         if kwargs.get('temperature') is not None:
@@ -229,16 +230,11 @@ class XiaomiProvider(BaseProvider):
                 models = []
                 for m in resp['data']['modelConfigListNg']:
                     model_id = m["model"]
-                    models.append({
-                        "id": model_id,
-                        "name": m.get("name", model_id),
-                        'owned_by': 'xiaomi',
-                        "created": int(time.time()),
-                        "object": "model",
-                    })
                     web_model_id = f"{model_id}-web"
                     models.append({
                         "id": web_model_id,
+                        "upstream_model_id": model_id,
+                        "model_id": web_model_id,
                         "name": f"{m.get('name', model_id)}-web",
                         'owned_by': 'xiaomi',
                         "created": int(time.time()),
