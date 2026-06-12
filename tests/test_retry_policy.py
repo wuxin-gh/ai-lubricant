@@ -25,6 +25,27 @@ def test_normalize_usage_keeps_cache_tokens_as_input_details():
     }
 
 
+def test_normalize_usage_prefers_upstream_total_over_prompt_plus_completion():
+    usage = normalize_usage({
+        "prompt_tokens": 100,
+        "completion_tokens": 30,
+        "total_tokens": 150,  # upstream total is the authoritative accounting field
+    })
+    assert usage["total_tokens"] == 150, "total should use upstream total when provided"
+
+
+def test_normalize_usage_uses_upstream_total_as_fallback_when_prompt_completion_missing():
+    usage = normalize_usage({
+        "total_tokens": 200,
+    })
+    assert usage["total_tokens"] == 200, "should use upstream total when prompt/completion unavailable"
+
+
+def test_normalize_usage_total_zero_when_all_missing():
+    usage = normalize_usage({})
+    assert usage["total_tokens"] == 0
+
+
 def test_usage_normalization_keeps_cache_tokens_as_input_details():
     assert main._usage({
         "usage": {

@@ -243,3 +243,41 @@ def test_random_all_strategy_first_call_differs_from_sequential_first(monkeypatc
         ModelClientPool._get_available_client_with_provider("g1", messages=[])
     )
     assert client.last_route_info.get("routed_model") == "m2"
+
+
+def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatch):
+    monkeypatch.setattr(config.Config, "is_model_group", lambda model: False)
+    monkeypatch.setattr(config.Config, "get_api_key_provider_filter", lambda api_key: (set(), set()))
+    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+    })
+    pool = type("Pool", (), {})()
+    account = _StubAccountClient("u1", weight=10, priority=9)
+    pool.clients = [account]
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+    monkeypatch.setattr(
+        ModelClientPool,
+        "_candidate_weight",
+        classmethod(lambda cls, p, c, m: {
+            "score": 0.25,
+            "weight": c.weight,
+            "channel_score": 0.25,
+            "priority_factor": 0.5,
+            "quota_factor": 1.0,
+            "headroom_factor": 1.0,
+        }),
+    )
+    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
+
+    import asyncio
+    _, _, client = asyncio.run(ModelClientPool._get_available_client_with_provider(
+        "m1",
+        messages=[],
+        route={"id": 7, "entries": [{"provider": "p1", "account": "u1"}]},
+    ))
+
+    assert client is account
+    assert account.last_route_info["score"] == 0.25
+    assert account.last_route_info["route_id"] == 7

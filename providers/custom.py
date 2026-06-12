@@ -292,7 +292,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._headers(kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if self.is_sse_comment_only(event):
                 continue
             self._check_openai_sse_error(event)
@@ -302,6 +302,8 @@ class CustomProvider(BaseProvider):
             if self.openai_sse_completed(event):
                 completed = True
             content, thinking, tool_calls = self.parse_sse_data(event)
+            if self._is_restricted_client_message(content):
+                raise IncompleteStreamError("upstream returned restricted-client message with zero usage")
             if content or thinking or tool_calls:
                 has_output = True
                 yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
@@ -333,7 +335,7 @@ class CustomProvider(BaseProvider):
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=self._headers(kwargs), json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -348,9 +350,37 @@ class CustomProvider(BaseProvider):
                 body = self._parse_json_response(text)
                 if isinstance(body, dict) and body.get("error"):
                     self._raise_upstream_error(body["error"])
+                if self._is_restricted_client_response(body):
+                    raise EmptyNonStreamResponseError("upstream returned restricted-client message with zero usage")
                 if self._is_empty_non_stream_response(body):
                     raise EmptyNonStreamResponseError("upstream returned stop response with empty output")
                 return body
+
+    @staticmethod
+    def _is_restricted_client_message(text: str) -> bool:
+        normalized = (text or "").strip().lower()
+        return (
+            "access denied" in normalized
+            and "official claude code client" in normalized
+            and "authorized use" in normalized
+        )
+
+    @classmethod
+    def _is_restricted_client_response(cls, body: dict) -> bool:
+        if not isinstance(body, dict):
+            return False
+        texts: list[str] = []
+        for choice in body.get("choices") or []:
+            message = (choice or {}).get("message") or {}
+            content = message.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                texts.extend(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        for block in body.get("content") or []:
+            if isinstance(block, dict):
+                texts.append(str(block.get("text") or ""))
+        return any(cls._is_restricted_client_message(text) for text in texts)
 
     @staticmethod
     def _is_empty_non_stream_response(body: dict) -> bool:
@@ -424,7 +454,7 @@ class CustomProvider(BaseProvider):
                     raise
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._anthropic_headers(data), json=data,
+            "POST", self._chat_url(), self._anthropic_headers(data, kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
@@ -465,7 +495,7 @@ class CustomProvider(BaseProvider):
         data["stream"] = False
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._anthropic_headers(data), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=self._anthropic_headers(data, kwargs), json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -535,7 +565,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data, kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -593,7 +623,7 @@ class CustomProvider(BaseProvider):
         data = self._build_anthropic_payload(model_id, messages, False, **kwargs)
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._anthropic_headers(data), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=self._anthropic_headers(data, kwargs), json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -655,7 +685,7 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers(), json=data,
+            "POST", self._chat_url(), self._headers(kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
@@ -687,7 +717,7 @@ class CustomProvider(BaseProvider):
         data["stream"] = False
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=self._headers(kwargs), json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -724,7 +754,7 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers(), json=data,
+            "POST", self._chat_url(), self._headers(kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
@@ -778,7 +808,7 @@ class CustomProvider(BaseProvider):
         data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, False, kwargs)
         await self.record_router_request_body(data, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=self._headers(), json=data, proxy=self.proxy) as response:
+            async with session.post(self._chat_url(), headers=self._headers(kwargs), json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -879,7 +909,8 @@ class CustomProvider(BaseProvider):
             return {"type": tool_choice}
         return tool_choice
 
-    def _headers(self) -> dict:
+    def _headers(self, kwargs: dict | None = None) -> dict:
+        kwargs = kwargs or {}
         headers = {
             "Content-Type": "application/json",
         }
@@ -901,6 +932,19 @@ class CustomProvider(BaseProvider):
                 headers["anthropic-beta"] = ",".join(parts)
             else:
                 headers[k] = v
+        client_session_id = kwargs.get("client_session_id")
+        client_request_id = kwargs.get("client_request_id")
+        if client_session_id:
+            if self.client_preset == "claude-code":
+                headers["x-claude-code-session-id"] = str(client_session_id)
+            elif self.client_preset == "codex-cli":
+                headers["session-id"] = str(client_session_id)
+            elif self.client_preset in ("opencode", "opencode-cli"):
+                headers["x-session-affinity"] = str(client_session_id)
+            else:
+                headers.setdefault("x-session-id", str(client_session_id))
+        if client_request_id:
+            headers["x-client-request-id"] = str(client_request_id)
         return headers
 
     @staticmethod
@@ -916,8 +960,8 @@ class CustomProvider(BaseProvider):
             flags.append("code-execution-2025-05-22")
         return ",".join(flags)
 
-    def _anthropic_headers(self, data: dict) -> dict:
-        headers = self._headers()
+    def _anthropic_headers(self, data: dict, kwargs: dict | None = None) -> dict:
+        headers = self._headers(kwargs)
         if self.protocol != "anthropic":
             return headers
         beta = self._anthropic_beta_for_payload(data)
@@ -932,6 +976,23 @@ class CustomProvider(BaseProvider):
                     parts.append(token)
             headers["anthropic-beta"] = ",".join(parts)
         return headers
+
+    async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:
+        data = {
+            "model": self._upstream_model_id(model_id),
+            "prompt": prompt,
+            "size": kwargs.get("size", "1024x1024"),
+            "quality": kwargs.get("quality", "standard"),
+            "n": kwargs.get("n", 1),
+            "response_format": kwargs.get("response_format", "url"),
+        }
+        image_path = kwargs.get("image_path") or "/v1/images/generations"
+        async with self._make_session() as session:
+            async with session.post(self._url(image_path), headers=self._headers(kwargs), json=data, proxy=self.proxy) as response:
+                text = await response.text()
+                if response.status != 200:
+                    raise HTTPException(status_code=response.status, detail=text)
+                return self._parse_json_response(text)
 
     def _make_session(self) -> aiohttp.ClientSession:
         return aiohttp.ClientSession(

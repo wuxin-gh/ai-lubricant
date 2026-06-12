@@ -257,8 +257,8 @@ body.theme-light .modal-footer{background:rgba(255,255,255,.96)}
 
 /* ====== 表单 ====== */
 .form-group{margin-bottom:14px;min-width:0}
-.form-group label{display:block;font-size:12px;color:var(--text);margin-bottom:6px;font-weight:600;height:18px;line-height:18px}
-.form-group input,.form-group select,.form-group textarea{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:13px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s,background .12s}
+.form-group label{display:block;font-size:13px;color:var(--text);margin-bottom:6px;font-weight:600;height:19px;line-height:19px}
+.form-group input,.form-group select,.form-group textarea{width:100%;padding:9px 12px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);color:var(--textH);font-size:14px;outline:none;font-family:inherit;transition:border .12s,box-shadow .12s,background .12s}
 .form-group input:focus,.form-group select:focus,.form-group textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,140,247,.12)}
 .form-group textarea{resize:vertical;min-height:90px;font-family:var(--fontM);font-size:12px;line-height:1.5}
 .form-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
@@ -628,7 +628,7 @@ function formatTokenLimit(n) {
   return String(v);
 }
 function providerDisplayName(name) {
-  const p = (S.providers || []).find(x => x.name === name);
+  const p = (S.providers || []).find(x => x.name === name) || ((window._modelRoutingMeta || {}).providers || []).find(x => x.name === name);
   return p?.remark || name || '-';
 }
 function accountDisplayName(providerName, username) {
@@ -1534,10 +1534,15 @@ function renderChannelConfig(name, p, viewType, ctx) {
   }
 }
 
+function channelDeleteButton(name, p) {
+  return p.custom_channel ? `<button class="btn danger sm" onclick="deleteProviderChannel(${escAttr(JSON.stringify(name))})">删除渠道</button>` : '';
+}
+
 function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">
+      ${channelDeleteButton(name, p)}
       <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
       ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
       <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
@@ -1578,6 +1583,7 @@ function buildModelscopeChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">
+      ${channelDeleteButton(name, p)}
       <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
       ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
       <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
@@ -2371,7 +2377,7 @@ function routingKeyLabel(item) {
 }
 
 function routingEntrySummary(entries) {
-  const rows = (entries || []).map(e => `${e.provider || '-'} / ${e.account || '任意账号'}`);
+  const rows = (entries || []).map(e => `${providerDisplayName(e.provider)} / ${e.account || '任意账号'}`);
   return rows.length ? rows.join('\n') : '暂无线路项';
 }
 
@@ -2426,7 +2432,7 @@ function modelOptionList() {
 function apiKeyScopeHtml(item) {
   const keys = ((window._modelRoutingMeta || {}).api_keys || []);
   const selectedIds = new Set((item.api_key_ids || []).map(String));
-  return `<div class="api-key-scope form-group" style="grid-column:span 2"><label>可使用 API Key</label><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select><div class="form-hint">勾选"全部"时此处禁用。名称为空时显示脱敏 Key。</div></div>`;
+  return `<div class="api-key-scope form-group" style="grid-column:span 2"><label>可使用 API Key</label><div class="api-key-scope-actions"><select id="scopeKeys" multiple size="6" ${item.use_all_api_keys!==false?'disabled':''}>${keys.map(k => `<option value="${escAttr(k.id)}" ${selectedIds.has(String(k.id))?'selected':''}>${esc(k.label || k.name || k.id)}</option>`).join('')}</select></div><div class="form-hint">勾选"全部"时此处禁用。名称为空时显示脱敏 Key。</div></div>`;
 }
 
 function readApiKeyScope() {
@@ -2497,7 +2503,7 @@ function routeChannelRows(route) {
     return `<tr class="route-channel-row" data-provider="${escAttr(provider.name)}" data-account="${escAttr(existingAccount)}" style="border-bottom:1px solid var(--border)">
       <td style="padding:7px;white-space:nowrap">${pinCell}<button class="btn sm" onclick="moveRouteEntry(this,-1)">↑</button><button class="btn sm" onclick="moveRouteEntry(this,1)">↓</button></td>
       <td style="padding:7px">${toggleHtml(enabled, `routeChannelEnabled_${index}`, 'on')}<input class="route-channel-enabled" type="hidden" value="${enabled ? 'true' : 'false'}"></td>
-      <td style="padding:7px;font-family:var(--fontM)">${esc(provider.name)}</td>
+      <td style="padding:7px;font-family:var(--fontM)"><span title="${escAttr(provider.name)}">${esc(provider.remark || provider.name)}</span></td>
       <td style="padding:7px;color:var(--text2)">${accountText}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="4" class="empty">没有支持该模型的渠道</td></tr>';
@@ -6042,6 +6048,64 @@ function tmAddMessage(){
 }
 function tmClearMessages(){ window._tmMessages=[]; tmRenderHistory(); }
 
+function tmExtractStreamText(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  let out = '';
+  for (const choice of (payload.choices || [])) {
+    const delta = choice.delta || {};
+    const message = choice.message || {};
+    out += delta.content || delta.reasoning_content || message.content || '';
+  }
+  if (payload.delta?.text) out += payload.delta.text;
+  if (payload.content_block?.text) out += payload.content_block.text;
+  return out;
+}
+
+async function tmReadStreamResponse(response, resultEl) {
+  const reader = response.body?.getReader?.();
+  if (!reader) return await response.text();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let full = '';
+  resultEl.className = 'tm-result';
+  resultEl.textContent = '';
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream:true});
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+    for (const part of parts) {
+      for (const line of part.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        try {
+          const text = tmExtractStreamText(JSON.parse(data));
+          if (text) {
+            full += text;
+            resultEl.append(document.createTextNode(text));
+          }
+        } catch (_) {}
+      }
+    }
+  }
+  if (buffer.trim()) {
+    for (const line of buffer.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      try {
+        const text = tmExtractStreamText(JSON.parse(data));
+        if (text) { full += text; resultEl.append(document.createTextNode(text)); }
+      } catch (_) {}
+    }
+  }
+  return full;
+}
+
 async function runTestModel() {
   const model = document.getElementById('tmModel').value;
   const apiKey = document.getElementById('tmApiKey').value;
@@ -6062,9 +6126,15 @@ async function runTestModel() {
     }
     document.getElementById('tmRequestPreview').textContent = JSON.stringify(body,null,2);
     const r = await fetch('/v1/chat/completions', {method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey},body:JSON.stringify(body)});
+    if (type === 'stream') {
+      if (!r.ok) throw new Error(await r.text() || r.statusText);
+      const streamed = await tmReadStreamResponse(r, resultEl);
+      if (!streamed) resultEl.textContent = '[流式响应为空]';
+      else { window._tmMessages.push({role:'assistant',content:streamed}); tmRenderHistory(); }
+      return;
+    }
     const text = await r.text();
     if (!r.ok) throw new Error(text || r.statusText);
-    if (type === 'stream') { resultEl.className = 'tm-result'; resultEl.textContent = text || '[流式响应为空]'; return; }
     const data = text ? JSON.parse(text) : {};
     if (data.choices && data.choices[0] && data.choices[0].message) {
       const msg = data.choices[0].message;

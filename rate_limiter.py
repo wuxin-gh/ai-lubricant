@@ -1515,8 +1515,6 @@ class ModelClientPool:
                         route_info = cls._candidate_weight(provider_name, account_client, routed_model)
                         if route_info["score"] <= 0:
                             continue
-                        if route:
-                            route_info["score"] = account_client.weight / (1 + max(0, account_client.priority))
                         route_info.update({
                             "provider": provider_name,
                             "account": account_client.username,
