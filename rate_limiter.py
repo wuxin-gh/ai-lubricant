@@ -1832,8 +1832,6 @@ class ModelClientPool:
                         if route_info["score"] <= 0:
                             skip_reasons["candidate_score_zero"] += 1
                             continue
-                        if route:
-                            route_info["score"] = account_client.weight / (1 + max(0, account_client.priority))
                         route_info.update({
                             "provider": provider_name,
                             "account": account_client.username,

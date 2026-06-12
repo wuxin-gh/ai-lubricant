@@ -42,7 +42,14 @@ def normalize_usage(usage: dict | None) -> dict:
         "completion_tokens_details.reasoning_tokens",
         "output_tokens_details.reasoning_tokens",
     )
-    total = prompt + completion
+    upstream_total = usage_value(
+        source,
+        "total_tokens",
+        "total",
+        "usage.total_tokens",
+        "usage.total",
+    )
+    total = upstream_total if upstream_total > 0 else prompt + completion
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,

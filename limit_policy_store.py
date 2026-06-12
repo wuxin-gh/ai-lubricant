@@ -162,7 +162,7 @@ async def get_effective_provider_policy(provider_name: str, *, refresh: bool = F
 
 def get_effective_provider_policy_sync(provider_name: str) -> dict:
     cached = _policy_cache.get(provider_name)
-    if cached and time.time() - cached[0] < 30:
+    if cached:
         return dict(cached[1])
     return {
         "provider_name": provider_name,

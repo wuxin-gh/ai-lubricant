@@ -80,9 +80,10 @@ _recent_logs: deque[dict] = deque()
 _MAX_LOG_ENTRIES = 200  # 可通过配置修改
 
 
-def _add_recent_log(api_key: str, model: str, endpoint: str, status: str, prompt_tokens: int = 0, completion_tokens: int = 0, cached_tokens: int = 0, cache_creation_tokens: int = 0, duration_ms: int = 0, error: str = ""):
+def _add_recent_log(api_key: str, model: str, endpoint: str, status: str, prompt_tokens: int = 0, completion_tokens: int = 0, cached_tokens: int = 0, cache_creation_tokens: int = 0, total_tokens: int | None = None, duration_ms: int = 0, error: str = ""):
     """添加一条请求日志，超过上限时剔除旧数据"""
     global _MAX_LOG_ENTRIES
+    normalized_total = int(total_tokens) if total_tokens and int(total_tokens) > 0 else prompt_tokens + completion_tokens
     _recent_logs.append({
         "time": time.time(),
         "api_key": api_key,
@@ -93,7 +94,7 @@ def _add_recent_log(api_key: str, model: str, endpoint: str, status: str, prompt
         "completion_tokens": completion_tokens,
         "cached_tokens": cached_tokens,
         "cache_creation_tokens": cache_creation_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
+        "total_tokens": normalized_total,
         "duration_ms": duration_ms,
         "error": error,
     })
@@ -101,10 +102,10 @@ def _add_recent_log(api_key: str, model: str, endpoint: str, status: str, prompt
         _recent_logs.popleft()
 
 
-def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, cache_creation_tokens: int = 0):
+def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, cache_creation_tokens: int = 0, total_tokens: int | None = None):
     """更新 token 统计"""
     stats = _token_stats[api_key]
-    stats["total_tokens"] += prompt_tokens + completion_tokens
+    stats["total_tokens"] += int(total_tokens) if total_tokens and int(total_tokens) > 0 else prompt_tokens + completion_tokens
     stats["prompt_tokens"] += prompt_tokens
     stats["completion_tokens"] += completion_tokens
     stats["cached_tokens"] += cached_tokens
@@ -431,10 +432,7 @@ def _requested_output_tokens(body: dict, model_info: dict) -> int:
                 return max(0, int(value))
             except (TypeError, ValueError):
                 return 0
-    try:
-        return max(0, int(model_info.get("max_tokens") or 0))
-    except (TypeError, ValueError):
-        return 0
+    return 0
 
 
 async def _maybe_await(value):
@@ -720,6 +718,34 @@ def _schedule_notification(data: dict):
 
 def _new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:12]}"
+
+
+def _client_header(headers, name: str) -> str:
+    try:
+        return str(headers.get(name) or "").strip()
+    except Exception:
+        return ""
+
+
+def _extract_client_session_context(headers) -> dict:
+    claude_session = _client_header(headers, "x-claude-code-session-id")
+    codex_session = _client_header(headers, "session-id")
+    opencode_session = _client_header(headers, "x-session-affinity")
+    client_request_id = (
+        _client_header(headers, "x-client-request-id")
+        or _client_header(headers, "x-request-id")
+    )
+    context = {}
+    if claude_session or codex_session or opencode_session:
+        context["client_session_id"] = claude_session or codex_session or opencode_session
+        context["client_session_source"] = (
+            "x-claude-code-session-id" if claude_session
+            else "session-id" if codex_session
+            else "x-session-affinity"
+        )
+    if client_request_id:
+        context["client_request_id"] = client_request_id
+    return context
 
 
 def _channel_attempt_endpoint(provider_name: str | None, username: str | None) -> str:
@@ -1423,6 +1449,12 @@ def _usage_from_stream_chunk(chunk) -> dict | None:
         payload = _extract_usage_payload(data)
         if payload:
             usage = _merge_usage_dict(usage, payload)
+    if usage:
+        prompt = usage_value(usage, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
+        completion = usage_value(usage, "completion_tokens", "output_tokens", "completionTokens", "outputTokens")
+        total = usage_value(usage, "total_tokens", "total")
+        if total > 0 and prompt + completion > total:
+            usage["total_tokens"] = prompt + completion
     return usage or None
 
 
@@ -1677,6 +1709,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     request_id = _new_request_id()
     kwargs["request_id"] = request_id
+    kwargs.update(_extract_client_session_context(request.headers))
     kwargs["request_headers"] = request_headers
     kwargs["client_request_path"] = request.url.path
     kwargs["client_type"] = client_type
@@ -1748,7 +1781,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             usage_for_stats.get("prompt_tokens", 0),
             usage_for_stats.get("completion_tokens", 0),
             usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0)
+            usage_for_stats.get("cache_creation_tokens", 0),
+            usage_for_stats.get("total_tokens", 0)
         )
         routed_model = _last_route_field(last_route_info, "routed_model", model)
         await ModelClientPool.record_token_usage(
@@ -1761,7 +1795,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         usage_for_stats.get("prompt_tokens", 0),
                         usage_for_stats.get("completion_tokens", 0),
                         usage_for_stats.get("cached_tokens", 0),
-                        usage_for_stats.get("cache_creation_tokens", 0))
+                        usage_for_stats.get("cache_creation_tokens", 0),
+                        usage_for_stats.get("total_tokens", 0))
 
     await _release_api_key_limit(request)
     return JSONResponse(result)
@@ -2277,6 +2312,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     stream = _request_stream_enabled(body)
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
+    full_kwargs.update(_extract_client_session_context(request.headers))
     full_kwargs["request_headers"] = request_headers
     full_kwargs["client_request_path"] = request.url.path
     full_kwargs["client_type"] = client_type
@@ -2379,6 +2415,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             usage_for_stats.get("completion_tokens", 0),
             usage_for_stats.get("cached_tokens", 0),
             usage_for_stats.get("cache_creation_tokens", 0),
+            usage_for_stats.get("total_tokens", 0),
         )
 
     await _release_api_key_limit(request)
@@ -2432,6 +2469,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
+    full_kwargs.update(_extract_client_session_context(request.headers))
     full_kwargs["request_headers"] = request_headers
     full_kwargs["client_request_path"] = request.url.path
     full_kwargs["client_type"] = client_type
@@ -2526,7 +2564,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             usage_for_stats.get("prompt_tokens", 0),
             usage_for_stats.get("completion_tokens", 0),
             usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0)
+            usage_for_stats.get("cache_creation_tokens", 0),
+            usage_for_stats.get("total_tokens", 0)
         )
         routed_model = _last_route_field(last_route_info, "routed_model", model)
         await ModelClientPool.record_token_usage(
@@ -2539,7 +2578,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                         usage_for_stats.get("prompt_tokens", 0),
                         usage_for_stats.get("completion_tokens", 0),
                         usage_for_stats.get("cached_tokens", 0),
-                        usage_for_stats.get("cache_creation_tokens", 0))
+                        usage_for_stats.get("cache_creation_tokens", 0),
+                        usage_for_stats.get("total_tokens", 0))
     await _release_api_key_limit(request)
     return JSONResponse(anthropic_result)
 
@@ -2607,6 +2647,19 @@ async def token_count(request: Request, authorization: Optional[str] = Header(No
     }
 
 
+def _model_output_modalities(model: str) -> list[str]:
+    model_info = ModelClientPool.get_model_info(model) or {}
+    modalities = model_info.get("output_modalities")
+    if not modalities:
+        metadata, _ = model_metadata.get_model_metadata(model)
+        modalities = metadata.get("output_modalities")
+    if isinstance(modalities, str):
+        modalities = [modalities]
+    if not isinstance(modalities, list):
+        return ["text"]
+    return [str(item).lower() for item in modalities if item]
+
+
 def _media_generation_kwargs(body: dict, kind: str) -> dict:
     keys = ["size", "n", "response_format", "user"]
     if kind == "image":
@@ -2628,6 +2681,7 @@ def _media_generation_kwargs(body: dict, kind: str) -> dict:
         kwargs.setdefault("n", 1)
         kwargs.setdefault("response_format", "url")
     return kwargs
+
 
 
 async def _media_generation_with_retry(
@@ -2869,6 +2923,11 @@ async def _media_generation_endpoint(kind: str, request: Request, authorization:
     prompt = body.get("prompt")
     if not prompt:
         raise HTTPException(status_code=400, detail="缺少 prompt 参数")
+
+    required_modality = "image" if kind == "image" else "video"
+    output_modalities = _model_output_modalities(model)
+    if required_modality not in output_modalities:
+        raise HTTPException(status_code=400, detail=f"模型 {model} 不支持{required_modality}生成")
 
     await _acquire_api_key_limit(request, api_key)
     start_time = time.time()

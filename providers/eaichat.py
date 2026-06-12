@@ -80,7 +80,7 @@ class EaiChatProvider(BaseProvider):
         """初始化认证 - 直接使用配置中的 cookie"""
         if self.ssid is None or self.token is None:
             await self.login()
-        if self.tenant_id is None:
+        if not self.tenant_id:
             self.tenant_id = await self.get_tenant_info()
         if is_check:
             return await self.check_auth()
@@ -258,6 +258,9 @@ class EaiChatProvider(BaseProvider):
         """EAI Chat 流式聊天"""
         await self.init_auth()
 
+        if not self.tenant_id:
+            raise HTTPException(status_code=500, detail="EaiChat tenant_id 未初始化，请检查认证")
+
         key_model = EaiChatProvider._model_key_map.get(model_id)
         if not key_model:
             logger.warning(f"[EaiChat] model_id={model_id} 未找到 keyModel 映射，尝试重新获取模型列表")
@@ -278,9 +281,10 @@ class EaiChatProvider(BaseProvider):
             "client_retry": True,
             "web_search": kwargs.get('auto_search', False),
             "tenantId": self.tenant_id,
-            "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
+        if tools is not None:
+            data["tools"] = tools
         self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"
@@ -376,6 +380,9 @@ class EaiChatProvider(BaseProvider):
         """EAI Chat 非流式聊天"""
         await self.init_auth()
 
+        if not self.tenant_id:
+            raise HTTPException(status_code=500, detail="EaiChat tenant_id 未初始化，请检查认证")
+
         key_model = EaiChatProvider._model_key_map.get(model_id)
         if not key_model:
             logger.warning(f"[EaiChat] model_id={model_id} 未找到 keyModel 映射，尝试重新获取模型列表")
@@ -396,9 +403,10 @@ class EaiChatProvider(BaseProvider):
             "client_retry": False,
             "web_search": kwargs.get('auto_search', False),
             "tenantId": self.tenant_id,
-            "tools": tools,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
+        if tools is not None:
+            data["tools"] = tools
         self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"

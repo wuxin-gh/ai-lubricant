@@ -1480,6 +1480,7 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         pcfg = provider_configs.get(name, {})
         providers.append({
             "name": name,
+            "remark": pcfg.get("remark") or "",
             "enabled": pcfg.get("enabled", True),
             "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
             "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
@@ -2006,10 +2007,13 @@ async def update_provider_limit_policy(name: str, data: dict, token: str = Heade
     payload["name"] = payload.get("name") or "default"
     payload["cooldown_policy"] = validate_cooldown_policy(payload.get("cooldown_policy") or {})
     policy = await PostgresClient.upsert_provider_limit_policy(name, payload)
+    normalized_policy = dict(policy)
+    normalized_policy["cooldown_policy"] = validate_cooldown_policy(normalized_policy.get("cooldown_policy") or {})
     clear_policy_cache(name)
-    _apply_policy_to_runtime(name, policy)
-    await _log_operation(token, "update_limit_policy", "provider", name, old_data, policy)
-    return {"ok": True, "policy": policy}
+    await get_effective_provider_policy(name, refresh=True)
+    _apply_policy_to_runtime(name, normalized_policy)
+    await _log_operation(token, "update_limit_policy", "provider", name, old_data, normalized_policy)
+    return {"ok": True, "policy": normalized_policy}
 
 
 @router.get("/balance-methods")
