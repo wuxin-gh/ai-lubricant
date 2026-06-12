@@ -988,6 +988,58 @@ def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
     assert updates[0][1]["parent_log_id"] == 7
 
 
+def test_finalize_channel_attempt_log_waits_for_pending_insert_then_updates(monkeypatch):
+    import asyncio
+
+    updates = []
+    scheduled = []
+
+    async def fake_update(log_id, data):
+        updates.append((log_id, data))
+
+    async def pending_insert():
+        return 42
+
+    monkeypatch.setattr(main.PostgresClient, "update_request_log", fake_update)
+    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
+
+    async def run():
+        route_info = {
+            "provider": "p1",
+            "account": "a1",
+            "requested_model": "m1",
+            "routed_model": "m1",
+            "retry": 0,
+            "log_id_task": asyncio.create_task(pending_insert()),
+        }
+        await main._finalize_channel_attempt_log(
+            parent_log_id=None,
+            request_id="req_parent",
+            route_info=route_info,
+            model="m1",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            api_key=None,
+            api_key_name="",
+            request_headers={},
+            attempt_start=100.0,
+            success=False,
+            status="error",
+            response_body={"error": main.UPSTREAM_ZERO_COMPLETION_MESSAGE},
+            error=main.UPSTREAM_ZERO_COMPLETION_MESSAGE,
+        )
+        assert route_info["log_id"] == 42
+        assert "log_id_task" not in route_info
+
+    asyncio.run(run())
+
+    assert scheduled == []
+    assert len(updates) == 1
+    assert updates[0][0] == 42
+    assert updates[0][1]["status"] == "error"
+    assert updates[0][1]["error"] == main.UPSTREAM_ZERO_COMPLETION_MESSAGE
+
+
 def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
     import asyncio
 

@@ -848,7 +848,10 @@ async def _finalize_channel_attempt_log(
         client_request_path=client_request_path,
         client_request_body=client_request_body,
     )
-    _schedule_finalize_request_log(route_info, log_data)
+    if route_info.get("log_id") or route_info.get("log_id_task") is not None:
+        await _finalize_after_route_log_id(route_info, log_data)
+        return
+    _schedule_log_request(log_data)
 
 
 async def _api_key_name(api_key: str | None) -> str:
