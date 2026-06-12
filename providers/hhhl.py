@@ -1,5 +1,7 @@
 """hhhl社区 OpenAI-compatible provider with dynamic public key refresh."""
 import asyncio
+import base64
+import binascii
 import json
 import re
 import time
@@ -187,8 +189,8 @@ class HhhlProvider(CustomProvider):
                 return 0.0
         return 0.0
 
-    @staticmethod
-    def _note_text(note: Any) -> str:
+    @classmethod
+    def _note_text(cls, note: Any) -> str:
         if not isinstance(note, dict):
             return str(note or "")
         parts = []
@@ -196,7 +198,27 @@ class HhhlProvider(CustomProvider):
             value = note.get(key)
             if value:
                 parts.append(str(value))
+        renote = note.get("renote")
+        if isinstance(renote, dict):
+            renote_text = cls._note_text(renote)
+            if renote_text:
+                parts.append(renote_text)
+        for decoded in cls._decoded_base64_fragments(parts):
+            parts.append(decoded)
         return "\n".join(parts)
+
+    @staticmethod
+    def _decoded_base64_fragments(parts: list[str]) -> list[str]:
+        decoded_parts = []
+        for text in parts:
+            for fragment in re.findall(r"[A-Za-z0-9+/=]{20,}", str(text or "")):
+                try:
+                    decoded = base64.b64decode(fragment, validate=True).decode("utf-8", errors="ignore")
+                except (binascii.Error, ValueError, UnicodeError):
+                    continue
+                if decoded:
+                    decoded_parts.append(decoded)
+        return decoded_parts
 
     async def _save_new_key(self, new_key: str) -> bool:
         if not new_key:

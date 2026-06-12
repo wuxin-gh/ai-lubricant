@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,6 +75,60 @@ def test_extract_latest_key_ignores_malformed_keys():
     ]
 
     assert HhhlProvider._extract_latest_key({"data": notes}) == "sk-validvalidvalidvalidvalidvalid"
+
+
+def test_extract_latest_key_from_renote_plain_text():
+    notes = [
+        {
+            "createdAt": "2026-06-12T03:12:02.715Z",
+            "text": "已发，安静的蹬吧",
+            "renote": {"text": "在忙的时候不要吵了\n\nsk-yI45dTWlKZtPw0BsPfhCV4wtj4nUsh8e"},
+        }
+    ]
+
+    assert HhhlProvider._extract_latest_key(notes) == "sk-yI45dTWlKZtPw0BsPfhCV4wtj4nUsh8e"
+
+
+def test_extract_latest_key_from_renote_base64_fragment():
+    encoded = base64.b64encode("偷偷开\n\nsk-9OO53jGr4iASEmUvhCUwUke77cLWSUez".encode()).decode()
+    notes = [
+        {
+            "createdAt": "2026-06-12T00:02:23.323Z",
+            "text": "上一丢丢难度。",
+            "renote": {"text": f"猜猜这是啥，早上6.30有人吗\n\n{encoded}"},
+        }
+    ]
+
+    assert HhhlProvider._extract_latest_key(notes) == "sk-9OO53jGr4iASEmUvhCUwUke77cLWSUez"
+
+
+def test_extract_latest_key_ignores_malformed_base64_in_renote():
+    notes = [
+        {
+            "createdAt": "2026-06-10T00:00:00.000Z",
+            "text": "bad encoded text",
+            "renote": {"text": "this-is-not-valid-base64===="},
+        },
+        {"createdAt": "2026-06-09T00:00:00.000Z", "text": "ok sk-validvalidvalidvalidvalidvalid"},
+    ]
+
+    assert HhhlProvider._extract_latest_key(notes) == "sk-validvalidvalidvalidvalidvalid"
+
+
+def test_renote_does_not_override_newer_plain_note():
+    notes = [
+        {
+            "createdAt": "2026-06-10T00:00:00.000Z",
+            "text": "newest sk-newnewnewnewnewnewnewnewnewnew",
+        },
+        {
+            "createdAt": "2026-06-09T00:00:00.000Z",
+            "text": "older renote",
+            "renote": {"text": "older sk-oldoldoldoldoldoldoldoldoldold"},
+        },
+    ]
+
+    assert HhhlProvider._extract_latest_key(notes) == "sk-newnewnewnewnewnewnewnewnewnew"
 
 
 def test_invalid_key_detection_matches_401_json_and_room_marker_only_when_relevant():
