@@ -111,6 +111,46 @@ def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
     asyncio.run(admin._validate_model_routing(routes, groups))
 
 
+def test_validate_model_routing_prunes_missing_group_providers(monkeypatch):
+    routes = []
+    groups = {
+        "g1": {
+            "name": "g1",
+            "models": ["m1"],
+            "provider_whitelist": ["p1", "missing", " p2 "],
+            "provider_blacklist": ["gone", "p2"],
+        }
+    }
+    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({"p1": {}})))
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: ["p2"])
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
+    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
+
+    import asyncio
+    asyncio.run(admin._validate_model_routing(routes, groups))
+
+    assert groups["g1"]["provider_whitelist"] == ["p1", "p2"]
+    assert groups["g1"]["provider_blacklist"] == ["p2"]
+
+
+def test_validate_model_routing_keeps_rejecting_missing_route_provider(monkeypatch):
+    routes = [{"model": "m1", "entries": [{"provider": "missing"}]}]
+    groups = {}
+    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({"p1": {}})))
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
+    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
+    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
+    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
+
+    with pytest.raises(HTTPException) as exc:
+        import asyncio
+        asyncio.run(admin._validate_model_routing(routes, groups))
+
+    assert exc.value.status_code == 400
+    assert "不存在" in exc.value.detail
+
+
 def _async_return(value):
     async def _coro():
         return value

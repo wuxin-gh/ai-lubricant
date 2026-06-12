@@ -1382,6 +1382,23 @@ def _normalize_key_scope(item: dict, api_keys: list[dict]) -> dict:
     }
 
 
+def _sanitize_model_group_provider_filters(group: dict, provider_names: set[str], group_name: str):
+    for fld in ("provider_whitelist", "provider_blacklist"):
+        raw = group.get(fld)
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 必须是数组")
+        values = []
+        for p in raw:
+            if not isinstance(p, str) or not p.strip():
+                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 包含非法值")
+            provider = p.strip()
+            if provider in provider_names:
+                values.append(provider)
+        group[fld] = values
+
+
 async def _validate_model_groups(routes: list[dict], groups: dict):
     if not isinstance(routes, list):
         raise HTTPException(status_code=400, detail="model_routes.routes 必须是数组")
@@ -1417,17 +1434,7 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
         strategy_raw = group.get("selection_strategy")
         if strategy_raw is not None and strategy_raw not in config.SELECTION_STRATEGIES:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 sequential / random_member / random_all")
-        for fld in ("provider_whitelist", "provider_blacklist"):
-            raw = group.get(fld)
-            if raw is None:
-                continue
-            if not isinstance(raw, list):
-                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 必须是数组")
-            for p in raw:
-                if not isinstance(p, str) or not p.strip():
-                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 包含非法值")
-                if p.strip() not in provider_names:
-                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 中渠道 '{p}' 不存在")
+        _sanitize_model_group_provider_filters(group, provider_names, group_name)
         _normalize_key_scope(group, api_keys)
 
     for route in routes:
@@ -1509,13 +1516,17 @@ async def _validate_model_route_write(route: dict, route_id: str | None = None):
     await _validate_model_routing(routes, await PostgresClient.list_model_groups())
 
 
-async def _validate_model_group_write(name: str, group: dict):
+async def _validate_model_group_write(name: str, group: dict) -> dict:
     groups = dict(await PostgresClient.list_model_groups())
     groups.pop(name, None)
     candidate = dict(group or {})
     candidate["name"] = candidate.get("name") or name
+    provider_configs = await config.Config.get_providers()
+    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
+    _sanitize_model_group_provider_filters(candidate, provider_names, candidate["name"])
     groups[candidate["name"]] = candidate
     await _validate_model_routing(await PostgresClient.list_model_routes(), groups)
+    return candidate
 
 
 @router.post("/model-routes")
@@ -1571,8 +1582,8 @@ async def create_model_group(data: dict, token: str = Header(None, alias="Author
     if await PostgresClient.get_model_group(name):
         raise HTTPException(status_code=409, detail="model group already exists")
     try:
-        await _validate_model_group_write(name, data)
-        group = await PostgresClient.upsert_model_group(name, data)
+        payload = await _validate_model_group_write(name, data)
+        group = await PostgresClient.upsert_model_group(name, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     await _after_model_routing_write()
@@ -1595,7 +1606,7 @@ async def update_model_group(name: str, data: dict, token: str = Header(None, al
     payload = dict(data or {})
     payload["name"] = new_name
     try:
-        await _validate_model_group_write(name, payload)
+        payload = await _validate_model_group_write(name, payload)
         group = await PostgresClient.upsert_model_group(name, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1654,14 +1665,17 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
 
     existing_routes = await PostgresClient.list_model_routes()
     existing_groups = await PostgresClient.list_model_groups()
+    provider_configs = await config.Config.get_providers()
+    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
     existing_route_ids = {r.get("id") for r in existing_routes if r.get("id")}
     existing_group_names = set(existing_groups.keys())
 
     normalized_groups = {}
     for name, group in groups.items():
         scope = _normalize_key_scope(group, api_keys)
-        whitelist = [p.strip() for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p.strip()]
-        blacklist = [p.strip() for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p.strip()]
+        _sanitize_model_group_provider_filters(group, provider_names, name)
+        whitelist = group.get("provider_whitelist") or []
+        blacklist = group.get("provider_blacklist") or []
         existing_group = existing_groups.get(name.strip(), {})
         normalized_groups[name.strip()] = {
             "enabled": group.get("enabled", existing_group.get("enabled", True)),

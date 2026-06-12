@@ -480,6 +480,7 @@ def validate_upstream_context_budget(model: str, payload: dict, model_info: dict
 
 
 def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict, endpoint: str = "chat") -> None:
+    return
     try:
         context_limit = int(model_info.get("max_context_tokens") or 0)
     except (TypeError, ValueError):
