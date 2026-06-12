@@ -1823,6 +1823,8 @@ def _parse_error_detail(detail) -> tuple[str, str, str]:
 
 
 def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
+    if error.status_code in (401, 403, 404):
+        return True
     err_type, code, message = _parse_error_detail(getattr(error, "detail", ""))
     non_retryable_markers = (
         "unsupported parameter",
@@ -2084,7 +2086,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                         pool.mark_account_exception(username, reason=error_text)
             setattr(e, "_last_route_info", last_route_info)
             yield {"_last_route_info": last_route_info}
-            raise
+            continue
         except EmptyNonStreamResponseError as e:
             last_error = e
             error_text = str(e)
@@ -2271,9 +2273,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     yield {"_last_route_info": last_route_info}
     # 重试耗尽：上游错误保留为限流包装；无可用账号返回服务不可用
     if last_error is not None:
-        if isinstance(last_error, EmptyNonStreamResponseError):
+        if isinstance(last_error, (EmptyNonStreamResponseError, IncompleteStreamError)):
             detail = {"message": str(last_error), "retries": max_retries, "kind": last_error.code}
-            raise HTTPException(status_code=502, detail=detail)
+            raise HTTPException(status_code=429, detail=detail)
         if isinstance(last_error, HTTPException):
             if _is_non_retryable_upstream_error(last_error):
                 raise _attach_last_route(last_error, last_route_info)
@@ -2905,7 +2907,18 @@ async def _media_generation_with_retry(
                 await account_client.release()
 
     if isinstance(last_error, HTTPException):
-        raise last_error
+        if _is_non_retryable_upstream_error(last_error):
+            raise last_error
+        last_provider = _last_route_field(last_route_info, "provider")
+        rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
+        is_rate_limit = last_error.status_code in rate_codes
+        detail = {
+            "upstream_status": last_error.status_code,
+            "message": str(last_error.detail),
+            "retries": max_retries,
+            "kind": "rate_limit" if is_rate_limit else "exception",
+        }
+        raise HTTPException(status_code=429, detail=detail)
     if last_error is not None:
         raise last_error
     raise HTTPException(status_code=503, detail="所有账号均不可用")

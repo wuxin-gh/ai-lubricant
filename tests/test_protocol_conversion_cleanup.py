@@ -100,6 +100,63 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
         assert key not in payload
 
 
+def test_openai_to_responses_payload_drops_openai_stream_options():
+    provider = _provider("responses", "codex-cli")
+
+    payload = provider._build_responses_payload(
+        "gpt-5.5",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+        True,
+        _from_openai=True,
+        max_tokens=64,
+        temperature=1,
+        stream_options={"include_usage": True},
+        include=["reasoning.encrypted_content"],
+        reasoning={"effort": "medium"},
+        prompt_cache_key="cache-key",
+        client_metadata={"client": "codex"},
+    )
+
+    assert payload["model"] == "gpt-5.5"
+    assert payload["instructions"] == "sys"
+    assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    assert payload["max_output_tokens"] == 64
+    assert payload["temperature"] == 1
+    assert payload["stream"] is True
+    for key in (
+        "stream_options",
+        "include",
+        "reasoning",
+        "prompt_cache_key",
+        "client_metadata",
+    ):
+        assert key not in payload
+
+
+def test_responses_to_openai_payload_drops_responses_only_fields():
+    provider = _provider("openai", "opencode")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        False,
+        _from_responses=True,
+        max_tokens=64,
+        stream_options={"include_usage": True},
+        include=["reasoning.encrypted_content"],
+        reasoning={"effort": "medium"},
+        prompt_cache_key="cache-key",
+        client_metadata={"client": "codex"},
+    )
+
+    assert payload == {
+        "model": "gpt-5.5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": False,
+        "max_tokens": 64,
+    }
+
+
 def test_responses_passthrough_body_stays_original_except_model_and_stream():
     provider = _provider("responses", "codex-cli")
     raw_body = {

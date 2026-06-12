@@ -659,7 +659,7 @@ class BaseProvider(ABC):
             response_id_capture: dict = {"value": None}
 
             async def _intercept_openai():
-                async for chunk in self.chat(model_id, messages, stream=True, **kwargs):
+                async for chunk in self.chat(model_id, messages, stream=True, _from_responses=True, **kwargs):
                     if isinstance(chunk, str):
                         try:
                             for line in chunk.split("\n"):
@@ -690,7 +690,7 @@ class BaseProvider(ABC):
                 "response_id": response_id_capture["value"],
             }
         else:
-            result = await self._do_non_stream_chat(model_id, messages, **kwargs)
+            result = await self._do_non_stream_chat(model_id, messages, _from_responses=True, **kwargs)
             responses_body = openai_to_responses_response(result, model_id) if isinstance(result, dict) else result
             usage = result.get("usage") if isinstance(result, dict) else None
             yield {

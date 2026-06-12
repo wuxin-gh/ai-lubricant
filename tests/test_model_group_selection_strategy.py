@@ -134,7 +134,7 @@ def test_validate_model_routing_prunes_missing_group_providers(monkeypatch):
     assert groups["g1"]["provider_blacklist"] == ["p2"]
 
 
-def test_validate_model_routing_keeps_rejecting_missing_route_provider(monkeypatch):
+def test_validate_model_routing_prunes_missing_route_provider(monkeypatch):
     routes = [{"model": "m1", "entries": [{"provider": "missing"}]}]
     groups = {}
     monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({"p1": {}})))
@@ -143,12 +143,11 @@ def test_validate_model_routing_keeps_rejecting_missing_route_provider(monkeypat
     monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
     monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
 
-    with pytest.raises(HTTPException) as exc:
-        import asyncio
-        asyncio.run(admin._validate_model_routing(routes, groups))
+    import asyncio
+    asyncio.run(admin._validate_model_routing(routes, groups))
 
-    assert exc.value.status_code == 400
-    assert "不存在" in exc.value.detail
+    # Stale entry with missing provider is pruned; validation does not fail
+    assert routes[0]["entries"] == []
 
 
 def _async_return(value):

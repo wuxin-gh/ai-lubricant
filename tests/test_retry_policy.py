@@ -1188,6 +1188,20 @@ def test_context_too_large_is_not_retryable():
     assert main._is_non_retryable_upstream_error(error)
 
 
+def test_upstream_auth_permission_and_not_found_are_not_retryable():
+    for status_code in (401, 403, 404):
+        error = HTTPException(status_code=status_code, detail="upstream deterministic error")
+
+        assert main._is_non_retryable_upstream_error(error)
+
+
+def test_upstream_server_errors_are_retryable():
+    for status_code in (500, 502, 503):
+        error = HTTPException(status_code=status_code, detail="temporary upstream failure")
+
+        assert not main._is_non_retryable_upstream_error(error)
+
+
 def test_responses_route_error_uses_openai_not_found_shape_for_unknown_model(monkeypatch):
     async def false_async(*args, **kwargs):
         return False

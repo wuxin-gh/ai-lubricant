@@ -1449,8 +1449,9 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
             provider = (route.get("provider") or "").strip()
             account = (route.get("account") or route.get("username") or "").strip()
             entries = [{"provider": provider, "account": account}] if provider or account else []
-        if not isinstance(entries, list) or not entries:
+        if not isinstance(entries, list):
             raise HTTPException(status_code=400, detail=f"线路 '{model}' 至少需要一个渠道顺序项")
+        pruned_entries = []
         for entry in entries:
             if not isinstance(entry, dict):
                 raise HTTPException(status_code=400, detail=f"线路 '{model}' 的渠道顺序项必须是对象")
@@ -1459,11 +1460,13 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
             if not provider:
                 raise HTTPException(status_code=400, detail=f"线路 '{model}' 的渠道必填")
             if provider not in provider_names:
-                raise HTTPException(status_code=400, detail=f"线路 '{model}' 指定的渠道 '{provider}' 不存在")
+                continue  # prune entries with missing providers
             if account:
                 accounts = provider_configs.get(provider, {}).get("accounts", [])
                 if not any(acc.get("username") == account for acc in accounts):
                     raise HTTPException(status_code=400, detail=f"线路 '{model}' 指定的账号 '{account}' 不属于渠道 '{provider}'")
+            pruned_entries.append(entry)
+        route["entries"] = pruned_entries
 
 
 @router.get("/model-routing")

@@ -365,6 +365,7 @@ class CustomProvider(BaseProvider):
                 yield chunk
             return
         if self.protocol == "responses":
+            kwargs["_from_openai"] = True
             async for chunk in self._responses_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
@@ -483,6 +484,7 @@ class CustomProvider(BaseProvider):
         if self.protocol == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
         if self.protocol == "responses":
+            kwargs["_from_openai"] = True
             return await self._responses_non_stream_chat(model_id, messages, **kwargs)
 
         data = self._build_protocol_payload("openai", model_id, messages, False, **kwargs)
