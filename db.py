@@ -363,6 +363,8 @@ class PostgresClient:
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     username TEXT NOT NULL DEFAULT '',
                     password TEXT NOT NULL DEFAULT '',
+                    access_token TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
                     config JSONB NOT NULL DEFAULT '{}'::jsonb,
                     session JSONB NOT NULL DEFAULT '{}'::jsonb,
                     last_checkin JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -374,6 +376,8 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_sites_enabled ON relay_sites(enabled)")
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS linked_provider_name TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS access_token TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT ''")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS relay_site_tasks (
                     id BIGSERIAL PRIMARY KEY,
@@ -1744,8 +1748,8 @@ class PostgresClient:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
-                    INSERT INTO relay_sites(id, name, framework, base_url, enabled, username, password, config, session, last_checkin, last_balance, linked_provider_name, updated_at)
-                    VALUES(COALESCE($1, nextval('relay_sites_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9::jsonb, '{}'::jsonb), COALESCE($10::jsonb, '{}'::jsonb), COALESCE($11::jsonb, '{}'::jsonb), $12, now())
+                    INSERT INTO relay_sites(id, name, framework, base_url, enabled, username, password, access_token, user_id, config, session, last_checkin, last_balance, linked_provider_name, updated_at)
+                    VALUES(COALESCE($1, nextval('relay_sites_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, COALESCE($11::jsonb, '{}'::jsonb), COALESCE($12::jsonb, '{}'::jsonb), COALESCE($13::jsonb, '{}'::jsonb), $14, now())
                     ON CONFLICT(id) DO UPDATE SET
                         name=EXCLUDED.name,
                         framework=EXCLUDED.framework,
@@ -1753,6 +1757,8 @@ class PostgresClient:
                         enabled=EXCLUDED.enabled,
                         username=EXCLUDED.username,
                         password=CASE WHEN EXCLUDED.password = '__KEEP__' THEN relay_sites.password ELSE EXCLUDED.password END,
+                        access_token=CASE WHEN EXCLUDED.access_token = '__KEEP__' THEN relay_sites.access_token ELSE EXCLUDED.access_token END,
+                        user_id=CASE WHEN EXCLUDED.user_id = '__KEEP__' THEN relay_sites.user_id ELSE EXCLUDED.user_id END,
                         config=EXCLUDED.config,
                         linked_provider_name=EXCLUDED.linked_provider_name,
                         updated_at=now()
@@ -1765,6 +1771,8 @@ class PostgresClient:
                     bool(data.get("enabled", True)),
                     str(data.get("username") or "").strip(),
                     str(data.get("password") if data.get("password") is not None else ""),
+                    str(data.get("access_token") if data.get("access_token") is not None else ""),
+                    str(data.get("user_id") if data.get("user_id") is not None else ""),
                     cls._dumps(config_data),
                     cls._dumps(data.get("session") or {}),
                     cls._dumps(data.get("last_checkin") or {}),
@@ -1797,6 +1805,15 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM relay_sites WHERE id=$1", int(site_id))
         return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def update_relay_site_config(cls, site_id: int, config: dict) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE relay_sites SET config=$1::jsonb, updated_at=now() WHERE id=$2 RETURNING *",
+                cls._dumps(config or {}), int(site_id),
+            )
+        return cls._relay_site_row(row) if row else None
 
     @classmethod
     async def update_relay_site_session(cls, site_id: int, session: dict) -> dict | None:
@@ -1840,7 +1857,7 @@ class PostgresClient:
             rows = await conn.fetch(
                 """
                 SELECT t.*, s.name, s.framework, s.base_url, s.enabled AS site_enabled, s.username, s.password,
-                       s.config, s.session, s.linked_provider_name
+                       s.access_token, s.user_id, s.config, s.session, s.linked_provider_name
                 FROM relay_site_tasks t
                 JOIN relay_sites s ON s.id=t.relay_site_id
                 WHERE t.enabled=true AND s.enabled=true

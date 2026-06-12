@@ -2693,6 +2693,7 @@ async function renderRelaySitesPage() {
         <div class="log-content-block"><b>余额</b><div style="color:var(--text2);margin-top:4px">${esc(balText)}</div><div class="form-hint">定时：${taskMap.balance?.enabled ? `${taskMap.balance.interval_minutes} 分钟` : '关闭'}</div></div>
       </div>
       <div class="card-actions">
+        <button class="btn primary sm" onclick="renderRelaySiteDetail(${site.id})">详情</button>
         <button class="btn sm" onclick="openRelaySite(${site.id})">编辑</button>
         <button class="btn sm" onclick="relayAction(${site.id}, 'login-test')">登录测试</button>
         <button class="btn sm" onclick="relayAction(${site.id}, 'checkin')">签到</button>
@@ -2708,6 +2709,108 @@ async function renderRelaySitesPage() {
   document.getElementById('content').innerHTML = `<div class="content-inner"><div class="card"><div class="card-header"><h3>中转站</h3><button class="btn primary" onclick="openRelaySite()">+ 新增中转站</button></div><div class="card-body"><div class="routing-card-grid">${cards || '<div class="routing-empty">暂无中转站</div>'}</div></div></div></div>`;
 }
 
+async function ensureRelaySitesLoaded() {
+  if (!Array.isArray(window._relaySites) || window._relaySites.length === 0) {
+    window._relaySites = await api('/admin/relay-sites') || [];
+  }
+  return window._relaySites;
+}
+
+function relayTimeText(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString() : '-';
+}
+
+function relayCheckinSupported(site) {
+  return !!(site?.config?.capabilities?.checkin_supported || site?.session?.capabilities?.checkin_supported);
+}
+
+function relayValidationStatus(site) {
+  const session = site.session || {};
+  const checkedAt = session.validated_at || session.logged_in_at || site.last_login_test?.checked_at;
+  const ok = session.valid === false ? false : (session.logged_in_at || site.last_login_test?.ok);
+  if (ok === false) return `失败 · ${esc(session.error || site.last_login_test?.error || '-')}`;
+  if (ok) return `通过 · ${relayTimeText(checkedAt)}`;
+  return '未验证';
+}
+
+function relayTokenIsMasked(token) {
+  const key = String(token?.key || '');
+  return !key || key.includes('*') || key.includes('...') || key.length < 20;
+}
+
+function renderRelayAccountCompactList(providerName) {
+  if (!providerName) return '<div class="empty">尚未关联渠道</div>';
+  const p = S.providers.find(x => x.name === providerName);
+  if (!p) return `<div class="empty">渠道 ${esc(providerName)} 未加载或不存在</div>`;
+  const accounts = p.accounts || [];
+  if (!accounts.length) return '<div class="empty">关联渠道暂无账号</div>';
+  return accounts.map(a => `<div class="account-card">
+    <div class="a-left"><div class="avatar ${a.switch!==false && a.auth!==false ? 'ok' : 'warn'}">${a.switch!==false && a.auth!==false ? '✓' : '!'}</div><div class="a-info"><div class="a-name">${esc(a.username || '-')}</div><div class="a-meta"><span>${a.switch===false?'已停用':(a.auth===false?'未认证':'正常/待检查')}</span>${a.last_balance !== null && a.last_balance !== undefined ? `<span>余额 ${esc(a.last_balance)}</span>` : ''}</div></div></div>
+    <div class="a-actions"><button class="btn sm" onclick="showTestAccounts('${providerName.replace(/'/g,"\\'")}','${String(a.username || '').replace(/'/g,"\\'")}')">测试</button><button class="btn sm" onclick="refreshAccountBalance('${providerName.replace(/'/g,"\\'")}','${String(a.username || '').replace(/'/g,"\\'")}')">更新余额</button><button class="btn sm ghost" onclick="clearAccountBalanceCache('${providerName.replace(/'/g,"\\'")}','${String(a.username || '').replace(/'/g,"\\'")}')">清余额缓存</button></div>
+  </div>`).join('');
+}
+
+function relayDetailSummaryHtml(site) {
+  const checkin = site.last_checkin || {};
+  const balance = site.last_balance || {};
+  const balanceData = balance.data || {};
+  const balanceText = balanceData.quota !== undefined || balanceData.used_quota !== undefined ? `额度 ${balanceData.quota ?? '-'} / 已用 ${balanceData.used_quota ?? '-'}` : (balance.ok === false ? balance.error : '-');
+  return `<div class="card"><div class="card-header"><h3>站点概览</h3><div style="display:flex;gap:6px"><button class="btn sm" onclick="renderRelaySitesPage()">返回列表</button><button class="btn sm" onclick="openRelaySite(${site.id})">编辑</button><button class="btn sm" onclick="relayAction(${site.id}, 'login-test')">登录测试</button></div></div><div class="card-body">
+    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px">
+      <div class="log-content-block"><b>站点</b><div style="color:var(--text2);margin-top:4px">${esc(site.name || '-')} · ${esc(site.framework || 'generic')}</div><div class="form-hint">${esc(site.base_url || '')}</div></div>
+      <div class="log-content-block"><b>NewAPI 凭据</b><div style="color:var(--text2);margin-top:4px">访问令牌 + 用户ID</div><div class="form-hint">密钥字段仅显示脱敏值</div></div>
+      <div class="log-content-block"><b>最后验证状态</b><div style="color:var(--text2);margin-top:4px">${relayValidationStatus(site)}</div><div class="form-hint">login-test / token validation</div></div>
+      <div class="log-content-block"><b>签到能力</b><div style="color:var(--text2);margin-top:4px">${relayCheckinSupported(site) ? '检测到支持 check-in' : '未检测到 check-in 支持'}</div><div class="form-hint">capabilities.checkin_supported</div></div>
+      <div class="log-content-block"><b>最近签到</b><div style="color:var(--text2);margin-top:4px">${relayTimeText(checkin.checked_at)} · ${checkin.ok===false ? esc(checkin.error || '失败') : (checkin.ok ? '成功' : '-')}</div></div>
+      <div class="log-content-block"><b>最近余额</b><div style="color:var(--text2);margin-top:4px">${esc(balanceText)}</div></div>
+      <div class="log-content-block"><b>关联渠道</b><div style="color:var(--text2);margin-top:4px">${esc(site.linked_provider_name || '未关联')}</div><div class="form-hint">channel binding / 关联渠道</div></div>
+      <div class="log-content-block"><b>操作</b><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px"><button class="btn sm" onclick="relayAction(${site.id}, 'checkin')">签到</button><button class="btn sm" onclick="relayAction(${site.id}, 'check-balance')">查余额</button><button class="btn sm" onclick="openRelayLinkChannel(${site.id})">关联渠道</button></div></div>
+    </div>
+  </div></div>`;
+}
+
+async function renderRelaySiteDetail(siteId) {
+  await ensureRelaySitesLoaded();
+  let site = (window._relaySites || []).find(x => String(x.id) === String(siteId));
+  if (!site) {
+    window._relaySites = await api('/admin/relay-sites') || [];
+    site = (window._relaySites || []).find(x => String(x.id) === String(siteId));
+  }
+  if (!site) { document.getElementById('content').innerHTML = '<div class="empty">中转站不存在</div>'; return; }
+  document.getElementById('pageTitle').textContent = `中转站: ${site.name || siteId}`;
+  document.getElementById('pageSub').textContent = site.linked_provider_name ? `已关联渠道 ${site.linked_provider_name}` : 'Relay station detail';
+  if (site.linked_provider_name && !S.providers.find(x => x.name === site.linked_provider_name)) {
+    await loadProviders().catch(() => null);
+  }
+  document.getElementById('content').innerHTML = `<div class="content-inner">
+    ${relayDetailSummaryHtml(site)}
+    <div class="card"><div class="card-header"><h3>账号列表</h3><div style="display:flex;gap:6px"><button class="btn sm" onclick="checkAllAccounts('${String(site.linked_provider_name || '').replace(/'/g,"\\'")}')">检查账号状态</button><button class="btn sm" onclick="renderRelaySiteDetail(${site.id})">刷新</button></div></div><div class="card-body"><div id="relayAccountList">${renderRelayAccountCompactList(site.linked_provider_name)}</div></div></div>
+    <div class="card"><div class="card-header"><h3>API Key 列表</h3><div style="display:flex;gap:6px"><button class="btn primary sm" onclick="openRelayCreateKey(${site.id})">创建 Key</button><button class="btn sm" onclick="loadRelayDetailKeys(${site.id})">刷新 Key</button></div></div><div class="card-body"><div id="relayKeyList"><div class="empty">正在加载 API Key 列表...</div></div></div></div>
+  </div>`;
+  await loadRelayDetailKeys(site.id);
+}
+
+async function loadRelayDetailKeys(siteId) {
+  const box = document.getElementById('relayKeyList');
+  if (!box) return;
+  try {
+    const r = await api(`/admin/relay-sites/${siteId}/api-keys?page=1&size=50`);
+    if (!r.ok) { box.innerHTML = `<div class="empty">${esc(r.result?.error || '读取 API Key 列表失败')}</div>`; return; }
+    const tokens = r.tokens || [];
+    const rows = tokens.map(t => `<tr style="border-top:1px solid var(--border)">
+      <td style="padding:7px;font-family:var(--fontM)">${esc(t.id ?? '')}</td>
+      <td style="padding:7px">${esc(t.name || '')}<div class="form-hint">${esc(t.key || '')}</div></td>
+      <td style="padding:7px">${esc(t.group || '')}</td>
+      <td style="padding:7px">${t.unlimited_quota ? '不限' : esc(t.remain_quota ?? '')}</td>
+      <td style="padding:7px">${esc(t.used_quota ?? '')}</td>
+      <td style="padding:7px;text-align:right"><button class="btn sm" onclick="openRelayEditToken(${siteId}, ${t.id}, ${escAttr(JSON.stringify(t))})">编辑</button><button class="btn danger sm" onclick="deleteRelayToken(${siteId}, ${t.id})">删除</button><button class="btn primary sm" onclick="openRelayLinkChannel(${siteId}, ${escAttr(JSON.stringify(t))})">关联渠道</button></td>
+    </tr>`).join('');
+    box.innerHTML = `<div class="form-hint" style="margin-bottom:8px">API Key 列表来自 /admin/relay-sites/${siteId}/api-keys?page=1&size=50；关联渠道需要完整 API Key，脱敏值不能自动使用。</div><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:left">ID</th><th style="padding:7px;text-align:left">名称 / Key</th><th style="padding:7px;text-align:left">分组</th><th style="padding:7px;text-align:left">剩余额度</th><th style="padding:7px;text-align:left">已用</th><th style="padding:7px;text-align:right">操作</th></tr></thead><tbody>${rows || '<tr><td colspan="6" style="padding:16px;color:var(--text2)">暂无 API Key</td></tr>'}</tbody></table>`;
+  } catch(e) {
+    box.innerHTML = `<div class="empty">读取 API Key 列表失败：${esc(e.message || String(e))}</div>`;
+  }
+}
+
 function relayTaskValue(site, type, key, fallback) {
   const t = (site.tasks || []).find(x => x.task_type === type) || {};
   return t[key] !== undefined ? t[key] : fallback;
@@ -2715,15 +2818,17 @@ function relayTaskValue(site, type, key, fallback) {
 
 function openRelaySite(id) {
   const site = id ? (window._relaySites || []).find(x => x.id === id) : {enabled:true, framework:'newapi', tasks:[{task_type:'checkin',enabled:false,interval_minutes:1440},{task_type:'balance',enabled:false,interval_minutes:60}], config:{}};
+  const isNewApi = (site.framework || 'newapi') === 'newapi';
   openModal(id ? '编辑中转站' : '新增中转站', `
     <div class="form-row"><div class="form-group"><label>名称</label><input id="rsName" value="${escAttr(site.name || '')}"></div><div class="form-group"><label>框架</label><select id="rsFramework"><option value="newapi" ${site.framework==='newapi'?'selected':''}>NewAPI</option><option value="sub2api" ${site.framework==='sub2api'?'selected':''}>sub2api</option><option value="generic" ${site.framework==='generic'?'selected':''}>Generic</option></select></div></div>
     <div class="form-group"><label>Base URL</label><input id="rsBaseUrl" value="${escAttr(site.base_url || '')}" placeholder="https://relay.example.com"></div>
-    <div class="form-row"><div class="form-group"><label>用户名</label><input id="rsUsername" value="${escAttr(site.username || '')}"></div><div class="form-group"><label>密码</label><input type="password" id="rsPassword" value="${id ? '********' : ''}" placeholder="账号密码登录"></div></div>
+    <div class="form-row"><div class="form-group"><label>${isNewApi ? '访问令牌 access_token' : '用户名'}</label><input id="rsAccessToken" value="${id && site.access_token ? '********' : escAttr(site.access_token || '')}" placeholder="${isNewApi ? 'NewAPI 访问令牌 / access_token' : '可选访问令牌'}"></div><div class="form-group"><label>${isNewApi ? '用户ID user_id' : '用户ID'}</label><input id="rsUserId" value="${id && site.user_id ? '********' : escAttr(site.user_id || '')}" placeholder="${isNewApi ? 'NewAPI 用户ID / user_id' : '可选用户ID'}"></div></div>
+    <div class="form-row"><div class="form-group"><label>用户名（generic/sub2api 兼容）</label><input id="rsUsername" value="${escAttr(site.username || '')}" placeholder="legacy username"></div><div class="form-group"><label>密码（generic/sub2api 兼容）</label><input type="password" id="rsPassword" value="${id ? '********' : ''}" placeholder="legacy password"></div></div>
     <div class="form-row"><label><input type="checkbox" id="rsEnabled" ${site.enabled!==false?'checked':''}> 启用站点</label><label><input type="checkbox" id="rsCheckinEnabled" ${relayTaskValue(site,'checkin','enabled',false)?'checked':''}> 定时签到</label><label><input type="checkbox" id="rsBalanceEnabled" ${relayTaskValue(site,'balance','enabled',false)?'checked':''}> 定时余额</label></div>
     <div class="form-row"><div class="form-group"><label>签到间隔（分钟）</label><input type="number" id="rsCheckinInterval" value="${relayTaskValue(site,'checkin','interval_minutes',1440)}"></div><div class="form-group"><label>余额间隔（分钟）</label><input type="number" id="rsBalanceInterval" value="${relayTaskValue(site,'balance','interval_minutes',60)}"></div></div>
-    <div class="form-group"><label>高级配置 JSON（路径覆盖、parser、channel_base_url 等）</label><textarea id="rsConfig" rows="8">${esc(JSON.stringify(site.config || {}, null, 2))}</textarea><div class="form-hint">可覆盖 endpoints.login/checkin/balance/groups/create_api_key。</div></div>
+    <div class="form-group"><label>高级配置 JSON（路径覆盖、parser、channel_base_url 等）</label><textarea id="rsConfig" rows="8">${esc(JSON.stringify(site.config || {}, null, 2))}</textarea><div class="form-hint">NewAPI 推荐使用访问令牌 + 用户ID；generic/sub2api 可继续使用用户名/密码。可覆盖 endpoints.login/checkin/balance/groups/create_api_key。</div></div>
   `, async () => {
-    const payload = {name:document.getElementById('rsName').value.trim(), framework:document.getElementById('rsFramework').value, base_url:document.getElementById('rsBaseUrl').value.trim(), username:document.getElementById('rsUsername').value.trim(), password:document.getElementById('rsPassword').value, enabled:document.getElementById('rsEnabled').checked, config:parseJson('rsConfig', {}), tasks:[{task_type:'checkin', enabled:document.getElementById('rsCheckinEnabled').checked, interval_minutes:parseIntField('rsCheckinInterval',1440)}, {task_type:'balance', enabled:document.getElementById('rsBalanceEnabled').checked, interval_minutes:parseIntField('rsBalanceInterval',60)}]};
+    const payload = {name:document.getElementById('rsName').value.trim(), framework:document.getElementById('rsFramework').value, base_url:document.getElementById('rsBaseUrl').value.trim(), access_token:document.getElementById('rsAccessToken').value.trim(), user_id:document.getElementById('rsUserId').value.trim(), username:document.getElementById('rsUsername').value.trim(), password:document.getElementById('rsPassword').value, enabled:document.getElementById('rsEnabled').checked, config:parseJson('rsConfig', {}), tasks:[{task_type:'checkin', enabled:document.getElementById('rsCheckinEnabled').checked, interval_minutes:parseIntField('rsCheckinInterval',1440)}, {task_type:'balance', enabled:document.getElementById('rsBalanceEnabled').checked, interval_minutes:parseIntField('rsBalanceInterval',60)}]};
     if (id) await api(`/admin/relay-sites/${id}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     else await api('/admin/relay-sites', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     toast('中转站已保存', 'success');
@@ -2753,7 +2858,7 @@ async function showRelayTokens(id) {
     <td style="padding:7px">${esc(t.group || '')}</td>
     <td style="padding:7px">${t.unlimited_quota ? '不限' : esc(t.remain_quota ?? '')}</td>
     <td style="padding:7px">${esc(t.used_quota ?? '')}</td>
-    <td style="padding:7px;text-align:right"><button class="btn sm" onclick="openRelayEditToken(${id}, ${t.id}, ${escAttr(JSON.stringify(t))})">编辑</button><button class="btn danger sm" onclick="deleteRelayToken(${id}, ${t.id})">删除</button></td>
+    <td style="padding:7px;text-align:right"><button class="btn sm" onclick="openRelayEditToken(${id}, ${t.id}, ${escAttr(JSON.stringify(t))})">编辑</button><button class="btn danger sm" onclick="deleteRelayToken(${id}, ${t.id})">删除</button><button class="btn primary sm" onclick="openRelayLinkChannel(${id}, ${escAttr(JSON.stringify(t))})">关联渠道</button></td>
   </tr>`).join('');
   openModal('中转站令牌', `<div class="form-hint" style="margin-bottom:8px">NewAPI 列表里的 key 通常是脱敏值；关联渠道需要粘贴完整 API Key。</div><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:left">ID</th><th style="padding:7px;text-align:left">名称 / Key</th><th style="padding:7px;text-align:left">分组</th><th style="padding:7px;text-align:left">剩余额度</th><th style="padding:7px;text-align:left">已用</th><th style="padding:7px;text-align:right">操作</th></tr></thead><tbody>${rows || '<tr><td colspan="6" style="padding:16px;color:var(--text2)">暂无令牌</td></tr>'}</tbody></table>`, null);
 }
@@ -2773,8 +2878,26 @@ function relayTokenPayloadFromForm() {
   };
 }
 
-function relayTokenFormHtml(token={}) {
-  return `<div class="form-row"><div class="form-group"><label>名称</label><input id="rtName" value="${escAttr(token.name || 'model-api')}"></div><div class="form-group"><label>分组</label><input id="rtGroup" value="${escAttr(token.group || 'default')}"></div></div>
+async function loadRelayGroupsForCreate(siteId) {
+  const r = await api(`/admin/relay-sites/${siteId}/groups`);
+  return r.groups || [];
+}
+
+function relayGroupFieldHtml(token={}, groups=null) {
+  if (Array.isArray(groups) && groups.length) {
+    const current = token.group || groups[0].id || groups[0].name || 'default';
+    const options = groups.map(g => {
+      const value = g.id || g.name || '';
+      const label = `${g.name || value}${g.id && g.name && g.id !== g.name ? ' · ' + g.id : ''}`;
+      return `<option value="${escAttr(value)}" ${String(current)===String(value)?'selected':''}>${esc(label)}</option>`;
+    }).join('');
+    return `<select id="rtGroup">${options}</select><div class="form-hint">已从 groups API 加载分组；也可手动输入兜底值。</div><input id="rtGroupFallback" value="${escAttr(current)}" placeholder="手动分组兜底" oninput="document.getElementById('rtGroup').value=this.value">`;
+  }
+  return `<input id="rtGroup" value="${escAttr(token.group || 'default')}" placeholder="groups API 获取失败时手动输入"><div class="form-hint">未能加载分组，保留自由文本兜底。</div>`;
+}
+
+function relayTokenFormHtml(token={}, groups=null) {
+  return `<div class="form-row"><div class="form-group"><label>名称</label><input id="rtName" value="${escAttr(token.name || 'model-api')}"></div><div class="form-group"><label>分组</label>${relayGroupFieldHtml(token, groups)}</div></div>
     <div class="form-row"><div class="form-group"><label>剩余额度 remain_quota</label><input type="number" id="rtRemainQuota" value="${escAttr(token.remain_quota ?? 0)}"></div><div class="form-group"><label>金额 remain_amount</label><input type="number" id="rtRemainAmount" value="${escAttr(token.remain_amount ?? 0)}"></div></div>
     <div class="form-row"><div class="form-group"><label>过期时间 expired_time</label><input type="number" id="rtExpiredTime" value="${escAttr(token.expired_time ?? -1)}"><div class="form-hint">-1 表示不过期。</div></div><div class="form-group"><label>允许 IP</label><input id="rtAllowIps" value="${escAttr(token.allow_ips || '')}" placeholder="空表示不限"></div></div>
     <div class="form-row"><label><input type="checkbox" id="rtUnlimited" ${token.unlimited_quota !== false ? 'checked' : ''}> 不限额度</label><label><input type="checkbox" id="rtModelLimitsEnabled" ${token.model_limits_enabled ? 'checked' : ''}> 启用模型限制</label><label><input type="checkbox" id="rtCrossGroupRetry" ${token.cross_group_retry ? 'checked' : ''}> 跨分组重试</label></div>
@@ -2796,23 +2919,31 @@ async function deleteRelayToken(siteId, tokenId) {
   if (r.ok) await showRelayTokens(siteId);
 }
 
-function openRelayCreateKey(id) {
-  openModal('创建中转站 API Key', relayTokenFormHtml({name:'model-api', group:'default', unlimited_quota:true, expired_time:-1}), async () => {
+async function openRelayCreateKey(id) {
+  let groups = null;
+  try {
+    groups = await loadRelayGroupsForCreate(id);
+  } catch(e) {
+    groups = null;
+  }
+  openModal('创建中转站 API Key', relayTokenFormHtml({name:'model-api', group:(groups && groups[0] && (groups[0].id || groups[0].name)) || 'default', unlimited_quota:true, expired_time:-1}, groups), async () => {
     const r = await api(`/admin/relay-sites/${id}/api-keys`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(relayTokenPayloadFromForm())});
     const key = r.result?.data?.api_key || '';
     const msg = r.result?.data?.message || '';
     toast(r.ok ? (key ? `创建成功 ${key.slice(0,12)}...` : `创建成功。${msg || '如需关联渠道，请在中转站复制完整 Key 后粘贴。'}`) : (r.result?.error || '创建失败'), r.ok ? 'success' : 'error');
+    if (r.ok && document.getElementById('relayKeyList')) await loadRelayDetailKeys(id);
   });
 }
 
-function openRelayLinkChannel(id) {
+function openRelayLinkChannel(id, token=null) {
   const site = (window._relaySites || []).find(x => x.id === id) || {};
-  openModal('创建/关联渠道', `<div class="form-row"><div class="form-group"><label>渠道名</label><input id="rlProvider" value="${escAttr(site.linked_provider_name || ('relay-' + id))}"></div><div class="form-group"><label>账号名</label><input id="rlAccount" value="${escAttr(site.username || 'relay')}"></div></div><div class="form-group"><label>已有 API Key（留空则自动创建）</label><input id="rlKey" placeholder="sk-..."></div><div class="form-row"><div class="form-group"><label>分组</label><input id="rlGroup" placeholder="可选"></div><div class="form-group"><label>渠道 Base URL 覆盖</label><input id="rlBaseUrl" placeholder="默认使用中转站 URL"></div></div>`, async () => {
+  const tokenContext = token ? `<div class="log-content-block" style="margin-bottom:10px"><b>已选择 API Key</b><div style="color:var(--text2);margin-top:4px">${esc(token.name || '')} · ${esc(token.key || '已脱敏')}</div><div class="form-hint">如果 Key 为脱敏值，请仍然粘贴完整 API Key 后再关联渠道。</div></div>` : '';
+  openModal('创建/关联渠道', `${tokenContext}<div class="form-row"><div class="form-group"><label>渠道名</label><input id="rlProvider" value="${escAttr(site.linked_provider_name || ('relay-' + id))}"></div><div class="form-group"><label>账号名</label><input id="rlAccount" value="${escAttr(site.username || token?.name || 'relay')}"></div></div><div class="form-group"><label>已有 API Key（留空则自动创建）</label><input id="rlKey" placeholder="${token && relayTokenIsMasked(token) ? '已选择脱敏 Key，请粘贴完整 sk-...' : 'sk-...'}"></div><div class="form-row"><div class="form-group"><label>分组</label><input id="rlGroup" value="${escAttr(token?.group || '')}" placeholder="可选"></div><div class="form-group"><label>渠道 Base URL 覆盖</label><input id="rlBaseUrl" placeholder="默认使用中转站 URL"></div></div>`, async () => {
     const payload = {provider_name:document.getElementById('rlProvider').value.trim(), account_username:document.getElementById('rlAccount').value.trim(), api_key:document.getElementById('rlKey').value.trim(), group:document.getElementById('rlGroup').value.trim(), base_url:document.getElementById('rlBaseUrl').value.trim()};
     const r = await api(`/admin/relay-sites/${id}/link-channel`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     toast(r.ok ? `渠道已${r.created?'创建':'关联'}：${r.provider_name}` : (r.result?.error || '关联失败'), r.ok ? 'success' : 'error');
     await loadProviders();
-    await renderRelaySitesPage();
+    await renderRelaySiteDetail(id);
   });
 }
 
