@@ -70,6 +70,28 @@ def _truthy(value: Any) -> bool:
     return bool(value)
 
 
+def _mask_token(value: Any) -> str:
+    s = str(value or "")
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}...{s[-4:]}"
+
+
+def _mask_summary(value: Any) -> str:
+    text = str(value or "")
+    if not text:
+        return ""
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}...{text[-4:]}"
+
+
+NEWAPI_TOKEN_HEADERS = {
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+    "referer": "https://api.pie-xian.com/profile",
+}
+
+
 class RelaySiteClient:
     FRAMEWORK = "generic"
 
@@ -80,14 +102,18 @@ class RelaySiteClient:
         self.base_url = (site.get("base_url") or "").rstrip("/")
         self.username = site.get("username") or ""
         self.password = site.get("password") or ""
+        self.access_token = site.get("access_token") or ""
+        self.user_id = site.get("user_id") or ""
         self.timeout = aiohttp.ClientTimeout(total=int(self.config.get("timeout_seconds") or 30))
 
     def variables(self) -> dict:
-        token = self.session_data.get("token") or self.session_data.get("access_token") or ""
+        token = self.session_data.get("token") or self.session_data.get("access_token") or self.access_token or ""
         return {
             "base_url": self.base_url,
             "username": self.username,
             "password": self.password,
+            "access_token": self.access_token,
+            "user_id": self.user_id,
             "token": token,
         }
 
@@ -288,7 +314,57 @@ class RelaySiteClient:
 class NewApiRelayClient(RelaySiteClient):
     FRAMEWORK = "newapi"
 
+    def has_token_credentials(self) -> bool:
+        return bool(self.access_token and self.user_id)
+
+    def _session_headers(self) -> dict:
+        if self.has_token_credentials():
+            return {
+                **NEWAPI_TOKEN_HEADERS,
+                "Authorization": f"Bearer {self.access_token}",
+                "new-api-user": str(self.user_id),
+            }
+        return super()._session_headers()
+
+    async def _detect_checkin_capability(self) -> bool:
+        status = await self.get_status()
+        if not status.ok:
+            return False
+        if isinstance(status.data, dict) and status.data.get("checkin_enabled") is False:
+            return False
+        return True
+
     async def login(self) -> RelayActionResult:
+        if self.has_token_credentials():
+            result = await self.request_endpoint("validate_token", {
+                "method": "GET",
+                "path": "/api/user/self",
+                "parser": {"ok_path": "success", "data_path": "data"},
+            })
+            if not result.ok:
+                return result
+            session = dict(self.session_data)
+            existing_capabilities = session.get("capabilities") if isinstance(session.get("capabilities"), dict) else {}
+            first_success = session.get("auth_source") != "access_token" or "checkin_supported" not in existing_capabilities
+            session["logged_in_at"] = time.time()
+            session["auth_source"] = "access_token"
+            session["token_summary"] = _mask_summary(self.access_token)
+            session["user_id"] = self.user_id
+            session["last_login"] = {"ok": True, "data": {"user_id": self.user_id, "token_present": True}, "checked_at": result.checked_at or time.time()}
+            if first_success:
+                capabilities = dict(existing_capabilities)
+                capabilities["checkin_supported"] = await self._detect_checkin_capability()
+                session["capabilities"] = capabilities
+                config = dict(self.config)
+                config_capabilities = config.get("capabilities") if isinstance(config.get("capabilities"), dict) else {}
+                config["capabilities"] = {**config_capabilities, "checkin_supported": capabilities["checkin_supported"]}
+                await PostgresClient.update_relay_site_config(int(self.site["id"]), config)
+                self.config = config
+            await PostgresClient.update_relay_site_session(int(self.site["id"]), session)
+            self.session_data = session
+            result.data = {"user": result.data, "token_present": True, "user_id": self.user_id, "session": dict(session)}
+            return result
+
         result = await self.request_endpoint("login", {
             "method": "POST",
             "path": "/api/user/login?turnstile=",
@@ -309,6 +385,11 @@ class NewApiRelayClient(RelaySiteClient):
         self.session_data = session
         result.data = {"session_cookie_present": bool((cookies or {}).get("session")), "cookies_present": bool(cookies)}
         return result
+
+    async def ensure_login(self) -> RelayActionResult | None:
+        if self.has_token_credentials():
+            return None
+        return await super().ensure_login()
 
     async def get_status(self) -> RelayActionResult:
         return await self.request_endpoint("status", {
@@ -394,10 +475,30 @@ class NewApiRelayClient(RelaySiteClient):
             result.data = {**result.data, "items": items}
         return result
 
+    async def _resolve_api_key_group(self, requested_group: Any) -> RelayActionResult:
+        groups_result = await self.list_groups()
+        if not groups_result.ok:
+            return groups_result
+        groups = groups_result.data if isinstance(groups_result.data, list) else []
+        requested = str(requested_group or "").strip()
+        if not groups:
+            return RelayActionResult(ok=True, data=requested or "default", checked_at=time.time())
+        group_ids = {str(g.get("id") or g.get("name") or "") for g in groups if isinstance(g, dict)}
+        if requested:
+            if requested not in group_ids:
+                return RelayActionResult(ok=False, error=f"中转站分组不存在: {requested}", data={"groups": groups}, checked_at=time.time())
+            return RelayActionResult(ok=True, data=requested, checked_at=time.time())
+        first = groups[0]
+        group = first.get("id") or first.get("name") if isinstance(first, dict) else str(first)
+        return RelayActionResult(ok=True, data=group or "default", checked_at=time.time())
+
     async def create_api_key(self, data: dict) -> RelayActionResult:
         login_result = await self.ensure_login()
         if login_result and not login_result.ok:
             return login_result
+        group_result = await self._resolve_api_key_group(data.get("group") or data.get("group_id"))
+        if not group_result.ok:
+            return group_result
         payload = {
             "remain_quota": int(data.get("remain_quota", data.get("quota", 0)) or 0),
             "remain_amount": int(data.get("remain_amount", 0) or 0),
@@ -407,7 +508,7 @@ class NewApiRelayClient(RelaySiteClient):
             "model_limits": data.get("model_limits") or "",
             "cross_group_retry": bool(data.get("cross_group_retry", False)),
             "name": data.get("name") or data.get("key_name") or "model-api",
-            "group": data.get("group") or data.get("group_id") or "default",
+            "group": str(group_result.data or "default"),
             "allow_ips": data.get("allow_ips") or "",
         }
         result = await self.request_endpoint("create_api_key", {
@@ -524,6 +625,8 @@ class RelayTaskScheduler:
             "base_url": task.get("base_url"),
             "username": task.get("username"),
             "password": task.get("password"),
+            "access_token": task.get("access_token"),
+            "user_id": task.get("user_id"),
             "config": task.get("config") or {},
             "session": task.get("session") or {},
         }

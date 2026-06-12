@@ -2109,7 +2109,7 @@ async def check_account_balance(name: str, username: str, token: str = Header(No
             result = await BalanceService.check_account(name, client, force=True)
             client.last_balance = result.remaining if result.remaining is not None else result.balance
             client.balance_checked_at = result.checked_at
-            return {"ok": result.ok, "result": result.to_dict()}
+            return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
 
 
@@ -2243,7 +2243,11 @@ def _scrub_relay_secret(value):
         scrubbed = {}
         for k, v in value.items():
             key = str(k).lower()
-            if key in {"cookies", "_cookies"} or any(word in key for word in ("password", "token", "api_key", "apikey", "secret", "authorization")):
+            secret_key = (
+                key in {"key", "cookies", "_cookies", "authorization", "new-api-user", "access_token", "user_id"}
+                or any(word in key for word in ("password", "token", "api_key", "apikey", "secret", "cookie", "authorization"))
+            )
+            if secret_key:
                 scrubbed[k] = _mask_secret(v) if not isinstance(v, (dict, list)) else "********"
             else:
                 scrubbed[k] = _scrub_relay_secret(v)
@@ -2253,10 +2257,28 @@ def _scrub_relay_secret(value):
     return value
 
 
+def _relay_secret_keep_value(value):
+    if value is None:
+        return "__KEEP__"
+    if isinstance(value, str) and value.strip() in {"", "********"}:
+        return "__KEEP__"
+    return value
+
+
+def _normalize_relay_site_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
+    data = dict(payload or {})
+    if keep_blank_secrets:
+        for key in ("password", "access_token", "user_id"):
+            if key in data:
+                data[key] = _relay_secret_keep_value(data.get(key))
+    return data
+
+
 def _mask_relay_site(site: dict) -> dict:
     data = dict(site or {})
-    if data.get("password"):
-        data["password"] = "********"
+    for key in ("password", "access_token", "user_id"):
+        if data.get(key):
+            data[key] = "********"
     data["session"] = _scrub_relay_secret(data.get("session") or {})
     return data
 
@@ -2283,7 +2305,7 @@ async def _run_relay_action(site_id: int, action: str) -> dict:
         await PostgresClient.update_relay_task_result(site_id, "balance", result.to_dict())
     else:
         raise HTTPException(status_code=400, detail="未知操作")
-    return {"ok": result.ok, "result": result.to_dict()}
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.get("/relay-sites")
@@ -2295,7 +2317,7 @@ async def list_relay_sites(token: str = Header(None, alias="Authorization")):
 @router.post("/relay-sites")
 async def create_relay_site(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    payload = dict(data or {})
+    payload = _normalize_relay_site_payload(data)
     if not (payload.get("name") or "").strip():
         raise HTTPException(status_code=400, detail="名称必填")
     if not (payload.get("base_url") or "").strip():
@@ -2309,10 +2331,8 @@ async def create_relay_site(data: dict, token: str = Header(None, alias="Authori
 async def update_relay_site(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     old_site = await _get_relay_site_or_404(site_id)
-    payload = dict(data or {})
+    payload = _normalize_relay_site_payload(data, keep_blank_secrets=True)
     payload["id"] = site_id
-    if payload.get("password") in (None, "", "********"):
-        payload["password"] = "__KEEP__"
     site = await PostgresClient.upsert_relay_site(payload)
     await _log_operation(token, "update_relay_site", "relay_site", site.get("name"), _mask_relay_site(old_site), _mask_relay_site(site))
     return {"ok": True, "site": _mask_relay_site(site)}
@@ -2352,7 +2372,7 @@ async def relay_groups(site_id: int, token: str = Header(None, alias="Authorizat
     await _require_admin(token)
     site = await _get_relay_site_or_404(site_id)
     result = await build_relay_client(site).list_groups()
-    return {"ok": result.ok, "groups": result.data if result.ok else [], "result": result.to_dict()}
+    return {"ok": result.ok, "groups": result.data if result.ok else [], "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.post("/relay-sites/{site_id}/api-keys")
@@ -2361,7 +2381,7 @@ async def relay_create_api_key(site_id: int, data: dict, token: str = Header(Non
     site = await _get_relay_site_or_404(site_id)
     result = await build_relay_client(site).create_api_key(data or {})
     await _log_operation(token, "relay_create_api_key", "relay_site", site.get("name"), None, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
-    return {"ok": result.ok, "result": result.to_dict()}
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.get("/relay-sites/{site_id}/api-keys")
@@ -2369,8 +2389,8 @@ async def relay_list_api_keys(site_id: int, page: int = 1, size: int = 10, token
     await _require_admin(token)
     site = await _get_relay_site_or_404(site_id)
     result = await build_relay_client(site).list_api_keys(page=max(1, page), size=max(1, min(size, 100)))
-    data = result.data if result.ok else {}
-    return {"ok": result.ok, "tokens": (data or {}).get("items", []) if isinstance(data, dict) else [], "data": data, "result": result.to_dict()}
+    data = _scrub_relay_secret(result.data) if result.ok else {}
+    return {"ok": result.ok, "tokens": (data or {}).get("items", []) if isinstance(data, dict) else [], "data": data, "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.put("/relay-sites/{site_id}/api-keys/{relay_token_id}")
@@ -2379,7 +2399,7 @@ async def relay_update_api_key(site_id: int, relay_token_id: int, data: dict, to
     site = await _get_relay_site_or_404(site_id)
     result = await build_relay_client(site).update_api_key(relay_token_id, data or {})
     await _log_operation(token, "relay_update_api_key", "relay_site", site.get("name"), {"relay_token_id": relay_token_id}, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
-    return {"ok": result.ok, "result": result.to_dict()}
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.delete("/relay-sites/{site_id}/api-keys/{relay_token_id}")
@@ -2402,7 +2422,7 @@ async def relay_link_channel(site_id: int, data: dict, token: str = Header(None,
     if not api_key:
         create_result = await build_relay_client(site).create_api_key({"name": payload.get("key_name") or provider_name, "group": payload.get("group") or "", "quota": payload.get("quota") or ""})
         if not create_result.ok:
-            return {"ok": False, "result": create_result.to_dict()}
+            return {"ok": False, "result": _scrub_relay_secret(create_result.to_dict())}
         api_key = ((create_result.data or {}).get("api_key") or "").strip()
         if not api_key:
             message = (create_result.data or {}).get("message") if isinstance(create_result.data, dict) else ""
@@ -2445,7 +2465,7 @@ async def relay_link_channel(site_id: int, data: dict, token: str = Header(None,
     await _load_provider_runtime(provider_name, cfg)
     site["linked_provider_name"] = provider_name
     await PostgresClient.upsert_relay_site(site)
-    await _log_operation(token, "relay_link_channel", "provider", provider_name, old_cfg, cfg)
+    await _log_operation(token, "relay_link_channel", "provider", provider_name, _scrub_relay_secret(old_cfg), _scrub_relay_secret(cfg))
     return {"ok": True, "provider_name": provider_name, "created": not exists}
 
 
