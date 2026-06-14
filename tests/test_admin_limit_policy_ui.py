@@ -49,7 +49,7 @@ def test_channel_detail_layout_renders_three_top_cards_in_one_row():
     body = function_body(html, "renderChannelLayout")
     expected_layout = """return `<div class=\"channel-detail-grid\">
     ${renderChannelConfig(name, p, viewType, ctx)}
-    ${renderLimitPolicyCard(name, ctx.limitPolicy, ctx.balanceMethods)}
+    ${renderLimitPolicyCard(name, ctx.limitPolicy)}
     ${renderModelConfig(name, p, viewType, ctx)}
   </div>`;"""
     assert expected_layout in body
@@ -64,27 +64,42 @@ def test_limit_policy_page_card_is_summary_only_and_opens_editor_modal():
     assert "保存策略" not in body
     assert "id=\"lpEnabled\"" not in body
     assert "policy-editor-grid" not in body
-    for label in ["策略状态", "账号 RPM", "账号 TPM", "模型 TPM", "账号并发", "余额限制", "冷却策略"]:
+    for label in ["策略状态", "账号 RPM", "账号 TPM", "模型 TPM", "账号并发", "冻结策略"]:
         assert label in body
 
 
-def test_limit_policy_editor_modal_uses_dedicated_editor_renderer():
+def test_limit_policy_editor_uses_chinese_condition_labels():
     html = admin_html()
-    modal_body = function_body(html, "showLimitPolicy")
     editor_body = function_body(html, "renderLimitPolicyEditor")
+    add_row_body = function_body(html, "addFreezeRuleRow")
 
-    assert "renderLimitPolicyEditor(policy, methods)" in modal_body
-    assert ".replace(" not in modal_body
+    assert "响应头" in editor_body
+    assert "状态码" in editor_body
+    assert "冻结方式/时间" in editor_body
+    assert "headers" not in editor_body
+    assert "status_code" not in editor_body
+    assert "freeze-name" not in editor_body
+
+
+def test_limit_policy_editor_adds_default_429_rule():
+    html = admin_html()
+    add_row_body = function_body(html, "addFreezeRuleRow")
+
+    assert "condition:'status_code'" in add_row_body
+    assert "operator:'=='" in add_row_body
+    assert "value:'429'" in add_row_body
+    assert "freeze_mode:'fixed_duration'" in add_row_body
+    assert "freeze_seconds:60" in add_row_body
+
 
 def test_limit_policy_editor_persists_visible_fields_and_refreshes_summary():
     html = admin_html()
     card_body = function_body(html, "renderLimitPolicyCard")
     save_body = function_body(html, "saveLimitPolicyCard")
     modal_body = function_body(html, "showLimitPolicy")
-    add_row_body = function_body(html, "addCooldownRow")
 
     assert "/limit-policy" in save_body
-    assert "cooldown_policy: collectCooldownPolicy()" in save_body
+    assert "freeze_policy: collectFreezePolicy()" in save_body
     assert "saveLimitPolicyCard(name, true)" in modal_body
     assert "showLimitPolicy(${escAttr(JSON.stringify(name))})" in card_body
-    assert "renderCooldownRows({'429':'60'}, false)" in add_row_body
+    assert "freeze-name" not in save_body

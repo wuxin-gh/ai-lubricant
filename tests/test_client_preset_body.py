@@ -214,6 +214,30 @@ def test_protocol_payload_passthrough_responses_raw_body():
     assert "store" not in payload
 
 
+def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
+    provider = _provider("responses", "codex-cli")
+
+    payload = provider._build_protocol_payload(
+        "responses",
+        "upstream-model",
+        [{"role": "user", "content": "ignored"}],
+        True,
+        _raw_responses_body={"model": "client-model", "input": "hi", "stream": False},
+    )
+
+    assert payload["model"] == "upstream-model"
+    assert payload["stream"] is True
+    assert payload["input"] == "hi"
+    assert payload["text"] == {"verbosity": "low"}
+    assert payload["store"] is False
+    assert payload["include"] == ["reasoning.encrypted_content"]
+    assert payload["reasoning"] == {"effort": "medium"}
+    assert payload["tool_choice"] == "auto"
+    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
+    assert payload["parallel_tool_calls"] is True
+
+
 def test_claude_code_preset_body_defaults_are_added_for_anthropic_conversion():
     provider = _provider("anthropic", "claude-code")
 

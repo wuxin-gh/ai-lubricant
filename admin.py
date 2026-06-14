@@ -18,8 +18,7 @@ from fastapi import APIRouter, HTTPException, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 import config
-from balance_checker import BalanceService
-from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy
+from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy, validate_freeze_policy
 from providers import CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
@@ -28,7 +27,7 @@ from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
 from usage_utils import normalize_usage
-from relay_admin import build_relay_client
+from relay_admin import RelayAccountClient, build_relay_client
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
@@ -271,7 +270,6 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "kimi-k2-instruct-0905"},
-            "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -290,7 +288,6 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
-            "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -309,7 +306,6 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": False, "interval_minutes": 30, "test_model": "deepseek-v4-flash"},
-            "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -882,7 +878,6 @@ _PROVIDER_HOT_ATTRS = {
     "timeout": "timeout_seconds",
     "client_preset": "client_preset",
     "remark": "channel_remark",
-    "balance": "balance_config",
     "hhhl_key_refresh": "hhhl_key_refresh",
 }
 
@@ -1182,15 +1177,64 @@ async def update_redis_config(data: dict, token: str = Header(None, alias="Autho
     return {"ok": True}
 
 
+def _clean_non_retryable_rules(raw) -> dict:
+    defaults = config.DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS
+    raw = raw if isinstance(raw, dict) else {}
+
+    def clean_str_list(key: str) -> list[str]:
+        value = raw.get(key, defaults.get(key, []))
+        if isinstance(value, str):
+            value = [x.strip() for x in value.split(",")]
+        if not isinstance(value, list):
+            value = defaults.get(key, [])
+        result: list[str] = []
+        for item in value:
+            text = str(item or "").strip().lower()
+            if text and text not in result:
+                result.append(text)
+        return result
+
+    status_codes_raw = raw.get("status_codes", defaults.get("status_codes", []))
+    if isinstance(status_codes_raw, (int, str)):
+        status_codes_raw = [status_codes_raw]
+    if not isinstance(status_codes_raw, list):
+        status_codes_raw = defaults.get("status_codes", [])
+    status_codes: list[int] = []
+    for item in status_codes_raw:
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= code <= 599 and code not in status_codes:
+            status_codes.append(code)
+
+    return {
+        "status_codes": status_codes,
+        "types": clean_str_list("types"),
+        "codes": clean_str_list("codes"),
+        "params": clean_str_list("params"),
+        "markers": clean_str_list("markers"),
+    }
+
+
 @router.put("/config/main/retry")
-async def update_retry_config(max_retries: int = 3, token: str = Header(None, alias="Authorization")):
+async def update_retry_config(data: dict | None = None, max_retries: int = 3, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
+    if isinstance(data, dict) and "max_retries" in data:
+        max_retries = data.get("max_retries")
+    try:
+        max_retries = int(max_retries)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="max_retries 必须是整数")
     if max_retries < 0 or max_retries > 10:
         raise HTTPException(status_code=400, detail="范围: 0-10")
     cfg = _read_json(CONFIG_FILE)
-    cfg.setdefault("retry", {})["max_retries"] = max_retries
+    retry = cfg.setdefault("retry", {})
+    retry["max_retries"] = max_retries
+    if isinstance(data, dict) and "non_retryable_parameter_errors" in data:
+        retry["non_retryable_parameter_errors"] = _clean_non_retryable_rules(data.get("non_retryable_parameter_errors"))
     _write_json(CONFIG_FILE, cfg)
-    return {"ok": True, "max_retries": max_retries}
+    return {"ok": True, "max_retries": max_retries, "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")}
 
 
 @router.put("/config/main/stream")
@@ -1758,7 +1802,6 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "auto_update_models": cfg.get("auto_update_models", False),
         "timeout": cfg.get("timeout", 600),
         "health_check": cfg.get("health_check", {}),
-        "balance": cfg.get("balance", {}),
         "client_preset": cfg.get("client_preset", "none"),
         "models": _provider_models(name),
     }
@@ -1841,9 +1884,6 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "tpm_available": max(0, client.tpm_limit - tpm_used) if client.tpm_limit > 0 else 0,
             "disabled": client.disabled,
             "disable_reason": client.disable_reason,
-            "balance_disabled": client.balance_disabled,
-            "last_balance": client.last_balance,
-            "balance_checked_at": client.balance_checked_at,
             "priority": client.priority,
             "weight": client.weight,
             "cooldown": in_cooldown,
@@ -1886,9 +1926,6 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
                 "tpm_available": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
                 "disabled": True,
                 "disable_reason": "账号开关已关闭",
-                "balance_disabled": False,
-                "last_balance": None,
-                "balance_checked_at": 0,
                 "priority": acc.get("priority", cfg.get("account_priority", 0)),
                 "weight": acc.get("weight", cfg.get("account_weight", 0)),
                 "cooldown": False,
@@ -2009,119 +2046,16 @@ async def update_provider_limit_policy(name: str, data: dict, token: str = Heade
     payload = dict(data or {})
     payload["name"] = payload.get("name") or "default"
     payload["cooldown_policy"] = validate_cooldown_policy(payload.get("cooldown_policy") or {})
+    payload["freeze_policy"] = validate_freeze_policy(payload.get("freeze_policy") or {})
     policy = await PostgresClient.upsert_provider_limit_policy(name, payload)
     normalized_policy = dict(policy)
     normalized_policy["cooldown_policy"] = validate_cooldown_policy(normalized_policy.get("cooldown_policy") or {})
+    normalized_policy["freeze_policy"] = validate_freeze_policy(normalized_policy.get("freeze_policy") or {})
     clear_policy_cache(name)
     await get_effective_provider_policy(name, refresh=True)
     _apply_policy_to_runtime(name, normalized_policy)
     await _log_operation(token, "update_limit_policy", "provider", name, old_data, normalized_policy)
     return {"ok": True, "policy": normalized_policy}
-
-
-@router.get("/balance-methods")
-async def list_balance_methods(token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    return await PostgresClient.list_balance_methods()
-
-
-@router.post("/balance-methods")
-async def create_balance_method(data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    payload = dict(data or {})
-    payload["builtin"] = False
-    method = await PostgresClient.upsert_balance_method(payload)
-    await _log_operation(token, "create_balance_method", "balance_method", str(method.get("id")), None, method)
-    return {"ok": True, "method": method}
-
-
-@router.get("/balance-methods/{method_id}")
-async def get_balance_method(method_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    method = await PostgresClient.get_balance_method(method_id)
-    if not method:
-        raise HTTPException(status_code=404, detail="余额方式不存在")
-    return method
-
-
-@router.put("/balance-methods/{method_id}")
-async def update_balance_method(method_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    old_data = await PostgresClient.get_balance_method(method_id)
-    if not old_data:
-        raise HTTPException(status_code=404, detail="余额方式不存在")
-    if old_data.get("builtin"):
-        raise HTTPException(status_code=400, detail="内置余额方式不可修改")
-    payload = dict(data or {})
-    payload["id"] = method_id
-    payload["builtin"] = False
-    method = await PostgresClient.upsert_balance_method(payload)
-    await _log_operation(token, "update_balance_method", "balance_method", str(method_id), old_data, method)
-    return {"ok": True, "method": method}
-
-
-@router.delete("/balance-methods/{method_id}")
-async def delete_balance_method(method_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    old_data = await PostgresClient.get_balance_method(method_id)
-    if not old_data:
-        raise HTTPException(status_code=404, detail="余额方式不存在")
-    try:
-        await PostgresClient.delete_balance_method(method_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await _log_operation(token, "delete_balance_method", "balance_method", str(method_id), old_data, None)
-    return {"ok": True}
-
-
-@router.post("/balance-methods/{method_id}/test")
-async def test_balance_method(method_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    provider_name = (data or {}).get("provider_name") or ""
-    username = (data or {}).get("username") or ""
-    pool = ModelClientPool.get_provider_pool(provider_name)
-    if not pool:
-        raise HTTPException(status_code=404, detail="渠道不存在")
-    method = await PostgresClient.get_balance_method(method_id)
-    if not method:
-        raise HTTPException(status_code=404, detail="余额方式不存在")
-    for client in pool.clients:
-        if not username or client.username == username:
-            result = await BalanceService._execute_method(client, method)
-            result.checked_at = time.time()
-            return {"ok": result.ok, "username": client.username, "result": result.to_dict()}
-    raise HTTPException(status_code=404, detail="账号不存在")
-
-
-@router.get("/providers/{name}/accounts/{username}/balance")
-async def get_account_balance(name: str, username: str, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    policy = await get_effective_provider_policy(name, refresh=True)
-    cached = await BalanceService.get_cached(name, username, policy.get("balance_method_id"))
-    return cached or {}
-
-
-@router.post("/providers/{name}/accounts/{username}/check-balance")
-async def check_account_balance(name: str, username: str, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    pool = ModelClientPool.get_provider_pool(name)
-    if not pool:
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    for client in pool.clients:
-        if client.username == username:
-            result = await BalanceService.check_account(name, client, force=True)
-            client.last_balance = result.remaining if result.remaining is not None else result.balance
-            client.balance_checked_at = result.checked_at
-            return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-    raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-
-
-@router.delete("/providers/{name}/accounts/{username}/balance-cache")
-async def clear_account_balance_cache(name: str, username: str, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    policy = await get_effective_provider_policy(name, refresh=True)
-    await BalanceService.clear_cache(name, username, policy.get("balance_method_id"))
-    return {"ok": True}
 
 
 # ==================== Provider 配置 (供弹窗编辑用) ====================
@@ -2155,7 +2089,6 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "account_priority": data.get("account_priority", 0),
         "account_weight": data.get("account_weight", 0),
         "health_check": data.get("health_check", {"enabled": False, "interval_minutes": 30, "test_model": ""}),
-        "balance": data.get("balance", {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30}),
         "client_preset": data.get("client_preset", "none"),
         "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
         "accounts": [_normalize_account_proxy_ref(a, _read_proxies()) for a in data.get("accounts", []) if isinstance(a, dict)],
@@ -2268,6 +2201,7 @@ def _relay_secret_keep_value(value):
     return value
 
 
+
 def _normalize_relay_site_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
     data = dict(payload or {})
     if keep_blank_secrets:
@@ -2279,11 +2213,98 @@ def _normalize_relay_site_payload(payload: dict, keep_blank_secrets: bool = Fals
 
 def _mask_relay_site(site: dict) -> dict:
     data = dict(site or {})
+    # Credentials are account-scoped now; keep legacy columns scrubbed for backward compatibility only.
     for key in ("password", "access_token", "user_id"):
         if data.get(key):
             data[key] = "********"
     data["session"] = _scrub_relay_secret(data.get("session") or {})
     return data
+
+
+def _mask_relay_account(account: dict) -> dict:
+    data = dict(account or {})
+    if data.get("access_token"):
+        data["access_token"] = "********"
+    if data.get("user_id"):
+        data["user_id"] = "********"
+    for key in ("balance", "checkin_status", "metadata"):
+        data[key] = _scrub_relay_secret(data.get(key) or {})
+    return data
+
+
+def _mask_relay_api_key(item: dict) -> dict:
+    data = dict(item or {})
+    if data.get("api_key"):
+        data["api_key"] = "********"
+    data["metadata"] = _scrub_relay_secret(data.get("metadata") or {})
+    return data
+
+
+def _normalize_relay_account_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
+    data = dict(payload or {})
+    if keep_blank_secrets and "access_token" in data:
+        data["access_token"] = _relay_secret_keep_value(data.get("access_token"))
+    data.pop("username", None)
+    data.pop("password", None)
+    return data
+
+
+def _normalize_relay_site_only_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
+    data = _normalize_relay_site_payload(payload, keep_blank_secrets=keep_blank_secrets)
+    # Relay station credentials are account-scoped going forward.
+    data.pop("username", None)
+    data.pop("password", None)
+    data.pop("access_token", None)
+    data.pop("user_id", None)
+    return data
+
+
+async def _get_relay_account_or_404(account_id: int) -> dict:
+    account = await PostgresClient.get_relay_site_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="中转站账号不存在")
+    return account
+
+
+async def _get_relay_api_key_or_404(key_id: int) -> dict:
+    key = await PostgresClient.get_relay_site_api_key(key_id)
+    if not key:
+        raise HTTPException(status_code=404, detail="中转站 API Key 不存在")
+    return key
+
+
+def _relay_provider_config(site: dict, provider_name: str, api_key: str, payload: dict, old_cfg: dict | None = None) -> dict:
+    cfg = old_cfg or {
+        "enabled": True,
+        "type": "custom",
+        "custom_channel": True,
+        "protocol": "openai",
+        "chat_path": "",
+        "models_path": payload.get("models_path") or "/v1/models",
+        "supports_stream": True,
+        "auto_update_models": True,
+        "timeout": 600,
+        "account_priority": 0,
+        "account_weight": 1,
+        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": payload.get("test_model") or ""},
+        "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
+        "client_preset": "none",
+        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0},
+        "accounts": [],
+    }
+    account = {"username": payload.get("account_username") or payload.get("api_key_name") or provider_name, "password": api_key, "switch": True}
+    cfg.update({
+        "remark": payload.get("remark") or f"中转站 {site.get('name')}",
+        "base_url": payload.get("channel_base_url") or payload.get("base_url") or build_relay_client(site).channel_base_url(),
+        "models_path": payload.get("models_path") or cfg.get("models_path") or "/v1/models",
+        "relay_site_id": site.get("id"),
+        "relay_framework": site.get("framework"),
+        "relay_binding_source": "api_key",
+    })
+    accounts = [a for a in (cfg.get("accounts") or []) if a.get("username") != account["username"]]
+    accounts.append(account)
+    cfg["accounts"] = accounts
+    return cfg
 
 
 async def _get_relay_site_or_404(site_id: int) -> dict:
@@ -2320,7 +2341,7 @@ async def list_relay_sites(token: str = Header(None, alias="Authorization")):
 @router.post("/relay-sites")
 async def create_relay_site(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    payload = _normalize_relay_site_payload(data)
+    payload = _normalize_relay_site_only_payload(data)
     if not (payload.get("name") or "").strip():
         raise HTTPException(status_code=400, detail="名称必填")
     if not (payload.get("base_url") or "").strip():
@@ -2334,7 +2355,7 @@ async def create_relay_site(data: dict, token: str = Header(None, alias="Authori
 async def update_relay_site(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     old_site = await _get_relay_site_or_404(site_id)
-    payload = _normalize_relay_site_payload(data, keep_blank_secrets=True)
+    payload = _normalize_relay_site_only_payload(data, keep_blank_secrets=True)
     payload["id"] = site_id
     site = await PostgresClient.upsert_relay_site(payload)
     await _log_operation(token, "update_relay_site", "relay_site", site.get("name"), _mask_relay_site(old_site), _mask_relay_site(site))
@@ -2350,6 +2371,29 @@ async def delete_relay_site(site_id: int, token: str = Header(None, alias="Autho
         raise HTTPException(status_code=404, detail="中转站不存在")
     await _log_operation(token, "delete_relay_site", "relay_site", old_site.get("name"), _mask_relay_site(old_site), None)
     return {"ok": True}
+
+
+@router.post("/relay-sites/{site_id}/accounts/{account_id}/create-api-key")
+async def create_api_key_for_relay_account(site_id: int, account_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    """用账号级 access_token/user_id 在中转站上游创建 API Key，并保存到本地。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    account = await _get_relay_account_or_404(account_id)
+    result = await RelayAccountClient(site, account).create_api_key(data or {})
+    if not result.ok:
+        return {"ok": False, "result": _scrub_relay_secret(result.to_dict())}
+    api_key = ((result.data or {}).get("api_key") or "").strip()
+    if not api_key:
+        return {"ok": False, "result": _scrub_relay_secret(result.to_dict()), "error": "中转站未返回明文 API Key"}
+    key = await PostgresClient.upsert_relay_site_api_key(site_id, {
+        "account_id": account_id,
+        "relay_token_id": str((result.data or {}).get("id") or (result.data or {}).get("token_id") or ""),
+        "name": (data or {}).get("name") or "model-api",
+        "api_key": api_key,
+        "metadata": {"request": data or {}, "raw": result.data or {}},
+    })
+    await _log_operation(token, "relay_account_create_api_key", "relay_site", str(site_id), None, _mask_relay_api_key(key))
+    return {"ok": True, "key": _mask_relay_api_key(key), "result": _scrub_relay_secret(result.to_dict())}
 
 
 @router.post("/relay-sites/{site_id}/login-test")
@@ -2470,6 +2514,244 @@ async def relay_link_channel(site_id: int, data: dict, token: str = Header(None,
     await PostgresClient.upsert_relay_site(site)
     await _log_operation(token, "relay_link_channel", "provider", provider_name, _scrub_relay_secret(old_cfg), _scrub_relay_secret(cfg))
     return {"ok": True, "provider_name": provider_name, "created": not exists}
+
+
+# ==================== Relay 账号管理 ====================
+
+
+@router.get("/relay-sites/{site_id}/accounts")
+async def list_relay_site_accounts(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    accounts = await PostgresClient.list_relay_site_accounts(site_id)
+    return [_mask_relay_account(a) for a in accounts]
+
+
+@router.post("/relay-sites/{site_id}/accounts")
+async def create_relay_site_account(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    payload = _normalize_relay_account_payload(data)
+    if not (payload.get("user_id") or "").strip():
+        raise HTTPException(status_code=400, detail="user_id 必填")
+    if not (payload.get("access_token") or "").strip():
+        raise HTTPException(status_code=400, detail="access_token 必填")
+    account = await PostgresClient.upsert_relay_site_account(site_id, payload)
+    await _log_operation(token, "create_relay_site_account", "relay_site", str(site_id), None, _mask_relay_account(account))
+    return {"ok": True, "account": _mask_relay_account(account)}
+
+
+@router.put("/relay-sites/{site_id}/accounts/{account_id}")
+async def update_relay_site_account(site_id: int, account_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old = await _get_relay_account_or_404(account_id)
+    payload = _normalize_relay_account_payload(data, keep_blank_secrets=True)
+    payload["id"] = account_id
+    account = await PostgresClient.upsert_relay_site_account(site_id, payload)
+    await _log_operation(token, "update_relay_site_account", "relay_site", str(site_id), _mask_relay_account(old), _mask_relay_account(account))
+    return {"ok": True, "account": _mask_relay_account(account)}
+
+
+@router.delete("/relay-sites/{site_id}/accounts/{account_id}")
+async def delete_relay_site_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old = await _get_relay_account_or_404(account_id)
+    ok = await PostgresClient.delete_relay_site_account(account_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="中转站账号不存在")
+    await _log_operation(token, "delete_relay_site_account", "relay_site", str(site_id), _mask_relay_account(old), None)
+    return {"ok": True}
+
+
+@router.post("/relay-sites/{site_id}/accounts/{account_id}/validate")
+async def validate_relay_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
+    """验证账号 access_token/user_id，更新账号状态和余额信息。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    account = await _get_relay_account_or_404(account_id)
+    client = RelayAccountClient(site, account)
+    result = await client.validate()
+    await PostgresClient.update_relay_site_account_result(account_id, "validate", result.to_dict())
+    await _log_operation(token, "validate_relay_account", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
+
+
+@router.post("/relay-sites/{site_id}/accounts/{account_id}/checkin")
+async def checkin_relay_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
+    """对账号执行签到，更新账号签到状态和时间。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    account = await _get_relay_account_or_404(account_id)
+    client = RelayAccountClient(site, account)
+    result = await client.checkin()
+    await PostgresClient.update_relay_site_account_result(account_id, "checkin", result.to_dict())
+    await _log_operation(token, "checkin_relay_account", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
+
+
+@router.post("/relay-sites/{site_id}/accounts/{account_id}/balance")
+async def check_relay_account_balance(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
+    """查询账号余额，更新账号余额信息。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    account = await _get_relay_account_or_404(account_id)
+    client = RelayAccountClient(site, account)
+    result = await client.get_balance()
+    await PostgresClient.update_relay_site_account_result(account_id, "balance", result.to_dict())
+    await _log_operation(token, "check_relay_account_balance", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
+
+
+@router.post("/relay-sites/{site_id}/accounts-checkin-all")
+async def checkin_all_relay_accounts(site_id: int, token: str = Header(None, alias="Authorization")):
+    """对站点下所有账号执行签到。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    accounts = await PostgresClient.list_relay_site_accounts(site_id)
+    results = []
+    for acc in accounts:
+        if not acc.get("enabled"):
+            continue
+        client = RelayAccountClient(site, acc)
+        result = await client.checkin()
+        await PostgresClient.update_relay_site_account_result(acc["id"], "checkin", result.to_dict())
+        results.append({"account_id": acc["id"], "ok": result.ok, "error": result.error})
+    return {"ok": True, "results": results}
+
+
+# ==================== Relay API Key 管理 ====================
+
+
+@router.get("/relay-sites/{site_id}/relay-api-keys")
+async def list_relay_site_api_keys(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    keys = await PostgresClient.list_relay_site_api_keys(site_id)
+    return [_mask_relay_api_key(k) for k in keys]
+
+
+@router.post("/relay-sites/{site_id}/relay-api-keys")
+async def create_relay_site_api_key(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    """在站点或指定账号下新建 API Key 记录（本地元数据），不上游创建。"""
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    payload = dict(data or {})
+    if payload.get("account_id"):
+        await _get_relay_account_or_404(payload["account_id"])
+    api_key = str(payload.get("api_key") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="api_key 必填")
+    key = await PostgresClient.upsert_relay_site_api_key(site_id, payload)
+    await _log_operation(token, "create_relay_site_api_key", "relay_site", str(site_id), None, _mask_relay_api_key(key))
+    return {"ok": True, "key": _mask_relay_api_key(key)}
+
+
+@router.put("/relay-sites/{site_id}/relay-api-keys/{key_id}")
+async def update_relay_site_api_key(site_id: int, key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old = await _get_relay_api_key_or_404(key_id)
+    payload = dict(data or {})
+    payload["id"] = key_id
+    if payload.get("account_id"):
+        await _get_relay_account_or_404(payload["account_id"])
+    key = await PostgresClient.upsert_relay_site_api_key(site_id, payload)
+    await _log_operation(token, "update_relay_site_api_key", "relay_site", str(site_id), _mask_relay_api_key(old), _mask_relay_api_key(key))
+    return {"ok": True, "key": _mask_relay_api_key(key)}
+
+
+@router.delete("/relay-sites/{site_id}/relay-api-keys/{key_id}")
+async def delete_relay_site_api_key(site_id: int, key_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old = await _get_relay_api_key_or_404(key_id)
+    ok = await PostgresClient.delete_relay_site_api_key(key_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="中转站 API Key 不存在")
+    await _log_operation(token, "delete_relay_site_api_key", "relay_site", str(site_id), _mask_relay_api_key(old), None)
+    return {"ok": True}
+
+
+# ==================== Relay API Key 渠道绑定 ====================
+
+
+@router.get("/relay-sites/{site_id}/channel-bindings")
+async def list_relay_channel_bindings(site_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    bindings = await PostgresClient.list_relay_site_channel_bindings(site_id)
+    return [_scrub_relay_secret(b) for b in bindings]
+
+
+@router.post("/relay-sites/{site_id}/channel-bindings")
+async def create_relay_channel_binding(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    """基于 API Key 创建渠道绑定：API Key -> provider/channel。驱动渠道配置写入。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    payload = data or {}
+    api_key_id = payload.get("api_key_id")
+    if not api_key_id:
+        raise HTTPException(status_code=400, detail="api_key_id 必填")
+    api_key_record = await _get_relay_api_key_or_404(api_key_id)
+    provider_name = (payload.get("provider_name") or "").strip()
+    if not provider_name:
+        raise HTTPException(status_code=400, detail="provider_name 必填")
+    _validate_provider_name(provider_name)
+    api_key_value = api_key_record.get("api_key") or ""
+    if not api_key_value or api_key_value == "********":
+        raise HTTPException(status_code=400, detail="API Key 明文值缺失，请重新录入完整 Key")
+    binding = await PostgresClient.upsert_relay_site_channel_binding(site_id, {
+        "api_key_id": api_key_id,
+        "provider_name": provider_name,
+        "channel_base_url": payload.get("channel_base_url") or "",
+        "models_path": payload.get("models_path") or "/v1/models",
+        "remark": payload.get("remark") or "",
+        "metadata": payload.get("metadata") or {},
+    })
+    exists = await _provider_config_exists(provider_name)
+    old_cfg = await _read_provider_config(provider_name) if exists else None
+    cfg = _relay_provider_config(site, provider_name, api_key_value, payload, old_cfg)
+    await _write_provider_config(provider_name, cfg)
+    await _load_provider_runtime(provider_name, cfg)
+    await _log_operation(token, "create_relay_channel_binding", "provider", provider_name, _scrub_relay_secret(old_cfg), _scrub_relay_secret(cfg))
+    return {"ok": True, "binding": _scrub_relay_secret(binding), "provider_name": provider_name, "created": not exists}
+
+
+@router.put("/relay-sites/{site_id}/channel-bindings/{binding_id}")
+async def update_relay_channel_binding(site_id: int, binding_id: int, data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old_binding = await PostgresClient.get_relay_site_channel_binding(binding_id)
+    if not old_binding:
+        raise HTTPException(status_code=404, detail="渠道绑定不存在")
+    payload = dict(data or {})
+    if payload.get("api_key_id"):
+        await _get_relay_api_key_or_404(payload["api_key_id"])
+    provider_name = (payload.get("provider_name") or old_binding.get("provider_name") or "").strip()
+    if not provider_name:
+        raise HTTPException(status_code=400, detail="provider_name 必填")
+    _validate_provider_name(provider_name)
+    payload["id"] = binding_id
+    binding = await PostgresClient.upsert_relay_site_channel_binding(site_id, payload)
+    if provider_name != old_binding.get("provider_name"):
+        await _log_operation(token, "update_relay_channel_binding", "provider", provider_name, None, _scrub_relay_secret(binding))
+    return {"ok": True, "binding": _scrub_relay_secret(binding)}
+
+
+@router.delete("/relay-sites/{site_id}/channel-bindings/{binding_id}")
+async def delete_relay_channel_binding(site_id: int, binding_id: int, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    await _get_relay_site_or_404(site_id)
+    old = await PostgresClient.get_relay_site_channel_binding(binding_id)
+    if not old:
+        raise HTTPException(status_code=404, detail="渠道绑定不存在")
+    ok = await PostgresClient.delete_relay_site_channel_binding(binding_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="渠道绑定不存在")
+    await _log_operation(token, "delete_relay_channel_binding", "relay_site", str(site_id), _scrub_relay_secret(old), None)
+    return {"ok": True}
 
 
 # ==================== Provider 操作 (热更新) ====================
@@ -2658,7 +2940,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         "remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path",
         "supports_image_generation", "supports_video_generation",
         "account_priority", "account_weight", "upstream_stream", "auto_update_models",
-        "timeout", "health_check", "balance", "client_preset", "rate_limit"
+        "timeout", "health_check", "client_preset", "rate_limit"
     ):
         if key in data:
             cfg[key] = data[key]
@@ -2813,12 +3095,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         router_response_body = None
         first_token_ms: int | None = None
         try:
-            if test_type == "balance":
-                balance_result = await BalanceService.check_account(name, c, force=True)
-                result = {"username": c.username, **balance_result.to_dict(), "duration_ms": int((time.time() - start_time) * 1000)}
-                results.append(result)
-                log_data.update({"success": balance_result.ok, "status": "ok" if balance_result.ok else "error", "response_body": result, "error": balance_result.error or None})
-            elif test_type == "health":
+            if test_type == "health":
                 ok = await c.provider.check_auth()
                 result = {"username": c.username, "ok": ok, "error": "" if ok else "检测失败", "duration_ms": int((time.time() - start_time) * 1000)}
                 results.append(result)
@@ -2853,7 +3130,12 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
 
                 def _router_response_body_callback(payload):
                     nonlocal router_response_body
-                    router_response_body = payload
+                    if router_response_body is None:
+                        router_response_body = []
+                    if isinstance(router_response_body, list):
+                        router_response_body.append(payload)
+                    else:
+                        router_response_body = [router_response_body, payload]
 
                 chat_kwargs = {
                     "response_headers_callback": _response_headers_callback,

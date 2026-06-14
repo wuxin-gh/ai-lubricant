@@ -307,6 +307,13 @@ class RelaySiteClient:
             "parser": {"ok_path": "success"},
         }, {"token_id": token_id})
 
+    def for_account(self, account: dict) -> "RelaySiteClient":
+        site = dict(self.site)
+        site["access_token"] = account.get("access_token") or ""
+        site["user_id"] = account.get("user_id") or ""
+        site["session"] = account.get("last_validation") or {}
+        return build_relay_client(site)
+
     def channel_base_url(self) -> str:
         return (self.config.get("channel_base_url") or self.base_url).rstrip("/")
 
@@ -575,9 +582,61 @@ CLIENTS = {
 }
 
 
-def build_relay_client(site: dict) -> RelaySiteClient:
+def build_relay_client(site: dict, account: dict | None = None) -> RelaySiteClient:
+    """Build a relay client. If account is provided, use its access_token/user_id credentials."""
     cls = CLIENTS.get((site.get("framework") or "generic").lower(), RelaySiteClient)
+    if account:
+        acc_site = dict(site)
+        acc_site["access_token"] = account.get("access_token") or site.get("access_token") or ""
+        acc_site["user_id"] = account.get("user_id") or site.get("user_id") or ""
+        acc_site["account_id"] = account.get("id")
+        return cls(acc_site)
     return cls(site)
+
+
+class RelayAccountClient:
+    """Account-scoped relay client — wraps RelaySiteClient with per-account credentials."""
+
+    def __init__(self, site: dict, account: dict):
+        self.site = site
+        self.account = account
+        self._client = build_relay_client(site, account)
+
+    @property
+    def access_token(self) -> str:
+        return self.account.get("access_token") or self.site.get("access_token") or ""
+
+    @property
+    def user_id(self) -> str:
+        return self.account.get("user_id") or self.site.get("user_id") or ""
+
+    @property
+    def account_id(self) -> int | None:
+        return self.account.get("id")
+
+    async def validate(self) -> RelayActionResult:
+        return await self._client.login()
+
+    async def checkin(self) -> RelayActionResult:
+        return await self._client.checkin()
+
+    async def get_balance(self) -> RelayActionResult:
+        return await self._client.get_balance()
+
+    async def create_api_key(self, data: dict) -> RelayActionResult:
+        return await self._client.create_api_key(data)
+
+    async def list_api_keys(self, page: int = 1, size: int = 10) -> RelayActionResult:
+        return await self._client.list_api_keys(page=page, size=size)
+
+    async def update_api_key(self, token_id: int, data: dict) -> RelayActionResult:
+        return await self._client.update_api_key(token_id, data)
+
+    async def delete_api_key(self, token_id: int) -> RelayActionResult:
+        return await self._client.delete_api_key(token_id)
+
+    def channel_base_url(self) -> str:
+        return self._client.channel_base_url()
 
 
 class RelayTaskScheduler:

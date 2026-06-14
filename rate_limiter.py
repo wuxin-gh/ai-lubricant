@@ -13,9 +13,8 @@ from fastapi import HTTPException
 from loguru import logger
 
 import config
-from balance_checker import BalanceService, balance_cooldown_seconds
 from db import PostgresClient
-from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown
+from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown, match_freeze_rules, normalize_freeze_policy
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
 from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
@@ -416,9 +415,6 @@ class AccountClient:
         self.weight = max(1, weight)
         self.disabled = False
         self.disable_reason = ""
-        self.balance_disabled = False
-        self.last_balance: float | None = None
-        self.balance_checked_at: float = 0
         self._requests: list[float] = []
         self._token_usages: list[tuple[float, int]] = []
         self._limit_leases = []
@@ -708,6 +704,41 @@ class ProviderPool:
                 break
         asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
 
+    def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None) -> str:
+        """根据 freeze_policy 规则评估是否冻结该账号。
+
+        返回值:
+        - "freeze" : 命中冻结规则，已写入 Redis 冷却
+        - ""       : 未命中或规则未启用
+        """
+        if not username:
+            return ""
+        try:
+            policy = get_effective_provider_policy_sync(self.provider_name)
+        except Exception:
+            return ""
+        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers)
+        if not matched:
+            return ""
+        scope = matched["scope"]
+        seconds = matched["seconds"]
+        freeze_mode = matched["freeze_mode"]
+        freeze_reason = reason or f"freeze_policy:{freeze_mode}"
+        # 若是 model scope 但 model_id 缺失，降级为 account scope
+        if scope == "account_model" and not model_id:
+            scope = "account"
+        if scope == "account_model":
+            asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(self.provider_name, username, model_id, seconds, freeze_reason))
+            logger.warning(f"[{self.provider_name}] 账号 {username} 模型 {model_id} 已冻结 {seconds} 秒，原因: {freeze_reason}")
+        else:
+            asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds, freeze_reason))
+            for client in self.clients:
+                if client.username == username:
+                    client.set_cooldown(seconds, freeze_reason)
+                    break
+            logger.warning(f"[{self.provider_name}] 账号 {username} 已冻结 {seconds} 秒，原因: {freeze_reason}")
+        return "freeze"
+
     def handle_response_error(self, username: str | None, status_code: int, reason: str = "") -> str:
         """请求异常的统一入口，自动按类别冷却该账号。
 
@@ -723,6 +754,8 @@ class ProviderPool:
             code = int(status_code)
         except (TypeError, ValueError):
             return ""
+        # 先评估冻结策略；命中后写入 Redis 冷却，不影响后续 cooldown 逻辑
+        self.apply_freeze_policy(username, status_code=code, reason=reason)
         policy = get_effective_provider_policy_sync(self.provider_name)
         matched = match_cooldown(code, policy.get("cooldown_policy"))
         if matched.get("disable_account"):
@@ -787,38 +820,6 @@ class ProviderPool:
         is_not_auth_list = {}
         for c in self.clients:
             try:
-                policy = await get_effective_provider_policy(self.provider_name)
-                if policy.get("balance_enabled"):
-                    balance_result = await BalanceService.check_account(self.provider_name, c)
-                    c.last_balance = balance_result.remaining if balance_result.remaining is not None else balance_result.balance
-                    c.balance_checked_at = balance_result.checked_at or time.time()
-                    if not balance_result.ok:
-                        c.balance_disabled = True
-                        c.disable_reason = balance_result.error or "余额不足"
-                        c.auth_ok = False
-                        c.auth_checked_at = time.time()
-                        c.auth_error = c.disable_reason
-                        self.mark_account_cooldown(c.username, await balance_cooldown_seconds(self.provider_name), c.disable_reason)
-                        continue
-                    if c.balance_disabled:
-                        c.balance_disabled = False
-                        c.disable_reason = ""
-                elif hasattr(c.provider, "check_balance"):
-                    balance_ok, balance, balance_error = await c.provider.check_balance()
-                    c.last_balance = balance
-                    c.balance_checked_at = time.time()
-                    if not balance_ok:
-                        c.balance_disabled = True
-                        c.disable_reason = balance_error or "余额不足"
-                        c.auth_ok = False
-                        c.auth_checked_at = time.time()
-                        c.auth_error = c.disable_reason
-                        self.mark_account_cooldown(c.username, await balance_cooldown_seconds(self.provider_name), c.disable_reason)
-                        continue
-                    if c.balance_disabled:
-                        c.balance_disabled = False
-                        c.disable_reason = ""
-
                 if c.provider.is_init():
                     is_auth = await c.provider.check_auth()
                     c.auth_ok = is_auth

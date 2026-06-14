@@ -1126,16 +1126,16 @@ def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
     assert scheduled == []
 
 
-def test_invalid_request_error_is_not_retryable_or_cooldownable():
+def test_invalid_request_error_is_retryable_unless_configured():
     error = HTTPException(
         status_code=400,
         detail='{"error":{"message":"Unsupported parameter: metadata","type":"invalid_request_error","param":"metadata"}}',
     )
 
-    assert main._is_non_retryable_upstream_error(error)
+    assert not main._is_non_retryable_upstream_error(error)
 
 
-def test_request_error_wrapping_invalid_request_is_not_retryable_or_cooldownable():
+def test_request_error_wrapping_invalid_request_is_retryable_unless_configured():
     error = HTTPException(
         status_code=400,
         detail={
@@ -1144,6 +1144,20 @@ def test_request_error_wrapping_invalid_request_is_not_retryable_or_cooldownable
                 "type": "request_error",
             }
         },
+    )
+
+    assert not main._is_non_retryable_upstream_error(error)
+
+
+def test_configured_invalid_request_error_is_not_retryable(monkeypatch):
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_non_retryable_parameter_errors",
+        classmethod(lambda cls: {"status_codes": [], "types": ["invalid_request_error"], "codes": [], "params": [], "markers": ["unsupported parameter"]}),
+    )
+    error = HTTPException(
+        status_code=400,
+        detail='{"error":{"message":"Unsupported parameter: metadata","type":"invalid_request_error","param":"metadata"}}',
     )
 
     assert main._is_non_retryable_upstream_error(error)
@@ -1188,11 +1202,25 @@ def test_context_too_large_is_not_retryable():
     assert main._is_non_retryable_upstream_error(error)
 
 
-def test_upstream_auth_permission_and_not_found_are_not_retryable():
+def test_upstream_auth_permission_and_not_found_are_retryable_unless_configured():
     for status_code in (401, 403, 404):
         error = HTTPException(status_code=status_code, detail="upstream deterministic error")
 
-        assert main._is_non_retryable_upstream_error(error)
+        assert not main._is_non_retryable_upstream_error(error)
+
+
+def test_configured_parameter_status_code_is_not_retryable(monkeypatch):
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_non_retryable_parameter_errors",
+        classmethod(lambda cls: {"status_codes": [400], "types": [], "codes": [], "params": [], "markers": []}),
+    )
+    error = HTTPException(
+        status_code=400,
+        detail={"error": {"message": "Bad value for metadata", "type": "invalid_request_error", "param": "metadata"}},
+    )
+
+    assert main._is_non_retryable_upstream_error(error)
 
 
 def test_upstream_server_errors_are_retryable():

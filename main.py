@@ -350,17 +350,23 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
         return JSONResponse(detail, status_code=exc.status_code, headers=exc.headers)
     message = _error_message_from_detail(detail)
+    extra = {}
+    if isinstance(exc, NoAvailableAccountError):
+        message = RETRYABLE_CLIENT_MESSAGE
+        extra = {"kind": "no_available_account"}
+    if isinstance(detail, dict) and detail.get("kind"):
+        for field in ("kind", "retries", "upstream_status"):
+            if detail.get(field) is not None:
+                extra[field] = detail[field]
     if request.url.path in ("/v1/messages", "/messages"):
-        return JSONResponse(
-            {"type": "error", "error": {"type": _anthropic_error_type_for_status(exc.status_code), "message": message}},
-            status_code=exc.status_code,
-            headers=exc.headers,
-        )
-    return JSONResponse(
-        _openai_error(message, _openai_error_type_for_status(exc.status_code), None),
-        status_code=exc.status_code,
-        headers=exc.headers,
-    )
+        body = {"type": "error", "error": {"type": _anthropic_error_type_for_status(exc.status_code), "message": message}}
+        if extra:
+            body["error"].update(extra)
+        return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
+    body = _openai_error(message, _openai_error_type_for_status(exc.status_code), extra.get("kind"))
+    if extra:
+        body["error"].update(extra)
+    return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -1178,9 +1184,51 @@ def _stream_response_headers() -> dict:
     }
 
 
-def _openai_stream_error_chunk(message: str, code: str = "upstream_incomplete_stream") -> str:
-    payload = {"error": {"message": message, "type": code, "code": code}}
+def _openai_stream_error_chunk(message: str, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", status_code: int = 429) -> str:
+    payload = {"error": {"message": message, "type": error_type, "code": code, "status_code": status_code}}
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+class StreamStartedChannelError(Exception):
+    def __init__(self, message: str, status_code: int = 429, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", last_route_info: dict | None = None, upstream_status: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.error_type = error_type
+        self.last_route_info = last_route_info or {}
+        self.upstream_status = upstream_status
+
+
+def _stream_error_from_exception(error: Exception, last_route_info: dict | None = None) -> StreamStartedChannelError:
+    message = _error_message_from_detail(error.detail) if isinstance(error, HTTPException) else str(error)
+    upstream_status = error.status_code if isinstance(error, HTTPException) else None
+    return StreamStartedChannelError(
+        message or "upstream stream failed after response started",
+        last_route_info=last_route_info or getattr(error, "_last_route_info", {}) or {},
+        upstream_status=upstream_status,
+    )
+
+
+async def _prepend_stream_chunk(first_chunk, stream_iter):
+    try:
+        yield first_chunk
+        async for chunk in stream_iter:
+            yield chunk
+    finally:
+        close = getattr(stream_iter, "aclose", None)
+        if close:
+            await close()
+
+
+async def _prime_stream_before_response(stream_iter):
+    while True:
+        try:
+            chunk = await anext(stream_iter)
+        except StopAsyncIteration:
+            raise HTTPException(status_code=500, detail="模型无响应")
+        if isinstance(chunk, dict) and "_last_route_info" in chunk:
+            continue
+        return chunk
 
 
 def _duration_ms(start: float) -> int:
@@ -1213,17 +1261,14 @@ def _last_route_upstream_status(last_route_info: dict | None) -> str | None:
     return str(status) if status else None
 
 
-def _append_limited_router_response(route_info: dict, body, limit: int = 20) -> None:
+def _append_limited_router_response(route_info: dict, body) -> None:
     if body is None:
         return
     if isinstance(body, str) and len(body) > 20000 and not config.Config.system_debug_enabled():
         body = body[:20000] + "...[truncated]"
     items = route_info.setdefault("router_response_body", [])
     if isinstance(items, list):
-        if config.Config.system_debug_enabled() or len(items) < limit:
-            items.append(body)
-        elif len(items) == limit:
-            items.append("...[truncated]")
+        items.append(body)
     else:
         route_info["router_response_body"] = body
 
@@ -1720,6 +1765,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     if stream:
         response_headers = _stream_response_headers()
+        try:
+            first_chunk = await _prime_stream_before_response(stream_gen)
+        except Exception:
+            await _release_api_key_limit(request)
+            raise
+        primed_stream = _prepend_stream_chunk(first_chunk, stream_gen)
 
         async def logging_stream():
             last_route_info = {}
@@ -1727,18 +1778,24 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             error = ""
             response_summary = _new_stream_summary()
             try:
-                async for chunk in stream_gen:
+                async for chunk in primed_stream:
                     if isinstance(chunk, dict) and "_last_route_info" in chunk:
                         last_route_info = chunk.get("_last_route_info") or last_route_info
                         continue
                     _append_stream_summary(response_summary, chunk)
                     yield chunk
+            except StreamStartedChannelError as e:
+                status = "error"
+                error = str(e)
+                last_route_info = e.last_route_info or last_route_info
+                yield _openai_stream_error_chunk(error, e.code, e.error_type, e.status_code)
+                yield "data: [DONE]\n\n"
             except IncompleteStreamError as e:
                 status = "error"
                 error = str(e)
                 last_route_info = getattr(e, "_last_route_info", last_route_info) or last_route_info
-                error_chunk = _openai_stream_error_chunk(error)
-                yield error_chunk
+                yield _openai_stream_error_chunk(error)
+                yield "data: [DONE]\n\n"
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
@@ -1747,7 +1804,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             except Exception as e:
                 status = "error"
                 error = str(e)
-                raise
+                stream_error = _stream_error_from_exception(e, last_route_info)
+                yield _openai_stream_error_chunk(str(stream_error), stream_error.code, stream_error.error_type, stream_error.status_code)
+                yield "data: [DONE]\n\n"
             finally:
                 if status == "ok":
                     usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
@@ -1802,52 +1861,120 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     return JSONResponse(result)
 
 
-def _parse_error_detail(detail) -> tuple[str, str, str]:
+def _parse_error_detail(detail) -> tuple[str, str, str, str]:
     if isinstance(detail, dict):
         data = detail
     elif isinstance(detail, str):
         try:
             data = json.loads(detail)
         except (json.JSONDecodeError, ValueError):
-            return "", "", detail.lower()
+            return "", "", "", detail.lower()
     else:
-        return "", "", str(detail).lower()
+        return "", "", "", str(detail).lower()
 
     error = data.get("error") if isinstance(data, dict) else None
     if isinstance(error, dict):
         err_type = str(error.get("type") or "").lower()
         code = str(error.get("code") or "").lower()
+        param = str(error.get("param") or "").lower()
         message = str(error.get("message") or data).lower()
-        return err_type, code, message
-    return str(data.get("type") or "").lower(), str(data.get("code") or "").lower(), str(data).lower()
+        return err_type, code, param, message
+    return str(data.get("type") or "").lower(), str(data.get("code") or "").lower(), str(data.get("param") or "").lower(), str(data).lower()
 
 
-def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
-    if error.status_code in (401, 403, 404):
-        return True
-    err_type, code, message = _parse_error_detail(getattr(error, "detail", ""))
-    non_retryable_markers = (
+def _as_lower_str_list(value) -> list[str]:
+    if isinstance(value, (str, int)):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip().lower() for item in value if str(item).strip()]
+
+
+def _as_int_set(value) -> set[int]:
+    if isinstance(value, (str, int)):
+        value = [value]
+    if not isinstance(value, list):
+        return set()
+    codes = set()
+    for item in value:
+        try:
+            codes.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    return codes
+
+
+def _is_protocol_parameter_error(err_type: str, code: str, param: str, message: str) -> bool:
+    haystack = f"{err_type} {code} {param} {message}"
+    parameter_markers = (
+        "invalid_request_error",
+        "invalid_request",
+        "invalid parameter",
+        "invalid_param",
         "unsupported parameter",
+        "unsupported_param",
+        "unsupported value",
+        "invalid messages",
+        "invalid message",
+        "invalid tools",
+        "invalid tool",
+        "invalid schema",
+        "json schema",
         "context_too_large",
         "context_length_exceeded",
+        "context window",
         "context length",
         "maximum context",
         "too many tokens",
+        "max tokens",
         "token limit",
         "request too large",
         "payload too large",
-        "invalid messages",
-        "invalid tools",
-        "invalid schema",
-        "json schema",
     )
-    return any(marker in code or marker in message for marker in non_retryable_markers)
+    return bool(param) or any(marker in haystack for marker in parameter_markers)
+
+
+def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
+    err_type, code, param, message = _parse_error_detail(getattr(error, "detail", ""))
+    if not _is_protocol_parameter_error(err_type, code, param, message):
+        return False
+    rules = config.Config.get_non_retryable_parameter_errors()
+    if error.status_code in _as_int_set(rules.get("status_codes")):
+        return True
+    if err_type and err_type in _as_lower_str_list(rules.get("types")):
+        return True
+    if code and code in _as_lower_str_list(rules.get("codes")):
+        return True
+    if param and param in _as_lower_str_list(rules.get("params")):
+        return True
+    haystack = f"{err_type} {code} {param} {message}"
+    return any(marker in haystack for marker in _as_lower_str_list(rules.get("markers")))
 
 
 def _attach_last_route(error: Exception, last_route_info: dict | None = None):
     if last_route_info:
         setattr(error, "_last_route_info", last_route_info)
     return error
+
+
+RETRYABLE_CLIENT_MESSAGE = "服务端异常，请重试"
+
+
+def _retryable_client_error_detail(kind: str, retries: int, upstream_status: int | None = None) -> dict:
+    return {
+        "upstream_status": upstream_status,
+        "message": RETRYABLE_CLIENT_MESSAGE,
+        "retries": retries,
+        "kind": kind,
+    }
+
+
+def _retryable_client_status(is_rate_limit: bool, upstream_status: int | None = None) -> int:
+    if is_rate_limit:
+        return 429
+    if upstream_status and 500 <= upstream_status <= 599:
+        return upstream_status
+    return 502
 
 
 async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
@@ -1878,6 +2005,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     client_request_path = kwargs.pop("client_request_path", None)
     client_type = kwargs.pop("client_type", "unknown")
     client_request_body = kwargs.pop("client_request_body", None)
+    parent_log_id = kwargs.pop("parent_log_id", None)
+    first_attempt_log_id = parent_log_id
 
     client = None
     account_client = None
@@ -2274,23 +2403,20 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     # 重试耗尽：上游错误保留为限流包装；无可用账号返回服务不可用
     if last_error is not None:
         if isinstance(last_error, (EmptyNonStreamResponseError, IncompleteStreamError)):
-            detail = {"message": str(last_error), "retries": max_retries, "kind": last_error.code}
-            raise HTTPException(status_code=429, detail=detail)
+            detail = _retryable_client_error_detail(last_error.code, max_retries)
+            raise HTTPException(status_code=502, detail=detail)
         if isinstance(last_error, HTTPException):
             if _is_non_retryable_upstream_error(last_error):
                 raise _attach_last_route(last_error, last_route_info)
             last_provider = _last_route_field(last_route_info, "provider")
             rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
             is_rate_limit = last_error.status_code in rate_codes
-            detail = {
-                        "upstream_status": last_error.status_code,
-                "message": str(last_error.detail),
-                "retries": max_retries,
-                "kind": "rate_limit" if is_rate_limit else "exception",
-            }
-            raise HTTPException(status_code=429, detail=detail)
-        raise last_error
-    raise HTTPException(status_code=503, detail="所有账号均不可用")
+            kind = "rate_limit" if is_rate_limit else "upstream_exception"
+            detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
+            raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
+        detail = _retryable_client_error_detail("retry_exhausted", max_retries)
+        raise HTTPException(status_code=502, detail=detail)
+    raise HTTPException(status_code=429, detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"})
 
 
 @app.post("/v1/responses")
@@ -2321,6 +2447,32 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     full_kwargs["client_request_body"] = body
     start_time = time.time()
     api_key_name = await _api_key_name(api_key)
+    parent_log_id = await _log_request({
+        "request_id": request_id,
+        "created_at": start_time,
+        "api_key": api_key,
+        "api_key_name": api_key_name,
+        "provider_name": "",
+        "account_username": "",
+        "model": model,
+        "actual_model": model,
+        "upstream_returned_model": "",
+        "endpoint": request.url.path,
+        "client_type": client_type,
+        "success": False,
+        "status": "requesting",
+        "stream": stream,
+        "duration_ms": 0,
+        "first_token_ms": None,
+        "request_body": body,
+        "request_headers": request_headers,
+        "response_body": None,
+        "error": "",
+        **_zero_usage(),
+    })
+    if parent_log_id:
+        full_kwargs["parent_log_id"] = parent_log_id
+
     responses_stream = _chat_with_retry(
         model,
         openai_messages,
@@ -2333,6 +2485,29 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
 
     if stream:
         response_headers = _stream_response_headers()
+        try:
+            first_chunk = await _prime_stream_before_response(responses_stream)
+        except NoAvailableAccountError:
+            if parent_log_id:
+                await _update_request_log(parent_log_id, {
+                    "success": False,
+                    "status": "no_account",
+                    "error": "NoAvailableAccountError",
+                    "duration_ms": _duration_ms(start_time),
+                })
+            await _release_api_key_limit(request)
+            raise
+        except Exception as e:
+            if parent_log_id:
+                await _update_request_log(parent_log_id, {
+                    "success": False,
+                    "status": "error",
+                    "error": str(e),
+                    "duration_ms": _duration_ms(start_time),
+                })
+            await _release_api_key_limit(request)
+            raise
+        primed_stream = _prepend_stream_chunk(first_chunk, responses_stream)
         last_route_info = {}
         status = "ok"
         error = ""
@@ -2342,7 +2517,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         async def responses_stream_with_logging():
             nonlocal status, error, last_route_info, captured_usage, captured_response_id
             try:
-                async for chunk in responses_stream:
+                async for chunk in primed_stream:
                     if isinstance(chunk, dict):
                         if "_last_route_info" in chunk:
                             last_route_info = chunk.get("_last_route_info") or last_route_info
@@ -2358,16 +2533,30 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
-                last_route_info = getattr(responses_stream, "_last_route_info", last_route_info) or last_route_info
+                last_route_info = getattr(primed_stream, "_last_route_info", last_route_info) or last_route_info
                 raise
             except Exception as e:
                 status = "error"
                 error = str(e)
                 raise
             finally:
+                usage_for_stats = _usage({"usage": captured_usage or {}}, body) if captured_usage else _zero_usage()
                 if status == "ok" and captured_usage:
-                    usage_for_stats = _usage({"usage": captured_usage}, body)
                     await _record_api_key_usage(api_key, usage_for_stats)
+                if parent_log_id:
+                    await _update_request_log(parent_log_id, {
+                        "success": status == "ok",
+                        "status": "ok" if status == "ok" else status,
+                        "actual_model": _last_route_field(last_route_info, "routed_model", model),
+                        "upstream_returned_model": _last_route_field(last_route_info, "upstream_returned_model", ""),
+                        "duration_ms": _duration_ms(start_time),
+                        "first_token_ms": _last_route_field(last_route_info, "ttft_ms"),
+                        "response_body": {"stream": True, "response_id": captured_response_id},
+                        "response_headers": _last_route_field(last_route_info, "response_headers"),
+                        "upstream_status": _last_route_field(last_route_info, "upstream_status"),
+                        "error": error,
+                        **usage_for_stats,
+                    })
                 await _release_api_key_limit(request)
 
         return StreamingResponse(responses_stream_with_logging(), media_type="text/event-stream", headers=response_headers)
@@ -2375,9 +2564,23 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     try:
         result = await _collect_non_stream_result(responses_stream)
     except NoAvailableAccountError:
+        if parent_log_id:
+            await _update_request_log(parent_log_id, {
+                "success": False,
+                "status": "no_account",
+                "error": "NoAvailableAccountError",
+                "duration_ms": _duration_ms(start_time),
+            })
         await _release_api_key_limit(request)
         raise
-    except Exception:
+    except Exception as e:
+        if parent_log_id:
+            await _update_request_log(parent_log_id, {
+                "success": False,
+                "status": "error",
+                "error": str(e),
+                "duration_ms": _duration_ms(start_time),
+            })
         await _release_api_key_limit(request)
         raise
 
@@ -2419,6 +2622,19 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             usage_for_stats.get("cache_creation_tokens", 0),
             usage_for_stats.get("total_tokens", 0),
         )
+    if parent_log_id:
+        await _update_request_log(parent_log_id, {
+            "success": True,
+            "status": "ok",
+            "actual_model": _last_route_field(last_route_info, "routed_model", model),
+            "upstream_returned_model": _last_route_field(last_route_info, "upstream_returned_model", ""),
+            "duration_ms": _duration_ms(start_time),
+            "first_token_ms": _last_route_field(last_route_info, "ttft_ms"),
+            "response_body": usage_holder,
+            "response_headers": _last_route_field(last_route_info, "response_headers"),
+            "upstream_status": _last_route_field(last_route_info, "upstream_status"),
+            **usage_for_stats,
+        })
 
     await _release_api_key_limit(request)
     return JSONResponse(responses_result)
@@ -2484,6 +2700,12 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     if stream:
         response_headers = _stream_response_headers()
+        try:
+            first_chunk = await _prime_stream_before_response(anthropic_stream)
+        except Exception:
+            await _release_api_key_limit(request)
+            raise
+        primed_stream = _prepend_stream_chunk(first_chunk, anthropic_stream)
         last_route_info = {}
         status = "ok"
         error = ""
@@ -2494,7 +2716,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             nonlocal status, error, last_route_info, captured_usage, captured_message_id
             chunk_count = 0
             try:
-                async for chunk in anthropic_stream:
+                async for chunk in primed_stream:
                     if isinstance(chunk, dict):
                         if "_last_route_info" in chunk:
                             last_route_info = chunk.get("_last_route_info") or last_route_info
@@ -2513,7 +2735,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "client disconnected"
-                last_route_info = getattr(anthropic_stream, "_last_route_info", last_route_info) or last_route_info
+                last_route_info = getattr(primed_stream, "_last_route_info", last_route_info) or last_route_info
                 raise
             except Exception as e:
                 status = "error"
@@ -2912,15 +3134,12 @@ async def _media_generation_with_retry(
         last_provider = _last_route_field(last_route_info, "provider")
         rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
         is_rate_limit = last_error.status_code in rate_codes
-        detail = {
-            "upstream_status": last_error.status_code,
-            "message": str(last_error.detail),
-            "retries": max_retries,
-            "kind": "rate_limit" if is_rate_limit else "exception",
-        }
-        raise HTTPException(status_code=429, detail=detail)
+        kind = "rate_limit" if is_rate_limit else "upstream_exception"
+        detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
+        raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
     if last_error is not None:
-        raise last_error
+        detail = _retryable_client_error_detail("retry_exhausted", max_retries)
+        raise HTTPException(status_code=502, detail=detail)
     raise HTTPException(status_code=503, detail="所有账号均不可用")
 
 

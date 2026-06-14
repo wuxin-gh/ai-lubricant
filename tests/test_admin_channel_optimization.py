@@ -419,7 +419,7 @@ def test_db_provider_config_source_serializes_updated_at_before_returning_config
     db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
     get_start = db_source.index("async def get_provider_config")
     list_start = db_source.index("async def list_provider_configs")
-    list_end = db_source.index("async def list_balance_methods", list_start)
+    list_end = db_source.index("async def insert_request_log", list_start)
 
     provider_config_source = db_source[get_start:list_end]
 
@@ -436,7 +436,7 @@ def test_provider_config_with_iso_updated_at_is_json_serializable():
 def test_db_provider_config_list_query_selects_updated_at():
     db_source = (Path(admin.__file__).resolve().parent / "db.py").read_text(encoding="utf-8")
     start = db_source.index("async def list_provider_configs")
-    end = db_source.index("async def list_balance_methods", start)
+    end = db_source.index("async def insert_request_log", start)
     list_provider_configs_source = db_source[start:end]
 
     assert "FROM provider_configs" in list_provider_configs_source

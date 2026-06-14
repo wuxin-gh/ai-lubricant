@@ -760,17 +760,20 @@ class BaseProvider(ABC):
                     logger.debug(f"send sse request error, method={method}, url={url}, status={response.status}, body_len={len(body)}")
                     raise HTTPException(status_code=response.status, detail=message)
                 async for chunk in response.content.iter_any():
+                    # 第一时间记录上游原始内容，便于排查渠道卡死 / 半截断问题；
+                    # 不等 SSE 解析、不等请求结束。
+                    chunk_text = chunk.decode('utf-8', errors='replace')
+                    if chunk_text:
+                        await self.record_router_response_body(chunk_text, {"router_response_body_callback": router_response_body_callback})
                     buffer += chunk
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
                         event = buffer[:idx + 2].decode('utf-8')
-                        await self.record_router_response_body(event, {"router_response_body_callback": router_response_body_callback})
                         yield event
                         buffer = buffer[idx + 2:]
                 if buffer:
-                    decoded = buffer.decode('utf-8', errors='ignore')
+                    decoded = buffer.decode('utf-8', errors='replace')
                     if decoded.strip():
-                        await self.record_router_response_body(decoded, {"router_response_body_callback": router_response_body_callback})
                         yield decoded
         except HTTPException:
             raise

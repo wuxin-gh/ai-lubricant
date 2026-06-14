@@ -2,9 +2,6 @@ import asyncio
 import sys
 from pathlib import Path
 
-import pytest
-from fastapi import HTTPException
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -58,51 +55,59 @@ def test_admin_html_relay_detail_page_exists_and_cards_link_to_it():
 
 def test_admin_html_create_key_fetches_groups_before_modal():
     source = admin_html_source()
-    create_key = function_body(source, "openRelayCreateKey")
+    create_key = function_body(source, "openRelayCreateKeyForAccount")
     group_helper = function_body(source, "loadRelayGroupsForCreate")
 
-    assert "loadRelayGroupsForCreate(id)" in create_key
+    assert "loadRelayGroupsForCreate(siteId)" in create_key
     assert "/admin/relay-sites/${siteId}/groups" in group_helper
-    assert "relayTokenFormHtml" in create_key
+    assert "/accounts/${accountId}/create-api-key" in create_key
+    assert "rckGroup" in create_key
     assert "groups API" in function_body(source, "relayGroupFieldHtml")
 
 
-def test_admin_html_newapi_form_uses_token_user_id_credentials():
+def test_admin_html_relay_site_form_keeps_credentials_account_scoped():
     source = admin_html_source()
     form = function_body(source, "openRelaySite")
+    account_form = function_body(source, "openRelayAccountModal")
 
-    assert "rsAccessToken" in form
-    assert "rsUserId" in form
-    assert "access_token" in form
-    assert "user_id" in form
-    assert "访问令牌" in form
-    assert "用户ID" in form
-    assert "用户名（generic/sub2api 兼容）" in form
-    assert "密码（generic/sub2api 兼容）" in form
+    assert "rsAccessToken" not in form
+    assert "rsUserId" not in form
+    assert "rsUsername" not in form
+    assert "rsPassword" not in form
+    assert "站点只保存 Base URL" in form
+    assert "raAccessToken" in account_form
+    assert "raUserId" in account_form
+    assert "access_token" in account_form
+    assert "user_id" in account_form
+    assert "用户名" not in account_form
+    assert "密码" not in account_form
 
 
 def test_admin_html_relay_detail_includes_accounts_keys_checkin_and_channel_binding():
     source = admin_html_source()
     detail = function_body(source, "renderRelaySiteDetail")
     summary = function_body(source, "relayDetailSummaryHtml")
-    keys = function_body(source, "loadRelayDetailKeys")
+    accounts_loader = function_body(source, "loadRelayAccounts")
+    keys_loader = function_body(source, "loadRelayDetailKeys")
+    bindings_loader = function_body(source, "loadRelayChannelBindings")
     link = function_body(source, "openRelayLinkChannel")
-    accounts = function_body(source, "renderRelayAccountCompactList")
 
     assert "账号列表" in detail
     assert "API Key 列表" in detail
+    assert "渠道绑定关系" in detail
+    assert "channel binding" in detail
     assert "capabilities.checkin_supported" in summary
     assert "签到能力" in summary
-    assert "最后验证状态" in summary
-    assert "关联渠道" in summary
-    assert "channel binding" in summary
-    assert "/admin/relay-sites/${siteId}/api-keys?page=1&size=50" in keys
-    assert "openRelayEditToken" in keys
-    assert "deleteRelayToken" in keys
-    assert "openRelayLinkChannel(${siteId}" in keys
-    assert "showTestAccounts" in accounts
-    assert "refreshAccountBalance" in accounts
-    assert "clearAccountBalanceCache" in accounts
+    assert "/admin/relay-sites/${siteId}/accounts" in accounts_loader
+    assert "relayAccountValidate" in accounts_loader
+    assert "relayAccountCheckin" in accounts_loader
+    assert "openRelayCreateKeyForAccount" in accounts_loader
+    assert "openRelayApiKeyModal" in accounts_loader
+    assert "/admin/relay-sites/${siteId}/relay-api-keys" in keys_loader
+    assert "openRelayBindingModal" in keys_loader
+    assert "/admin/relay-sites/${siteId}/channel-bindings" in bindings_loader
+    assert "api_key_name" in bindings_loader
+    assert "provider_name" in bindings_loader
     assert "已选择 API Key" in link
     assert "请仍然粘贴完整 API Key" in link
 
@@ -293,18 +298,4 @@ def test_update_relay_site_applies_keep_to_blank_or_masked_token_fields(monkeypa
     assert response["ok"] is True
 
 
-def test_check_account_balance_missing_account_returns_404(monkeypatch):
-    class Pool:
-        clients = []
 
-    async def fake_require_admin(token):
-        return True
-
-    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
-    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: Pool())
-
-    with pytest.raises(HTTPException) as exc:
-        run(admin.check_account_balance("relay-provider", "missing-user", token="Bearer admin"))
-
-    assert exc.value.status_code == 404
-    assert "missing-user" in exc.value.detail

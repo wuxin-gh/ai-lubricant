@@ -51,6 +51,7 @@ class PostgresClient:
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
         await cls.migrate_limit_policies_from_provider_configs()
+        await cls.migrate_freeze_policy_data()
         logger.info("postgres 连接成功")
 
     @classmethod
@@ -311,27 +312,6 @@ class PostgresClient:
             )
 
             await conn.execute("""
-                CREATE TABLE IF NOT EXISTS balance_methods (
-                    id BIGSERIAL PRIMARY KEY,
-                    name TEXT NOT NULL UNIQUE,
-                    type TEXT NOT NULL DEFAULT 'json_path',
-                    enabled BOOLEAN NOT NULL DEFAULT true,
-                    method TEXT NOT NULL DEFAULT 'GET',
-                    url TEXT NOT NULL DEFAULT '',
-                    headers JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    body JSONB,
-                    timeout_seconds INTEGER NOT NULL DEFAULT 20,
-                    parser JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    result_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    builtin BOOLEAN NOT NULL DEFAULT false,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-            """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_balance_methods_enabled ON balance_methods(enabled)")
-            await conn.execute("ALTER TABLE balance_methods ADD COLUMN IF NOT EXISTS builtin BOOLEAN NOT NULL DEFAULT false")
-            await cls._ensure_builtin_balance_methods(conn)
-            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_limit_policies (
                     id BIGSERIAL PRIMARY KEY,
                     provider_name TEXT NOT NULL REFERENCES provider_configs(name) ON DELETE CASCADE,
@@ -341,11 +321,8 @@ class PostgresClient:
                     account_tpm INTEGER NOT NULL DEFAULT 0,
                     model_tpm INTEGER NOT NULL DEFAULT 0,
                     account_concurrent INTEGER NOT NULL DEFAULT 0,
-                    balance_enabled BOOLEAN NOT NULL DEFAULT false,
-                    balance_method_id BIGINT REFERENCES balance_methods(id) ON DELETE SET NULL,
-                    balance_min_value NUMERIC,
-                    balance_cache_ttl_seconds INTEGER NOT NULL DEFAULT 300,
                     cooldown_policy JSONB NOT NULL DEFAULT '{"429":"60","error":"60"}'::jsonb,
+                    freeze_policy JSONB NOT NULL DEFAULT '{"enabled":false,"rules":[]}'::jsonb,
                     extra JSONB NOT NULL DEFAULT '{}'::jsonb,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -353,6 +330,7 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_limit_policies_provider ON provider_limit_policies(provider_name)")
+            await conn.execute("ALTER TABLE provider_limit_policies ADD COLUMN IF NOT EXISTS freeze_policy JSONB NOT NULL DEFAULT '{\"enabled\":false,\"rules\":[]}'::jsonb")
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS relay_sites (
@@ -379,6 +357,73 @@ class PostgresClient:
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS access_token TEXT NOT NULL DEFAULT ''")
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT ''")
             await conn.execute("""
+                CREATE TABLE IF NOT EXISTS relay_site_accounts (
+                    id BIGSERIAL PRIMARY KEY,
+                    relay_site_id BIGINT NOT NULL REFERENCES relay_sites(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL DEFAULT '',
+                    access_token TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    balance JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    checkin_status JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    last_validated_at TIMESTAMPTZ,
+                    last_checkin_at TIMESTAMPTZ,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(relay_site_id, user_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_accounts_site ON relay_site_accounts(relay_site_id)")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unknown'")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS balance JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS checkin_status JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS last_validated_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS last_checkin_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS last_error TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS relay_site_api_keys (
+                    id BIGSERIAL PRIMARY KEY,
+                    relay_site_id BIGINT NOT NULL REFERENCES relay_sites(id) ON DELETE CASCADE,
+                    account_id BIGINT REFERENCES relay_site_accounts(id) ON DELETE SET NULL,
+                    relay_token_id TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '',
+                    api_key TEXT NOT NULL DEFAULT '',
+                    key_preview TEXT NOT NULL DEFAULT '',
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_api_keys_site ON relay_site_api_keys(relay_site_id)")
+            await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS account_id BIGINT REFERENCES relay_site_accounts(id) ON DELETE SET NULL")
+            await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS api_key TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS key_preview TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS relay_site_api_key_channels (
+                    id BIGSERIAL PRIMARY KEY,
+                    relay_site_id BIGINT NOT NULL REFERENCES relay_sites(id) ON DELETE CASCADE,
+                    api_key_id BIGINT NOT NULL REFERENCES relay_site_api_keys(id) ON DELETE CASCADE,
+                    provider_name TEXT NOT NULL,
+                    channel_base_url TEXT NOT NULL DEFAULT '',
+                    models_path TEXT NOT NULL DEFAULT '/v1/models',
+                    remark TEXT NOT NULL DEFAULT '',
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(api_key_id, provider_name)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_api_key_channels_site ON relay_site_api_key_channels(relay_site_id)")
+            await conn.execute("ALTER TABLE relay_site_api_key_channels ADD COLUMN IF NOT EXISTS channel_base_url TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_api_key_channels ADD COLUMN IF NOT EXISTS models_path TEXT NOT NULL DEFAULT '/v1/models'")
+            await conn.execute("ALTER TABLE relay_site_api_key_channels ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_api_key_channels ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS relay_site_tasks (
                     id BIGSERIAL PRIMARY KEY,
                     relay_site_id BIGINT NOT NULL REFERENCES relay_sites(id) ON DELETE CASCADE,
@@ -394,51 +439,6 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_tasks_due ON relay_site_tasks(enabled, task_type)")
 
     @classmethod
-    async def _ensure_builtin_balance_methods(cls, conn):
-        builtins = [
-            {
-                "name": "内置 /v1/usage",
-                "type": "usage",
-                "method": "GET",
-                "url": "{{base_url}}/v1/usage",
-                "parser": {},
-                "result_mapping": {},
-            },
-            {
-                "name": "内置 Billing Subscription",
-                "type": "subscription",
-                "method": "GET",
-                "url": "{{base_url}}/v1/dashboard/billing/subscription",
-                "parser": {},
-                "result_mapping": {},
-            },
-            {
-                "name": "内置通用 JSON Path",
-                "type": "json_path",
-                "method": "GET",
-                "url": "",
-                "parser": {"paths": {"balance": "balance", "remaining": "remaining", "is_valid": "isValid", "unit": "unit"}},
-                "result_mapping": {},
-            },
-        ]
-        for item in builtins:
-            await conn.execute(
-                """
-                INSERT INTO balance_methods(name, type, enabled, method, url, headers, body, timeout_seconds, parser, result_mapping, builtin, updated_at)
-                VALUES($1, $2, true, $3, $4, '{}'::jsonb, NULL, 20, $5::jsonb, $6::jsonb, true, now())
-                ON CONFLICT(name) DO UPDATE SET
-                    type=EXCLUDED.type,
-                    method=EXCLUDED.method,
-                    url=EXCLUDED.url,
-                    parser=EXCLUDED.parser,
-                    result_mapping=EXCLUDED.result_mapping,
-                    builtin=true,
-                    updated_at=now()
-                """,
-                item["name"], item["type"], item["method"], item["url"], cls._dumps(item["parser"]), cls._dumps(item["result_mapping"]),
-            )
-
-    @classmethod
     async def migrate_limit_policies_from_provider_configs(cls) -> int:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch("SELECT name, rate_limit, config FROM provider_configs ORDER BY name")
@@ -452,42 +452,19 @@ class PostgresClient:
                 if exists:
                     continue
                 rate_limit = cls._loads_json(row["rate_limit"], {}) or {}
-                provider_cfg = cls._loads_json(row["config"], {}) or {}
                 cooldown_policy = {"429": str(int(rate_limit.get("cooldown_seconds") or 60)), "error": str(int(rate_limit.get("exception_cooldown_seconds") or 60))}
                 for code in rate_limit.get("status_codes") or []:
                     try:
                         cooldown_policy[str(int(code))] = str(int(rate_limit.get("cooldown_seconds") or 60))
                     except (TypeError, ValueError):
                         continue
-                balance = provider_cfg.get("balance") if isinstance(provider_cfg.get("balance"), dict) else {}
-                balance_method_id = None
-                if balance and balance.get("enabled") and balance.get("url"):
-                    method_name = f"{provider_name} legacy balance"
-                    balance_method_id = await conn.fetchval(
-                        """
-                        INSERT INTO balance_methods(name, type, enabled, method, url, parser, result_mapping, updated_at)
-                        VALUES($1, 'json_path', true, $2, $3, $4::jsonb, $5::jsonb, now())
-                        ON CONFLICT(name) DO UPDATE SET
-                            method=EXCLUDED.method,
-                            url=EXCLUDED.url,
-                            parser=EXCLUDED.parser,
-                            result_mapping=EXCLUDED.result_mapping,
-                            updated_at=now()
-                        RETURNING id
-                        """,
-                        method_name,
-                        str(balance.get("method") or "GET").upper(),
-                        str(balance.get("url") or ""),
-                        cls._dumps({"paths": {"balance": balance.get("response_path") or "balance"}}),
-                        cls._dumps({}),
-                    )
+                freeze_policy = cls._freeze_policy_from_cooldown(provider_name, cooldown_policy)
                 await conn.execute(
                     """
                     INSERT INTO provider_limit_policies(
                         provider_name, name, enabled, account_rpm, account_tpm, model_tpm, account_concurrent,
-                        balance_enabled, balance_method_id, balance_min_value, balance_cache_ttl_seconds,
-                        cooldown_policy, extra, updated_at
-                    ) VALUES($1, 'default', true, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, '{}'::jsonb, now())
+                        cooldown_policy, freeze_policy, extra, updated_at
+                    ) VALUES($1, 'default', true, $2, $3, $4, $5, $6::jsonb, $7::jsonb, '{}'::jsonb, now())
                     ON CONFLICT(provider_name, name) DO NOTHING
                     """,
                     provider_name,
@@ -495,16 +472,42 @@ class PostgresClient:
                     int(rate_limit.get("tpm_per_account", 0) or 0),
                     int(rate_limit.get("tpm_per_model", 0) or 0),
                     int(rate_limit.get("concurrent_per_account", 0) or 0),
-                    bool(balance and balance.get("enabled")),
-                    balance_method_id,
-                    float(balance.get("min_balance", 0) or 0) if balance else None,
-                    int(balance.get("cache_ttl_seconds", 300) or 300) if balance else 300,
                     cls._dumps(cooldown_policy),
+                    cls._dumps(freeze_policy),
                 )
                 migrated += 1
         if migrated:
             logger.info(f"已迁移 {migrated} 个 provider 限制策略")
         return migrated
+
+    @classmethod
+    async def migrate_freeze_policy_data(cls) -> int:
+        """Backfill empty freeze_policy values from legacy cooldown_policy data."""
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, provider_name, cooldown_policy, freeze_policy FROM provider_limit_policies")
+            updated = 0
+            for row in rows:
+                freeze_raw = row["freeze_policy"]
+                try:
+                    freeze_data = json.loads(freeze_raw) if isinstance(freeze_raw, str) else (freeze_raw or {})
+                except Exception:
+                    freeze_data = {}
+                is_empty = not freeze_data.get("enabled", False) and not freeze_data.get("rules")
+                if is_empty:
+                    cooldown_raw = row["cooldown_policy"]
+                    try:
+                        cooldown_policy = json.loads(cooldown_raw) if isinstance(cooldown_raw, str) else (cooldown_raw or {})
+                    except Exception:
+                        cooldown_policy = {}
+                    policy = cls._freeze_policy_from_cooldown(row["provider_name"], cooldown_policy)
+                    await conn.execute(
+                        "UPDATE provider_limit_policies SET freeze_policy=$1::jsonb, updated_at=now() WHERE id=$2",
+                        cls._dumps(policy), row["id"],
+                    )
+                    updated += 1
+            if updated:
+                logger.info(f"已回填 {updated} 个 provider 的 freeze_policy")
+            return updated
 
     @classmethod
     def _dumps(cls, data: Any) -> str:
@@ -806,85 +809,120 @@ class PostgresClient:
         return providers
 
     @classmethod
-    def _row_to_balance_method(cls, row) -> dict | None:
-        if not row:
-            return None
-        data = dict(row)
-        data["headers"] = cls._loads_json(data.get("headers"), {}) or {}
-        data["body"] = cls._loads_json(data.get("body"), None)
-        data["parser"] = cls._loads_json(data.get("parser"), {}) or {}
-        data["result_mapping"] = cls._loads_json(data.get("result_mapping"), {}) or {}
-        data["builtin"] = bool(data.get("builtin"))
-        return data
+    def _default_freeze_policy(cls) -> dict:
+        from limit_policy_store import default_freeze_policy
+        return default_freeze_policy()
 
     @classmethod
-    async def list_balance_methods(cls) -> list[dict]:
-        async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM balance_methods ORDER BY id")
-        return [cls._row_to_balance_method(row) for row in rows]
+    def _freeze_policy_from_cooldown(cls, provider_name: str, cooldown_policy: dict | None) -> dict:
+        """Convert a legacy ``cooldown_policy`` dict into a ``freeze_policy`` dict.
+
+        Conversion rules (see docs/freeze-policy-migration for detail):
+        - Each status-code key (single or comma-separated) becomes one
+          ``status_code`` freeze rule per code.
+        - ``error`` is skipped because freeze_policy has no generic catch-all
+          condition; ``cooldown_policy`` stays as legacy fallback for that.
+        - seconds == -2 -> ``account_permanent`` (freeze_seconds=0)
+        - seconds == -1 -> ``account_daily`` (freeze_seconds=0)
+        - seconds > 0   -> ``fixed_duration`` (freeze_seconds=seconds)
+        - seconds == 0 or invalid -> skipped
+        - If no valid status-code rule exists, fall back to the default policy.
+        - For ``modelscope``, append two header exhaustion rules.
+        """
+        rules: list[dict] = []
+        raw = cooldown_policy if isinstance(cooldown_policy, dict) else {}
+        for key, value in raw.items():
+            key_s = str(key or "").strip().lower()
+            if not key_s or key_s == "error":
+                continue
+            codes: list[str] = []
+            valid = True
+            for part in key_s.split(","):
+                part = part.strip()
+                try:
+                    code = int(part)
+                except (TypeError, ValueError):
+                    valid = False
+                    break
+                if code < 100 or code > 599:
+                    valid = False
+                    break
+                codes.append(str(code))
+            if not valid or not codes:
+                continue
+            try:
+                seconds = int(value)
+            except (TypeError, ValueError):
+                continue
+            if seconds == -2:
+                mode, freeze_secs = "account_permanent", 0
+            elif seconds == -1:
+                mode, freeze_secs = "account_daily", 0
+            elif seconds > 0:
+                mode, freeze_secs = "fixed_duration", seconds
+            else:
+                continue
+            for code in codes:
+                rules.append({
+                    "condition": "status_code",
+                    "key": "",
+                    "operator": "==",
+                    "value": code,
+                    "freeze_mode": mode,
+                    "freeze_seconds": freeze_secs,
+                })
+
+                if str(provider_name or "").strip().lower() == "modelscope":
+                    # start from default when no custom rules exist, then append header rules
+                    if not rules:
+                        rules = list(cls._default_freeze_policy().get("rules", []))
+                    existing_keys = {r["key"] for r in rules if r.get("condition") == "headers"}
+                    ms_header_rules = [
+                        {"condition": "headers", "key": "modelscope-ratelimit-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_daily", "freeze_seconds": 0},
+                        {"condition": "headers", "key": "modelscope-ratelimit-model-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_model_daily", "freeze_seconds": 0},
+                    ]
+                    for hr in ms_header_rules:
+                        if hr["key"] not in existing_keys:
+                            rules.append(hr)
+                    return {"enabled": True, "rules": rules}
+
+                if not rules:
+                    return cls._default_freeze_policy()
+
+                return {"enabled": True, "rules": rules}
 
     @classmethod
-    async def get_balance_method(cls, method_id: int) -> dict | None:
-        async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT * FROM balance_methods WHERE id=$1", int(method_id))
-        return cls._row_to_balance_method(row)
+    def _resolve_freeze_policy(cls, value) -> dict:
+        """Normalize a freeze_policy value before persistence.
 
-    @classmethod
-    async def upsert_balance_method(cls, data: dict) -> dict:
-        method_id = data.get("id")
-        async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO balance_methods(id, name, type, enabled, method, url, headers, body, timeout_seconds, parser, result_mapping, builtin, updated_at)
-                VALUES(COALESCE($1, nextval('balance_methods_id_seq'::regclass)), $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, now())
-                ON CONFLICT(id) DO UPDATE SET
-                    name=EXCLUDED.name,
-                    type=EXCLUDED.type,
-                    enabled=EXCLUDED.enabled,
-                    method=EXCLUDED.method,
-                    url=EXCLUDED.url,
-                    headers=EXCLUDED.headers,
-                    body=EXCLUDED.body,
-                    timeout_seconds=EXCLUDED.timeout_seconds,
-                    parser=EXCLUDED.parser,
-                    result_mapping=EXCLUDED.result_mapping,
-                    builtin=balance_methods.builtin OR EXCLUDED.builtin,
-                    updated_at=now()
-                RETURNING *
-                """,
-                int(method_id) if method_id else None,
-                str(data.get("name") or "").strip(),
-                str(data.get("type") or "json_path").strip(),
-                bool(data.get("enabled", True)),
-                str(data.get("method") or "GET").upper(),
-                str(data.get("url") or "").strip(),
-                cls._dumps(data.get("headers") or {}),
-                cls._dumps(data.get("body")) if data.get("body") is not None else None,
-                int(data.get("timeout_seconds") or 20),
-                cls._dumps(data.get("parser") or {}),
-                cls._dumps(data.get("result_mapping") or {}),
-                bool(data.get("builtin", False)),
-            )
-        return cls._row_to_balance_method(row)
-
-    @classmethod
-    async def delete_balance_method(cls, method_id: int):
-        async with cls.pool.acquire() as conn:
-            builtin = await conn.fetchval("SELECT builtin FROM balance_methods WHERE id=$1", int(method_id))
-            if builtin:
-                raise ValueError("内置余额方式不能删除")
-            used = await conn.fetchval("SELECT 1 FROM provider_limit_policies WHERE balance_method_id=$1 LIMIT 1", int(method_id))
-            if used:
-                raise ValueError("余额方式正在被策略引用，不能删除")
-            await conn.execute("DELETE FROM balance_methods WHERE id=$1", int(method_id))
+        None / empty / disabled-empty fall back to the default freeze policy.
+        """
+        if value is None:
+            return cls._default_freeze_policy()
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                return cls._default_freeze_policy()
+        if not isinstance(value, dict):
+            return cls._default_freeze_policy()
+        if not value.get("enabled", False) and not value.get("rules"):
+            return cls._default_freeze_policy()
+        return value
 
     @classmethod
     def _row_to_limit_policy(cls, row) -> dict | None:
         if not row:
             return None
         data = dict(row)
-        data["balance_min_value"] = float(data["balance_min_value"]) if data.get("balance_min_value") is not None else None
         data["cooldown_policy"] = cls._loads_json(data.get("cooldown_policy"), {"429": "60", "error": "60"}) or {"429": "60", "error": "60"}
+        raw_freeze = cls._loads_json(data.get("freeze_policy"), {"enabled": False, "rules": []}) or {"enabled": False, "rules": []}
+        # Fall back to default when freeze_policy is effectively empty (null, empty array, or disabled-empty)
+        if raw_freeze is None or not isinstance(raw_freeze, dict) or (
+            not raw_freeze.get("enabled", False) and not raw_freeze.get("rules")
+        ):
+            raw_freeze = cls._default_freeze_policy()
+        data["freeze_policy"] = raw_freeze
         data["extra"] = cls._loads_json(data.get("extra"), {}) or {}
         return data
 
@@ -905,20 +943,16 @@ class PostgresClient:
                 """
                 INSERT INTO provider_limit_policies(
                     provider_name, name, enabled, account_rpm, account_tpm, model_tpm, account_concurrent,
-                    balance_enabled, balance_method_id, balance_min_value, balance_cache_ttl_seconds,
-                    cooldown_policy, extra, updated_at
-                ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, now())
+                    cooldown_policy, freeze_policy, extra, updated_at
+                ) VALUES($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, now())
                 ON CONFLICT(provider_name, name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     account_rpm=EXCLUDED.account_rpm,
                     account_tpm=EXCLUDED.account_tpm,
                     model_tpm=EXCLUDED.model_tpm,
                     account_concurrent=EXCLUDED.account_concurrent,
-                    balance_enabled=EXCLUDED.balance_enabled,
-                    balance_method_id=EXCLUDED.balance_method_id,
-                    balance_min_value=EXCLUDED.balance_min_value,
-                    balance_cache_ttl_seconds=EXCLUDED.balance_cache_ttl_seconds,
                     cooldown_policy=EXCLUDED.cooldown_policy,
+                    freeze_policy=EXCLUDED.freeze_policy,
                     extra=EXCLUDED.extra,
                     updated_at=now()
                 RETURNING *
@@ -930,11 +964,8 @@ class PostgresClient:
                 int(data.get("account_tpm") or 0),
                 int(data.get("model_tpm") or 0),
                 int(data.get("account_concurrent") or 0),
-                bool(data.get("balance_enabled", False)),
-                int(data["balance_method_id"]) if data.get("balance_method_id") else None,
-                float(data["balance_min_value"]) if data.get("balance_min_value") is not None and data.get("balance_min_value") != "" else None,
-                int(data.get("balance_cache_ttl_seconds") or 300),
                 cls._dumps(data.get("cooldown_policy") or {"429": "60", "error": "60"}),
+                cls._dumps(cls._resolve_freeze_policy(data.get("freeze_policy"))),
                 cls._dumps(data.get("extra") or {}),
             )
         return cls._row_to_limit_policy(row)
@@ -1724,11 +1755,31 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             site_rows = await conn.fetch("SELECT * FROM relay_sites ORDER BY updated_at DESC, id DESC")
             task_rows = await conn.fetch("SELECT * FROM relay_site_tasks ORDER BY task_type")
+            account_rows = await conn.fetch("SELECT * FROM relay_site_accounts ORDER BY updated_at DESC, id DESC")
+            key_rows = await conn.fetch("SELECT * FROM relay_site_api_keys ORDER BY updated_at DESC, id DESC")
+            binding_rows = await conn.fetch("SELECT * FROM relay_site_api_key_channels ORDER BY updated_at DESC, id DESC")
         tasks_by_site: dict[int, list[dict]] = {}
         for row in task_rows:
             task = cls._relay_task_row(row)
             tasks_by_site.setdefault(int(row["relay_site_id"]), []).append(task)
-        return [cls._relay_site_row(row, tasks_by_site.get(int(row["id"]), [])) for row in site_rows]
+        accounts_by_site: dict[int, list[dict]] = {}
+        for row in account_rows:
+            accounts_by_site.setdefault(int(row["relay_site_id"]), []).append(cls._relay_account_row(row))
+        keys_by_site: dict[int, list[dict]] = {}
+        for row in key_rows:
+            keys_by_site.setdefault(int(row["relay_site_id"]), []).append(cls._relay_api_key_row(row))
+        bindings_by_site: dict[int, list[dict]] = {}
+        for row in binding_rows:
+            bindings_by_site.setdefault(int(row["relay_site_id"]), []).append(cls._relay_binding_row(row))
+        result = []
+        for row in site_rows:
+            site_id = int(row["id"])
+            site = cls._relay_site_row(row, tasks_by_site.get(site_id, []))
+            site["accounts"] = accounts_by_site.get(site_id, [])
+            site["api_keys"] = keys_by_site.get(site_id, [])
+            site["bindings"] = bindings_by_site.get(site_id, [])
+            result.append(site)
+        return result
 
     @classmethod
     async def get_relay_site(cls, site_id: int) -> dict | None:
@@ -1737,7 +1788,14 @@ class PostgresClient:
             if not row:
                 return None
             task_rows = await conn.fetch("SELECT * FROM relay_site_tasks WHERE relay_site_id=$1 ORDER BY task_type", int(site_id))
-        return cls._relay_site_row(row, [cls._relay_task_row(r) for r in task_rows])
+            account_rows = await conn.fetch("SELECT * FROM relay_site_accounts WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+            key_rows = await conn.fetch("SELECT * FROM relay_site_api_keys WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+            binding_rows = await conn.fetch("SELECT * FROM relay_site_api_key_channels WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+        site = cls._relay_site_row(row, [cls._relay_task_row(r) for r in task_rows])
+        site["accounts"] = [cls._relay_account_row(r) for r in account_rows]
+        site["api_keys"] = [cls._relay_api_key_row(r) for r in key_rows]
+        site["bindings"] = [cls._relay_binding_row(r) for r in binding_rows]
+        return site
 
     @classmethod
     async def upsert_relay_site(cls, data: dict) -> dict:
@@ -1799,6 +1857,173 @@ class PostgresClient:
                         max(1, int(task.get("interval_minutes") or 1440)),
                     )
         return await cls.get_relay_site(int(row["id"]))
+
+    @classmethod
+    def _relay_account_row(cls, row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        for fld in ("last_validation", "last_checkin", "last_balance"):
+            d[fld] = cls._loads_json(d.get(fld), {}) or {}
+        for fld in ("created_at", "updated_at"):
+            if d.get(fld):
+                d[fld] = d[fld].timestamp()
+        return d
+
+    @classmethod
+    def _relay_api_key_row(cls, row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        d["raw"] = cls._loads_json(d.get("raw"), {}) or {}
+        for fld in ("created_at", "updated_at"):
+            if d.get(fld):
+                d[fld] = d[fld].timestamp()
+        return d
+
+    @classmethod
+    def _relay_binding_row(cls, row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        for fld in ("created_at", "updated_at"):
+            if d.get(fld):
+                d[fld] = d[fld].timestamp()
+        return d
+
+    @classmethod
+    async def list_relay_accounts(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM relay_site_accounts WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+        return [cls._relay_account_row(r) for r in rows]
+
+    @classmethod
+    async def get_relay_account(cls, site_id: int, account_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM relay_site_accounts WHERE relay_site_id=$1 AND id=$2", int(site_id), int(account_id))
+        return cls._relay_account_row(row)
+
+    @classmethod
+    async def upsert_relay_account(cls, site_id: int, data: dict) -> dict:
+        account_id = data.get("id")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_accounts(id, relay_site_id, name, access_token, user_id, enabled, updated_at)
+                VALUES(COALESCE($1, nextval('relay_site_accounts_id_seq'::regclass)), $2, $3, $4, $5, $6, now())
+                ON CONFLICT(relay_site_id, user_id) DO UPDATE SET
+                    name=EXCLUDED.name,
+                    access_token=CASE WHEN EXCLUDED.access_token = '__KEEP__' THEN relay_site_accounts.access_token ELSE EXCLUDED.access_token END,
+                    enabled=EXCLUDED.enabled,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(account_id) if account_id else None,
+                int(site_id),
+                str(data.get("name") or data.get("user_id") or "").strip(),
+                str(data.get("access_token") if data.get("access_token") is not None else ""),
+                str(data.get("user_id") or "").strip(),
+                bool(data.get("enabled", True)),
+            )
+        return cls._relay_account_row(row)
+
+    @classmethod
+    async def delete_relay_account(cls, site_id: int, account_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_accounts WHERE relay_site_id=$1 AND id=$2", int(site_id), int(account_id))
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def update_relay_account_result(cls, account_id: int, result_type: str, result: dict) -> dict | None:
+        column = {"validation": "last_validation", "checkin": "last_checkin", "balance": "last_balance"}.get(result_type)
+        if not column:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE relay_site_accounts SET {column}=$1::jsonb, updated_at=now() WHERE id=$2 RETURNING *",
+                cls._dumps(result or {}), int(account_id),
+            )
+        return cls._relay_account_row(row)
+
+    @classmethod
+    async def list_relay_api_keys(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM relay_site_api_keys WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+        return [cls._relay_api_key_row(r) for r in rows]
+
+    @classmethod
+    async def upsert_relay_api_key(cls, site_id: int, data: dict) -> dict:
+        relay_token_id = str(data.get("relay_token_id") or data.get("id") or data.get("token_id") or "").strip()
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_api_keys(relay_site_id, relay_token_id, name, key_masked, group_name, account_id, raw, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6, $7::jsonb, now())
+                ON CONFLICT(relay_site_id, relay_token_id) DO UPDATE SET
+                    name=EXCLUDED.name,
+                    key_masked=EXCLUDED.key_masked,
+                    group_name=EXCLUDED.group_name,
+                    account_id=EXCLUDED.account_id,
+                    raw=EXCLUDED.raw,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(site_id), relay_token_id,
+                str(data.get("name") or "").strip(),
+                str(data.get("key_masked") or data.get("key") or "").strip(),
+                str(data.get("group") or data.get("group_name") or "").strip(),
+                int(data.get("account_id")) if data.get("account_id") else None,
+                cls._dumps(data.get("raw") or data),
+            )
+        return cls._relay_api_key_row(row)
+
+    @classmethod
+    async def delete_relay_api_key(cls, site_id: int, relay_token_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_api_keys WHERE relay_site_id=$1 AND relay_token_id=$2", int(site_id), str(relay_token_id))
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def list_relay_key_bindings(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM relay_site_api_key_channels WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+        return [cls._relay_binding_row(r) for r in rows]
+
+    @classmethod
+    async def upsert_relay_key_binding(cls, site_id: int, data: dict) -> dict:
+        binding_id = data.get("id")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_api_key_channels(id, relay_site_id, api_key_id, relay_token_id, provider_name, account_username, base_url, group_name, enabled, updated_at)
+                VALUES(COALESCE($1, nextval('relay_site_api_key_channels_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8, $9, now())
+                ON CONFLICT(relay_site_id, provider_name) DO UPDATE SET
+                    api_key_id=EXCLUDED.api_key_id,
+                    relay_token_id=EXCLUDED.relay_token_id,
+                    account_username=EXCLUDED.account_username,
+                    base_url=EXCLUDED.base_url,
+                    group_name=EXCLUDED.group_name,
+                    enabled=EXCLUDED.enabled,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(binding_id) if binding_id else None,
+                int(site_id),
+                int(data.get("api_key_id")) if data.get("api_key_id") else None,
+                str(data.get("relay_token_id") or "").strip(),
+                str(data.get("provider_name") or "").strip(),
+                str(data.get("account_username") or "relay").strip(),
+                str(data.get("base_url") or "").strip(),
+                str(data.get("group") or data.get("group_name") or "").strip(),
+                bool(data.get("enabled", True)),
+            )
+        return cls._relay_binding_row(row)
+
+    @classmethod
+    async def delete_relay_key_binding(cls, site_id: int, binding_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_api_key_channels WHERE relay_site_id=$1 AND id=$2", int(site_id), int(binding_id))
+        return int(result.split()[-1]) > 0
 
     @classmethod
     async def delete_relay_site(cls, site_id: int) -> bool:
@@ -1874,6 +2099,200 @@ class PostgresClient:
                 d["last_run_at"] = d["last_run_at"].timestamp()
             result.append(d)
         return result
+
+    @classmethod
+    async def list_relay_site_accounts(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM relay_site_accounts WHERE relay_site_id=$1 ORDER BY updated_at DESC, id DESC", int(site_id))
+        return [cls._relay_account_row(r) for r in rows]
+
+    @classmethod
+    async def get_relay_site_account(cls, account_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM relay_site_accounts WHERE id=$1", int(account_id))
+        return cls._relay_account_row(row)
+
+    @classmethod
+    async def upsert_relay_site_account(cls, site_id: int, data: dict) -> dict:
+        account_id = data.get("id")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_accounts(id, relay_site_id, name, access_token, user_id, enabled, status, balance, checkin_status, last_error, metadata, updated_at)
+                VALUES(COALESCE($1, nextval('relay_site_accounts_id_seq'::regclass)), $2, $3, $4, $5, $6, COALESCE($7, 'unknown'), $8::jsonb, $9::jsonb, $10, $11::jsonb, now())
+                ON CONFLICT(relay_site_id, user_id) DO UPDATE SET
+                    name=EXCLUDED.name,
+                    access_token=CASE WHEN EXCLUDED.access_token = '__KEEP__' THEN relay_site_accounts.access_token ELSE EXCLUDED.access_token END,
+                    enabled=EXCLUDED.enabled,
+                    status=EXCLUDED.status,
+                    balance=EXCLUDED.balance,
+                    checkin_status=EXCLUDED.checkin_status,
+                    last_error=EXCLUDED.last_error,
+                    metadata=EXCLUDED.metadata,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(account_id) if account_id else None,
+                int(site_id),
+                str(data.get("name") or "").strip(),
+                str(data.get("access_token") if data.get("access_token") is not None else ""),
+                str(data.get("user_id") or "").strip(),
+                bool(data.get("enabled", True)),
+                data.get("status") or "unknown",
+                cls._dumps(data.get("balance") or {}),
+                cls._dumps(data.get("checkin_status") or {}),
+                str(data.get("last_error") or ""),
+                cls._dumps(data.get("metadata") or {}),
+            )
+        return cls._relay_account_row(row)
+
+    @classmethod
+    async def update_relay_site_account_result(cls, account_id: int, result_type: str, result: dict) -> dict | None:
+        status = "ok" if (result or {}).get("ok") else "error"
+        error = str((result or {}).get("error") or "")
+        async with cls.pool.acquire() as conn:
+            if result_type == "validate":
+                row = await conn.fetchrow(
+                    "UPDATE relay_site_accounts SET status=$2, balance=$3::jsonb, last_validated_at=now(), last_error=$4, updated_at=now() WHERE id=$1 RETURNING *",
+                    int(account_id), status, cls._dumps((result or {}).get("data") or {}), error,
+                )
+            elif result_type == "checkin":
+                row = await conn.fetchrow(
+                    "UPDATE relay_site_accounts SET checkin_status=$2::jsonb, last_checkin_at=now(), last_error=$3, updated_at=now() WHERE id=$1 RETURNING *",
+                    int(account_id), cls._dumps(result or {}), error,
+                )
+            else:
+                row = await conn.fetchrow(
+                    "UPDATE relay_site_accounts SET balance=$2::jsonb, last_error=$3, updated_at=now() WHERE id=$1 RETURNING *",
+                    int(account_id), cls._dumps((result or {}).get("data") or result or {}), error,
+                )
+        return cls._relay_account_row(row) if row else None
+
+    @classmethod
+    async def delete_relay_site_account(cls, account_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_accounts WHERE id=$1", int(account_id))
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def list_relay_site_api_keys(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT k.*, a.name AS account_name, a.user_id AS account_user_id
+                FROM relay_site_api_keys k
+                LEFT JOIN relay_site_accounts a ON a.id=k.account_id
+                WHERE k.relay_site_id=$1
+                ORDER BY k.updated_at DESC, k.id DESC
+                """,
+                int(site_id),
+            )
+        return [cls._relay_api_key_row(r) for r in rows]
+
+    @classmethod
+    async def get_relay_site_api_key(cls, key_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM relay_site_api_keys WHERE id=$1", int(key_id))
+        return cls._relay_api_key_row(row)
+
+    @classmethod
+    async def upsert_relay_site_api_key(cls, site_id: int, data: dict) -> dict:
+        key_id = data.get("id")
+        api_key = str(data.get("api_key") or "")
+        key_preview = str(data.get("key_preview") or (api_key[:4] + "..." + api_key[-4:] if len(api_key) > 8 else "*" * len(api_key)))
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_api_keys(id, relay_site_id, account_id, relay_token_id, name, api_key, key_preview, metadata, updated_at)
+                VALUES(COALESCE($1, nextval('relay_site_api_keys_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8::jsonb, now())
+                ON CONFLICT(id) DO UPDATE SET
+                    account_id=EXCLUDED.account_id,
+                    relay_token_id=EXCLUDED.relay_token_id,
+                    name=EXCLUDED.name,
+                    api_key=CASE WHEN EXCLUDED.api_key = '__KEEP__' THEN relay_site_api_keys.api_key ELSE EXCLUDED.api_key END,
+                    key_preview=EXCLUDED.key_preview,
+                    metadata=EXCLUDED.metadata,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(key_id) if key_id else None,
+                int(site_id),
+                int(data["account_id"]) if data.get("account_id") else None,
+                str(data.get("relay_token_id") or ""),
+                str(data.get("name") or "").strip(),
+                api_key,
+                key_preview,
+                cls._dumps(data.get("metadata") or {}),
+            )
+        return cls._relay_api_key_row(row)
+
+    @classmethod
+    async def delete_relay_site_api_key(cls, key_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_api_keys WHERE id=$1", int(key_id))
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def list_relay_site_channel_bindings(cls, site_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT b.*, k.name AS api_key_name, k.key_preview, k.relay_token_id, k.account_id
+                FROM relay_site_api_key_channels b
+                JOIN relay_site_api_keys k ON k.id=b.api_key_id
+                WHERE b.relay_site_id=$1
+                ORDER BY b.updated_at DESC, b.id DESC
+                """,
+                int(site_id),
+            )
+        return [cls._relay_binding_row(r) for r in rows]
+
+    @classmethod
+    async def get_relay_site_channel_binding(cls, binding_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT b.*, k.name AS api_key_name, k.key_preview, k.api_key, k.account_id
+                FROM relay_site_api_key_channels b
+                JOIN relay_site_api_keys k ON k.id=b.api_key_id
+                WHERE b.id=$1
+                """,
+                int(binding_id),
+            )
+        return cls._relay_binding_row(row)
+
+    @classmethod
+    async def upsert_relay_site_channel_binding(cls, site_id: int, data: dict) -> dict:
+        binding_id = data.get("id")
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO relay_site_api_key_channels(id, relay_site_id, api_key_id, provider_name, channel_base_url, models_path, remark, metadata, updated_at)
+                VALUES(COALESCE($1, nextval('relay_site_api_key_channels_id_seq'::regclass)), $2, $3, $4, $5, $6, $7, $8::jsonb, now())
+                ON CONFLICT(api_key_id, provider_name) DO UPDATE SET
+                    channel_base_url=EXCLUDED.channel_base_url,
+                    models_path=EXCLUDED.models_path,
+                    remark=EXCLUDED.remark,
+                    metadata=EXCLUDED.metadata,
+                    updated_at=now()
+                RETURNING *
+                """,
+                int(binding_id) if binding_id else None,
+                int(site_id),
+                int(data.get("api_key_id")),
+                str(data.get("provider_name") or "").strip(),
+                str(data.get("channel_base_url") or "").strip(),
+                str(data.get("models_path") or "/v1/models").strip() or "/v1/models",
+                str(data.get("remark") or "").strip(),
+                cls._dumps(data.get("metadata") or {}),
+            )
+        return cls._relay_binding_row(row)
+
+    @classmethod
+    async def delete_relay_site_channel_binding(cls, binding_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM relay_site_api_key_channels WHERE id=$1", int(binding_id))
+        return int(result.split()[-1]) > 0
 
     # ==================== API Keys ====================
     @classmethod

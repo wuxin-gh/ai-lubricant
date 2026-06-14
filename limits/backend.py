@@ -226,6 +226,58 @@ class RedisLimitBackend:
         info = await cls.get_account_cooldown_info(provider, username)
         return int(info["remaining"]) if info else 0
 
+    @classmethod
+    async def set_account_model_cooldown(cls, provider: str, username: str, model: str, seconds: int, reason: str = "") -> None:
+        """记账号+模型限频冷却到 Redis；TTL 即剩余冷却时间，value 仅保存冷却原因。"""
+        redis = cls.redis()
+        if redis is None or seconds <= 0:
+            return
+        try:
+            await redis.set(
+                f"limit:cooldown:{provider}:{username}:model:{model}",
+                reason or "",
+                ex=seconds,
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    async def get_account_model_cooldown_info(cls, provider: str, username: str, model: str) -> dict | None:
+        """读取账号+模型冷却信息；TTL 是权威剩余时间，value 为原因。"""
+        redis = cls.redis()
+        if redis is None:
+            return None
+        key = f"limit:cooldown:{provider}:{username}:model:{model}"
+        try:
+            raw = await redis.get(key)
+            ttl = await redis.ttl(key)
+            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
+            if remaining <= 0:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            reason = str(raw or "")
+            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason}
+        except Exception:
+            return None
+
+    @classmethod
+    async def clear_account_model_cooldown(cls, provider: str, username: str, model: str) -> None:
+        """清除账号+模型冷却状态（解冻）。"""
+        redis = cls.redis()
+        if redis is None:
+            return
+        try:
+            await redis.delete(f"limit:cooldown:{provider}:{username}:model:{model}")
+        except Exception:
+            pass
+
+    @classmethod
+    async def get_account_model_cooldown_remaining(cls, provider: str, username: str, model: str) -> int:
+        """直接以 Redis TTL 作为账号+模型剩余冷却秒数；非冷却或无 Redis 返回 0。"""
+        info = await cls.get_account_model_cooldown_info(provider, username, model)
+        return int(info["remaining"]) if info else 0
+
     @staticmethod
     def calendar_window_id(calendar: str, now: datetime | None = None) -> tuple[str, int]:
         now = now or datetime.now(timezone.utc)

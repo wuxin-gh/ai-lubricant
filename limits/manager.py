@@ -46,6 +46,14 @@ class LimitManager:
             return LimitDecision(False, "provider not initialized")
         if now < account_client._cooldown_until:
             return LimitDecision(False, "account cooling down", int(account_client._cooldown_until - now))
+        if model_id:
+            model_cooldown = await RedisLimitBackend.get_account_model_cooldown_info(
+                getattr(provider, "PROVIDER_NAME", ""),
+                getattr(provider, "username", ""),
+                model_id,
+            )
+            if model_cooldown:
+                return LimitDecision(False, "account model cooling down", int(model_cooldown.get("remaining") or 0))
 
         if hasattr(account_client, "sync_provider_quota"):
             account_client.sync_provider_quota()

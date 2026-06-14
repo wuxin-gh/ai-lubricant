@@ -1207,7 +1207,10 @@ class CustomProvider(BaseProvider):
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
-            return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=False)
+            preset_name = self._effective_client_preset("responses")
+            client_type = kwargs.get("client_type")
+            apply_defaults = preset_name == "codex-cli" and client_type != preset_name
+            return self._apply_client_preset_body(data, "responses", client_type, apply_defaults=apply_defaults)
         if kwargs.get("_from_anthropic"):
             payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
             apply_defaults = False

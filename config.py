@@ -12,6 +12,29 @@ CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
 DEFAULT_SELECTION_STRATEGY = "sequential"
+DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
+    "status_codes": [413],
+    "types": [],
+    "codes": [
+        "context_too_large",
+        "context_length_exceeded",
+        "request_too_large",
+        "payload_too_large",
+    ],
+    "params": [],
+    "markers": [
+        "context_too_large",
+        "context_length_exceeded",
+        "context window",
+        "context length",
+        "maximum context",
+        "too many tokens",
+        "max tokens",
+        "token limit",
+        "request too large",
+        "payload too large",
+    ],
+}
 
 
 class Config:
@@ -208,6 +231,23 @@ class Config:
     def get_tokenizer_rules(cls) -> list[dict]:
         rules = cls._load().get("tokenizer", {}).get("rules", [])
         return rules if isinstance(rules, list) else []
+
+    @classmethod
+    def get_non_retryable_parameter_errors(cls) -> dict:
+        retry = cls._load().get("retry", {}) or {}
+        raw = retry.get("non_retryable_parameter_errors")
+        if raw is None:
+            raw = retry.get("non_retryable_upstream_errors")
+        if not isinstance(raw, dict):
+            raw = DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS
+        defaults = DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS
+        return {
+            "status_codes": raw.get("status_codes", defaults["status_codes"]),
+            "types": raw.get("types", defaults["types"]),
+            "codes": raw.get("codes", defaults["codes"]),
+            "params": raw.get("params", defaults["params"]),
+            "markers": raw.get("markers", defaults["markers"]),
+        }
 
     # ==================== Providers ====================
     @classmethod

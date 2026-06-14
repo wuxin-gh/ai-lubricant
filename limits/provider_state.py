@@ -59,6 +59,32 @@ class ProviderLimitState:
 
     async def update_from_headers(self, headers: dict, model_id: str | None = None, context: dict | None = None) -> None:
         await self.provider.update_quota_from_headers(headers, model_id)
+        # 评估 headers 条件冻结规则
+        account_client = self._account_client(context)
+        provider_name = getattr(self.provider, "PROVIDER_NAME", "")
+        username = getattr(self.provider, "username", "")
+        if not provider_name or not username:
+            return
+        try:
+            from limit_policy_store import get_effective_provider_policy_sync, match_freeze_rules
+            policy = get_effective_provider_policy_sync(provider_name)
+            matched = match_freeze_rules(policy.get("freeze_policy"), status_code=None, headers=headers)
+            if not matched:
+                return
+        except Exception:
+            return
+        scope = matched["scope"]
+        seconds = matched["seconds"]
+        freeze_reason = f"freeze_policy:{matched['freeze_mode']}"
+        # 若是 model scope 但 model_id 缺失，降级为 account scope
+        if scope == "account_model" and not model_id:
+            scope = "account"
+        if scope == "account_model":
+            await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
+        else:
+            await RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, freeze_reason)
+            if account_client is not None:
+                account_client.set_cooldown(seconds, freeze_reason)
 
     async def update_snapshot(self, snapshot: UpstreamQuotaSnapshot, ttl_seconds: int = 86400) -> None:
         payload = {
