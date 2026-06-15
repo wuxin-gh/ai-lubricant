@@ -19,7 +19,15 @@ DEFAULT_FREEZE_POLICY = {
             "value": "429",
             "freeze_mode": "fixed_duration",
             "freeze_seconds": 60,
-        }
+        },
+        {
+            "condition": "exception",
+            "key": "",
+            "operator": "",
+            "value": "",
+            "freeze_mode": "fixed_duration",
+            "freeze_seconds": 60,
+        },
     ],
 }
 
@@ -87,8 +95,10 @@ def normalize_cooldown_policy(policy: dict | None) -> dict[str, str]:
 def validate_cooldown_policy(policy: dict | None) -> dict[str, str]:
     if not isinstance(policy, dict):
         raise ValueError("冷却策略必须是 JSON 对象")
+    # 自动补齐默认 error 键，避免冻结策略-only 提交时抛错
     if "error" not in {str(k).strip().lower() for k in policy.keys()}:
-        raise ValueError("冷却策略必须包含不可删除的 error")
+        policy = dict(policy)
+        policy["error"] = "60"
     for value in policy.values():
         _parse_cooldown_seconds(value, strict=True)
     return normalize_cooldown_policy(policy)
@@ -101,7 +111,7 @@ def seconds_until_today_end() -> int:
 
 
 # 冻结条件类型
-FREEZE_CONDITION_TYPES = ("status_code", "headers")
+FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception")
 # 比较运算符
 FREEZE_OPERATORS = ("==", "!=", "<=", ">=", "<", ">", "exists")
 # 冻结方式：
@@ -184,9 +194,6 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
     condition = str(rule.get("condition") or "").strip().lower()
     if condition not in FREEZE_CONDITION_TYPES:
         return None
-    operator = str(rule.get("operator") or "").strip()
-    if operator not in FREEZE_OPERATORS:
-        return None
     freeze_mode = str(rule.get("freeze_mode") or "").strip().lower()
     if freeze_mode not in FREEZE_MODES:
         return None
@@ -195,9 +202,19 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
     # status_code 条件不需要 key（默认比较状态码本身）；headers 条件必须有 key。
     if condition == "headers" and not key:
         return None
+    if condition == "exception":
+        key = ""
+
+    operator = str(rule.get("operator") or "").strip()
+    if condition == "exception":
+        operator = ""
+    elif operator not in FREEZE_OPERATORS:
+        return None
 
     value = rule.get("value")
-    if operator != "exists":
+    if condition == "exception":
+        value = ""
+    elif operator != "exists":
         if value is None:
             return None
         value = str(value).strip()
@@ -249,17 +266,20 @@ def validate_freeze_policy(policy: dict | None) -> dict:
             raise ValueError(f"第 {idx + 1} 条冻结规则必须是 JSON 对象")
         condition = str(rule.get("condition") or "").strip().lower()
         if condition not in FREEZE_CONDITION_TYPES:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers）")
-        operator = str(rule.get("operator") or "").strip()
-        if operator not in FREEZE_OPERATORS:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 operator 非法")
+            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception）")
         freeze_mode = str(rule.get("freeze_mode") or "").strip().lower()
         if freeze_mode not in FREEZE_MODES:
             raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_mode 非法")
-        if condition == "headers" and not str(rule.get("key") or "").strip():
-            raise ValueError(f"第 {idx + 1} 条冻结规则 headers 条件必须填写 key")
-        if operator != "exists" and (rule.get("value") is None or str(rule.get("value")).strip() == ""):
-            raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
+        if condition == "exception":
+            pass
+        else:
+            operator = str(rule.get("operator") or "").strip()
+            if operator not in FREEZE_OPERATORS:
+                raise ValueError(f"第 {idx + 1} 条冻结规则 operator 非法")
+            if condition == "headers" and not str(rule.get("key") or "").strip():
+                raise ValueError(f"第 {idx + 1} 条冻结规则 headers 条件必须填写 key")
+            if operator != "exists" and (rule.get("value") is None or str(rule.get("value")).strip() == ""):
+                raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
         if freeze_mode == "fixed_duration" and _int_value(rule.get("freeze_seconds"), 0) <= 0:
             raise ValueError(f"第 {idx + 1} 条冻结规则 fixed_duration 必须填写正整数 freeze_seconds")
     return normalize_freeze_policy(policy)
@@ -290,6 +310,7 @@ def match_freeze_rules(
     *,
     status_code: int | None = None,
     headers: dict | None = None,
+    exception: bool = False,
 ) -> dict | None:
     """根据响应上下文匹配冻结规则，返回第一条命中的冻结动作。
 
@@ -322,8 +343,20 @@ def match_freeze_rules(
             if status_code is None:
                 continue
             actual = status_code
-        else:  # headers
+        elif condition == "headers":
             actual = header_map.get(rule["key"].strip().lower())
+        else:  # exception
+            if not exception:
+                continue
+            action = freeze_mode_to_action(rule["freeze_mode"], rule["freeze_seconds"])
+            return {
+                "rule": rule,
+                "scope": action["scope"],
+                "seconds": action["seconds"],
+                "permanent": action["permanent"],
+                "freeze_mode": rule["freeze_mode"],
+            }
+            continue
         if not _compare(actual, operator, rule["value"]):
             continue
         action = freeze_mode_to_action(rule["freeze_mode"], rule["freeze_seconds"])

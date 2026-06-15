@@ -17,5 +17,10 @@
   "server": {
     "host": "0.0.0.0",
     "port": 8001
+  },
+  "data_retention": {
+    "keep_response_hours": 24,
+    "keep_log_days": 7,
+    "log_days": 30
   }
 }

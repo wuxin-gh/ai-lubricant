@@ -83,12 +83,9 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
     assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
     assert payload["max_output_tokens"] == 64
     assert payload["temperature"] == 1
+    # Incompatible source-protocol fields must be dropped
     for key in (
         "metadata",
-        "include",
-        "reasoning",
-        "prompt_cache_key",
-        "client_metadata",
         "thinking",
         "thinking_enabled",
         "context_management",
@@ -98,6 +95,12 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
         "stream_options",
     ):
         assert key not in payload
+    # Responses/Codex defaults should be present after conversion
+    assert payload["include"] == ["reasoning.encrypted_content"]
+    assert payload["reasoning"] == {"effort": "medium"}
+    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
+    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["parallel_tool_calls"] is True
 
 
 def test_openai_to_responses_payload_drops_openai_stream_options():
@@ -123,14 +126,14 @@ def test_openai_to_responses_payload_drops_openai_stream_options():
     assert payload["max_output_tokens"] == 64
     assert payload["temperature"] == 1
     assert payload["stream"] is True
-    for key in (
-        "stream_options",
-        "include",
-        "reasoning",
-        "prompt_cache_key",
-        "client_metadata",
-    ):
-        assert key not in payload
+    # stream_options is source-protocol-only, must be dropped
+    assert "stream_options" not in payload
+    # Responses/Codex defaults should be present after conversion
+    assert payload["include"] == ["reasoning.encrypted_content"]
+    assert payload["reasoning"] == {"effort": "medium"}
+    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
+    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["parallel_tool_calls"] is True
 
 
 def test_responses_to_openai_payload_drops_responses_only_fields():
