@@ -405,7 +405,7 @@ class RateLimiter:
 class AccountClient:
     """单个账号客户端"""
 
-    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0):
+    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0, balance: float | None = None, balance_threshold: float = 0, is_frozen: bool = False):
         self.provider = provider
         self.rpm_limit = rpm_limit
         self.tpm_limit = tpm_limit
@@ -429,6 +429,10 @@ class AccountClient:
         self._provider_daily_remaining: int | None = None
         self._provider_daily_limit: int | None = None
         self._provider_quota_disabled_until: float = 0  # timestamp; >0 means quota-exhaustion cooldown
+        # Balance / frozen state for intelligent routing
+        self.balance = balance
+        self.balance_threshold = float(balance_threshold or 0)
+        self.is_frozen = bool(is_frozen)
 
     async def _generic_available_locked(self, now: float) -> bool:
         decision = await self.provider.check_limits(context={"account_client": self})
@@ -612,6 +616,9 @@ class ProviderPool:
                 int(acc.get("weight", provider_extra.get("account_weight", 1)) or 1),
                 int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
                 int(acc.get("concurrent_limit", acc.get("concurrent_per_account", concurrent_limit)) or 0),
+                balance=float(acc.get("balance") or 0) if acc.get("balance") is not None else None,
+                balance_threshold=float(acc.get("balance_threshold") or 0),
+                is_frozen=bool(acc.get("is_frozen") or False),
             ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
@@ -1495,12 +1502,22 @@ class ModelClientPool:
         old_ewma = current.get("ttft_ewma_ms")
         ewma = float(ttft_ms) if old_ewma is None else float(old_ewma) * 0.8 + float(ttft_ms) * 0.2
         score = min(10.0, max(0.1, 1000 / max(ewma, 50)))
+        # Track error rate: success count
+        recent_requests = current.get("recent_requests", 0) + 1
+        recent_failures = current.get("recent_failures", 0)
+        if recent_requests > 100:
+            recent_requests = 50
+            recent_failures = int(recent_failures * 0.5)
+        error_rate = recent_failures / recent_requests if recent_requests > 0 else 0.0
         cls._channel_scores[provider_name] = {
             "provider": provider_name,
             "last_account": username,
             "last_model": model_id,
             "ttft_ewma_ms": ewma,
             "score": score,
+            "recent_requests": recent_requests,
+            "recent_failures": recent_failures,
+            "error_rate": error_rate,
             "updated_at": time.time(),
         }
 
@@ -1510,12 +1527,22 @@ class ModelClientPool:
             return
         current = cls._channel_scores.get(provider_name, {})
         score = max(0.1, float(current.get("score", 1.0)) * 0.9)
+        # Track error rate: failure count
+        recent_requests = current.get("recent_requests", 0) + 1
+        recent_failures = current.get("recent_failures", 0) + 1
+        if recent_requests > 100:
+            recent_requests = 50
+            recent_failures = int(recent_failures * 0.5)
+        error_rate = recent_failures / recent_requests if recent_requests > 0 else 0.0
         cls._channel_scores[provider_name] = {
             **current,
             "provider": provider_name,
             "last_account": username,
             "score": score,
             "last_failure": reason,
+            "recent_requests": recent_requests,
+            "recent_failures": recent_failures,
+            "error_rate": error_rate,
             "updated_at": time.time(),
         }
 
@@ -1591,6 +1618,127 @@ class ModelClientPool:
             if cursor >= target:
                 return candidate
         return candidates[-1]
+
+    @classmethod
+    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
+        """智能评分：多维度加权（速度、错误率、余额、优先级、权重）。"""
+        # Check frozen
+        if account_client.is_frozen:
+            return {"score": 0, "frozen": True}
+        # Check balance
+        if account_client.balance is not None and account_client.balance_threshold > 0:
+            if account_client.balance < account_client.balance_threshold:
+                return {"score": 0, "frozen": True, "balance_low": True}
+        # Speed score (0-1)
+        channel_data = cls._channel_scores.get(provider_name, {})
+        ttft_ewma = channel_data.get("ttft_ewma_ms")
+        if ttft_ewma and ttft_ewma > 0:
+            speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
+        else:
+            speed_score = 0.5
+        # Error score (0-1)
+        error_rate = channel_data.get("error_rate", 0)
+        error_score = max(0.0, 1.0 - error_rate)
+        # Balance score (0-1)
+        if account_client.balance is not None and account_client.balance_threshold > 0:
+            balance_score = min(1.0, max(0.0, account_client.balance / max(account_client.balance_threshold, 1)))
+        else:
+            balance_score = 1.0
+        # Priority score (0-1), higher priority = higher score
+        priority_score = 1.0 / (1 + max(0, account_client.priority))
+        # Weight score (0-1)
+        weight_score = min(1.0, account_client.weight / 100)
+        # Quota and headroom
+        quota_score = cls._quota_factor(account_client, model_id)
+        headroom_score = cls._headroom_factor(account_client)
+        # Total score
+        total_score = (
+            speed_score * 0.25 +
+            error_score * 0.25 +
+            balance_score * 0.20 +
+            priority_score * 0.15 +
+            weight_score * 0.15
+        ) * quota_score * headroom_score
+        return {
+            "score": total_score,
+            "speed_score": speed_score,
+            "error_score": error_score,
+            "balance_score": balance_score,
+            "priority_score": priority_score,
+            "weight_score": weight_score,
+            "quota_score": quota_score,
+            "headroom_score": headroom_score,
+            "frozen": False,
+        }
+
+    @classmethod
+    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
+        """快速智能评分：速度权重 0.7，其他维度 0.3。"""
+        # Check frozen
+        if account_client.is_frozen:
+            return {"score": 0, "frozen": True}
+        # Check balance
+        if account_client.balance is not None and account_client.balance_threshold > 0:
+            if account_client.balance < account_client.balance_threshold:
+                return {"score": 0, "frozen": True, "balance_low": True}
+        # Speed score (0-1)
+        channel_data = cls._channel_scores.get(provider_name, {})
+        ttft_ewma = channel_data.get("ttft_ewma_ms")
+        if ttft_ewma and ttft_ewma > 0:
+            speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
+        else:
+            speed_score = 0.5
+        # Error score (0-1)
+        error_rate = channel_data.get("error_rate", 0)
+        error_score = max(0.0, 1.0 - error_rate)
+        # Balance score (0-1)
+        if account_client.balance is not None and account_client.balance_threshold > 0:
+            balance_score = min(1.0, max(0.0, account_client.balance / max(account_client.balance_threshold, 1)))
+        else:
+            balance_score = 1.0
+        # Priority score (0-1)
+        priority_score = 1.0 / (1 + max(0, account_client.priority))
+        # Weight score (0-1)
+        weight_score = min(1.0, account_client.weight / 100)
+        # Quota and headroom
+        quota_score = cls._quota_factor(account_client, model_id)
+        headroom_score = cls._headroom_factor(account_client)
+        # Total score: speed 0.7, others 0.3
+        total_score = (
+            speed_score * 0.7 +
+            error_score * 0.1 +
+            balance_score * 0.1 +
+            priority_score * 0.05 +
+            weight_score * 0.05
+        ) * quota_score * headroom_score
+        return {
+            "score": total_score,
+            "speed_score": speed_score,
+            "error_score": error_score,
+            "balance_score": balance_score,
+            "priority_score": priority_score,
+            "weight_score": weight_score,
+            "quota_score": quota_score,
+            "headroom_score": headroom_score,
+            "frozen": False,
+        }
+
+    @classmethod
+    def _close_score_random_pick(cls, candidates: list[dict]) -> dict:
+        """评分相近时（差距 5% 内）随机选择。"""
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        # Sort by score descending
+        sorted_candidates = sorted(candidates, key=lambda c: c["route_info"]["score"], reverse=True)
+        top_score = sorted_candidates[0]["route_info"]["score"]
+        # Find candidates within 5% of top score
+        threshold = top_score * 0.95
+        close_candidates = [c for c in sorted_candidates if c["route_info"]["score"] >= threshold]
+        if len(close_candidates) > 1:
+            return random.choice(close_candidates)
+        return sorted_candidates[0]
 
     @classmethod
     async def _candidate_models(cls, model_id: str, route: dict | None = None) -> list[str]:
@@ -1806,6 +1954,17 @@ class ModelClientPool:
                     if not cls._model_provider_quota_available(routed_model, provider_name):
                         skip_reasons["provider_quota_limited"] += 1
                         continue
+                    # Check provider error rate threshold
+                    try:
+                        provider_config = (await config.Config.get_providers()).get(provider_name, {})
+                    except Exception:
+                        provider_config = {}
+                    error_rate_threshold = float(provider_config.get("error_rate_threshold", 0.3) or 0.3)
+                    channel_data = cls._channel_scores.get(provider_name, {})
+                    error_rate = channel_data.get("error_rate", 0)
+                    if error_rate > error_rate_threshold:
+                        skip_reasons["error_rate_exceeded"] += 1
+                        continue
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
                         skip_reasons["provider_pool_missing"] += 1
@@ -1829,7 +1988,12 @@ class ModelClientPool:
                             skip_reasons["account_unavailable"] += 1
                             continue
 
-                        route_info = cls._candidate_weight(provider_name, account_client, routed_model)
+                        if strategy == "intelligent":
+                            route_info = cls._intelligent_score(provider_name, account_client, routed_model)
+                        elif strategy == "fast_intelligent":
+                            route_info = cls._fast_intelligent_score(provider_name, account_client, routed_model)
+                        else:
+                            route_info = cls._candidate_weight(provider_name, account_client, routed_model)
                         if route_info["score"] <= 0:
                             skip_reasons["candidate_score_zero"] += 1
                             continue
@@ -1845,7 +2009,18 @@ class ModelClientPool:
                             "max_tokens": int((entry or {}).get("max_tokens") or route_info.get("max_tokens") or 0),
                             "thinking_mode": (entry or {}).get("thinking_mode") or route_info.get("thinking_mode") or "",
                             "thinking_max_tokens": int((entry or {}).get("thinking_max_tokens") or (entry or {}).get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or 0),
-                            "max_thinking_tokens": int((entry or {}).get("max_thinking_tokens") or (entry or {}).get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or 0),
+                            "max_thinking_tokens": int((entry or {}).get("max_thinking_tokens") or (entry or {}).get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or route_info.get("max_thinking_tokens") or 0),
+                        })
+                        if route:
+                            route_info["route_id"] = route.get("id")
+                            route_info["entry_provider"] = entry_provider
+                            route_info["entry_account"] = entry_account or ""
+                        candidates.append({
+                            "provider_name": provider_name,
+                            "account_client": account_client,
+                            "routed_model": routed_model,
+                            "upstream_model_id": upstream_model_id,
+                            "route_info": route_info,
                         })
                         if route:
                             route_info["route_id"] = route.get("id")
@@ -1862,7 +2037,10 @@ class ModelClientPool:
 
         async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
             while candidates:
-                candidate = cls._weighted_pick(candidates)
+                if strategy in ("intelligent", "fast_intelligent"):
+                    candidate = cls._close_score_random_pick(candidates)
+                else:
+                    candidate = cls._weighted_pick(candidates)
                 provider_name = candidate["provider_name"]
                 account_client = candidate["account_client"]
                 routed_model = candidate["routed_model"]

@@ -1477,7 +1477,7 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 不能引用其他模型组: {', '.join(nested)}")
         strategy_raw = group.get("selection_strategy")
         if strategy_raw is not None and strategy_raw not in config.SELECTION_STRATEGIES:
-            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 sequential / random_member / random_all")
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 {', '.join(config.SELECTION_STRATEGIES)}")
         _sanitize_model_group_provider_filters(group, provider_names, group_name)
         _normalize_key_scope(group, api_keys)
 

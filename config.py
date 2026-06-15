@@ -10,7 +10,7 @@ from db import PostgresClient
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
-SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
+SELECTION_STRATEGIES = ("sequential", "random_member", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "sequential"
 DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
     "status_codes": [413],

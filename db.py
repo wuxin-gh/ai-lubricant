@@ -15,7 +15,7 @@ DEFAULT_DB_CONFIG = {
 }
 
 
-SELECTION_STRATEGIES = ("sequential", "random_member", "random_all")
+SELECTION_STRATEGIES = ("sequential", "random_member", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "sequential"
 
 
@@ -70,15 +70,21 @@ class PostgresClient:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
+            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'token'")
+            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS error_rate_threshold REAL NOT NULL DEFAULT 0.3")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_configs (
                     name TEXT PRIMARY KEY,
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     rate_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
                     config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    billing_mode TEXT NOT NULL DEFAULT 'token',
+                    error_rate_threshold REAL NOT NULL DEFAULT 0.3,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
+            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'token'")
+            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS error_rate_threshold REAL NOT NULL DEFAULT 0.3")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_accounts (
                     id BIGSERIAL PRIMARY KEY,
@@ -273,6 +279,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS extra_config JSONB NOT NULL DEFAULT '{}'::jsonb")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
 
+            await conn.execute("ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'sequential'")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_routes (
                     id TEXT PRIMARY KEY,
@@ -282,10 +289,12 @@ class PostgresClient:
                     use_all_api_keys BOOLEAN NOT NULL DEFAULT true,
                     api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
                     api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    selection_strategy TEXT NOT NULL DEFAULT 'sequential',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
+            await conn.execute("ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'sequential'")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_model ON model_routes(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_routes_enabled ON model_routes(enabled)")
             await conn.execute("""
@@ -356,6 +365,8 @@ class PostgresClient:
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS linked_provider_name TEXT NOT NULL DEFAULT ''")
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS access_token TEXT NOT NULL DEFAULT ''")
             await conn.execute("ALTER TABLE relay_sites ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS balance_threshold REAL NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS is_frozen BOOLEAN NOT NULL DEFAULT FALSE")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS relay_site_accounts (
                     id BIGSERIAL PRIMARY KEY,
@@ -366,6 +377,8 @@ class PostgresClient:
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     status TEXT NOT NULL DEFAULT 'unknown',
                     balance JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    balance_threshold REAL NOT NULL DEFAULT 0,
+                    is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
                     checkin_status JSONB NOT NULL DEFAULT '{}'::jsonb,
                     last_validated_at TIMESTAMPTZ,
                     last_checkin_at TIMESTAMPTZ,
@@ -376,6 +389,8 @@ class PostgresClient:
                     UNIQUE(relay_site_id, user_id)
                 )
             """)
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS balance_threshold REAL NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS is_frozen BOOLEAN NOT NULL DEFAULT FALSE")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_accounts_site ON relay_site_accounts(relay_site_id)")
             await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unknown'")
             await conn.execute("ALTER TABLE relay_site_accounts ADD COLUMN IF NOT EXISTS balance JSONB NOT NULL DEFAULT '{}'::jsonb")
@@ -672,7 +687,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT enabled, rate_limit, config, updated_at
+                SELECT enabled, rate_limit, config, billing_mode, error_rate_threshold, updated_at
                 FROM provider_configs WHERE name=$1
                 """,
                 name,
@@ -689,6 +704,8 @@ class PostgresClient:
         base.update({
             "enabled": row["enabled"],
             "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
+            "billing_mode": row["billing_mode"] or "token",
+            "error_rate_threshold": float(row["error_rate_threshold"] or 0.3),
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
         })
         return cls._merge_provider(base, accounts)
@@ -702,23 +719,27 @@ class PostgresClient:
     async def _set_provider_config_conn(cls, conn, name: str, data: dict, delete_legacy: bool = False):
         base = cls._provider_base(data)
         config = {k: v for k, v in base.items() if k not in (
-            "enabled", "rate_limit", "model_aliases", "model_whitelist", "custom_models"
+            "enabled", "rate_limit", "model_aliases", "model_whitelist", "custom_models", "billing_mode", "error_rate_threshold"
         )}
         async with conn.transaction():
             await conn.execute(
                 """
-                INSERT INTO provider_configs(name, enabled, rate_limit, config, updated_at)
-                VALUES($1, $2, $3::jsonb, $4::jsonb, now())
+                INSERT INTO provider_configs(name, enabled, rate_limit, config, billing_mode, error_rate_threshold, updated_at)
+                VALUES($1, $2, $3::jsonb, $4::jsonb, $5, $6, now())
                 ON CONFLICT(name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     rate_limit=EXCLUDED.rate_limit,
                     config=EXCLUDED.config,
+                    billing_mode=EXCLUDED.billing_mode,
+                    error_rate_threshold=EXCLUDED.error_rate_threshold,
                     updated_at=now()
                 """,
                 name,
                 bool(base.get("enabled", True)),
                 cls._dumps(base.get("rate_limit", {})),
                 cls._dumps(config),
+                str(base.get("billing_mode", "token")),
+                float(base.get("error_rate_threshold", 0.3)),
             )
             await conn.execute("DELETE FROM provider_accounts WHERE provider_name=$1", name)
             for acc in data.get("accounts", []) or []:
@@ -1202,6 +1223,8 @@ class PostgresClient:
         if not model or not entries:
             return None
         route_id = str(route.get("id") or "").strip() or secrets.token_hex(6)
+        strategy_raw = str(route.get("selection_strategy") or "").strip()
+        strategy = strategy_raw if strategy_raw in SELECTION_STRATEGIES else DEFAULT_SELECTION_STRATEGY
         return {
             "id": route_id,
             "enabled": cls._to_bool(route.get("enabled"), True),
@@ -1210,6 +1233,7 @@ class PostgresClient:
             "use_all_api_keys": cls._to_bool(route.get("use_all_api_keys"), True),
             "api_key_ids": cls._clean_key_ids(route.get("api_key_ids", [])),
             "api_key_names": cls._clean_string_list(route.get("api_key_names", [])),
+            "selection_strategy": strategy,
         }
 
     @classmethod
@@ -1245,7 +1269,11 @@ class PostgresClient:
         d["entries"] = cls._loads_json(d.get("entries"), [])
         d["api_key_ids"] = cls._loads_json(d.get("api_key_ids"), [])
         d["api_key_names"] = cls._loads_json(d.get("api_key_names"), [])
-        return {k: d[k] for k in ("id", "enabled", "model", "entries", "use_all_api_keys", "api_key_ids", "api_key_names")}
+        strategy = d.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY
+        if strategy not in SELECTION_STRATEGIES:
+            strategy = DEFAULT_SELECTION_STRATEGY
+        d["selection_strategy"] = strategy
+        return {k: d[k] for k in ("id", "enabled", "model", "entries", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy")}
 
     @classmethod
     def _model_group_row(cls, row) -> dict | None:
@@ -1272,13 +1300,13 @@ class PostgresClient:
     @classmethod
     async def list_model_routes(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes ORDER BY created_at ASC, id")
+            rows = await conn.fetch("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, selection_strategy FROM model_routes ORDER BY created_at ASC, id")
         return [cls._model_route_row(row) for row in rows]
 
     @classmethod
     async def get_model_route(cls, route_id: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names FROM model_routes WHERE id=$1", route_id)
+            row = await conn.fetchrow("SELECT id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, selection_strategy FROM model_routes WHERE id=$1", route_id)
         return cls._model_route_row(row)
 
     @classmethod
@@ -1292,8 +1320,8 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
-                VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, updated_at)
+                VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, $8, now())
                 ON CONFLICT(id) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     model=EXCLUDED.model,
@@ -1301,8 +1329,9 @@ class PostgresClient:
                     use_all_api_keys=EXCLUDED.use_all_api_keys,
                     api_key_ids=EXCLUDED.api_key_ids,
                     api_key_names=EXCLUDED.api_key_names,
+                    selection_strategy=EXCLUDED.selection_strategy,
                     updated_at=now()
-                RETURNING id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names
+                RETURNING id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, selection_strategy
                 """,
                 normalized["id"],
                 normalized["enabled"],
@@ -1311,6 +1340,7 @@ class PostgresClient:
                 normalized["use_all_api_keys"],
                 cls._dumps(normalized["api_key_ids"]),
                 cls._dumps(normalized["api_key_names"]),
+                normalized["selection_strategy"],
             )
         result = cls._model_route_row(row)
         await cls._refresh_model_routing_cache()
@@ -1432,8 +1462,8 @@ class PostgresClient:
                         continue
                     await conn.execute(
                         """
-                        INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, updated_at)
-                        VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, now())
+                        INSERT INTO model_routes(id, enabled, model, entries, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, updated_at)
+                        VALUES($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, $8, now())
                         ON CONFLICT(id) DO NOTHING
                         """,
                         route["id"],
@@ -1443,6 +1473,7 @@ class PostgresClient:
                         route["use_all_api_keys"],
                         cls._dumps(route["api_key_ids"]),
                         cls._dumps(route["api_key_names"]),
+                        route["selection_strategy"],
                     )
                     migrated_routes += 1
 
@@ -2173,6 +2204,53 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM relay_site_accounts WHERE id=$1", int(account_id))
         return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def get_relay_account_balance(cls, account_id: int) -> float:
+        """获取 relay_site_accounts 的实际余额值（解析 JSONB balance 字段）。"""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT balance, balance_threshold, is_frozen FROM relay_site_accounts WHERE id=$1",
+                int(account_id),
+            )
+        if not row:
+            return 0.0
+        balance_data = cls._loads_json(row["balance"], {})
+        if isinstance(balance_data, dict):
+            return float(balance_data.get("amount") or balance_data.get("balance") or 0)
+        if isinstance(balance_data, (int, float)):
+            return float(balance_data)
+        return 0.0
+
+    @classmethod
+    async def check_account_frozen(cls, account_id: int) -> bool:
+        """检查 relay_site_accounts 是否已冻结（余额低于阈值自动冻结）。"""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT balance, balance_threshold, is_frozen FROM relay_site_accounts WHERE id=$1",
+                int(account_id),
+            )
+        if not row:
+            return True
+        if row["is_frozen"]:
+            return True
+        threshold = float(row["balance_threshold"] or 0)
+        if threshold <= 0:
+            return False
+        balance_data = cls._loads_json(row["balance"], {})
+        if isinstance(balance_data, dict):
+            balance = float(balance_data.get("amount") or balance_data.get("balance") or 0)
+        elif isinstance(balance_data, (int, float)):
+            balance = float(balance_data)
+        else:
+            balance = 0.0
+        is_frozen = balance < threshold
+        if is_frozen:
+            await conn.execute(
+                "UPDATE relay_site_accounts SET is_frozen=true, updated_at=now() WHERE id=$1",
+                int(account_id),
+            )
+        return is_frozen
 
     @classmethod
     async def list_relay_site_api_keys(cls, site_id: int) -> list[dict]:
