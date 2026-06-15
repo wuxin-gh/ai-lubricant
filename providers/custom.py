@@ -1207,21 +1207,16 @@ class CustomProvider(BaseProvider):
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
-            preset_name = self._effective_client_preset("responses")
             client_type = kwargs.get("client_type")
-            apply_defaults = preset_name == "codex-cli" and client_type != preset_name
-            return self._apply_client_preset_body(data, "responses", client_type, apply_defaults=apply_defaults)
+            return self._apply_client_preset_body(data, "responses", client_type, apply_defaults=True)
         if kwargs.get("_from_anthropic"):
             payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
-            apply_defaults = False
         elif kwargs.get("_from_openai"):
             payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_OPENAI_PAYLOAD_KEYS if kwargs.get(k) is not None}
-            apply_defaults = False
         else:
             payload_kwargs = kwargs
-            apply_defaults = True
         data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, payload_kwargs)
-        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=apply_defaults)
+        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=True)
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
         try:

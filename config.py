@@ -421,6 +421,11 @@ class Config:
     def keep_log_days(cls) -> int:
         return cls._load().get("data_retention", {}).get("keep_log_days", 7)
 
+    @classmethod
+    def get_log_retention_days(cls) -> int:
+        val = cls._load().get("data_retention", {}).get("log_days")
+        return max(1, int(val)) if val is not None else 30
+
 
 # 兼容旧代码
 is_debug = Config.is_debug()

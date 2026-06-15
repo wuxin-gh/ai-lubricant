@@ -736,7 +736,7 @@ setInterval(() => {
       el.removeAttribute('data-cooldown-until');
     } else {
       const reason = el.getAttribute('data-cooldown-reason') || '';
-      el.textContent = '冷却 ' + formatCooldownRemaining(remaining) + (reason ? ` · ${reason}` : '');
+      el.textContent = '冻结剩余 ' + formatCooldownRemaining(remaining) + (reason ? ` · 冻结原因：${reason}` : '');
     }
   });
 }, 1000);
@@ -872,7 +872,7 @@ function showModelTpmUsage(username, usage, event) {
 
 
 // ==================== 全局状态 ====================
-const STATIC_PAGES = new Set(['dashboard','main-config','channels','custom-channel-create','relay-sites','request-logs','notifications','data-dashboard','api-keys','proxy-pool','model-routing','model-metadata','test-model','usage-guide']);
+const STATIC_PAGES = new Set(['dashboard','main-config','channels','custom-channel-create','relay-sites','relay-site','request-logs','notifications','data-dashboard','api-keys','proxy-pool','model-routing','model-metadata','test-model','usage-guide']);
 const S = {token:'',providers:[],providerDetails:{},stats:null,page:'dashboard',filter:'all',search:'',channelFilters:{name:'',status:'',type:'',protocol:''},notificationSummary:null,notificationFilters:{status:'',severity:'',kind:'',q:''},hideDisabledProviders: localStorage.getItem('hideDisabledProviders')==='1'};
 
 function pageToPath(page) {
@@ -892,13 +892,14 @@ function pathToPage() {
   return decodeURIComponent(match[2]);
 }
 
-function syncPageUrl(page, replace=false) {
-  const url = pageToPath(page);
-  if (location.pathname === url) {
-    history.replaceState({page}, '', url);
+function syncPageUrl(page, replace=false, opts={}) {
+  let url = pageToPath(page);
+  if (page === 'relay-site' && opts?.id) url += `?id=${encodeURIComponent(opts.id)}`;
+  if (location.pathname + location.search === url) {
+    history.replaceState({page, ...opts}, '', url);
     return;
   }
-  const state = {page};
+  const state = {page, ...opts};
   if (replace) history.replaceState(state, '', url);
   else history.pushState(state, '', url);
 }
@@ -1443,7 +1444,7 @@ function navTo(page, opts={}) {
   const replaceUrl = !!opts.replaceUrl;
   const updateUrl = opts.updateUrl !== false;
   S.page = page; S.filter = 'all'; S.search = '';
-  if (updateUrl) syncPageUrl(page, replaceUrl);
+  if (updateUrl) syncPageUrl(page, replaceUrl, opts);
   $$('.nav-item').forEach(e => e.classList.remove('active'));
   const navItem = document.querySelector(`.nav-item[data-page="${page}"]`);
   if (navItem) navItem.classList.add('active');
@@ -1458,6 +1459,7 @@ function navTo(page, opts={}) {
     case 'custom-channel-create': renderCustomCreatePage(); break;
 
     case 'relay-sites': renderRelaySitesPage(); break;
+    case 'relay-site': renderRelaySiteDetail(opts?.id || new URLSearchParams(location.search).get('id')); break;
     case 'request-logs': renderRequestLogsShell(); break;
     case 'notifications': renderNotificationsShell(); break;
     case 'data-dashboard': renderDataDashboardPage(); break;
@@ -1939,12 +1941,14 @@ function renderFreezeRows(policy={enabled:false,rules:[]}) {
   const rules = Array.isArray(policy?.rules) ? policy.rules : [];
   return rules.map(rule => {
     const isStatusCode = rule.condition === 'status_code';
+    const isException = rule.condition === 'exception';
+    const hideKeyOrException = (isStatusCode || isException) ? 'display:none' : '';
     const isFixedDuration = rule.freeze_mode === 'fixed_duration';
     return `<tr class="freeze-row">
-    <td style="padding:6px;text-align:center"><select class="freeze-condition" style="text-align:center"><option value="headers" ${rule.condition==='headers'?'selected':''}>响应头</option><option value="status_code" ${rule.condition==='status_code'?'selected':''}>状态码</option></select></td>
-    <td class="freeze-key-td" style="padding:6px"><input class="freeze-key" style="${isStatusCode ? 'display:none' : ''}" value="${escAttr(rule.key || '')}" placeholder="header key；status_code 可空"></td>
-    <td style="padding:6px"><select class="freeze-operator"><option value="==" ${rule.operator==='=='?'selected':''}>==</option><option value="<=" ${rule.operator==='<='?'selected':''}>&lt;=</option><option value=">=" ${rule.operator==='>='?'selected':''}>&gt;=</option><option value="exists" ${rule.operator==='exists'?'selected':''}>exists</option></select></td>
-    <td style="padding:6px"><input class="freeze-value" style="width:70px" value="${escAttr(rule.value ?? '')}" placeholder="值或状态码"></td>
+    <td style="padding:6px;text-align:center"><select class="freeze-condition" style="text-align:center"><option value="headers" ${rule.condition==='headers'?'selected':''}>响应头</option><option value="status_code" ${rule.condition==='status_code'?'selected':''}>状态码</option><option value="exception" ${rule.condition==='exception'?'selected':''}>异常</option></select></td>
+    <td class="freeze-key-td" style="padding:6px"><input class="freeze-key" style="${hideKeyOrException}" value="${escAttr(rule.key || '')}" placeholder="header key；status_code 可空"></td>
+    <td style="padding:6px"><select class="freeze-operator" style="${isException ? 'display:none' : ''}"><option value="==" ${rule.operator==='=='?'selected':''}>==</option><option value="<=" ${rule.operator==='<='?'selected':''}>&lt;=</option><option value=">=" ${rule.operator==='>='?'selected':''}>&gt;=</option><option value="exists" ${rule.operator==='exists'?'selected':''}>exists</option></select></td>
+    <td style="padding:6px"><input class="freeze-value" style="width:70px;${isException ? 'display:none' : ''}" value="${escAttr(rule.value ?? '')}" placeholder="值或状态码"></td>
     <td style="padding:6px"><div style="display:flex;gap:4px;align-items:center"><select class="freeze-mode"><option value="account_daily" ${rule.freeze_mode==='account_daily'?'selected':''}>账号当天不可用</option><option value="account_model_daily" ${rule.freeze_mode==='account_model_daily'?'selected':''}>账号+模型当天不可用</option><option value="account_permanent" ${rule.freeze_mode==='account_permanent'?'selected':''}>账号不可用</option><option value="fixed_duration" ${rule.freeze_mode==='fixed_duration'?'selected':''}>冻结具体时间</option></select><input type="number" min="1" class="freeze-seconds" style="width:64px;${isFixedDuration ? '' : 'display:none'}" value="${escAttr(rule.freeze_seconds || 0)}" placeholder="秒"></div></td>
     <td style="padding:6px;white-space:nowrap;text-align:center"><button class="btn sm danger" title="删除" style="width:28px;padding:2px 0;font-size:12px" onclick="this.closest('tr').remove()">🗑️</button></td>
   </tr>`;
@@ -1956,13 +1960,18 @@ function syncFreezeRowVisibility(row) {
   const condition = row.querySelector('.freeze-condition')?.value;
   const keyCell = row.querySelector('.freeze-key-td');
   const keyInput = row.querySelector('.freeze-key');
+  const operator = row.querySelector('.freeze-operator');
+  const value = row.querySelector('.freeze-value');
   const mode = row.querySelector('.freeze-mode')?.value;
   const seconds = row.querySelector('.freeze-seconds');
   if (keyCell) {
     keyCell.style.display = '';
     keyCell.style.padding = '6px';
   }
-  if (keyInput) keyInput.style.display = condition === 'status_code' ? 'none' : '';
+  const hideKeyOrException = (condition === 'status_code' || condition === 'exception') ? 'none' : '';
+  if (keyInput) keyInput.style.display = hideKeyOrException;
+  if (operator) operator.style.display = condition === 'exception' ? 'none' : '';
+  if (value) value.style.display = condition === 'exception' ? 'none' : '';
   if (seconds) seconds.style.display = mode === 'fixed_duration' ? '' : 'none';
 }
 
@@ -1976,9 +1985,12 @@ document.addEventListener('change', onFreezeRuleChange);
 function addFreezeRuleRow() {
   const body = document.getElementById('lpFreezeRows');
   if (!body) return;
-  body.insertAdjacentHTML('beforeend', renderFreezeRows({enabled:true,rules:[{condition:'status_code',key:'',operator:'==',value:'429',freeze_mode:'fixed_duration',freeze_seconds:60}]}));
-  const newRow = body.lastElementChild;
-  if (newRow) syncFreezeRowVisibility(newRow);
+  body.insertAdjacentHTML('beforeend', renderFreezeRows({enabled:true,rules:[
+    {condition:'status_code',key:'',operator:'==',value:'429',freeze_mode:'fixed_duration',freeze_seconds:60},
+    {condition:'exception',key:'',operator:'',value:'',freeze_mode:'fixed_duration',freeze_seconds:60}
+  ]}));
+  const newRows = [body.children[body.children.length - 2], body.children[body.children.length - 1]];
+  newRows.forEach(row => row && syncFreezeRowVisibility(row));
 }
 
 function collectFreezePolicy() {
@@ -1992,7 +2004,7 @@ function collectFreezePolicy() {
       value: row.querySelector('.freeze-value').value.trim(),
       freeze_mode: row.querySelector('.freeze-mode').value,
       freeze_seconds: parseInt(row.querySelector('.freeze-seconds').value || '0', 10),
-    })).filter(rule => rule.condition === 'status_code' || rule.key)
+    })).filter(rule => rule.condition === 'status_code' || rule.condition === 'exception' || rule.key)
   };
 }
 
@@ -2364,7 +2376,7 @@ function renderAccountList(name) {
           <div class="a-name ${a.switch?'':'off'}">${a.username}</div>
           <div class="a-meta">
             ${a.switch
-              ? (a.auth === true ? (a.cooldown ? '<span class="tag warn">冷却中</span>' : '<span class="tag on"><span class="dot-sm green"></span>正常</span>') : a.auth === false ? (a.auth_error ? `<span class="tag warn" title="${a.auth_error.replace(/"/g,'&quot;')}"><span class="dot-sm yellow"></span>${a.auth_error.slice(0,30)}</span>` : '<span class="tag warn"><span class="dot-sm yellow"></span>未认证</span>') : '<span class="tag" style="color:var(--text2)"><span class="dot-sm gray"></span>待检查</span>')
+              ? (a.auth === true ? (a.cooldown ? '<span class="tag warn">冻结中</span>' : '<span class="tag on"><span class="dot-sm green"></span>正常</span>') : a.auth === false ? (a.auth_error ? `<span class="tag warn" title="${a.auth_error.replace(/"/g,'&quot;')}"><span class="dot-sm yellow"></span>${a.auth_error.slice(0,30)}</span>` : '<span class="tag warn"><span class="dot-sm yellow"></span>未认证</span>') : '<span class="tag" style="color:var(--text2)"><span class="dot-sm gray"></span>待检查</span>')
               : '<span class="tag off"><span class="dot-sm gray"></span>已停用</span>'}
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
@@ -2375,7 +2387,7 @@ function renderAccountList(name) {
             ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
             ${a.has_cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);">Cookie 已配置</span>` : ''}
             ${a.disable_reason ? `<span class="truncate-tooltip freeze-reason" title="${escAttr(a.disable_reason)}">冻结原因：${esc(a.disable_reason)}</span>` : ''}
-            ${a.cooldown ? `<span class="cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${a.cooldown_until || (Math.floor(Date.now()/1000) + (a.cooldown_remaining || 0))}" data-cooldown-reason="${escAttr(a.cooldown_reason || '')}" title="${escAttr(((a.cooldown_reason || '点击解冻') + ' · 点击解冻'))}" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">冷却 ${formatCooldownRemaining(a.cooldown_remaining)}${a.cooldown_reason ? ' · 冷却原因：' + esc(a.cooldown_reason) : ''}</span>` : ''}
+            ${a.cooldown ? `<span class="cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${a.cooldown_until || (Math.floor(Date.now()/1000) + (a.cooldown_remaining || 0))}" data-cooldown-reason="${escAttr(a.cooldown_reason || '')}" title="${escAttr(((a.cooldown_reason ? '冻结原因：' + a.cooldown_reason : '点击解冻') + ' · 点击解冻'))}" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">冻结剩余 ${formatCooldownRemaining(a.cooldown_remaining)}${a.cooldown_reason ? ' · 冻结原因：' + esc(a.cooldown_reason) : ''}</span>` : ''}
           </div>
         </div>
       </div>
@@ -2635,7 +2647,7 @@ async function renderRelaySitesPage() {
         <div class="log-content-block"><b>总余额</b><div style="color:var(--text2);margin-top:4px">${balanceTotal ? esc(balanceTotal) : '-'}</div><div class="form-hint">账号余额合计</div></div>
       </div>
       <div class="card-actions">
-        <button class="btn primary sm" onclick="renderRelaySiteDetail(${site.id})">详情</button>
+        <button class="btn primary sm" onclick="navTo('relay-site', {id: ${site.id}})">详情</button>
         <button class="btn sm" onclick="openRelaySite(${site.id})">编辑</button>
         <button class="btn danger sm" onclick="deleteRelaySite(${site.id})">删除</button>
       </div>
@@ -2689,11 +2701,32 @@ async function loadRelayDetailKeys(siteId) {
       <td style="padding:7px">${esc(k.name || '-')}</td>
       <td style="padding:7px">${esc(k.key_preview || k.api_key || '')}</td>
       <td style="padding:7px">${esc((k.account_user_id || k.account_name) || '-')}</td>
-      <td style="padding:7px;text-align:right"><button class="btn primary sm" onclick="openRelayBindingModal(${siteId}, null, ${k.id})">绑定渠道</button></td>
+      <td style="padding:7px;text-align:right"><button class="btn primary sm" onclick="openRelayBindingModal(${siteId}, null, ${k.id})">绑定渠道</button><button class="btn danger sm" onclick="deleteRelayDetailKey(${siteId}, ${k.id})">删除</button></td>
     </tr>`).join('');
-    box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:left">名称</th><th style="padding:7px;text-align:left">Key 预览</th><th style="padding:7px;text-align:left">关联账号</th><th style="padding:7px;text-align:right">操作</th></tr></thead><tbody>${rows || '<tr><td colspan="4" style="padding:16px;color:var(--text2)">暂无 API Key，可从账号行创建或添加。</td></tr>'}</tbody></table>`;
+    box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:center">名称</th><th style="padding:7px;text-align:center">Key 预览</th><th style="padding:7px;text-align:center">关联账号</th><th style="padding:7px;text-align:center"><div style="display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap"><span>操作</span><button class="btn sm" onclick="syncRelayApiKeys(${siteId})">🔄 同步</button><button class="btn primary sm" onclick="openRelayCreateKey(${siteId})">➕ 创建 API Key</button></div></th></tr></thead><tbody>${rows || '<tr><td colspan="4" style="padding:16px;color:var(--text2)">暂无 API Key，可点击表头创建。</td></tr>'}</tbody></table>`;
   } catch(e) {
     box.innerHTML = `<div class="empty">读取 API Key 列表失败：${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function syncRelayApiKeys(siteId) {
+  try {
+    const r = await api(`/admin/relay-sites/${siteId}/sync-api-keys`, {method:'POST'});
+    toast(r.ok ? `同步完成 ${r.synced_count || 0} 个` : (r.error || r.result?.error || '同步失败'), r.ok ? 'success' : 'error');
+    if (r.ok) await loadRelayDetailKeys(siteId);
+  } catch(e) {
+    toast(`同步 API Key 失败：${e.message || String(e)}`, 'error');
+  }
+}
+
+async function deleteRelayDetailKey(siteId, keyId) {
+  if (!confirm('将先删除远端 API Key，确认删除？')) return;
+  try {
+    const r = await api(`/admin/relay-sites/${siteId}/relay-api-keys/${keyId}`, {method:'DELETE'});
+    toast(r.ok ? 'API Key 已删除' : (r.error || r.result?.error || '删除失败'), r.ok ? 'success' : 'error');
+    if (r.ok) await loadRelayDetailKeys(siteId);
+  } catch(e) {
+    toast(`删除 API Key 失败：${e.message || String(e)}`, 'error');
   }
 }
 
@@ -2702,20 +2735,12 @@ async function openRelayCreateKeyForAccount(siteId, accountId) {
   try { groups = await loadRelayGroupsForCreate(siteId); } catch(e) { groups = null; }
   const groupOptions = Array.isArray(groups) && groups.length ? groups.map(g => `<option value="${escAttr(g.id || g.name || '')}">${esc(g.name || g.id || '')}</option>`).join('') : `<option value="default">default</option>`;
   openModal('创建中转站 API Key', `
-    <div class="form-row"><div class="form-group"><label>名称</label><input id="rckName" value="model-api"></div><div class="form-group"><label>分组</label><select id="rckGroup">${groupOptions}</select></div></div>
-    <div class="form-row"><div class="form-group"><label>剩余额度</label><input type="number" id="rckRemainQuota" value="0"></div><div class="form-group"><label>过期时间</label><input type="number" id="rckExpiredTime" value="-1"><div class="form-hint">-1 表示不过期。</div></div></div>
-    <div class="form-row"><label><input type="checkbox" id="rckUnlimited" checked> 不限额度</label><label><input type="checkbox" id="rckModelLimitsEnabled"> 启用模型限制</label><label><input type="checkbox" id="rckCrossGroupRetry"> 跨分组重试</label></div>
-    <div class="form-group"><label>模型限制</label><textarea id="rckModelLimits" rows="3"></textarea></div>
+    <div class="form-row"><div class="form-group"><label>账号</label><input id="rckAccount" value="${escAttr(accountId)}" readonly></div><div class="form-group"><label>名称</label><input id="rckName" value="model-api"></div></div>
+    <div class="form-group"><label>分组</label><select id="rckGroup">${groupOptions}</select><div class="form-hint">已自动加载中转站分组。</div></div>
   `, async () => {
     const payload = {
       name: document.getElementById('rckName').value.trim(),
       group: document.getElementById('rckGroup').value.trim() || 'default',
-      remain_quota: parseInt(document.getElementById('rckRemainQuota').value) || 0,
-      expired_time: parseInt(document.getElementById('rckExpiredTime').value) || -1,
-      unlimited_quota: document.getElementById('rckUnlimited').checked,
-      model_limits_enabled: document.getElementById('rckModelLimitsEnabled').checked,
-      model_limits: document.getElementById('rckModelLimits').value.trim(),
-      cross_group_retry: document.getElementById('rckCrossGroupRetry').checked,
     };
     const r = await api(`/admin/relay-sites/${siteId}/accounts/${accountId}/create-api-key`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const key = r.key?.api_key || '';
@@ -2739,10 +2764,10 @@ async function loadRelayAccounts(siteId) {
         <td style="padding:7px"><b>${esc(a.name || '-')}</b><div class="form-hint">user_id: ${esc(a.user_id || '-')}</div></td>
         <td style="padding:7px"><span class="tag ${checkinOk===true?'on':(checkinOk===false?'off':'')}">${checkinText}</span><div class="form-hint">最后签到：${relayTimeText(a.last_checkin_at)}${esc(errText)}</div></td>
         <td style="padding:7px">${balance ? esc(balance) : '-'}</td>
-        <td style="padding:7px;text-align:right"><button class="btn sm" onclick="relayAccountValidate(${siteId}, ${a.id})">验证</button><button class="btn sm" onclick="relayAccountCheckin(${siteId}, ${a.id})">签到</button><button class="btn sm" onclick="relayAccountBalance(${siteId}, ${a.id})">余额</button><button class="btn primary sm" onclick="openRelayCreateKeyForAccount(${siteId}, ${a.id})">创建API Key</button><button class="btn sm" onclick="openRelayApiKeyModal(${siteId}, ${a.id})">录入API Key</button><button class="btn sm" onclick="openRelayAccountModal(${siteId}, ${a.id})">编辑</button><button class="btn danger sm" onclick="deleteRelayAccount(${siteId}, ${a.id})">删除</button></td>
+        <td style="padding:7px;text-align:right"><div style="display:flex;gap:4px;justify-content:flex-end"><button class="btn sm" onclick="relayAccountValidate(${siteId}, ${a.id})" title="验证">🔄</button><button class="btn sm" onclick="relayAccountCheckin(${siteId}, ${a.id})" title="签到">✅</button><button class="btn sm" onclick="relayAccountBalance(${siteId}, ${a.id})" title="余额">💰</button><button class="btn sm" onclick="openRelayAccountModal(${siteId}, ${a.id})" title="编辑">✏️</button><button class="btn danger sm" onclick="deleteRelayAccount(${siteId}, ${a.id})" title="删除">🗑️</button></div></td>
       </tr>`;
     }).join('');
-    box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:left">账号</th><th style="padding:7px;text-align:left">签到状态</th><th style="padding:7px;text-align:left">当前余额</th><th style="padding:7px;text-align:right">操作</th></tr></thead><tbody>${rows || '<tr><td colspan="4" style="padding:16px;color:var(--text2)">暂无账号，点击添加账号。</td></tr>'}</tbody></table>`;
+    box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;text-align:center">账号</th><th style="padding:7px;text-align:center">签到状态</th><th style="padding:7px;text-align:center">当前余额</th><th style="padding:7px;text-align:center">操作</th></tr></thead><tbody>${rows || '<tr><td colspan="4" style="padding:16px;color:var(--text2)">暂无账号，点击添加账号。</td></tr>'}</tbody></table>`;
   } catch(e) {
     box.innerHTML = `<div class="empty">读取账号列表失败：${esc(e.message || String(e))}</div>`;
   }
@@ -2818,17 +2843,71 @@ async function deleteRelayAccount(siteId, accountId) {
 async function openRelayAccountModal(siteId, accountId=null) {
   const accounts = await api(`/admin/relay-sites/${siteId}/accounts`).catch(() => []);
   const account = accountId ? (accounts || []).find(a => String(a.id) === String(accountId)) : {enabled:true};
+  const userIdMasked = accountId && account?.user_id ? '********' : escAttr(account?.user_id || '');
+  const tokenMasked = accountId && account?.access_token ? '********' : escAttr(account?.access_token || '');
   openModal(accountId ? '编辑中转站账号' : '添加中转站账号', `
-    <div class="form-row"><div class="form-group"><label>名称</label><input id="raName" value="${escAttr(account?.name || '')}" placeholder="可选展示名"></div><div class="form-group"><label>用户ID user_id</label><input id="raUserId" value="${escAttr(account?.user_id || '')}" placeholder="NewAPI user_id"></div></div>
-    <div class="form-group"><label>访问令牌 access_token</label><input type="password" id="raAccessToken" value="${accountId && account?.access_token ? '********' : escAttr(account?.access_token || '')}" placeholder="NewAPI access_token"></div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>名称</label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input id="raName" value="${escAttr(account?.name || '')}" placeholder="可选展示名" style="flex:1">
+          ${accountId ? `<button class="btn sm" onclick="updateRelayAccountName(${siteId}, ${accountId})" type="button">更新账户名</button>` : ''}
+        </div>
+      </div>
+      <div class="form-group">
+        <label>用户ID user_id</label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="${accountId ? 'password' : 'text'}" id="raUserId" value="${userIdMasked}" placeholder="NewAPI user_id" style="flex:1" data-real-value="${escAttr(account?.user_id || '')}">
+          ${accountId ? `<button class="btn sm" onclick="toggleRelaySecretInput('raUserId')" type="button">查看</button>` : ''}
+        </div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>访问令牌 access_token</label>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input type="password" id="raAccessToken" value="${tokenMasked}" placeholder="NewAPI access_token" style="flex:1" data-real-value="${escAttr(account?.access_token || '')}">
+        <button class="btn sm" onclick="toggleRelaySecretInput('raAccessToken')" type="button">查看</button>
+      </div>
+    </div>
     <label><input type="checkbox" id="raEnabled" ${account?.enabled!==false?'checked':''}> 启用账号</label>
   `, async () => {
-    const payload = {name:document.getElementById('raName').value.trim(), user_id:document.getElementById('raUserId').value.trim(), access_token:document.getElementById('raAccessToken').value.trim(), enabled:document.getElementById('raEnabled').checked};
+    const userIdField = document.getElementById('raUserId');
+    const tokenField = document.getElementById('raAccessToken');
+    const userIdValue = userIdField.value === '********' ? userIdField.dataset.realValue : userIdField.value;
+    const tokenValue = tokenField.value === '********' ? tokenField.dataset.realValue : tokenField.value;
+    const payload = {name:document.getElementById('raName').value.trim(), user_id:userIdValue.trim(), access_token:tokenValue.trim(), enabled:document.getElementById('raEnabled').checked};
     if (accountId) await api(`/admin/relay-sites/${siteId}/accounts/${accountId}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     else await api(`/admin/relay-sites/${siteId}/accounts`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     toast('中转站账号已保存', 'success');
     await renderRelaySiteDetail(siteId);
   });
+}
+
+function toggleRelaySecretInput(inputId) {
+  const field = document.getElementById(inputId);
+  if (!field) return;
+  if (field.type === 'password') {
+    field.type = 'text';
+    if (field.value === '********' && field.dataset.realValue) field.value = field.dataset.realValue;
+  } else {
+    field.type = 'password';
+  }
+}
+
+async function updateRelayAccountName(siteId, accountId) {
+  if (!accountId) { toast('请先保存账号后再更新账户名', 'error'); return; }
+  try {
+    const r = await api(`/admin/relay-sites/${siteId}/accounts/${accountId}/validate`, {method:'POST'});
+    const name = r.result?.data?.display_name || r.result?.data?.name || r.result?.data?.username || r.balance?.data?.display_name || r.balance?.data?.name || r.balance?.data?.username;
+    if (name) {
+      document.getElementById('raName').value = name;
+      toast(`账户名已更新：${name}`, 'success');
+    } else {
+      toast('未能从验证结果中提取账户名', 'error');
+    }
+  } catch(e) {
+    toast(`更新账户名失败：${e.message || String(e)}`, 'error');
+  }
 }
 
 async function openRelayApiKeyModal(siteId, accountId=null) {
@@ -5490,7 +5569,8 @@ async function renderMainConfig() {
     <div class="card"><div class="card-header"><h3>定时任务</h3></div><div class="card-body">
       <div class="kv-row"><span class="key">模型刷新</span>${toggleHtml(cfg.model_refresh?.enabled!==false,'mrToggle')} <input type="number" id="mrInterval" value="${cfg.model_refresh?.interval_minutes||30}" style="width:60px"> 分钟</div>
       <div class="kv-row"><span class="key">消息清理</span>${toggleHtml(cfg.message_delete?.enabled!==false,'mdToggle')} <input type="number" id="mdInterval" value="${cfg.message_delete?.interval_minutes||30}" style="width:60px"> 分钟</div>
-      <div class="kv-row"><span class="key">请求日志保留</span><input type="number" id="lrEntries" value="${cfg.log_retention?.max_entries||200}" style="width:80px"> 条</div>
+      <div class="kv-row"><span class="key">请求日志保留</span><input type="number" id="lrEntries" value="${cfg.log_retention?.max_entries||200}" style="width:80px"> 条 <span class="form-hint">（内存列表）</span></div>
+      <div class="kv-row"><span class="key">日志保留天数</span><input type="number" id="drLogDays" value="${cfg.data_retention?.log_days||30}" style="width:80px"> 天 <span class="form-hint">（数据库日志保留天数，默认30天）</span></div>
       <button class="btn primary" onclick="saveMainTimers()">保存定时任务</button>
     </div></div>
     <div class="card"><div class="card-header"><h3>全局重试</h3></div><div class="card-body">
@@ -6397,9 +6477,11 @@ async function saveMainTimers() {
   const mr = document.getElementById('mrToggle').querySelector('input').checked;
   const md = document.getElementById('mdToggle').querySelector('input').checked;
   const lr = parseInt(document.getElementById('lrEntries').value) || 200;
+  const drDays = parseInt(document.getElementById('drLogDays').value) || 30;
   await api(`/admin/config/main/model-refresh?enabled=${mr}&interval_minutes=${document.getElementById('mrInterval').value}`, {method:'PUT'});
   await api(`/admin/config/main/message-delete?enabled=${md}&interval_minutes=${document.getElementById('mdInterval').value}`, {method:'PUT'});
   await api(`/admin/config/main/log-retention?max_entries=${lr}`, {method:'PUT'});
+  await api(`/admin/config/main/data-retention?log_days=${drDays}`, {method:'PUT'});
   toast('定时任务配置已保存', 'success');
 }
 

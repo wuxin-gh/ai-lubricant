@@ -210,8 +210,13 @@ def test_protocol_payload_passthrough_responses_raw_body():
     assert payload["model"] == "upstream-model"
     assert payload["stream"] is False
     assert payload["input"] == "hi"
-    assert "text" not in payload
-    assert "store" not in payload
+    # Protocol-level Responses defaults are always present in outbound payloads
+    assert payload["text"] == {"verbosity": "low"}
+    assert payload["store"] is False
+    assert payload["include"] == ["reasoning.encrypted_content"]
+    assert payload["reasoning"] == {"effort": "medium"}
+    assert payload["tool_choice"] == "auto"
+    assert payload["parallel_tool_calls"] is True
 
 
 def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():

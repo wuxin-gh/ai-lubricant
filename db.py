@@ -154,6 +154,23 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
             await conn.execute("""
+                CREATE TABLE IF NOT EXISTS hourly_log_stats (
+                    hour TIMESTAMPTZ NOT NULL,
+                    provider_name TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+                    completion_tokens BIGINT NOT NULL DEFAULT 0,
+                    total_tokens BIGINT NOT NULL DEFAULT 0,
+                    cached_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_creation_tokens BIGINT NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    total_duration_ms BIGINT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (hour, provider_name, model)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_log_stats_hour ON hourly_log_stats(hour DESC)")
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS notifications (
                     id BIGSERIAL PRIMARY KEY,
                     severity TEXT NOT NULL DEFAULT 'info',
@@ -399,6 +416,7 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_api_keys_site ON relay_site_api_keys(relay_site_id)")
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_site_api_keys_site_token ON relay_site_api_keys(relay_site_id, relay_token_id) WHERE relay_token_id <> ''")
             await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS account_id BIGINT REFERENCES relay_site_accounts(id) ON DELETE SET NULL")
             await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS api_key TEXT NOT NULL DEFAULT ''")
             await conn.execute("ALTER TABLE relay_site_api_keys ADD COLUMN IF NOT EXISTS key_preview TEXT NOT NULL DEFAULT ''")
@@ -820,21 +838,51 @@ class PostgresClient:
         Conversion rules (see docs/freeze-policy-migration for detail):
         - Each status-code key (single or comma-separated) becomes one
           ``status_code`` freeze rule per code.
-        - ``error`` is skipped because freeze_policy has no generic catch-all
-          condition; ``cooldown_policy`` stays as legacy fallback for that.
+        - ``error`` key becomes an ``exception`` freeze rule.
         - seconds == -2 -> ``account_permanent`` (freeze_seconds=0)
         - seconds == -1 -> ``account_daily`` (freeze_seconds=0)
         - seconds > 0   -> ``fixed_duration`` (freeze_seconds=seconds)
         - seconds == 0 or invalid -> skipped
-        - If no valid status-code rule exists, fall back to the default policy.
+        - If no valid rule exists, fall back to the default policy.
         - For ``modelscope``, append two header exhaustion rules.
         """
+        def _to_freeze_secs(seconds: int):
+            if seconds == -2:
+                return "account_permanent", 0
+            if seconds == -1:
+                return "account_daily", 0
+            if seconds > 0:
+                return "fixed_duration", seconds
+            return None
+
         rules: list[dict] = []
         raw = cooldown_policy if isinstance(cooldown_policy, dict) else {}
         for key, value in raw.items():
             key_s = str(key or "").strip().lower()
-            if not key_s or key_s == "error":
+            if not key_s:
                 continue
+
+            try:
+                seconds = int(value)
+            except (TypeError, ValueError):
+                continue
+            result = _to_freeze_secs(seconds)
+            if result is None:
+                continue
+            mode, freeze_secs = result
+
+            if key_s == "error":
+                rules.append({
+                    "condition": "exception",
+                    "key": "",
+                    "operator": "",
+                    "value": "",
+                    "freeze_mode": mode,
+                    "freeze_seconds": freeze_secs,
+                })
+                continue
+
+            # status-code key (single or comma-separated)
             codes: list[str] = []
             valid = True
             for part in key_s.split(","):
@@ -850,18 +898,6 @@ class PostgresClient:
                 codes.append(str(code))
             if not valid or not codes:
                 continue
-            try:
-                seconds = int(value)
-            except (TypeError, ValueError):
-                continue
-            if seconds == -2:
-                mode, freeze_secs = "account_permanent", 0
-            elif seconds == -1:
-                mode, freeze_secs = "account_daily", 0
-            elif seconds > 0:
-                mode, freeze_secs = "fixed_duration", seconds
-            else:
-                continue
             for code in codes:
                 rules.append({
                     "condition": "status_code",
@@ -872,24 +908,23 @@ class PostgresClient:
                     "freeze_seconds": freeze_secs,
                 })
 
-                if str(provider_name or "").strip().lower() == "modelscope":
-                    # start from default when no custom rules exist, then append header rules
-                    if not rules:
-                        rules = list(cls._default_freeze_policy().get("rules", []))
-                    existing_keys = {r["key"] for r in rules if r.get("condition") == "headers"}
-                    ms_header_rules = [
-                        {"condition": "headers", "key": "modelscope-ratelimit-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_daily", "freeze_seconds": 0},
-                        {"condition": "headers", "key": "modelscope-ratelimit-model-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_model_daily", "freeze_seconds": 0},
-                    ]
-                    for hr in ms_header_rules:
-                        if hr["key"] not in existing_keys:
-                            rules.append(hr)
-                    return {"enabled": True, "rules": rules}
+        # modelscope: append header exhaustion rules after all cooldown rules
+        if str(provider_name or "").strip().lower() == "modelscope":
+            if not rules:
+                rules = list(cls._default_freeze_policy().get("rules", []))
+            existing_keys = {r["key"] for r in rules if r.get("condition") == "headers"}
+            ms_header_rules = [
+                {"condition": "headers", "key": "modelscope-ratelimit-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_daily", "freeze_seconds": 0},
+                {"condition": "headers", "key": "modelscope-ratelimit-model-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_model_daily", "freeze_seconds": 0},
+            ]
+            for hr in ms_header_rules:
+                if hr["key"] not in existing_keys:
+                    rules.append(hr)
 
-                if not rules:
-                    return cls._default_freeze_policy()
+        if not rules:
+            return cls._default_freeze_policy()
 
-                return {"enabled": True, "rules": rules}
+        return {"enabled": True, "rules": rules}
 
     @classmethod
     def _resolve_freeze_policy(cls, value) -> dict:
@@ -1526,33 +1561,55 @@ class PostgresClient:
         return data
 
     @classmethod
+    async def aggregate_hourly_logs(cls, from_hour: str, to_hour: str):
+        """聚合指定小时区间内的顶层请求到 hourly_log_stats。
+
+        只处理 parent_log_id IS NULL 的顶层请求，按整点小时、provider_name、model 分组。
+        使用 ON CONFLICT DO NOTHING 保证幂等，重复执行同一区间不报错不重复插入。
+
+        Args:
+            from_hour: 起始小时，格式如 '2026-06-15T08:00:00Z'
+            to_hour: 结束小时（不含），格式如 '2026-06-15T09:00:00Z'
+        """
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO hourly_log_stats (hour, provider_name, model, requests, prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, errors, total_duration_ms)
+                SELECT
+                    date_trunc('hour', created_at) AS hour,
+                    coalesce(provider_name, 'unknown') AS provider_name,
+                    coalesce(model, 'unknown') AS model,
+                    count(*) AS requests,
+                    coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
+                    coalesce(sum(completion_tokens), 0) AS completion_tokens,
+                    coalesce(sum(total_tokens), 0) AS total_tokens,
+                    coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                    coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
+                    coalesce(sum(CASE WHEN success=false OR error IS NOT NULL THEN 1 ELSE 0 END), 0) AS errors,
+                    coalesce(sum(duration_ms), 0) AS total_duration_ms
+                FROM request_logs
+                WHERE parent_log_id IS NULL
+                  AND created_at >= $1::timestamptz
+                  AND created_at < $2::timestamptz
+                GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(model, 'unknown')
+                ON CONFLICT (hour, provider_name, model) DO NOTHING
+                """,
+                from_hour,
+                to_hour,
+            )
+
+    @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
         grain = filters.get("grain") if filters.get("grain") in {"hour", "day", "week"} else "hour"
         section = filters.get("section") or filters.get("metric") or "all"
-        where = []
-        args = []
-
-        def add(cond, val):
-            if val is None or val == "":
-                return
-            args.append(val)
-            where.append(cond.format(len(args)))
-
         start_time = filters.get("start_time") or filters.get("start")
         end_time = filters.get("end_time") or filters.get("end")
-        add("created_at >= to_timestamp(${})", start_time)
-        add("created_at <= to_timestamp(${})", end_time)
-        add("provider_name=${}", filters.get("provider_name") or filters.get("provider"))
-        add("account_username=${}", filters.get("account_username") or filters.get("account"))
-        add("api_key_name=${}", filters.get("api_key_name") or filters.get("api_key"))
-        add("model=${}", filters.get("model"))
-
-        client_where = where + ["parent_log_id IS NULL"]
-        channel_where = where + ["parent_log_id IS NOT NULL"]
-        client_where_sql = " WHERE " + " AND ".join(client_where)
-        channel_where_sql = " WHERE " + " AND ".join(channel_where)
-        exception_where_sql = channel_where_sql + " AND (success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200'))"
-        bucket_expr = f"extract(epoch from date_trunc('{grain}', created_at))"
+        provider_filter = filters.get("provider_name") or filters.get("provider")
+        account_filter = filters.get("account_username") or filters.get("account")
+        api_key_filter = filters.get("api_key_name") or filters.get("api_key")
+        model_filter = filters.get("model")
 
         def rows_to_series(rows, value_type=int):
             return [
@@ -1565,7 +1622,30 @@ class PostgresClient:
                 for r in rows
             ]
 
-        async with cls.pool.acquire() as conn:
+        async def raw_dashboard(conn) -> dict:
+            where = []
+            args = []
+
+            def add(cond, val):
+                if val is None or val == "":
+                    return
+                args.append(val)
+                where.append(cond.format(len(args)))
+
+            add("created_at >= to_timestamp(${})", start_time)
+            add("created_at <= to_timestamp(${})", end_time)
+            add("provider_name=${}", provider_filter)
+            add("account_username=${}", account_filter)
+            add("api_key_name=${}", api_key_filter)
+            add("model=${}", model_filter)
+
+            client_where = where + ["parent_log_id IS NULL"]
+            channel_where = where + ["parent_log_id IS NOT NULL"]
+            client_where_sql = " WHERE " + " AND ".join(client_where)
+            channel_where_sql = " WHERE " + " AND ".join(channel_where)
+            exception_where_sql = channel_where_sql + " AND (success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200'))"
+            bucket_expr = f"extract(epoch from date_trunc('{grain}', created_at))"
+
             result = {"grain": grain}
             if section in {"all", "summary"}:
                 summary = await conn.fetchrow(f"""
@@ -1623,6 +1703,188 @@ class PostgresClient:
                 for name in selected:
                     sql, value_type = series_queries[name]
                     result["series"][name] = rows_to_series(await conn.fetch(sql, *args), value_type)
+            return result
+
+        async with cls.pool.acquire() as conn:
+            if account_filter or api_key_filter:
+                return await raw_dashboard(conn)
+
+            result = {"grain": grain}
+            now = datetime.now(timezone.utc)
+            current_hour = now.replace(minute=0, second=0, microsecond=0)
+
+            def to_dt(value):
+                if value is None or value == "":
+                    return None
+                return datetime.fromtimestamp(float(value), tz=timezone.utc)
+
+            def floor_hour(value: datetime) -> datetime:
+                return value.replace(minute=0, second=0, microsecond=0)
+
+            def ceil_hour(value: datetime) -> datetime:
+                floored = floor_hour(value)
+                return floored if value == floored else floored + timedelta(hours=1)
+
+            start_dt = to_dt(start_time)
+            end_dt = to_dt(end_time)
+            aggregate_start = ceil_hour(start_dt) if start_dt else None
+            aggregate_end_candidates = [current_hour]
+            if end_dt:
+                aggregate_end_candidates.append(ceil_hour(end_dt) if end_dt == floor_hour(end_dt) else floor_hour(end_dt))
+            aggregate_end = min(aggregate_end_candidates)
+
+            combined_args = []
+            combined_parts = []
+
+            def arg(value):
+                combined_args.append(value)
+                return f"${len(combined_args)}"
+
+            aggregate_where = []
+            if aggregate_start:
+                aggregate_where.append(f"hour >= {arg(aggregate_start)}")
+            aggregate_where.append(f"hour < {arg(aggregate_end)}")
+            if provider_filter:
+                aggregate_where.append(f"provider_name = {arg(provider_filter)}")
+            if model_filter:
+                aggregate_where.append(f"model = {arg(model_filter)}")
+            combined_parts.append(f"""
+                SELECT hour AS bucket_at, provider_name, model, requests, prompt_tokens, completion_tokens,
+                       total_tokens, cached_tokens, cache_creation_tokens, errors, total_duration_ms
+                FROM hourly_log_stats
+                WHERE {' AND '.join(aggregate_where)}
+            """)
+
+            def add_raw_range(range_start: datetime | None, range_end: datetime | None, end_inclusive: bool = True):
+                if range_start is not None and range_end is not None and range_start > range_end:
+                    return
+                raw_where = ["parent_log_id IS NULL"]
+                if range_start:
+                    raw_where.append(f"created_at >= {arg(range_start)}")
+                elif start_dt:
+                    raw_where.append(f"created_at >= {arg(start_dt)}")
+                if range_end:
+                    op = "<=" if end_inclusive else "<"
+                    raw_where.append(f"created_at {op} {arg(range_end)}")
+                elif end_dt:
+                    raw_where.append(f"created_at <= {arg(end_dt)}")
+                if provider_filter:
+                    raw_where.append(f"provider_name = {arg(provider_filter)}")
+                if model_filter:
+                    raw_where.append(f"model = {arg(model_filter)}")
+                combined_parts.append(f"""
+                    SELECT date_trunc('hour', created_at) AS bucket_at,
+                           coalesce(provider_name, 'unknown') AS provider_name,
+                           coalesce(model, 'unknown') AS model,
+                           count(*) AS requests,
+                           coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
+                           coalesce(sum(completion_tokens), 0) AS completion_tokens,
+                           coalesce(sum(total_tokens), 0) AS total_tokens,
+                           coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                           coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
+                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
+                           coalesce(sum(duration_ms), 0) AS total_duration_ms
+                    FROM request_logs
+                    WHERE {' AND '.join(raw_where)}
+                    GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(model, 'unknown')
+                """)
+
+            if start_dt is not None and start_dt < current_hour:
+                prefix_end = ceil_hour(start_dt)
+                prefix_end = min(prefix_end, current_hour)
+                if end_dt is not None:
+                    prefix_end = min(prefix_end, end_dt)
+                if start_dt < prefix_end:
+                    add_raw_range(start_dt, prefix_end, end_inclusive=False)
+            if end_dt is not None and end_dt < current_hour and end_dt > aggregate_end:
+                add_raw_range(aggregate_end, end_dt)
+            live_start = current_hour
+            if start_dt is not None:
+                live_start = max(live_start, start_dt)
+            if end_dt is None or end_dt >= live_start:
+                add_raw_range(live_start, end_dt)
+
+            combined_sql = " UNION ALL ".join(combined_parts)
+            combined_cte = f"WITH combined AS ({combined_sql})"
+
+            if section in {"all", "summary"}:
+                summary = await conn.fetchrow(f"""
+                    {combined_cte}
+                    SELECT coalesce(sum(requests),0) AS requests,
+                           coalesce(sum(total_tokens),0) AS total_tokens,
+                           coalesce(sum(cached_tokens),0) AS cached_tokens,
+                           coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens,
+                           CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS avg_duration_ms,
+                           coalesce(sum(prompt_tokens),0) AS prompt_tokens,
+                           coalesce(sum(completion_tokens),0) AS completion_tokens,
+                           coalesce(sum(errors),0) AS error_count
+                    FROM combined
+                """, *combined_args)
+                end_for_span = end_time or time.time()
+                start_for_span = start_time or (end_for_span - 3600)
+                span_minutes = max(1, (end_for_span - start_for_span) / 60)
+                requests = int(summary["requests"] or 0)
+                total_tokens = int(summary["total_tokens"] or 0)
+                result["summary"] = {
+                    "requests": requests,
+                    "total_tokens": total_tokens,
+                    "prompt_tokens": int(summary["prompt_tokens"] or 0),
+                    "completion_tokens": int(summary["completion_tokens"] or 0),
+                    "cached_tokens": int(summary["cached_tokens"] or 0),
+                    "cache_creation_tokens": int(summary["cache_creation_tokens"] or 0),
+                    "avg_duration_ms": float(summary["avg_duration_ms"] or 0),
+                    "error_count": int(summary["error_count"] or 0),
+                    "avg_prm": requests / span_minutes,
+                    "avg_tpm": total_tokens / span_minutes,
+                }
+
+            if section in {"all", "tables"}:
+                by_model = await conn.fetch(f"""
+                    {combined_cte}
+                    SELECT model AS name, coalesce(sum(requests),0) AS requests, coalesce(sum(total_tokens),0) AS tokens
+                    FROM combined GROUP BY model ORDER BY requests DESC LIMIT 20
+                """, *combined_args)
+                raw_tables = await raw_dashboard(conn)
+                result["by_provider"] = raw_tables.get("by_provider", [])
+                result["by_model"] = [dict(r) for r in by_model]
+
+            raw_series_names = {
+                "provider_token_distribution",
+                "provider_call_distribution",
+                "exception_distribution",
+                "provider_response_average",
+            }
+            aggregate_series_queries = {
+                "model_call_distribution": (f"""
+                    {combined_cte}
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(requests),0) AS value
+                    FROM combined GROUP BY bucket, name ORDER BY bucket, name
+                """, int),
+                "model_token_distribution": (f"""
+                    {combined_cte}
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(total_tokens),0) AS value
+                    FROM combined GROUP BY bucket, name ORDER BY bucket, name
+                """, int),
+                "model_response_average": (f"""
+                    {combined_cte}
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name,
+                           CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS value
+                    FROM combined GROUP BY bucket, name ORDER BY bucket, name
+                """, float),
+            }
+            selected = list(aggregate_series_queries.keys()) + list(raw_series_names) if section == "all" else [section]
+            selected = [name for name in selected if name in aggregate_series_queries or name in raw_series_names]
+            if selected:
+                result["series"] = {}
+                raw_series = None
+                for name in selected:
+                    if name in aggregate_series_queries:
+                        sql, value_type = aggregate_series_queries[name]
+                        result["series"][name] = rows_to_series(await conn.fetch(sql, *combined_args), value_type)
+                    else:
+                        if raw_series is None:
+                            raw_series = (await raw_dashboard(conn)).get("series", {})
+                        result["series"][name] = raw_series.get(name, [])
             return result
 
     @classmethod
@@ -2200,7 +2462,16 @@ class PostgresClient:
         key_id = data.get("id")
         api_key = str(data.get("api_key") or "")
         key_preview = str(data.get("key_preview") or (api_key[:4] + "..." + api_key[-4:] if len(api_key) > 8 else "*" * len(api_key)))
+        relay_token_id = str(data.get("relay_token_id") or "")
         async with cls.pool.acquire() as conn:
+            if not key_id and relay_token_id:
+                existing = await conn.fetchrow(
+                    "SELECT id FROM relay_site_api_keys WHERE relay_site_id=$1 AND relay_token_id=$2",
+                    int(site_id),
+                    relay_token_id,
+                )
+                if existing:
+                    key_id = existing["id"]
             row = await conn.fetchrow(
                 """
                 INSERT INTO relay_site_api_keys(id, relay_site_id, account_id, relay_token_id, name, api_key, key_preview, metadata, updated_at)
@@ -2209,7 +2480,7 @@ class PostgresClient:
                     account_id=EXCLUDED.account_id,
                     relay_token_id=EXCLUDED.relay_token_id,
                     name=EXCLUDED.name,
-                    api_key=CASE WHEN EXCLUDED.api_key = '__KEEP__' THEN relay_site_api_keys.api_key ELSE EXCLUDED.api_key END,
+                    api_key=CASE WHEN EXCLUDED.api_key IS NOT NULL AND EXCLUDED.api_key != '' AND EXCLUDED.api_key != '__KEEP__' THEN EXCLUDED.api_key ELSE relay_site_api_keys.api_key END,
                     key_preview=EXCLUDED.key_preview,
                     metadata=EXCLUDED.metadata,
                     updated_at=now()
@@ -2218,7 +2489,7 @@ class PostgresClient:
                 int(key_id) if key_id else None,
                 int(site_id),
                 int(data["account_id"]) if data.get("account_id") else None,
-                str(data.get("relay_token_id") or ""),
+                relay_token_id,
                 str(data.get("name") or "").strip(),
                 api_key,
                 key_preview,
@@ -2906,8 +3177,14 @@ class PostgresClient:
             logger.info(f"清理 response_body: {result}")
 
     @classmethod
-    async def delete_old_logs(cls, keep_days: int = 7):
-        """删除超过 keep_days 天且没有 error 的整行记录"""
+    async def delete_old_logs(cls, keep_days: int | None = None):
+        """删除超过 keep_days 天且没有 error 的整行记录
+
+        keep_days 默认为 Config.get_log_retention_days()（data_retention.log_days，默认 30）。
+        """
+        from config import Config as _Config
+        if keep_days is None:
+            keep_days = _Config.get_log_retention_days()
         if not cls.pool:
             return
         async with cls.pool.acquire() as conn:
@@ -2918,7 +3195,26 @@ class PostgresClient:
             logger.info(f"删除旧日志: {result}")
 
     @classmethod
-    async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int = 7):
-        """组合清理：置空旧 response_body + 删除旧无错记录"""
+    async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int | None = None):
+        """组合清理：置空旧 response_body + 删除旧无错记录 + 清理旧 hourly_log_stats
+
+        keep_days 默认为 Config.get_log_retention_days()（data_retention.log_days，默认 30）。
+        """
+        from config import Config as _Config
+        if keep_days is None:
+            keep_days = _Config.get_log_retention_days()
         await cls.clean_response_bodies(keep_hours)
         await cls.delete_old_logs(keep_days)
+        await cls._clean_old_hourly_stats(keep_days)
+
+    @classmethod
+    async def _clean_old_hourly_stats(cls, keep_days: int):
+        """删除 hourly_log_stats 中超过 keep_days 天的历史行"""
+        if not cls.pool:
+            return
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM hourly_log_stats WHERE hour < date_trunc('hour', now()) - make_interval(days => $1)",
+                keep_days,
+            )
+            logger.info(f"清理旧 hourly_log_stats: {result}")

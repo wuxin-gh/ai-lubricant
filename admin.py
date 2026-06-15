@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,6 +32,7 @@ from relay_admin import RelayAccountClient, build_relay_client
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin")
 
@@ -1166,6 +1168,17 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
     while len(_recent_logs) > max_entries:
         _recent_logs.popleft()
     return {"ok": True, "max_entries": max_entries}
+
+
+@router.put("/config/main/data-retention")
+async def update_data_retention_config(log_days: int = 30, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    if log_days < 1:
+        raise HTTPException(status_code=400, detail="log_days 最小为 1")
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("data_retention", {})["log_days"] = log_days
+    _write_json(CONFIG_FILE, cfg)
+    return {"ok": True, "log_days": log_days}
 
 
 @router.put("/config/main/redis")
@@ -2574,8 +2587,17 @@ async def validate_relay_account(site_id: int, account_id: int, token: str = Hea
     client = RelayAccountClient(site, account)
     result = await client.validate()
     await PostgresClient.update_relay_site_account_result(account_id, "validate", result.to_dict())
+    balance_payload = None
+    if result.ok:
+        try:
+            balance_result = await client.get_balance()
+            await PostgresClient.update_relay_site_account_result(account_id, "balance", balance_result.to_dict())
+            balance_payload = _scrub_relay_secret(balance_result.to_dict())
+        except Exception as balance_exc:
+            logger.warning("relay account %s balance fetch failed during validate: %s", account_id, balance_exc)
+            balance_payload = {"ok": False, "error": _scrub_relay_secret({"error": str(balance_exc)})}
     await _log_operation(token, "validate_relay_account", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
+    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict()), "balance": balance_payload}
 
 
 @router.post("/relay-sites/{site_id}/accounts/{account_id}/checkin")
@@ -2662,16 +2684,65 @@ async def update_relay_site_api_key(site_id: int, key_id: int, data: dict, token
     return {"ok": True, "key": _mask_relay_api_key(key)}
 
 
+@router.post("/relay-sites/{site_id}/sync-api-keys")
+async def sync_relay_api_keys(site_id: int, token: str = Header(None, alias="Authorization")):
+    """从远端拉取所有 API Key 并 upsert 到本地 DB，保留本地 api_key 明文。"""
+    await _require_admin(token)
+    site = await _get_relay_site_or_404(site_id)
+    client = build_relay_client(site)
+    all_items = []
+    page, size = 1, 100
+    while True:
+        res = await client.list_api_keys(page=page, size=size)
+        if not getattr(res, "ok", False):
+            break
+        items = res.data.get("items", []) if isinstance(res.data, dict) else []
+        if not items:
+            break
+        all_items.extend(items)
+        if len(items) < size:
+            break
+        page += 1
+    synced = 0
+    for item in all_items:
+        relay_token_id = str(item.get("id") or item.get("relay_token_id") or "")
+        if not relay_token_id:
+            continue
+        api_key = str(item.get("key") or item.get("api_key") or "").strip()
+        payload = {
+            "relay_token_id": relay_token_id,
+            "name": item.get("name", ""),
+            "key_preview": api_key[:20] if api_key else (item.get("key_preview") or ""),
+            "api_key": api_key,
+            "account_id": None,
+            "metadata": item,
+        }
+        await PostgresClient.upsert_relay_site_api_key(site_id, payload)
+        synced += 1
+    await _log_operation(token, "sync_relay_api_keys", "relay_site", str(site_id), {"synced": synced}, None)
+    return {"ok": True, "synced_count": synced}
+
+
 @router.delete("/relay-sites/{site_id}/relay-api-keys/{key_id}")
 async def delete_relay_site_api_key(site_id: int, key_id: int, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
+    site = await _get_relay_site_or_404(site_id)
     old = await _get_relay_api_key_or_404(key_id)
+    relay_token_id = old.get("relay_token_id") or (old.get("metadata") or {}).get("id")
+    if relay_token_id:
+        try:
+            client = build_relay_client(site)
+            remote_result = await client.delete_api_key(int(relay_token_id))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"远端删除失败: {exc}") from exc
+        if not getattr(remote_result, "ok", False):
+            msg = getattr(remote_result, "error", None) or getattr(remote_result, "message", None) or "unknown error"
+            raise HTTPException(status_code=400, detail=f"远端删除失败: {msg}")
     ok = await PostgresClient.delete_relay_site_api_key(key_id)
     if not ok:
         raise HTTPException(status_code=404, detail="中转站 API Key 不存在")
     await _log_operation(token, "delete_relay_site_api_key", "relay_site", str(site_id), _mask_relay_api_key(old), None)
-    return {"ok": True}
+    return {"ok": True, "deleted_remote": bool(relay_token_id)}
 
 
 # ==================== Relay API Key 渠道绑定 ====================

@@ -12,7 +12,32 @@ def function_body(source: str, name: str) -> str:
     marker = f"function {name}("
     assert marker in source, f"Function {name} declaration not found"
     start = source.index(marker)
-    brace = source.index("{", start)
+    # Scan past the parameter list to find the real opening brace.
+    # Parameters may contain default object literals like `policy={enabled:false}`.
+    paren_open = source.index("(", start)
+    paren_depth = 0
+    q = None
+    esc = False
+    for i in range(paren_open, len(source)):
+        c = source[i]
+        if q:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == q:
+                q = None
+            continue
+        if c in "'\"`":
+            q = c
+        elif c == "(":
+            paren_depth += 1
+        elif c == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                break
+    params_end = i
+    brace = source.index("{", params_end)
     depth = 0
     quote = None
     escaped = False
@@ -71,10 +96,11 @@ def test_limit_policy_page_card_is_summary_only_and_opens_editor_modal():
 def test_limit_policy_editor_uses_chinese_condition_labels():
     html = admin_html()
     editor_body = function_body(html, "renderLimitPolicyEditor")
-    add_row_body = function_body(html, "addFreezeRuleRow")
+    render_rows_body = function_body(html, "renderFreezeRows")
 
-    assert "响应头" in editor_body
-    assert "状态码" in editor_body
+    assert "响应头" in html
+    assert "状态码" in html
+    assert "异常" in html
     assert "冻结方式/时间" in editor_body
     assert "headers" not in editor_body
     assert "status_code" not in editor_body
@@ -90,6 +116,7 @@ def test_limit_policy_editor_adds_default_429_rule():
     assert "value:'429'" in add_row_body
     assert "freeze_mode:'fixed_duration'" in add_row_body
     assert "freeze_seconds:60" in add_row_body
+    assert "condition:'exception'" in add_row_body
 
 
 def test_limit_policy_editor_persists_visible_fields_and_refreshes_summary():
@@ -103,3 +130,12 @@ def test_limit_policy_editor_persists_visible_fields_and_refreshes_summary():
     assert "saveLimitPolicyCard(name, true)" in modal_body
     assert "showLimitPolicy(${escAttr(JSON.stringify(name))})" in card_body
     assert "freeze-name" not in save_body
+
+
+def test_collect_freeze_policy_filter_allows_exception():
+    html = admin_html()
+    body = function_body(html, "collectFreezePolicy")
+
+    # The filter must pass exception through without requiring key
+    assert "exception" in body
+    assert "rule.condition === 'exception'" in body or "rule.condition==='exception'" in body

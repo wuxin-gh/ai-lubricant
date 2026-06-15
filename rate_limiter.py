@@ -14,7 +14,7 @@ from loguru import logger
 
 import config
 from db import PostgresClient
-from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown, match_freeze_rules, normalize_freeze_policy
+from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_freeze_rules, normalize_freeze_policy
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
 from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
@@ -681,19 +681,13 @@ class ProviderPool:
                 logger.warning(f"[{self.provider_name}] 账号 {username} 已设置 {seconds} 秒冷却{suffix}")
                 break
 
-    def mark_account_429(self, username: str, cooldown_seconds: int | None = None):
-        """标记账号遇到限频状态码，按渠道/全局配置或传入秒数设置冷却"""
-        if cooldown_seconds is None:
-            policy = get_effective_provider_policy_sync(self.provider_name)
-            cooldown_seconds = match_cooldown(429, policy.get("cooldown_policy"))["seconds"]
-        self.mark_account_cooldown(username, cooldown_seconds, "rate_limit")
+    def mark_account_429(self, username: str, cooldown_seconds: int | None = None, reason: str = "") -> str:
+        """标记账号遇到限频状态码，按 freeze_policy 设置冻结。"""
+        return self.apply_freeze_policy(username, status_code=429, reason=reason or "rate_limit")
 
-    def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = ""):
-        """标记账号遇到非限频异常，按渠道/全局配置或传入秒数设置异常冷却"""
-        if cooldown_seconds is None:
-            policy = get_effective_provider_policy_sync(self.provider_name)
-            cooldown_seconds = match_cooldown(None, policy.get("cooldown_policy"))["seconds"]
-        self.mark_account_cooldown(username, cooldown_seconds, reason or "exception")
+    def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = "") -> str:
+        """标记账号遇到非 HTTP 异常，按 freeze_policy 设置冻结。"""
+        return self.apply_freeze_policy(username, exception=True, reason=reason or "exception")
 
     def clear_account_cooldown(self, username: str):
         """清除账号冷却（解冻），同时清除 Redis 中的冷却记录"""
@@ -704,7 +698,7 @@ class ProviderPool:
                 break
         asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
 
-    def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None) -> str:
+    def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None, exception: bool = False) -> str:
         """根据 freeze_policy 规则评估是否冻结该账号。
 
         返回值:
@@ -717,7 +711,7 @@ class ProviderPool:
             policy = get_effective_provider_policy_sync(self.provider_name)
         except Exception:
             return ""
-        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers)
+        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception)
         if not matched:
             return ""
         scope = matched["scope"]
@@ -740,13 +734,11 @@ class ProviderPool:
         return "freeze"
 
     def handle_response_error(self, username: str | None, status_code: int, reason: str = "") -> str:
-        """请求异常的统一入口，自动按类别冷却该账号。
+        """请求异常的统一入口，按 freeze_policy 冻结该账号。
 
         返回值：
-        - ``"rate_limit"``: 命中限频状态码，已按限频冷却时间设置冷却
-        - ``"exception"``: 其他错误，已按异常冷却时间设置冷却
-        - ``"disabled"``: 命中禁用策略，账号已直接禁用
-        - ``""``: 未做任何处理（无 username 或状态码无效）
+        - ``"freeze"``: 命中冻结规则，已写入 Redis 冷却
+        - ``""``: 未命中或未启用
         """
         if not username:
             return ""
@@ -754,27 +746,8 @@ class ProviderPool:
             code = int(status_code)
         except (TypeError, ValueError):
             return ""
-        # 先评估冻结策略；命中后写入 Redis 冷却，不影响后续 cooldown 逻辑
-        self.apply_freeze_policy(username, status_code=code, reason=reason)
-        policy = get_effective_provider_policy_sync(self.provider_name)
-        matched = match_cooldown(code, policy.get("cooldown_policy"))
-        if matched.get("disable_account"):
-            disable_reason = reason or f"HTTP {code} 命中禁用策略"
-            for client in self.clients:
-                if client.username == username:
-                    client.disabled = True
-                    client.disable_reason = disable_reason
-                    client.auth_ok = False
-                    client.auth_error = disable_reason
-                    client.auth_checked_at = time.time()
-                    client._cooldown_until = 0
-                    client.cooldown_reason = ""
-                    asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
-                    logger.warning(f"[{self.provider_name}] 账号 {username} 命中冷却策略 -2，已直接禁用，原因: {disable_reason}")
-                    break
-            return "disabled"
-        self.mark_account_cooldown(username, matched["seconds"], reason or f"HTTP {code}")
-        return "rate_limit" if matched.get("source") == "status" else "exception"
+        result = self.apply_freeze_policy(username, status_code=code, reason=reason)
+        return result
 
     async def init_all(self):
         """初始化所有账号"""
@@ -863,6 +836,8 @@ class ModelClientPool:
     _check_task: Optional[asyncio.Task] = None
     _clean_response_task: Optional[asyncio.Task] = None
     _last_response_clean_date: Optional[str] = None
+    _hourly_stats_task: Optional[asyncio.Task] = None
+    _last_aggregated_hour: Optional[str] = None
 
     @classmethod
     def register_provider(cls, provider_name: str, client_class: type[BaseProvider]):
@@ -933,6 +908,8 @@ class ModelClientPool:
 
         cls._check_task = asyncio.create_task(cls.check_account_loop())
 
+        cls._hourly_stats_task = asyncio.create_task(cls._hourly_stats_loop())
+
     @classmethod
     async def check_account_loop(cls):
         last_check: dict[str, float] = {}
@@ -991,8 +968,8 @@ class ModelClientPool:
         """执行 response_body 数据清理"""
         from db import PostgresClient
         keep_hours = config.Config.keep_response_hours()
-        keep_days = config.Config.keep_log_days()
-        logger.info(f"清理响应数据: keep_response_hours={keep_hours}, keep_log_days={keep_days}")
+        keep_days = config.Config.get_log_retention_days()
+        logger.info(f"清理响应数据: keep_response_hours={keep_hours}, log_retention_days={keep_days}")
         try:
             await PostgresClient.cleanup_request_logs(keep_hours, keep_days)
         except Exception as e:
@@ -1017,6 +994,46 @@ class ModelClientPool:
                 logger.error(f"定时清理失败: {e}")
 
     @classmethod
+    async def _aggregate_hourly_stats(cls):
+        """聚合上一个完整小时的请求日志到 hourly_log_stats 表"""
+        from datetime import datetime, timezone, timedelta
+        try:
+            now_utc = datetime.now(timezone.utc)
+            # Truncate to the start of the current hour
+            current_hour_start = now_utc.replace(minute=0, second=0, microsecond=0)
+            # We only aggregate the PREVIOUS hour (which is now complete)
+            prev_hour_start = current_hour_start - timedelta(hours=1)
+            prev_hour_end = prev_hour_start + timedelta(hours=1)
+
+            prev_hour_key = prev_hour_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # Guard: skip if we already aggregated this hour in this process run
+            if cls._last_aggregated_hour == prev_hour_key:
+                return
+
+            logger.info(f"聚合上一小时日志: {prev_hour_key} -> {prev_hour_end.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+            await PostgresClient.aggregate_hourly_logs(prev_hour_key, prev_hour_end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            cls._last_aggregated_hour = prev_hour_key
+            logger.info("上一小时日志聚合完成")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"小时日志聚合失败: {e}")
+
+    @classmethod
+    async def _hourly_stats_loop(cls):
+        """后台循环：每小时聚合已完成小时的请求日志到 hourly_log_stats。"""
+        logger.info("小时统计聚合定时任务启动，每小时执行一次")
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                await cls._aggregate_hourly_stats()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"_hourly_stats_loop 异常: {e}")
+
+    @classmethod
     def stop(cls):
         """停止定时刷新"""
         if cls._refresh_task:
@@ -1031,6 +1048,9 @@ class ModelClientPool:
         if cls._check_task:
             cls._check_task.cancel()
             cls._check_task = None
+        if cls._hourly_stats_task:
+            cls._hourly_stats_task.cancel()
+            cls._hourly_stats_task = None
 
     @classmethod
     def _metadata_for_model(cls, model_id: str, by_id: dict, groups_by_id: dict, default: dict) -> tuple[dict, bool]:

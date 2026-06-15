@@ -138,7 +138,7 @@ def test_account_list_shows_freeze_and_cooldown_reasons():
     body = function_body(admin_html(), "renderAccountList")
 
     assert '冻结原因：' in body
-    assert '冷却原因：' in body
+    assert '冻结剩余' in body
     assert 'a.cooldown_reason' in body
 
 

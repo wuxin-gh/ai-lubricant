@@ -47,10 +47,13 @@ def test_admin_html_relay_detail_page_exists_and_cards_link_to_it():
     cards = function_body(source, "renderRelaySitesPage")
 
     assert "async function renderRelaySiteDetail" in detail
-    assert "renderRelaySiteDetail(${site.id})" in cards
+    assert "navTo('relay-site'" in cards
     assert "详情" in cards
     assert "ensureRelaySitesLoaded" in detail
     assert "/admin/relay-sites" in detail
+    assert "relay-site" in source
+    assert "page === 'relay-site'" in source
+    assert "?id=" in source
 
 
 def test_admin_html_create_key_fetches_groups_before_modal():
@@ -81,6 +84,7 @@ def test_admin_html_relay_site_form_keeps_credentials_account_scoped():
     assert "user_id" in account_form
     assert "用户名" not in account_form
     assert "密码" not in account_form
+    assert "raUserId" in account_form and "raAccessToken" in account_form and "查看" in account_form
 
 
 def test_admin_html_relay_detail_includes_accounts_keys_checkin_and_channel_binding():
@@ -101,8 +105,8 @@ def test_admin_html_relay_detail_includes_accounts_keys_checkin_and_channel_bind
     assert "/admin/relay-sites/${siteId}/accounts" in accounts_loader
     assert "relayAccountValidate" in accounts_loader
     assert "relayAccountCheckin" in accounts_loader
-    assert "openRelayCreateKeyForAccount" in accounts_loader
-    assert "openRelayApiKeyModal" in accounts_loader
+    assert "openRelayCreateKeyForAccount" not in accounts_loader
+    assert "openRelayApiKeyModal" not in accounts_loader
     assert "/admin/relay-sites/${siteId}/relay-api-keys" in keys_loader
     assert "openRelayBindingModal" in keys_loader
     assert "/admin/relay-sites/${siteId}/channel-bindings" in bindings_loader
@@ -110,6 +114,16 @@ def test_admin_html_relay_detail_includes_accounts_keys_checkin_and_channel_bind
     assert "provider_name" in bindings_loader
     assert "已选择 API Key" in link
     assert "请仍然粘贴完整 API Key" in link
+
+    sync_helper = function_body(source, "syncRelayApiKeys")
+    delete_helper = function_body(source, "deleteRelayDetailKey")
+    name_helper = function_body(source, "updateRelayAccountName")
+    toggle_helper = function_body(source, "toggleRelaySecretInput")
+
+    assert "sync-api-keys" in sync_helper
+    assert "将先删除远端 API Key" in delete_helper
+    assert "validate" in name_helper
+    assert "toggleRelaySecretInput" in toggle_helper
 
 
 def test_newapi_token_mode_headers_are_centralized_and_exact():
