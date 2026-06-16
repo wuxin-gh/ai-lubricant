@@ -52,14 +52,6 @@
 - token 认证错误和额度错误没有统一映射到 401/429。
 - 上游 free-trial 接口可能额度低，需更明确地接入账号级 cooldown 或 quota。
 
-## ModelScope 渠道
-
-来源：[docs/providers/modelscope.md](../docs/providers/modelscope.md)
-
-- `check_message()` 和 `record_message()` 是请求次数语义，不是 token 语义。
-- Redis 失败时降级为内存，多实例部署会产生配额不一致。
-- 配额字段和上游响应头强绑定，应补单元测试覆盖不同 header。
-
 ## Puter 渠道
 
 来源：[docs/providers/puter.md](../docs/providers/puter.md)
