@@ -10,7 +10,6 @@ Redis 用于跨请求、跨实例共享运行态：
 - 管理端 session。
 - API Key RPM/RPD。
 - 账号 RPM/TPM。
-- ModelScope 配额。
 - 部分渠道 token、ticket、cookie。
 
 ## RedisJdbc

@@ -4,7 +4,7 @@
 
 ## 定位
 
-Custom 渠道是可配置的 OpenAI/Anthropic 兼容渠道，供管理端动态创建第三方 API 通道。ModelScope 也基于它扩展。
+Custom 渠道是可配置的 OpenAI/Anthropic 兼容渠道，供管理端动态创建第三方 API 通道。
 
 ## 配置字段
 
