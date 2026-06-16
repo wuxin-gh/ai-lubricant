@@ -1542,7 +1542,7 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
             "remark": pcfg.get("remark") or "",
             "enabled": pcfg.get("enabled", True),
             "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
-            "models": [m.get("id") for m in _provider_models(name) if m.get("id")],
+            "models": _provider_models(name),
         })
     enabled_groups = {
         name: group for name, group in (groups or {}).items()
@@ -1776,19 +1776,31 @@ def _provider_names(provider_configs: dict | None = None) -> list[str]:
     return sorted(names)
 
 
-def _provider_models(name: str) -> list[dict]:
-    models = []
-    for route in ModelClientPool.get_provider_routes(name):
-        item = {
-            "id": route.get("model_id"),
-            "object": "model",
-            "created": int(time.time()),
-            "owned_by": "model-api",
-            "upstream_model_id": route.get("upstream_model_id"),
-        }
-        if item["id"]:
-            models.append(item)
-    return models
+def _provider_models(name: str) -> list[str]:
+    """返回该渠道的模型名列表（仅 id）。"""
+    return list(dict.fromkeys(
+        route.get("model_id") for route in ModelClientPool.get_provider_routes(name)
+        if route.get("model_id")
+    ))
+
+
+def _build_provider_models_map() -> dict[str, list[str]]:
+    """单次遍历全量路由表，构建 {provider_name: [model_id, ...]} 映射。"""
+    mapping: dict[str, list[str]] = {}
+    seen: dict[str, set[str]] = {}
+    for model_id, routes in ModelClientPool._model_routes.items():
+        if not model_id:
+            continue
+        for route in routes:
+            provider = route.get("provider")
+            if not provider:
+                continue
+            if provider not in seen:
+                seen[provider] = set()
+            if model_id not in seen[provider]:
+                seen[provider].add(model_id)
+                mapping.setdefault(provider, []).append(model_id)
+    return mapping
 
 
 def _provider_base_response(name: str, cfg: dict) -> dict:
@@ -1883,7 +1895,7 @@ async def _get_account_model_cooldowns(provider_name: str, username: str) -> lis
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     pool = ModelClientPool.get_provider_pool(name)
     accounts = []
-    provider_models = [m.get("id") for m in _provider_models(name) if m.get("id")]
+    provider_models = _provider_models(name)
     model_tpm_limit = int(cfg.get("rate_limit", {}).get("tpm_per_model", 0) or 0)
     model_tpm_usage = []
     for model_id in provider_models:
@@ -1897,12 +1909,19 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "limit": model_tpm_limit,
         })
 
-    for client in (pool.clients if pool else []):
+    clients = pool.clients if pool else []
+    # 批量预取冷却状态（单次 SCAN + pipeline，替代逐账号 Redis 调用）
+    model_cooldowns_map = await RedisLimitBackend.batch_get_provider_model_cooldowns(name)
+    account_cooldowns_map = await RedisLimitBackend.batch_get_account_cooldowns(
+        name, [c.username for c in clients]
+    )
+
+    for client in clients:
         now = time.time()
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
         # 冷却状态直接以 Redis TTL 为准，避免内存冷却原因自然过期后残留。
-        cooldown_info = await RedisLimitBackend.get_account_cooldown_info(name, client.username)
+        cooldown_info = account_cooldowns_map.get(client.username)
         cooldown_remaining = int(cooldown_info["remaining"]) if cooldown_info else 0
         cooldown_reason = str(cooldown_info.get("reason") or "") if cooldown_info else ""
         if cooldown_remaining > 0:
@@ -1912,7 +1931,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             client._cooldown_until = 0
             client.cooldown_reason = ""
         account_cooldown = cooldown_remaining > 0
-        model_cooldowns = await _get_account_model_cooldowns(name, client.username)
+        model_cooldowns = model_cooldowns_map.get(client.username, [])
         has_model_cooldown = bool(model_cooldowns)
         if account_cooldown and has_model_cooldown:
             cooldown_scope = "mixed"
@@ -2019,17 +2038,18 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     return accounts
 
 
-async def _provider_summary_response(name: str, cfg: dict) -> dict:
+def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = None, model_cooldowns_all: dict | None = None) -> dict:
     pool = ModelClientPool.get_provider_pool(name)
     clients = pool.clients if pool else []
     accounts_cfg = cfg.get("accounts", []) or []
     enabled_accounts = [a for a in accounts_cfg if a.get("switch") is not False]
     now = time.time()
+    model_cooldowns_map = (model_cooldowns_all or {}).get(name, {})
     cooldown_account_count = 0
     for c in clients:
         account_cooldown = now < getattr(c, "_cooldown_until", 0)
-        model_cooldowns = await _get_account_model_cooldowns(name, c.username)
-        if account_cooldown or model_cooldowns:
+        has_model_cooldown = bool(model_cooldowns_map.get(c.username))
+        if account_cooldown or has_model_cooldown:
             cooldown_account_count += 1
     return {
         "name": name,
@@ -2046,7 +2066,7 @@ async def _provider_summary_response(name: str, cfg: dict) -> dict:
         "cooldown_account_count": cooldown_account_count,
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
         "updated_at_ts": _provider_updated_at_ts(cfg),
-        "models": _provider_models(name),
+        "models": models if models is not None else _provider_models(name),
     }
 
 
@@ -2054,7 +2074,19 @@ async def _provider_summary_response(name: str, cfg: dict) -> dict:
 async def list_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     provider_configs = await config.Config.get_providers()
-    return [await _provider_summary_response(name, provider_configs.get(name, {})) for name in _provider_names(provider_configs)]
+    names = _provider_names(provider_configs)
+    models_map = _build_provider_models_map()
+    # 全局只查两次 Redis：一次 SCAN 所有模型冷却，一次构建路由表
+    model_cooldowns_all = await RedisLimitBackend.batch_get_all_model_cooldowns()
+    results = [
+        _provider_summary_response(
+            name, provider_configs.get(name, {}),
+            models=models_map.get(name, []),
+            model_cooldowns_all=model_cooldowns_all,
+        )
+        for name in names
+    ]
+    return results
 
 
 @router.delete("/providers/{name}")

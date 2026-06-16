@@ -278,6 +278,238 @@ class RedisLimitBackend:
         info = await cls.get_account_model_cooldown_info(provider, username, model)
         return int(info["remaining"]) if info else 0
 
+    @classmethod
+    async def batch_get_provider_model_cooldowns(cls, provider: str) -> dict[str, list[dict]]:
+        """获取单个渠道下所有账号的模型级冷却状态（给渠道详情页用）。
+
+        单次 SCAN + pipeline，只扫描该渠道的 key。
+        返回 {username: [{model, remaining, until, reason}, ...]}
+        """
+        redis = cls.redis()
+        if redis is None:
+            return {}
+        pattern = f"limit:cooldown:{provider}:*:model:*"
+        try:
+            keys = []
+            async for key in redis.scan_iter(match=pattern):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                keys.append(str(key))
+            if not keys:
+                return {}
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.ttl(key)
+                    pipe.get(key)
+
+            now = time.time()
+            result: dict[str, list[dict]] = {}
+            raw_results = pipe._results or ()
+            for i, key in enumerate(keys):
+                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
+                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
+                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if remaining <= 0:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                reason = str(raw or "")
+                prefix = f"limit:cooldown:{provider}:"
+                suffix_start = key.find(":model:")
+                if suffix_start < 0:
+                    continue
+                username = key[len(prefix):suffix_start]
+                model_id = key[suffix_start + 7:]
+                if not username or not model_id:
+                    continue
+                result.setdefault(username, []).append({
+                    "model": model_id,
+                    "remaining": remaining,
+                    "until": int(now + remaining),
+                    "reason": reason,
+                })
+            return result
+        except Exception:
+            return {}
+
+    @classmethod
+    async def batch_get_all_model_cooldowns(cls) -> dict[str, dict[str, list[dict]]]:
+        """一次 SCAN + 一次 pipeline，获取所有渠道的模型级冷却状态。
+
+        返回 {provider: {username: [{model, remaining, until, reason}, ...]}}
+        """
+        redis = cls.redis()
+        if redis is None:
+            return {}
+        try:
+            keys = []
+            async for key in redis.scan_iter(match="limit:cooldown:*:model:*"):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                keys.append(str(key))
+            if not keys:
+                return {}
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.ttl(key)
+                    pipe.get(key)
+
+            now = time.time()
+            result: dict[str, dict[str, list[dict]]] = {}
+            raw_results = pipe._results or ()
+            for i, key in enumerate(keys):
+                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
+                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
+                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if remaining <= 0:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                reason = str(raw or "")
+                # key: limit:cooldown:{provider}:{username}:model:{model_id}
+                suffix_start = key.find(":model:")
+                if suffix_start < 0:
+                    continue
+                rest = key[len("limit:cooldown:"):suffix_start]
+                colon = rest.find(":")
+                if colon < 0:
+                    continue
+                provider = rest[:colon]
+                username = rest[colon + 1:]
+                model_id = key[suffix_start + 7:]
+                if not provider or not username or not model_id:
+                    continue
+                result.setdefault(provider, {}).setdefault(username, []).append({
+                    "model": model_id,
+                    "remaining": remaining,
+                    "until": int(now + remaining),
+                    "reason": reason,
+                })
+            return result
+        except Exception:
+            return {}
+
+    @classmethod
+    async def batch_get_account_cooldowns(cls, provider: str, usernames: list[str]) -> dict[str, dict]:
+        """批量获取多个账号的账号级冷却信息（给渠道详情页用）。
+
+        单次 pipeline（GET + TTL），替代逐账号 2 次 Redis 调用。
+        返回 {username: {until, remaining, reason}}
+        """
+        redis = cls.redis()
+        if redis is None or not usernames:
+            return {}
+        try:
+            keys = [f"limit:cooldown:{provider}:{u}" for u in usernames]
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.ttl(key)
+                    pipe.get(key)
+
+            now = time.time()
+            result = {}
+            raw_results = pipe._results or ()
+            for i, key in enumerate(keys):
+                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
+                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
+                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if remaining <= 0:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                value = str(raw or "")
+                reason = value
+                if value.strip().startswith("{"):
+                    try:
+                        data = json.loads(value)
+                        reason = str(data.get("reason") or "")
+                    except Exception:
+                        reason = ""
+                else:
+                    try:
+                        float(value)
+                        reason = ""
+                    except (TypeError, ValueError):
+                        pass
+                username = key.split(f"limit:cooldown:{provider}:", 1)[1]
+                result[username] = {"until": now + remaining, "remaining": remaining, "reason": reason}
+            return result
+        except Exception:
+            return {}
+
+    @classmethod
+    async def batch_get_all_account_cooldowns(cls) -> dict[str, dict[str, dict]]:
+        """一次 SCAN + 一次 pipeline，获取所有渠道的账号级冷却状态。
+
+        返回 {provider: {username: {until, remaining, reason}}}
+        """
+        redis = cls.redis()
+        if redis is None:
+            return {}
+        try:
+            # 只取不含 :model: 的冷却 key
+            keys = []
+            async for key in redis.scan_iter(match="limit:cooldown:*"):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                key_str = str(key)
+                if ":model:" in key_str:
+                    continue
+                keys.append(key_str)
+            if not keys:
+                return {}
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.ttl(key)
+                    pipe.get(key)
+
+            now = time.time()
+            result: dict[str, dict[str, dict]] = {}
+            raw_results = pipe._results or ()
+            for i, key in enumerate(keys):
+                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
+                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
+                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if remaining <= 0:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                value = str(raw or "")
+                reason = value
+                if value.strip().startswith("{"):
+                    try:
+                        data = json.loads(value)
+                        reason = str(data.get("reason") or "")
+                    except Exception:
+                        reason = ""
+                else:
+                    try:
+                        float(value)
+                        reason = ""
+                    except (TypeError, ValueError):
+                        pass
+                # key: limit:cooldown:{provider}:{username}
+                rest = key[len("limit:cooldown:"):]
+                colon = rest.find(":")
+                if colon < 0:
+                    continue
+                provider = rest[:colon]
+                username = rest[colon + 1:]
+                if not provider or not username:
+                    continue
+                result.setdefault(provider, {})[username] = {
+                    "until": now + remaining,
+                    "remaining": remaining,
+                    "reason": reason,
+                }
+            return result
+        except Exception:
+            return {}
+
     @staticmethod
     def calendar_window_id(calendar: str, now: datetime | None = None) -> tuple[str, int]:
         now = now or datetime.now(timezone.utc)
