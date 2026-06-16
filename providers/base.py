@@ -338,6 +338,9 @@ class BaseProvider(ABC):
             seen_done_output = False
             chunk_count = 0  # 统计从渠道收到的 chunk 数
             role_sent = False
+            # 是否从上游收到过真实可见输出（content / reasoning / tool_calls）。
+            # role chunk（role_sent）属于协议启动信号，不算真实输出。
+            has_real_output = False
 
             # 统计输入消息详情
             user_msg_count = sum(1 for m in messages if m.get("role") == "user")
@@ -359,33 +362,73 @@ class BaseProvider(ABC):
             # 调用渠道的流式实现
             try:
                 async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
-                    # 渠道 yield 空字典表示连接成功，此时才发送启动消息
+                    # 渠道 yield 空字典表示连接成功，但此时不发送 role_chunk。
+                    # 推迟到首个真实内容块再发送 role_chunk（见下方 fallback）。
+                    # 若上游为空流（只有连接标记 + 终止信号、无内容），IncompleteStreamError
+                    # 会在 _prime_stream_before_response 阶段、即向客户端发送任何字节之前抛出，
+                    # 从而让 _chat_with_retry 透明重试，避免重试后出现重复 role_chunk 损坏 SSE。
                     if isinstance(chunk, dict) and not chunk:
-                        if not role_sent:
-                            role_sent = True
-                            yield role_chunk
                         continue
-
-                    # 首个非空 chunk 时如果还没发过 role chunk（兜底），发送之
-                    if not role_sent:
-                        role_sent = True
-                        yield role_chunk
 
                     chunk_count += 1
                     if isinstance(chunk, str):
+                        # 预解析字符串块，判断本块是否带真实内容（content / reasoning / tool_calls）。
+                        # role_chunk 只在首个真实内容块之前发送（兜底）；纯终止块（[DONE] /
+                        # finish_reason / 仅 usage）不触发 role_chunk，从而空流时不会泄漏 role。
+                        chunk_has_real_content = False
+                        chunk_has_usage = False
+                        parsed_payload_count = 0
                         for payload in iter_sse_payloads(chunk):
+                            parsed_payload_count += 1
                             if payload == "[DONE]":
                                 seen_done_output = True
                             elif isinstance(payload, dict):
                                 if isinstance(payload.get("usage"), dict):
                                     full_usage = payload["usage"]
                                     seen_usage_output = True
+                                    chunk_has_usage = True
                                 for choice in payload.get("choices", []) or []:
                                     reason = choice.get("finish_reason")
                                     if reason:
                                         upstream_finish_reason = str(reason)
                                         seen_finish_output = True
-                        yield chunk
+                                    delta = choice.get("delta") or {}
+                                    if isinstance(delta, dict) and (
+                                        delta.get("content")
+                                        or delta.get("reasoning_content")
+                                        or delta.get("tool_calls")
+                                    ):
+                                        has_real_output = True
+                                        chunk_has_real_content = True
+                        # 在首个真实内容块之前发送 role_chunk（兜底）。
+                        # 纯终止块不触发 role_chunk；若仍处于空流且启用不完整流检测，则先消费终止块，
+                        # 让后续 IncompleteStreamError 在 priming 阶段透明重试。
+                        if chunk_has_real_content and not role_sent:
+                            role_sent = True
+                            yield role_chunk
+                        completion_token_count = 0
+                        if isinstance(full_usage, dict):
+                            for usage_key in ("completion_tokens", "output_tokens"):
+                                usage_value = full_usage.get(usage_key)
+                                if usage_value is None:
+                                    continue
+                                try:
+                                    completion_token_count = int(usage_value or 0)
+                                except (TypeError, ValueError):
+                                    completion_token_count = 0
+                                break
+                        suppress_terminal_before_role = (
+                            not role_sent
+                            and not has_real_output
+                            and completion_token_count <= 0
+                            and not chunk_has_real_content
+                            and not chunk_has_usage
+                            and parsed_payload_count > 0
+                            and kwargs.get("stream_incomplete_error_enabled", True)
+                        )
+                        if not suppress_terminal_before_role:
+                            # 字符串块本身按上游顺序透传（含 pure terminator / usage 块），保持历史行为不变。
+                            yield chunk
                         continue
 
                     chunk = self.format_channel_stream_chunk(chunk)
@@ -400,11 +443,19 @@ class BaseProvider(ABC):
 
                         chunk_done = bool(chunk.get("done") or chunk.get("_done"))
 
+                        if content or thinking or tool_calls:
+                            has_real_output = True
+
                         full_thinking += thinking
 
                         # 收集并立即输出 usage 信息；收集用于日志/兜底，输出不等到流结束。
                         if usage:
                             full_usage = usage
+
+                        # 在第一个真实输出（thinking / tool_calls / content）之前发送 role_chunk（兜底）
+                        if (thinking or tool_calls or content) and not role_sent:
+                            role_sent = True
+                            yield role_chunk
 
                         if thinking:
                             if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:
@@ -482,6 +533,39 @@ class BaseProvider(ABC):
                         f"finish_reason={finish_reason}, tool_calls_count={len(full_tool_calls)}, "
                         f"usage={full_usage}, chunk_count_from_provider={chunk_count}, "
                         f"full_content_len={len(full_content)}, full_thinking_len={len(full_thinking)}")
+
+            # 不完整流检测：上游只发了终止信号（[DONE]/bare done/finish_reason）却没有任何
+            # 真实输出（content / reasoning / tool_calls），且 usage 也没有 completion tokens，
+            # 此时不能向客户端补发一个"空但合法"的响应，应抛 IncompleteStreamError，
+            # 让上层 _chat_with_retry 切换下一个账号/渠道重试。语义对齐 custom.py / hhhl.py。
+            if kwargs.get("stream_incomplete_error_enabled", True):
+                def _completion_tokens(usage: Union[dict, None]) -> int:
+                    if not isinstance(usage, dict):
+                        return 0
+                    for key in ("completion_tokens", "output_tokens"):
+                        value = usage.get(key)
+                        if value is None:
+                            continue
+                        try:
+                            return int(value or 0)
+                        except (TypeError, ValueError):
+                            return 0
+                    return 0
+
+                has_output = has_real_output or bool(full_content) or bool(full_tool_calls)
+                terminator_only = seen_done_output or seen_finish_output or bool(upstream_finish_reason)
+                if (
+                    not has_output
+                    and finish_reason == "stop"
+                    and _completion_tokens(full_usage) <= 0
+                    and terminator_only
+                ):
+                    logger.warning(
+                        f"[BaseProvider.chat] 上游仅返回终止信号但无真实输出，判定为不完整流: "
+                        f"completion_id={completion_id}, seen_done={seen_done_output}, "
+                        f"finish_reason={finish_reason}, usage={full_usage}"
+                    )
+                    raise IncompleteStreamError("upstream stream completed with empty output")
 
             if not seen_finish_output:
                 finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_reason)
