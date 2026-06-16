@@ -1202,6 +1202,19 @@ def test_context_too_large_is_not_retryable():
     assert main._is_non_retryable_upstream_error(error)
 
 
+def test_vllm_invalid_value_for_function_is_not_retryable():
+    error = HTTPException(
+        status_code=400,
+        detail={
+            "error": {
+                "message": "Invalid value for `function`: `None` in `tool_choice`! Correct usage: `{\"type\": \"function\", \"function\": {\"name\": \"my_function\"}}`",
+                "type": "value_error",
+            }
+        },
+    )
+    assert main._is_non_retryable_upstream_error(error)
+
+
 def test_upstream_auth_permission_and_not_found_are_retryable_unless_configured():
     for status_code in (401, 403, 404):
         error = HTTPException(status_code=status_code, detail="upstream deterministic error")

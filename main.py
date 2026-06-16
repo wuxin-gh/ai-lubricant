@@ -1914,6 +1914,7 @@ def _is_protocol_parameter_error(err_type: str, code: str, param: str, message: 
         "unsupported parameter",
         "unsupported_param",
         "unsupported value",
+        "invalid value",
         "invalid messages",
         "invalid message",
         "invalid tools",

@@ -33,6 +33,7 @@ DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
         "token limit",
         "request too large",
         "payload too large",
+        "invalid value",
     ],
 }
 
