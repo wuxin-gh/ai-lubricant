@@ -174,16 +174,15 @@ print('3. Added .kv-col CSS')
 # ====== 4. Replace model management card with table-based ======
 old_model_mgmt = '''  // 模型管理卡片
   const modelList = p.models || [];
-  const isModelScope = p.type === 'modelscope';
-  html += `<div class="card"><div class="card-header"><h3>模型管理</h3><span class="meta">${isModelScope ? '' : `白名单 ${(p.model_whitelist||[]).length} 个 · `}别名 ${Object.keys(p.model_aliases||{}).length} 条 · 模型 ${modelList.length} 个</span></div><div class="card-body" style="max-height:500px;overflow-y:auto">
-    ${!isModelScope ? `<div style="margin-bottom:14px">
+  html += `<div class="card"><div class="card-header"><h3>模型管理</h3><span class="meta">白名单 ${(p.model_whitelist||[]).length} 个 · 别名 ${Object.keys(p.model_aliases||{}).length} 条 · 模型 ${modelList.length} 个</span></div><div class="card-body" style="max-height:500px;overflow-y:auto">
+    <div style="margin-bottom:14px">
       <div style="font-size:12px;font-weight:600;color:var(--textH);margin-bottom:6px">模型白名单</div>
       <div class="tag-row">${(p.model_whitelist||[]).map(m=>`<span class="tag-item">${m}<span class="remove" onclick="removeWhitelist('${name}','${m.replace(/'/g,"\\'")}')">&times;</span></span>`).join('')||'<span style="font-size:12px;color:var(--text2)">空（不限制模型）</span>'}</div>
       <div style="display:flex;gap:6px;margin-top:8px">
         <input placeholder="添加模型ID..." id="wlInput" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none" onkeydown="if(event.key==='Enter')addWhitelist('${name}')">
         <button class="btn sm" onclick="addWhitelist('${name}')">添加</button>
       </div>
-    </div>` : ''}
+    </div>
     <div style="margin-bottom:14px">
       <div style="font-size:12px;font-weight:600;color:var(--textH);margin-bottom:6px">模型别名</div>
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;max-height:150px;overflow-y:auto">
@@ -203,14 +202,12 @@ old_model_mgmt = '''  // 模型管理卡片
       <div style="display:flex;gap:6px">
         <input placeholder="添加模型ID..." id="addModelInput" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;color:var(--textH);font-size:12px;outline:none">
         <button class="btn sm" onclick="addCustomModel('${name}')">添加</button>
-        ${isModelScope ? `<button class="btn sm primary" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>` : ''}
       </div>
     </div>
   </div></div>`;'''
 
 new_model_mgmt = '''  // 模型管理卡片 (table-based)
   const modelList = p.models || [];
-  const isModelScope = p.type === 'modelscope';
   const aliases = p.model_aliases || {};
   const whitelist = p.model_whitelist || [];
   
@@ -237,7 +234,6 @@ new_model_mgmt = '''  // 模型管理卡片 (table-based)
   html += `<div class="card"><div class="card-header"><h3>模型管理</h3><div style="display:flex;gap:6px">
     <button class="btn sm" onclick="addModelRow('${name}')">+ 增加</button>
     <button class="btn sm primary" onclick="saveModelTable('${name}')">保存</button>
-    ${isModelScope ? `<button class="btn sm" onclick="fetchModelListFromAPI('${name}')">获取模型列表</button>` : ''}
   </div></div><div class="card-body">
     <div style="overflow-x:auto">
       <table id="modelTable-${name}" style="width:100%;border-collapse:collapse;font-size:12px">
@@ -259,7 +255,7 @@ new_model_mgmt = '''  // 模型管理卡片 (table-based)
         </tbody>
       </table>
     </div>
-    ${!isModelScope ? `<div style="margin-top:10px;font-size:11px;color:var(--text2)">提示：模型名填写对外暴露的模型ID；原模型名填写上游实际模型ID（别名映射）。保存时同时更新白名单与别名。</div>` : ''}
+    <div style="margin-top:10px;font-size:11px;color:var(--text2)">提示：模型名填写对外暴露的模型ID；原模型名填写上游实际模型ID（别名映射）。保存时同时更新白名单与别名。</div>
   </div></div>`;'''
 
 if old_model_mgmt in content:

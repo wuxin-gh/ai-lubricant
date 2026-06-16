@@ -786,7 +786,6 @@ function providerLinkTag(name, cls='on') {
 function providerTypeLabel(p) {
   const type = getChannelViewType(p);
   if (type === 'custom') return '自定义';
-  if (type === 'modelscope') return 'ModelScope';
   return '内置';
 }
 function modelCapabilityTags(m) {
@@ -1523,7 +1522,7 @@ async function renderChannelsPage() {
         <option value="">全部状态</option><option value="ok" ${f.status==='ok'?'selected':''}>正常</option><option value="requesting" ${f.status==='requesting'?'selected':''}>正在请求</option><option value="cooldown" ${f.status==='cooldown'?'selected':''}>冷却</option><option value="error" ${f.status==='error'?'selected':''}>异常</option><option value="disabled" ${f.status==='disabled'?'selected':''}>禁用</option>
       </select>
       <select id="channelTypeFilter" onchange="S.channelFilters.type=this.value;renderChannelCards()">
-        <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option><option value="modelscope" ${f.type==='modelscope'?'selected':''}>ModelScope</option>
+        <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option>
       </select>
       <select id="channelProtocolFilter" onchange="S.channelFilters.protocol=this.value;renderChannelCards()">
         <option value="">全部自定义协议</option>
@@ -1707,7 +1706,6 @@ async function renderDashboard() {
 // ==================== 渠道详情 ====================
 // 渠道类型判断
 function getChannelViewType(p) {
-  if (p.type === 'modelscope') return 'modelscope';
   if (p.custom_channel) return 'custom';
   return 'builtin';
 }
@@ -1726,8 +1724,6 @@ function renderChannelConfig(name, p, viewType, ctx) {
   switch (viewType) {
     case 'builtin':
       return buildBuiltinChannelConfig(name, p, ctx);
-    case 'modelscope':
-      return buildModelscopeChannelConfig(name, p, ctx);
     case 'custom':
       return buildCustomChannelConfig(name, p, ctx);
     default:
@@ -1825,36 +1821,6 @@ function buildBuiltinChannelConfig(name, p, ctx) {
     </div>
     ${renderHhhlBuiltinFields(p)}
     ${cloudflareAutoUpdate}
-  </div></div>`;
-}
-
-function buildModelscopeChannelConfig(name, p, ctx) {
-  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
-  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
-    <div style="display:flex;align-items:center;gap:8px">
-      ${channelDeleteButton(name, p)}
-      <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
-      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
-      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
-    </div>
-  </div><div class="card-body provider-summary-grid single">
-    <div class="kv-col">
-      <span class="key">渠道备注</span>
-      <span class="val">${esc(p.remark || '-')}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">协议 / 地址</span>
-      <span class="val">${p.protocol ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">账号状态</span>
-      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">每日请求限额 (RPM)</span>
-      <span class="val" style="font-family:var(--fontM);font-weight:600;color:var(--blue)">2000</span>
-      <div style="font-size:11px;color:var(--text2);margin-top:2px">每账号每日请求硬编码限制</div>
-    </div>
   </div></div>`;
 }
 
@@ -2381,9 +2347,9 @@ function renderAccountList(name) {
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
             ${concurrentLimit > 0 ? `<span title="并发: ${concurrentUsed}/${concurrentLimit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">并发</span><span style="font-size:10px;color:${concurrentUsed>=concurrentLimit?'var(--red)':'var(--text2)'}">${concurrentUsed}/${concurrentLimit}</span></span>` : ''}
-            ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
-            ${(a.tpm_limit > 0 || (p.type === 'modelscope' && (a.model_tpm_usage || []).length)) ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit || 0}" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" onclick="showModelTpmUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_tpm_usage || []).replace(/"/g,'&quot;')}, event)"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_limit > 0 ? `${a.tpm_used || 0}/${a.tpm_limit}` : '模型'}</span></span>` : ''}
-            ${renderQuotaDimensions(a, p.type === 'modelscope' ? {hide:['rpm','tpm'], clickable:true, username:a.username, providerName:name} : {})}
+            ${a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
+            ${a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit || 0}" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" onclick="showModelTpmUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_tpm_usage || []).replace(/"/g,'&quot;')}, event)"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_limit > 0 ? `${a.tpm_used || 0}/${a.tpm_limit}` : '模型'}</span></span>` : ''}
+            ${renderQuotaDimensions(a, {})}
             ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
             ${a.has_cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);">Cookie 已配置</span>` : ''}
             ${a.disable_reason ? `<span class="truncate-tooltip freeze-reason" title="${escAttr(a.disable_reason)}">冻结原因：${esc(a.disable_reason)}</span>` : ''}
@@ -2393,7 +2359,7 @@ function renderAccountList(name) {
       </div>
       <div class="a-actions">
         ${toggleHtml(a.switch, `sw_${i}_${accountDomKey(a.username)}`, 'on')}
-        ${p.custom_channel || p.type === 'modelscope' ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
+        ${p.custom_channel ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
         <button class="btn sm" onclick="editAccount('${name}','${a.username.replace(/'/g,"\\'")}')">编辑</button>
         <button class="btn sm" onclick="showTestAccounts('${name}','${a.username.replace(/'/g,"\\'")}')">测试</button>
         <button class="btn sm danger" onclick="deleteAccount('${name}','${a.username.replace(/'/g,"\\'")}')">删除</button>
@@ -5028,7 +4994,6 @@ async function showAddAccount(name, preset=null) {
 
 async function editAccount(name, username) {
   const p = S.providers.find(x => x.name === name);
-  const isModelScope = p && p.type === 'modelscope';
   const isCloudflare = name === 'cloudflare';
   const isEdgeOne = name === 'edgeone-ai';
   const fullCfg = await api(`/admin/config/providers/${name}`);
@@ -5041,7 +5006,7 @@ async function editAccount(name, username) {
   const expiryText = expiry ? new Date(Number(expiry) * 1000).toLocaleString() : '无';
   const handled = new Set(['switch','username','password','account_id','name','model_name','priority','weight','rpm_limit','tpm_limit','concurrent_limit','proxy','proxy_id','price_remark','client_id','client_secret','refresh_token','access_token','expires_at','token_expires_at','_access_token_expires_at']);
   const passwordLabel = isCloudflare ? 'API Key' : (isEdgeOne ? '密码 / API Key（可空）' : 'API Key / 密码');
-  const passwordField = isModelScope ? '' : `<div class="form-group" style="margin-bottom:0"><label>${passwordLabel}</label><input id="ef_password" value="${escAttr(acc.password || '')}"></div>`;
+  const passwordField = `<div class="form-group" style="margin-bottom:0"><label>${passwordLabel}</label><input id="ef_password" value="${escAttr(acc.password || '')}"></div>`;
   const cloudflareFields = isCloudflare ? `<div class="form-group"><label>Account ID *</label><input id="ef_account_id" value="${escAttr(acc.account_id || acc.username || '')}"><div class="form-hint">用于拼接 Workers AI API 地址；API Key 仍存到 password 字段。</div></div>` : '';
   const edgeoneFields = isEdgeOne ? `<div class="form-group"><label>二级域名 name *</label><input id="ef_edgeone_name" value="${escAttr(acc.name || '')}"><div class="form-hint">只填写 edgeone.dev 前面的二级域名。</div></div><div class="form-group"><label>模型名 model_name *</label><input id="ef_edgeone_model_name" value="${escAttr(acc.model_name || 'deepseek-v4-flash')}"><div class="form-hint">填写本系统的模型名。</div></div>` : '';
   const tabbitFields = name === 'tabbit' ? `
@@ -5056,7 +5021,7 @@ async function editAccount(name, username) {
   ` : '';
   let extraFields = '';
   Object.entries(acc).forEach(([k,v]) => {
-    if (handled.has(k) || (isModelScope && k === 'password')) return;
+    if (handled.has(k)) return;
     const sv = typeof v === 'object' && v !== null ? JSON.stringify(v, null, 2) : String(v ?? '');
     const label = esc(k);
     if (sv.length > 80 || sv.includes('\n')) {
@@ -5090,8 +5055,7 @@ async function editAccount(name, username) {
     const nextUsername = document.getElementById('ef_username').value.trim();
     if (!nextUsername) throw new Error('用户名必填');
     data.username = nextUsername;
-    if (isModelScope) data.password = acc.password;
-    else setOptionalText(data, 'password', 'ef_password');
+    setOptionalText(data, 'password', 'ef_password');
     if (isCloudflare) {
       const accountId = document.getElementById('ef_account_id').value.trim();
       if (!accountId) throw new Error('Account ID 必填');
@@ -5120,7 +5084,7 @@ async function editAccount(name, username) {
       setOptionalText(data, 'access_token', 'ef_access_token');
     }
     Object.keys(acc).forEach(k => {
-      if (handled.has(k) || (isModelScope && k === 'password')) return;
+      if (handled.has(k)) return;
       const el = document.getElementById('ef_'+k);
       if (!el) return;
       const oldValue = acc[k];
