@@ -1,3 +1,6 @@
+import asyncio
+
+import pytest
 from fastapi import HTTPException
 
 from message_utils import (
@@ -6,6 +9,7 @@ from message_utils import (
     openai_messages_to_responses_payload,
     parse_sse_data_value,
 )
+from providers.base import BaseProvider, IncompleteStreamError
 from providers.custom import CustomProvider
 
 
@@ -258,3 +262,76 @@ def test_parse_sse_data_value_done_markers():
     assert parse_sse_data_value("[DONE]") == "[DONE]"
     assert parse_sse_data_value("") is None
     assert parse_sse_data_value('{"key": "value"}') == {"key": "value"}
+
+
+# ===================== BaseProvider 不完整流检测 (Task 4) =====================
+
+
+class _FakeStreamProvider(BaseProvider):
+    """最小可实例化的 BaseProvider 子类，_do_stream_chat 直接 yield 预置 chunk。"""
+
+    PROVIDER_NAME = "fake"
+
+    def __init__(self, chunks):
+        super().__init__("user", "password")
+        self._chunks = chunks
+
+    async def init_auth(self, is_check: bool = False) -> bool:  # pragma: no cover - 未使用
+        return True
+
+    async def check_auth(self) -> bool:  # pragma: no cover - 未使用
+        return True
+
+    async def fetch_upstream_model_list(self):  # pragma: no cover - 未使用
+        return []
+
+    async def _do_stream_chat(self, model_id, messages, **kwargs):
+        # 先 yield 空 dict 表示连接成功（触发 role chunk），再 yield 预置 chunk。
+        yield {}
+        for chunk in self._chunks:
+            yield chunk
+
+    async def _do_non_stream_chat(self, model_id, messages, **kwargs):  # pragma: no cover
+        return {}
+
+
+async def _drain_chat(provider, **kwargs):
+    out = []
+    async for piece in provider.chat("fake-model", [{"role": "user", "content": "hi"}], stream=True, **kwargs):
+        out.append(piece)
+    return out
+
+
+def test_base_chat_raises_on_done_only_stream():
+    """场景1：上游只发 data: [DONE]，无任何内容 -> 抛 IncompleteStreamError。"""
+    provider = _FakeStreamProvider(["data: [DONE]\n\n"])
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_drain_chat(provider))
+
+
+def test_base_chat_raises_on_bare_done_only_stream():
+    """场景2：上游只发 data: done（裸 done）-> 抛 IncompleteStreamError。"""
+    provider = _FakeStreamProvider(["data: done\n\n"])
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_drain_chat(provider))
+
+
+def test_base_chat_normal_content_stream_completes():
+    """场景3：上游有正常内容 + [DONE] -> 不抛异常，内容完整送达客户端。"""
+    provider = _FakeStreamProvider([
+        'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":" world"}}]}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+    joined = "".join(p for p in out if isinstance(p, str))
+    assert "Hello" in joined
+    assert "world" in joined
+    assert "data: [DONE]" in joined
+
+
+def test_base_chat_respects_disabled_flag():
+    """场景4：stream_incomplete_error_enabled=False + 空流 -> 不抛异常。"""
+    provider = _FakeStreamProvider(["data: [DONE]\n\n"])
+    out = asyncio.run(_drain_chat(provider, stream_incomplete_error_enabled=False))
+    assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
