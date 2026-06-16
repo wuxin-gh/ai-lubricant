@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 import config
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy, validate_freeze_policy
-from providers import CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
+from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
@@ -800,7 +800,6 @@ async def _load_provider_runtime(name: str, cfg: dict):
 def _get_provider_class(name: str):
     """根据渠道名称获取对应的 Provider 类"""
     mapping = {
-        "modelscope": ModelScopeProvider,
         "kimi-ai": KimiAiProvider,
         "hhhl": HhhlProvider,
         "cloudflare": CloudflareProvider,
