@@ -22,4 +22,3 @@
 ## 可配置渠道
 
 - [Custom 渠道](./custom.md)
-- [ModelScope 渠道](./modelscope.md)
