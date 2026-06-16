@@ -425,7 +425,7 @@ class AccountClient:
         self.auth_checked_at: float = 0        # 上次检查时间戳
         self.auth_error: str = ""              # 最近一次检查的错误信息
         self.last_route_info: dict = {}
-        # Provider-reported daily quota state (e.g. from ModelScope headers)
+        # Provider-reported daily quota state (e.g. from upstream headers)
         self._provider_daily_remaining: int | None = None
         self._provider_daily_limit: int | None = None
         self._provider_quota_disabled_until: float = 0  # timestamp; >0 means quota-exhaustion cooldown
@@ -490,9 +490,8 @@ class AccountClient:
         self.cooldown_reason = reason or ""
 
     def _has_provider_quota(self) -> bool:
-        """是否启用 provider-reported 每日限额检查 (仅 modelscope 等)"""
-        provider_name = getattr(self.provider, "PROVIDER_NAME", "")
-        return provider_name == "modelscope" or self._provider_daily_limit is not None
+        """是否启用 provider-reported 每日限额检查"""
+        return self._provider_daily_limit is not None
 
     def update_provider_quota(self, remaining: int | None, limit: int | None) -> None:
         """从上游响应头更新 provider-reported 每日限额。"""
@@ -827,7 +826,7 @@ class ModelClientPool:
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
-    # Per-model per-provider daily quota remaining (from ModelScope response headers)
+    # Per-model per-provider daily quota remaining (from upstream response headers)
     _model_provider_quota: dict[str, dict[str, int]] = {}  # model_id -> {provider_name: remaining}
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
@@ -1450,7 +1449,7 @@ class ModelClientPool:
     @classmethod
     def _has_model_provider_quota(cls, provider_name: str) -> bool:
         """是否对指定提供商启用模型级 provider 限额检查。"""
-        return provider_name == "modelscope"
+        return False  # 模型级 provider 限额功能已禁用
 
     @classmethod
     def _model_provider_quota_available(cls, model_id: str, provider_name: str) -> bool:
@@ -1985,13 +1984,4 @@ class ModelClientPool:
                 await client.provider.update_quota_from_headers(headers, model_id)
                 # 同步 AccountClient provider-reported 字段
                 client.sync_provider_quota()
-                # 同步模型级 provider 限额到 ModelClientPool
-                if model_id and cls._has_model_provider_quota(provider_name):
-                    headers_lower = {str(k).lower(): v for k, v in headers.items()}
-                    model_remaining = headers_lower.get("modelscope-ratelimit-model-requests-remaining")
-                    if model_remaining is not None:
-                        try:
-                            cls.update_model_provider_quota(model_id, provider_name, int(model_remaining))
-                        except (ValueError, TypeError):
-                            pass
                 return
