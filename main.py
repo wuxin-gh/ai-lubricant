@@ -1669,11 +1669,34 @@ def _build_openai_kwargs(body: dict) -> dict:
         if val is not None:
             kwargs[key] = val
 
-    # 全局思考开关：仅控制后续 provider 阶段是否填充 thinking/reasoning 默认值，
-    # 永不覆盖客户端显式传入的参数。final 的 thinking/reasoning 系统分类
-    # （依赖具体路由模型的 owned_by）在 provider 负载构建阶段完成（Task 5），
-    # 这里保持 system-agnostic，只把开关状态透传下去。
-    kwargs["_thinking_global_enabled"] = config.Config.get_thinking_global_enabled()
+    # 记录客户端显式传入的 thinking/reasoning 参数（含 message_feature_config）
+    _client_explicit: set = set()
+    for _key in (
+        "reasoning_effort", "thinking", "thinking_mode", "thinking_enabled",
+        "auto_thinking", "thinking_format", "auto_search", "research_mode", "thinking_budget",
+    ):
+        if _key in body:
+            _client_explicit.add(_key)
+    for _key in message_feature_config:
+        _client_explicit.add(_key)
+
+    _thinking_global_enabled = config.Config.get_thinking_global_enabled()
+
+    # 全局开关关闭时：对客户端未显式传入的参数强制关闭 thinking/reasoning
+    if not _thinking_global_enabled:
+        if "thinking_enabled" not in _client_explicit:
+            kwargs["thinking_enabled"] = False
+        if "reasoning_effort" not in _client_explicit:
+            kwargs["reasoning_effort"] = None
+
+    # 对客户端未显式传入的参数应用配置默认值
+    _thinking_defaults = config.Config.get_thinking_defaults()
+    _reasoning_defaults = config.Config.get_reasoning_defaults()
+    for _key, _default_val in {**_thinking_defaults, **_reasoning_defaults}.items():
+        if _key not in _client_explicit:
+            kwargs.setdefault(_key, _default_val)
+
+    kwargs["_thinking_global_enabled"] = _thinking_global_enabled
     return kwargs
 
 

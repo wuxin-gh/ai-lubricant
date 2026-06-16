@@ -19,8 +19,10 @@ from message_utils import (
     responses_usage_to_openai_usage,
     iter_sse_payloads,
     _merge_tool_calls,
+    classify_thinking_system,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
+from config import Config
 
 
 THINKING_PARAM_KEYS = (
@@ -189,7 +191,7 @@ class CustomProvider(BaseProvider):
         "metadata", "service_tier", "container", "context_management", "mcp_servers",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
         "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
-        "thinking_budget", "auto_search", "research_mode", "parallel_tool_calls", "store", "include",
+        "thinking_budget", "auto_search", "reasoning_effort", "research_mode", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "user", "stream_options",
         "prompt_cache_key", "client_metadata",
     )
@@ -1238,43 +1240,39 @@ class CustomProvider(BaseProvider):
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         # Task 5+6: Apply thinking system classification before building payload
-        from config import Config
-        from model_metadata import get_model_metadata
-        from message_utils import classify_thinking_system
-        
-        metadata = get_model_metadata(model_id)
-        owned_by = metadata.get("owned_by") if metadata else None
-        is_thinking = metadata.get("is_thinking", True) if metadata else True
-        reasoning_owned_by = Config.get_reasoning_owned_by()
-        system = classify_thinking_system(owned_by, reasoning_owned_by)
-        
+        model_info = kwargs.get("model_info") or {}
+        if not model_info:
+            from rate_limiter import ModelClientPool
+            model_info = ModelClientPool.get_model_info(model_id) or {}
+
+        owned_by = model_info.get("owned_by", "custom")
+        is_thinking = model_info.get("is_thinking", True)
+        system = classify_thinking_system(owned_by, Config.get_reasoning_owned_by())
+
         # Apply system classification: merge active-system params into kwargs
-        global_enabled = kwargs.get("_thinking_global_enabled", True)
-        thinking_defaults = Config.get_thinking_defaults()
-        reasoning_defaults = Config.get_reasoning_defaults()
-        
         classified_params = apply_thinking_system_params(
             kwargs,
             system=system,
             is_thinking=is_thinking,
-            global_enabled=global_enabled,
-            thinking_defaults=thinking_defaults,
-            reasoning_defaults=reasoning_defaults,
+            global_enabled=Config.get_thinking_global_enabled(),
+            thinking_defaults=Config.get_thinking_defaults(),
+            reasoning_defaults=Config.get_reasoning_defaults(),
         )
         kwargs.update(classified_params)
-        
-        # Task 6: codex client simulation - explicitly fill all system params
-        client_type = kwargs.get("client_type")
-        if client_type == "codex-cli":
+
+        # Codex client simulation: explicitly fill all system params
+        if self.client_preset == "codex-cli":
             if system == "reasoning":
+                defaults = Config.get_reasoning_defaults()
                 for key in REASONING_PARAM_KEYS:
                     if key not in kwargs or kwargs[key] is None:
-                        kwargs[key] = reasoning_defaults.get(key)
+                        kwargs[key] = defaults.get(key)
             else:  # thinking
+                defaults = Config.get_thinking_defaults()
                 for key in THINKING_PARAM_KEYS:
                     if key not in kwargs or kwargs[key] is None:
-                        kwargs[key] = thinking_defaults.get(key)
-        
+                        kwargs[key] = defaults.get(key)
+
         payload = {
             "model": self._upstream_model_id(model_id),
             "messages": messages,

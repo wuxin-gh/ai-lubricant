@@ -155,7 +155,7 @@ Max Concurrent: 4 (Wave 1)
 
 ## TODOs
 
-- [ ] 1. 模型元数据新增 is_thinking 字段 + 导入时自动检测 reasoning
+- [x] 1. 模型元数据新增 is_thinking 字段 + 导入时自动检测 reasoning
 
   **What to do**:
   - 在 `model_metadata.py:FALLBACK_DEFAULT_MODEL_METADATA` 中新增 `is_thinking: True`
@@ -225,7 +225,7 @@ Max Concurrent: 4 (Wave 1)
   - Message: `feat(model-metadata): add is_thinking field with auto-detection on import`
   - Files: `model_metadata.py`, `model_metadata.json`
 
-- [ ] 2. 全局配置存储：reasoning_owned_by + 思考默认值
+- [x] 2. 全局配置存储：reasoning_owned_by + 思考默认值
 
   **What to do**:
   - 在 `config.py` 中新增配置项：
@@ -273,11 +273,11 @@ Max Concurrent: 4 (Wave 1)
   - `main.py:1288-1291` — `get_tokenizer_rules()` 作为现有配置项的参考模式
 
   **Acceptance Criteria**:
-  - [ ] reasoning_owned_by 默认包含 openai, deepseek, google
-  - [ ] thinking_defaults 包含 thinking_mode/enabled/format/auto_search
-  - [ ] reasoning_defaults 包含 reasoning_effort/research_mode
-  - [ ] thinking_global_enabled 默认 True
-  - [ ] 所有配置项可通过 DB 持久化
+  - [x] reasoning_owned_by 默认包含 openai, deepseek, google
+  - [x] thinking_defaults 包含 thinking_mode/enabled/format/auto_search
+  - [x] reasoning_defaults 包含 reasoning_effort/research_mode
+  - [x] thinking_global_enabled 默认 True
+  - [x] 所有配置项可通过 DB 持久化
 
   **QA Scenarios**:
   ```
@@ -295,11 +295,11 @@ Max Concurrent: 4 (Wave 1)
     Evidence: .omo/evidence/task-2-defaults.txt
   ```
 
-  **Commit**: YES
+  **Commit**: YES - commit 210c4b27
   - Message: `feat(config): add reasoning_owned_by and thinking/reasoning defaults`
   - Files: `config.py`, `config_store.py`
 
-- [ ] 3. 思考体系分类核心逻辑
+- [x] 3. 思考体系分类核心逻辑
 
   **What to do**:
   - 在 `message_utils.py` 中新增分类函数 `classify_thinking_system(owned_by, reasoning_owned_by) -> str`
@@ -347,7 +347,7 @@ Max Concurrent: 4 (Wave 1)
   - Message: `feat(thinking): implement thinking system classification logic`
   - Files: `message_utils.py`, `custom.py`
 
-- [ ] 4. 移除 OPENAI_PAYLOAD_KEYS 中的 reasoning_effort
+- [x] 4. 移除 OPENAI_PAYLOAD_KEYS 中的 reasoning_effort
 
   **What to do**:
   - 从 `custom.py:OPENAI_PAYLOAD_KEYS` 中删除 "reasoning_effort"
@@ -369,9 +369,9 @@ Max Concurrent: 4 (Wave 1)
 
   **QA**: `grep "reasoning_effort" custom.py` -> 不在 OPENAI_PAYLOAD_KEYS 中
 
-  **Commit**: YES (group with T3)
+  **Commit**: YES - commit e4c7f3db (grouped with T3)
 
-- [ ] 5. Provider payload 构建时应用体系分类
+- [x] 5. Provider payload 构建时应用体系分类
 
   **What to do**:
   - 在 `custom.py:_build_openai_payload()` 中集成思考体系分类
@@ -389,10 +389,10 @@ Max Concurrent: 4 (Wave 1)
   **References**: `custom.py:1185-1202`, `custom.py:568-590`, `custom.py:1204-1219`
 
   **Acceptance Criteria**:
-  - [ ] reasoning 体系保留 reasoning_effort
-  - [ ] thinking 体系保留 thinking_enabled/mode
-  - [ ] Anthropic payload 不出现 reasoning_effort
-  - [ ] is_thinking=False 时所有协议均强制禁用
+  - [x] reasoning 体系保留 reasoning_effort
+  - [x] thinking 体系保留 thinking_enabled/mode
+  - [x] Anthropic payload 不出现 reasoning_effort
+  - [x] is_thinking=False 时所有协议均强制禁用
 
   **QA**:
   ```text
@@ -402,10 +402,10 @@ Max Concurrent: 4 (Wave 1)
     Evidence: .omo/evidence/task-5-reasoning-payload.txt
   ```
 
-  **Commit**: YES (group with T6/T7)
-  - Message: `feat(thinking): apply classification in provider payload building`
+  **Commit**: YES - commit 886cfa54 (grouped with T6)
+  - Message: `feat(thinking): integrate classification into provider payload building`
 
-- [ ] 6. codex 客户端模拟补齐
+- [x] 6. codex 客户端模拟补齐
 
   **What to do**:
   - 在 `custom.py` 中，当 `client_type == "codex-cli"` 时显式补齐当前体系的所有参数
@@ -419,14 +419,14 @@ Max Concurrent: 4 (Wave 1)
   **References**: `custom.py:33-83`, `custom.py:99-131`
 
   **Acceptance Criteria**:
-  - [ ] codex-cli + reasoning 体系: payload 含 reasoning_effort
-  - [ ] codex-cli + thinking 体系: payload 含 thinking_enabled
+  - [x] codex-cli + reasoning 体系: payload 含 reasoning_effort
+  - [x] codex-cli + thinking 体系: payload 含 thinking_enabled
 
   **QA**: codex 客户端补齐验证
 
-  **Commit**: YES (group with T5/T7)
+  **Commit**: YES - commit 886cfa54 (grouped with T5)
 
-- [ ] 7. 全局开关 + 默认值在请求处理中的应用
+- [x] 7. 全局开关 + 默认值在请求处理中的应用
 
   **What to do**:
   - 在 `main.py:_build_openai_kwargs()` 中集成全局开关逻辑
@@ -441,9 +441,9 @@ Max Concurrent: 4 (Wave 1)
   **References**: `main.py:69-70`, `main.py:1602-1672`
 
   **Acceptance Criteria**:
-  - [ ] 开关 ON 时默认值生效
-  - [ ] 开关 OFF 时无默认值
-  - [ ] 客户端显式参数优先
+  - [x] 开关 ON 时默认值生效
+  - [x] 开关 OFF 时无默认值
+  - [x] 客户端显式参数优先
 
   **QA**:
   ```text
@@ -453,9 +453,9 @@ Max Concurrent: 4 (Wave 1)
     Evidence: .omo/evidence/task-7-switch-behavior.txt
   ```
 
-  **Commit**: YES (group with T5/T6)
+  **Commit**: YES - commit 37439acc (group with T5/T6)
 
-- [ ] 8. Admin UI 全局配置弹框
+- [x] 8. Admin UI 全局配置弹框
 
   **What to do**:
   - "Tokenizer 规则" 按钮改名为 "全局配置"
@@ -476,14 +476,14 @@ Max Concurrent: 4 (Wave 1)
   **References**: `static/admin.html`, `admin.py`
 
   **Acceptance Criteria**:
-  - [ ] 弹框包含 reasoning_owned_by 多选框
-  - [ ] 弹框包含 thinking 全局开关
-  - [ ] 配置可保存到 DB
+  - [x] 弹框包含 reasoning_owned_by 多选框
+  - [x] 弹框包含 thinking 全局开关
+  - [x] 配置可保存到 DB
 
   **QA**: Playwright 操作弹框并验证
 
-  **Commit**: YES
-  - Message: `feat(admin): add global config dialog`
+  **Commit**: YES - commit 31f57c0e
+  - Message: `feat(admin): add global config dialog for thinking system`
 
 - [ ] 9. 单元测试
 
