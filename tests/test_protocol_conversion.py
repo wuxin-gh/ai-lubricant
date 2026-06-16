@@ -335,3 +335,58 @@ def test_base_chat_respects_disabled_flag():
     provider = _FakeStreamProvider(["data: [DONE]\n\n"])
     out = asyncio.run(_drain_chat(provider, stream_incomplete_error_enabled=False))
     assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
+
+
+def test_base_chat_reasoning_only_stream_completes():
+    """场景5：上游仅返回 reasoning_content（思考）+ [DONE] -> 视为真实输出，不抛异常。
+
+    base.py 中 has_real_output 的判定包含 delta.reasoning_content（line 394），
+    因此 thinking-only 流应被视为有真实生成，不能判定为不完整流。
+    """
+    provider = _FakeStreamProvider([
+        'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+    assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
+
+
+def test_base_chat_usage_tokens_only_stream_completes():
+    """场景6：上游无 content/tool_calls，但 usage.completion_tokens>0 + [DONE] -> 不抛异常。
+
+    usage 中存在 completion tokens 证明上游确实产生了生成，
+    _completion_tokens(full_usage) > 0 使不完整流条件不成立。
+    """
+    provider = _FakeStreamProvider([
+        'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+    assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
+
+
+def test_base_chat_tool_calls_only_stream_completes():
+    """场景7：上游仅返回 tool_calls + [DONE] -> 视为真实输出，不抛异常。
+
+    has_real_output 的判定包含 delta.tool_calls（line 395），tool-call-only 是合法生成。
+    """
+    provider = _FakeStreamProvider([
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+        '"type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+    assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
+
+
+def test_base_chat_raises_on_finish_reason_without_done():
+    """场景8：上游只发 finish_reason=stop（无 content、无 [DONE]）-> 抛 IncompleteStreamError。
+
+    terminator_only 同时覆盖 seen_finish_output / upstream_finish_reason，
+    即使没有 [DONE]，仅终止信号无真实输出也应判定为不完整流。
+    """
+    provider = _FakeStreamProvider([
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    ])
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_drain_chat(provider))
