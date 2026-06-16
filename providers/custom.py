@@ -1260,6 +1260,14 @@ class CustomProvider(BaseProvider):
         )
         kwargs.update(classified_params)
 
+        # Task 4: Remove cross-system params to prevent blind forwarding
+        if system == "thinking":
+            for key in REASONING_PARAM_KEYS:
+                kwargs.pop(key, None)
+        else:  # reasoning
+            for key in THINKING_PARAM_KEYS:
+                kwargs.pop(key, None)
+
         # Codex client simulation: explicitly fill all system params
         if self.client_preset == "codex-cli":
             if system == "reasoning":
