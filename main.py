@@ -1668,6 +1668,12 @@ def _build_openai_kwargs(body: dict) -> dict:
         val = body.get(key)
         if val is not None:
             kwargs[key] = val
+
+    # 全局思考开关：仅控制后续 provider 阶段是否填充 thinking/reasoning 默认值，
+    # 永不覆盖客户端显式传入的参数。final 的 thinking/reasoning 系统分类
+    # （依赖具体路由模型的 owned_by）在 provider 负载构建阶段完成（Task 5），
+    # 这里保持 system-agnostic，只把开关状态透传下去。
+    kwargs["_thinking_global_enabled"] = config.Config.get_thinking_global_enabled()
     return kwargs
 
 
