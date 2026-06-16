@@ -5002,7 +5002,8 @@ async function showAddAccount(name, preset=null) {
     }
     await api(`/admin/providers/${name}/accounts/add`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast(`账号 ${user} 已添加`, 'success');
-    await refreshProviderPage(name);
+    closeModal();
+    refreshProviderPage(name).catch(e => toast(`刷新失败: ${e.message}`, 'error'));
   });
 }
 
@@ -7473,8 +7474,13 @@ async function createCustomChannelFromPage() {
   }
   if (modelSaveError) toast(`渠道已创建，但模型列表保存失败: ${modelSaveError.message}`, 'error');
   else toast('自定义渠道已创建', 'success');
-  await refreshProvidersAndNav();
-  navTo(data.name);
+  try {
+    await refreshProvidersAndNav();
+    navTo(data.name);
+  } catch (e) {
+    toast(`刷新失败，请手动刷新页面: ${e.message}`, 'error');
+    navTo(data.name);
+  }
 }
 
 async function renderTestModelPage() {
