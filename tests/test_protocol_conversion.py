@@ -1,6 +1,11 @@
 from fastapi import HTTPException
 
-from message_utils import combine_messages, openai_messages_to_responses_payload
+from message_utils import (
+    combine_messages,
+    iter_sse_payloads,
+    openai_messages_to_responses_payload,
+    parse_sse_data_value,
+)
 from providers.custom import CustomProvider
 
 
@@ -221,3 +226,35 @@ def test_text_fallback_does_not_emit_python_list_repr():
     assert "hello" in combined
     assert "[image_url: https://example.com/a.png]" in combined
     assert latest == "hello\n[image_url: https://example.com/a.png]"
+
+
+def test_iter_sse_payloads_mixed_done_events():
+    json_then_done = (
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+        "data: done\n\n"
+    )
+    results = list(iter_sse_payloads(json_then_done))
+    assert results == [
+        {"choices": [{"delta": {"content": "hi"}}]},
+        "[DONE]",
+    ]
+
+    assert list(iter_sse_payloads("data: done\n\ndata: [DONE]\n\n")) == [
+        "[DONE]",
+        "[DONE]",
+    ]
+
+    assert list(iter_sse_payloads("data: done\n\n")) == ["[DONE]"]
+
+    assert list(iter_sse_payloads("data: [DONE]\n\n")) == ["[DONE]"]
+
+    assert list(iter_sse_payloads("data: not-json-content\n\n")) == []
+
+
+def test_parse_sse_data_value_done_markers():
+    assert parse_sse_data_value("done") == "[DONE]"
+    assert parse_sse_data_value("DONE") == "[DONE]"
+    assert parse_sse_data_value("Done") == "[DONE]"
+    assert parse_sse_data_value("[DONE]") == "[DONE]"
+    assert parse_sse_data_value("") is None
+    assert parse_sse_data_value('{"key": "value"}') == {"key": "value"}

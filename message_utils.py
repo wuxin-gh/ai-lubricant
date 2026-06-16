@@ -378,6 +378,8 @@ def parse_sse_data_value(data_text: str):
         return None
     if text.startswith("[DONE]"):
         return "[DONE]"
+    if text.strip().lower() == "done":
+        return "[DONE]"
     json_start = -1
     for char in ("{", "["):
         pos = text.find(char)
