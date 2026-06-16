@@ -1651,8 +1651,6 @@ def _build_openai_kwargs(body: dict) -> dict:
     }
     if kwargs["temperature"] is None:
         kwargs.pop("temperature")
-    if reasoning_effort is not None and str(reasoning_effort).strip() != "":
-        kwargs["reasoning_effort"] = reasoning_effort
     if thinking_budget is not None:
         kwargs["thinking_budget"] = thinking_budget
 

@@ -134,7 +134,7 @@ class CustomProvider(BaseProvider):
         "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
         "metadata", "service_tier", "container", "context_management", "mcp_servers",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
-        "reasoning_effort", "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
+        "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
         "thinking_budget", "auto_search", "research_mode", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "user", "stream_options",
         "prompt_cache_key", "client_metadata",
