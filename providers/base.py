@@ -362,27 +362,31 @@ class BaseProvider(ABC):
             # 调用渠道的流式实现
             try:
                 async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
-                    # 渠道 yield 空字典表示连接成功，此时才发送启动消息
+                    # 渠道 yield 空字典表示连接成功，但此时不发送 role_chunk。
+                    # 推迟到首个真实内容块再发送 role_chunk（见下方 fallback）。
+                    # 若上游为空流（只有连接标记 + 终止信号、无内容），IncompleteStreamError
+                    # 会在 _prime_stream_before_response 阶段、即向客户端发送任何字节之前抛出，
+                    # 从而让 _chat_with_retry 透明重试，避免重试后出现重复 role_chunk 损坏 SSE。
                     if isinstance(chunk, dict) and not chunk:
-                        if not role_sent:
-                            role_sent = True
-                            yield role_chunk
                         continue
-
-                    # 首个非空 chunk 时如果还没发过 role chunk（兜底），发送之
-                    if not role_sent:
-                        role_sent = True
-                        yield role_chunk
 
                     chunk_count += 1
                     if isinstance(chunk, str):
+                        # 预解析字符串块，判断本块是否带真实内容（content / reasoning / tool_calls）。
+                        # role_chunk 只在首个真实内容块之前发送（兜底）；纯终止块（[DONE] /
+                        # finish_reason / 仅 usage）不触发 role_chunk，从而空流时不会泄漏 role。
+                        chunk_has_real_content = False
+                        chunk_has_usage = False
+                        parsed_payload_count = 0
                         for payload in iter_sse_payloads(chunk):
+                            parsed_payload_count += 1
                             if payload == "[DONE]":
                                 seen_done_output = True
                             elif isinstance(payload, dict):
                                 if isinstance(payload.get("usage"), dict):
                                     full_usage = payload["usage"]
                                     seen_usage_output = True
+                                    chunk_has_usage = True
                                 for choice in payload.get("choices", []) or []:
                                     reason = choice.get("finish_reason")
                                     if reason:
@@ -395,7 +399,36 @@ class BaseProvider(ABC):
                                         or delta.get("tool_calls")
                                     ):
                                         has_real_output = True
-                        yield chunk
+                                        chunk_has_real_content = True
+                        # 在首个真实内容块之前发送 role_chunk（兜底）。
+                        # 纯终止块不触发 role_chunk；若仍处于空流且启用不完整流检测，则先消费终止块，
+                        # 让后续 IncompleteStreamError 在 priming 阶段透明重试。
+                        if chunk_has_real_content and not role_sent:
+                            role_sent = True
+                            yield role_chunk
+                        completion_token_count = 0
+                        if isinstance(full_usage, dict):
+                            for usage_key in ("completion_tokens", "output_tokens"):
+                                usage_value = full_usage.get(usage_key)
+                                if usage_value is None:
+                                    continue
+                                try:
+                                    completion_token_count = int(usage_value or 0)
+                                except (TypeError, ValueError):
+                                    completion_token_count = 0
+                                break
+                        suppress_terminal_before_role = (
+                            not role_sent
+                            and not has_real_output
+                            and completion_token_count <= 0
+                            and not chunk_has_real_content
+                            and not chunk_has_usage
+                            and parsed_payload_count > 0
+                            and kwargs.get("stream_incomplete_error_enabled", True)
+                        )
+                        if not suppress_terminal_before_role:
+                            # 字符串块本身按上游顺序透传（含 pure terminator / usage 块），保持历史行为不变。
+                            yield chunk
                         continue
 
                     chunk = self.format_channel_stream_chunk(chunk)
@@ -418,6 +451,11 @@ class BaseProvider(ABC):
                         # 收集并立即输出 usage 信息；收集用于日志/兜底，输出不等到流结束。
                         if usage:
                             full_usage = usage
+
+                        # 在第一个真实输出（thinking / tool_calls / content）之前发送 role_chunk（兜底）
+                        if (thinking or tool_calls or content) and not role_sent:
+                            role_sent = True
+                            yield role_chunk
 
                         if thinking:
                             if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:

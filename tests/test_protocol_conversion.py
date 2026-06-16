@@ -390,3 +390,162 @@ def test_base_chat_raises_on_finish_reason_without_done():
     ])
     with pytest.raises(IncompleteStreamError):
         asyncio.run(_drain_chat(provider))
+
+
+# ============ role_chunk 推迟到首个真实内容 (Task 8) ============
+
+
+def _is_role_chunk(piece):
+    """判断某个 yield 出来的 chunk 是否为 role-only 启动块（delta.role==assistant 且无 content）。"""
+    if not isinstance(piece, str):
+        return False
+    for payload in iter_sse_payloads(piece):
+        if not isinstance(payload, dict):
+            continue
+        for choice in payload.get("choices", []) or []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta, dict) and delta.get("role") == "assistant" and not delta.get("content"):
+                return True
+    return False
+
+
+class _ConnThenChunksProvider(_FakeStreamProvider):
+    """模拟 qwen.py 模式：先 yield {} 连接标记，再 yield 预置 chunk。"""
+
+    async def _do_stream_chat(self, model_id, messages, **kwargs):
+        yield {}
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _NoConnProvider(_FakeStreamProvider):
+    """模拟 custom.py / hhhl.py 模式：不发连接 {}，直到有真实内容才 yield。"""
+
+    async def _do_stream_chat(self, model_id, messages, **kwargs):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _QwenEmptyStreamProvider(_FakeStreamProvider):
+    """模拟 yield {} on connection provider 的空流：先 yield {} 连接标记，再 yield 终止信号。"""
+
+    async def _do_stream_chat(self, model_id, messages, **kwargs):
+        yield {}
+        yield "data: [DONE]\n\n"
+
+
+def test_task8_role_chunk_deferred_to_first_real_content():
+    """场景1：provider 先 yield {} 再发正常内容 + [DONE]。
+
+    断言 chat() 消费出的 SSE 块以 role-only 启动块开头（delta.role==assistant 且无 content），
+    随后才是 content 块。即 SSE 顺序保持不变：role 块仍在首个内容块之前。
+    """
+    provider = _ConnThenChunksProvider([
+        'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":" world"}}]}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+
+    str_chunks = [p for p in out if isinstance(p, str)]
+    assert str_chunks, "expected at least one SSE chunk"
+    # 首个 SSE 块必须是 role-only 启动块
+    assert _is_role_chunk(str_chunks[0]), f"first chunk is not a role chunk: {str_chunks[0]!r}"
+    # role 块只出现一次
+    assert sum(1 for c in str_chunks if _is_role_chunk(c)) == 1
+    # role 块之后才是 content
+    first_content_idx = next(i for i, c in enumerate(str_chunks) if '"content":"Hello"' in c)
+    role_idx = next(i for i, c in enumerate(str_chunks) if _is_role_chunk(c))
+    assert role_idx < first_content_idx, "role chunk must precede first content chunk"
+    joined = "".join(str_chunks)
+    assert "Hello" in joined and "world" in joined and "data: [DONE]" in joined
+
+
+def test_task8_no_role_chunk_leaks_before_empty_stream_raise():
+    """场景2：provider 先 yield {} 连接标记，随后只有终止信号、无内容。
+
+    断言 chat(stream=True) 抛 IncompleteStreamError，且在 raise 之前没有任何 role_chunk 被 yield，
+    且根本没有任何 SSE 字节泄漏到客户端（IncompleteStreamError 在 priming 阶段透明重试）。
+    """
+    provider = _QwenEmptyStreamProvider([])
+
+    collected = []
+
+    async def _collect():
+        async for piece in provider.chat(
+            "fake-model", [{"role": "user", "content": "hi"}], stream=True
+        ):
+            collected.append(piece)
+
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_collect())
+
+    assert not any(_is_role_chunk(p) for p in collected), (
+        f"role chunk leaked before empty-stream raise: {collected!r}"
+    )
+    # 真实 qwen 空流不应有任何 SSE 字符串块泄漏到客户端
+    assert not any(isinstance(p, str) for p in collected), (
+        f"no client-visible SSE bytes should leak before empty-stream raise: {collected!r}"
+    )
+
+
+def test_task8_done_string_empty_stream_no_role_leak():
+    """场景2b：provider 先 yield {}，再 yield 裸 [DONE] 字符串（无内容）。
+
+    这覆盖会透传 [DONE] 字符串的渠道。断言 chat(stream=True) 抛 IncompleteStreamError，
+    且在 raise 之前没有任何 role_chunk 被 yield（plan QA 场景2 的核心约束：
+    重试后不会出现重复 role）。[DONE] 终止符按历史行为透传，不构成 role 重复。
+    """
+    provider = _ConnThenChunksProvider(["data: [DONE]\n\n"])
+
+    collected = []
+
+    async def _collect():
+        async for piece in provider.chat(
+            "fake-model", [{"role": "user", "content": "hi"}], stream=True
+        ):
+            collected.append(piece)
+
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_collect())
+
+    assert not any(_is_role_chunk(p) for p in collected), (
+        f"role chunk leaked before empty-stream raise: {collected!r}"
+    )
+
+
+def test_task8_no_conn_marker_role_chunk_still_fires_on_first_content():
+    """场景3：custom.py / hhhl.py 模式（不发连接 {}，直到内容才 yield）。
+
+    断言 role_chunk 仍在首个真实内容块上触发（行为不变）。
+    """
+    provider = _NoConnProvider([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    out = asyncio.run(_drain_chat(provider))
+
+    str_chunks = [p for p in out if isinstance(p, str)]
+    assert str_chunks
+    assert _is_role_chunk(str_chunks[0]), f"first chunk is not a role chunk: {str_chunks[0]!r}"
+    assert sum(1 for c in str_chunks if _is_role_chunk(c)) == 1
+    joined = "".join(str_chunks)
+    assert "Hi" in joined and "data: [DONE]" in joined
+
+
+def test_task8_no_conn_marker_empty_stream_still_raises():
+    """场景3b：不发连接 {} 且空流（仅 [DONE]）-> 仍抛 IncompleteStreamError，无 role_chunk 泄漏。"""
+    provider = _NoConnProvider(["data: [DONE]\n\n"])
+
+    collected = []
+
+    async def _collect():
+        async for piece in provider.chat(
+            "fake-model", [{"role": "user", "content": "hi"}], stream=True
+        ):
+            collected.append(piece)
+
+    with pytest.raises(IncompleteStreamError):
+        asyncio.run(_collect())
+
+    assert not any(_is_role_chunk(p) for p in collected)

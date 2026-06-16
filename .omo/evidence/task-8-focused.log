@@ -1,0 +1,21 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.12.0, pytest-9.0.3, pluggy-1.6.0 -- C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe
+cachedir: .pytest_cache
+rootdir: D:\code\model-api\.worktrees\openai-done-handling
+configfile: pytest.ini
+plugins: anyio-4.13.0
+collecting ... collected 26 items / 21 deselected / 5 selected
+
+tests/test_protocol_conversion.py::test_task8_role_chunk_deferred_to_first_real_content PASSED [ 20%]
+tests/test_protocol_conversion.py::test_task8_no_role_chunk_leaks_before_empty_stream_raise PASSED [ 40%]
+tests/test_protocol_conversion.py::test_task8_done_string_empty_stream_no_role_leak PASSED [ 60%]
+tests/test_protocol_conversion.py::test_task8_no_conn_marker_role_chunk_still_fires_on_first_content PASSED [ 80%]
+tests/test_protocol_conversion.py::test_task8_no_conn_marker_empty_stream_still_raises PASSED [100%]
+
+============================== warnings summary ===============================
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\starlette\formparsers.py:12
+  C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\starlette\formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 5 passed, 21 deselected, 1 warning in 1.18s =================
