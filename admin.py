@@ -1105,6 +1105,48 @@ async def update_tokenizer_rules(data: dict, token: str = Header(None, alias="Au
     return {"ok": True, "rules": rules}
 
 
+@router.get("/config/thinking-global")
+async def get_thinking_global_config(token: str = Header(None, alias="Authorization")):
+    """获取推理思考全局配置"""
+    await _require_admin(token)
+    return {
+        "reasoning_owned_by": config.Config.get_reasoning_owned_by(),
+        "thinking_global_enabled": config.Config.get_thinking_global_enabled(),
+        "thinking_defaults": config.Config.get_thinking_defaults(),
+        "reasoning_defaults": config.Config.get_reasoning_defaults(),
+    }
+
+
+@router.put("/config/thinking-global")
+async def update_thinking_global_config(data: dict, token: str = Header(None, alias="Authorization")):
+    """更新推理思考全局配置（只能修改 reasoning_owned_by 和 thinking_global_enabled）"""
+    await _require_admin(token)
+    if "reasoning_owned_by" in data:
+        owned_by = data["reasoning_owned_by"]
+        if not isinstance(owned_by, list):
+            raise HTTPException(status_code=400, detail="reasoning_owned_by 必须是数组")
+        config.Config.set_reasoning_owned_by(owned_by)
+    if "thinking_global_enabled" in data:
+        enabled = data["thinking_global_enabled"]
+        if not isinstance(enabled, bool):
+            raise HTTPException(status_code=400, detail="thinking_global_enabled 必须是 boolean")
+        config.Config.set_thinking_global_enabled(enabled)
+    return {"ok": True}
+
+
+@router.get("/config/owned-by-list")
+async def get_owned_by_list(token: str = Header(None, alias="Authorization")):
+    """获取所有模型元数据的 owned_by 列表（去重）"""
+    await _require_admin(token)
+    models = await PostgresClient.list_model_metadata()
+    owned_by_set = set()
+    for m in models:
+        owned_by = (m.get("owned_by") or "").strip()
+        if owned_by:
+            owned_by_set.add(owned_by)
+    return {"owned_by": sorted(owned_by_set)}
+
+
 @router.put("/config/main/server")
 async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)

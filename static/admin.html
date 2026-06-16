@@ -5970,7 +5970,7 @@ async function renderModelMetadataPage() {
   document.getElementById('content').innerHTML = `
     <div style="display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:stretch;min-height:calc(100vh - 112px)">
       <div class="card mm-filter-card">
-        <div class="card-header"><h3>筛选</h3><button class="btn sm" onclick="showTokenizerRulesModal()">Tokenizer 规则</button></div>
+        <div class="card-header"><h3>筛选</h3><button class="btn sm" onclick="showGlobalConfigModal()">全局配置</button></div>
         <div class="card-body" style="display:flex;flex-direction:column;gap:14px">
           <div class="form-group" style="margin:0"><label>搜索</label><input id="mmSearch" placeholder="model_id / name / upstream" value="${escAttr(search)}" oninput="MM.search=this.value;MM.page=1;renderModelMetadataDebounced()"></div>
           <div class="form-group" style="margin:0">
@@ -6030,28 +6030,73 @@ function renderModelMetadataDebounced() {
   }, 120);
 }
 
-async function showTokenizerRulesModal() {
-  const data = await api('/admin/config/main/tokenizer-rules');
-  const rules = data.rules || [];
+async function showGlobalConfigModal() {
+  const [tokenizerData, thinkingData, ownedByData] = await Promise.all([
+    api('/admin/config/main/tokenizer-rules'),
+    api('/admin/config/thinking-global'),
+    api('/admin/config/owned-by-list')
+  ]);
+  const rules = tokenizerData.rules || [];
   const example = rules.length ? rules : [];
   const placeholder = JSON.stringify([
     {name:'业务 GPT 别名', enabled:true, pattern:'^gpt-5\\.5$', type:'chars', chars_per_token:2}
   ], null, 2);
+  const selectedOwnedBy = new Set(thinkingData.reasoning_owned_by || []);
+  const ownedByOptions = [...new Set([...(ownedByData.owned_by || []), ...selectedOwnedBy])].sort();
+  const ownedByHtml = ownedByOptions.map(v => `
+    <label style="display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);cursor:pointer">
+      <input type="checkbox" class="reasoning-owned-by-check" value="${escAttr(v)}" ${selectedOwnedBy.has(v) ? 'checked' : ''} style="width:auto">
+      <span style="font-family:var(--fontM);font-size:12px;color:var(--textH)">${esc(v)}</span>
+    </label>
+  `).join('') || '<div class="form-hint">暂无 owned_by 元数据，请先在模型元数据中配置。</div>';
   const html = `
-    <div class="form-hint" style="margin-bottom:8px">这里只保存自定义规则；内置默认规则不入库：OpenAI-like 使用 tiktoken:cl100k_base，最终兜底使用 chars:2。</div>
-    <textarea id="tokenizerRulesJson" rows="14" placeholder="${escAttr(placeholder)}" style="width:100%;font-family:var(--fontM);font-size:12px">${esc(JSON.stringify(example, null, 2))}</textarea>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>Tokenizer 规则</h4><span class="meta">可编辑</span></div>
+      <div class="form-hint" style="margin-bottom:8px">这里只保存自定义规则；内置默认规则不入库：OpenAI-like 使用 tiktoken:cl100k_base，最终兜底使用 chars:2。</div>
+      <textarea id="tokenizerRulesJson" rows="10" placeholder="${escAttr(placeholder)}" style="width:100%;font-family:var(--fontM);font-size:12px">${esc(JSON.stringify(example, null, 2))}</textarea>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>推理厂商 (reasoning_owned_by)</h4><span class="meta">多选</span></div>
+      <div id="reasoningOwnedByList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px">${ownedByHtml}</div>
+      <div class="form-hint">仅可从模型元数据已有 owned_by 值中选择。</div>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>思考体系全局开关</h4><span class="meta">thinking_global_enabled</span></div>
+      <label style="display:flex;align-items:center;gap:10px;cursor:pointer;width:max-content">
+        <span class="toggle"><input id="thinkingGlobalEnabled" type="checkbox" ${thinkingData.thinking_global_enabled ? 'checked' : ''}><span class="slider"></span></span>
+        <span>启用 thinking 参数体系</span>
+      </label>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>默认值展示区 (只读)</h4><span class="meta">read-only</span></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div class="form-group" style="margin:0"><label>thinking_defaults</label><textarea readonly rows="8" style="font-family:var(--fontM);font-size:12px">${esc(JSON.stringify(thinkingData.thinking_defaults || {}, null, 2))}</textarea></div>
+        <div class="form-group" style="margin:0"><label>reasoning_defaults</label><textarea readonly rows="8" style="font-family:var(--fontM);font-size:12px">${esc(JSON.stringify(thinkingData.reasoning_defaults || {}, null, 2))}</textarea></div>
+      </div>
+    </div>
   `;
-  openModal('Tokenizer 规则', html, async () => {
+  openModal('全局配置', html, async () => {
     let rules;
     try { rules = JSON.parse(document.getElementById('tokenizerRulesJson').value || '[]'); }
     catch(e) { throw new Error('Tokenizer 规则不是合法 JSON'); }
+    const reasoning_owned_by = Array.from(document.querySelectorAll('.reasoning-owned-by-check:checked')).map(x => x.value);
+    const thinking_global_enabled = !!document.getElementById('thinkingGlobalEnabled')?.checked;
     await api('/admin/config/main/tokenizer-rules', {
       method:'PUT',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({rules})
     });
-    toast('Tokenizer 规则已保存', 'success');
+    await api('/admin/config/thinking-global', {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({reasoning_owned_by, thinking_global_enabled})
+    });
+    toast('全局配置已保存', 'success');
   });
+}
+
+async function showTokenizerRulesModal() {
+  return showGlobalConfigModal();
 }
 
 function _metadataFormHtml(model, opts={}) {
