@@ -23,6 +23,60 @@ from message_utils import (
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 
 
+THINKING_PARAM_KEYS = (
+    "thinking_enabled",
+    "thinking_mode",
+    "auto_thinking",
+    "thinking_format",
+    "auto_search",
+)
+REASONING_PARAM_KEYS = ("reasoning_effort", "research_mode")
+
+
+def apply_thinking_system_params(
+    kwargs: dict,
+    *,
+    system: str,
+    is_thinking: bool,
+    global_enabled: bool,
+    thinking_defaults: dict,
+    reasoning_defaults: dict,
+) -> dict:
+    """Resolve pure thinking/reasoning payload params for one model.
+
+    Return contract: a new dict containing only keys from the active system (or only
+    disable keys when ``is_thinking`` is False). Callers should merge the returned
+    dict into the outgoing upstream payload after copying client kwargs.
+
+    Priority: is_thinking > global switch > client-provided params.
+    Client-provided explicit values are keys present in ``kwargs`` with non-None
+    values; they override defaults. ``global_enabled=False`` disables default
+    filling but does not remove explicit client values for the active system.
+    """
+    if is_thinking is False:
+        if system == "reasoning":
+            return {}
+        return {
+            "thinking_enabled": False,
+            "thinking_mode": "Fast",
+            "auto_thinking": False,
+        }
+
+    if system == "reasoning":
+        return _resolve_system_params(kwargs, REASONING_PARAM_KEYS, reasoning_defaults, global_enabled)
+    return _resolve_system_params(kwargs, THINKING_PARAM_KEYS, thinking_defaults, global_enabled)
+
+
+def _resolve_system_params(kwargs: dict, keys: tuple[str, ...], defaults: dict, global_enabled: bool) -> dict:
+    resolved = {}
+    for key in keys:
+        if key in kwargs and kwargs[key] is not None:
+            resolved[key] = kwargs[key]
+        elif global_enabled and defaults.get(key) is not None:
+            resolved[key] = defaults[key]
+    return resolved
+
+
 class CustomProvider(BaseProvider):
     """User-defined compatible provider."""
 
