@@ -96,24 +96,3 @@ def test_freeze_policy_from_cooldown_429_plus_error():
     assert exc_rule[0]["value"] == ""
     assert exc_rule[0]["freeze_mode"] == "fixed_duration"
     assert exc_rule[0]["freeze_seconds"] == 60
-
-
-def test_freeze_policy_from_cooldown_modelscope_error_produces_header_rules():
-    result = PostgresClient._freeze_policy_from_cooldown("modelscope", {"error": "60"})
-
-    assert result["enabled"] is True
-    rules = result["rules"]
-
-    exc_rules = [r for r in rules if r["condition"] == "exception"]
-    assert len(exc_rules) == 1
-    assert exc_rules[0]["freeze_mode"] == "fixed_duration"
-    assert exc_rules[0]["freeze_seconds"] == 60
-
-    header_rules = [r for r in rules if r["condition"] == "headers"]
-    assert len(header_rules) == 2
-
-    header_keys = {r["key"] for r in header_rules}
-    assert "modelscope-ratelimit-requests-remaining" in header_keys
-    assert "modelscope-ratelimit-model-requests-remaining" in header_keys
-
-    assert len(rules) == 3

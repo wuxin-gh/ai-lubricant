@@ -138,7 +138,6 @@ flowchart LR
 | `gemini` | `GeminiProvider` | `gemini_webapi` | Cookie 驱动的 Gemini Web 客户端、模型列表、提示词构造、会话清理。 |
 | `tabbit` | `TabbitProvider` | `https://web.tabbit-ai.com` | OAuth 类凭据、Token 持久化、模型别名、聊天会话创建。 |
 | `custom` | `CustomProvider` | 可配置 OpenAI/Anthropic API | 可配置 base URL、路径、协议、请求头、模型抓取、健康检查、余额检查。 |
-| `modelscope` | `ModelScopeProvider` | 继承 `CustomProvider` | 增加 Redis 配额追踪和响应头配额同步。 |
 
 自定义渠道常见配置：
 
@@ -217,7 +216,6 @@ flowchart LR
 
 - `_chat_with_retry` 使用 Provider 自身 `retry_count` 或全局 `retry.max_retries`。
 - HTTP 429 会切换账号，并对失败账号设置冷却。
-- ModelScope 404 也会尝试切换账号。
 - retry path 会记录 provider、account、routed model、状态、错误、首 token 时间、上游响应头和部分请求/响应体。
 
 ## 9. 配置和存储
@@ -353,7 +351,6 @@ Redis 用途：
 |-- providers/
 |   |-- base.py              # Provider 契约和统一 chat 输出
 |   |-- custom.py            # 可配置 OpenAI/Anthropic 渠道
-|   |-- modelscope.py        # 带配额追踪的 CustomProvider
 |   |-- qwen.py
 |   |-- xiaomi.py
 |   |-- eaichat.py

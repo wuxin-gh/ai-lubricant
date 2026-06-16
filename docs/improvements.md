@@ -62,14 +62,14 @@
    新增 Provider 时容易遗漏鉴权、模型列表、流式输出、限流钩子、日志回调等契约。建议提供一个最小模板。
 
 
-## ModelScope / Custom 渠道配额显示优化方案
+## Custom 渠道配额显示优化方案
 
 ### 现状与问题
 
-1. **命名混淆**：modelscope.py 配置字段 	pm_limit 实际语义为"每日请求次数上限"（daily request limit），与 Token Per Minute 完全无关，管理端显示"TPM"造成理解偏差。
-2. **health_check() 偷跑额度**：custom.py::health_check() 为验证可用性向上游发送 max_tokens=1 的真实请求，ModelScope 等按次计费渠道会因此消耗每日配额，但请求未走正常 
+1. **命名混淆**：部分配置字段 	pm_limit 实际语义为"每日请求次数上限"（daily request limit），与 Token Per Minute 完全无关，管理端显示"TPM"造成理解偏差。
+2. **health_check() 偷跑额度**：custom.py::health_check() 为验证可用性向上游发送 max_tokens=1 的真实请求，按次计费渠道会因此消耗每日配额，但请求未走正常
 ecord_message() 流程，配额计数与实际不一致。
-3. **配额更新强依赖响应头**：CountQuota.update_from_headers() 仅在收到上游 modelscope-ratelimit-* 响应头时才刷新 Redis，若上游未返回或请求失败，配额数据长期陈旧。
+3. **配额更新强依赖响应头**：CountQuota.update_from_headers() 仅在收到上游限流响应头时才刷新 Redis，若上游未返回或请求失败，配额数据长期陈旧。
 4. **多实例不一致**：Redis 不可用时降级为内存，多实例部署下各实例独立计数，管理端看到的"每日剩余"在不同节点上完全不同。
 5. **前端缺少来源标识**：管理端账号卡片显示 每日剩余 123/2000，但无法区分该数字来自上游响应头、本地计数还是默认值。
 
@@ -77,16 +77,16 @@ ecord_message() 流程，配额计数与实际不一致。
 
 #### 1. 配置层统一命名（已部分修复）
 
-- modelscope.py 优先读取 daily_request_limit，同时保留 	pm_limit 兼容旧配置。
+- 优先读取 daily_request_limit，同时保留 	pm_limit 兼容旧配置。
 - per_model_limit 从配置读取，不再硬编码 500。
 - 前端隐藏式字段：配置编辑时根据渠道类型动态展示 每日请求上限 / 单模型上限，不再使用 	pm_limit 标签。
 
-#### 2. health_check() 改造（Custom / ModelScope）
+#### 2. health_check() 改造（Custom）
 
 - **方案 A**：health_check() 增加 dry_run 参数，默认不发送真实聊天请求，仅请求模型列表或专用 health endpoint。
 - **方案 B**：若必须发真实请求，请求完成后显式调用 
 ecord_message() 并同步配额，确保额度消耗被计数。
-- 对 ModelScope 渠道，建议优先使用 /v1/models 接口做可用性探测，避免消耗聊天配额。
+- 对按次计费的 Custom 渠道，建议优先使用 /v1/models 接口做可用性探测，避免消耗聊天配额。
 
 #### 3. 配额数据增加来源与有效期
 
@@ -104,7 +104,7 @@ ecord_message() 并同步配额，确保额度消耗被计数。
 
 #### 5. 手动刷新配额按钮
 
-- 在管理端 ModelScope / Custom 渠道账号卡片增加"刷新配额"按钮。
+- 在管理端 Custom 渠道账号卡片增加"刷新配额"按钮。
 - 点击后调用新接口 POST /providers/{name}/accounts/{username}/refresh-quota，触发一次带响应头的请求并更新 CountQuota。
 - 前端即时刷新显示，无需等待下一次真实请求。
 

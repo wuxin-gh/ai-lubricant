@@ -5,7 +5,7 @@ Model API 是一个多渠道、多协议的模型代理平台。平台对外提�
 ## 核心能力
 
 - **统一 API 入口**：支持 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/models` 等常见接口。
-- **多渠道接入**：内置 Qwen、Xiaomi、EaiChat、Jiekou、Zenmux、Puter、Gemini、Tabbit、ModelScope、Kimi AI 等渠道，并支持自定义 OpenAI / Anthropic / Responses 兼容渠道。
+- **多渠道接入**：内置 Qwen、Xiaomi、EaiChat、Jiekou、Zenmux、Puter、Gemini、Tabbit、Kimi AI 等渠道，并支持自定义 OpenAI / Anthropic / Responses 兼容渠道。
 - **模型路由**：可将对外模型名路由到指定 provider、账号和上游模型 ID，支持模型组与多账号调度。
 - **账号池与重试**：按渠道维护账号池，支持账号级限流、异常冷却、全局重试次数和渠道级重试次数。
 - **API Key 管理**：可启用 API Key 鉴权，并配置模型、渠道和速率限制。

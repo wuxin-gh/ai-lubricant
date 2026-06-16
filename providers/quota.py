@@ -65,7 +65,7 @@ class WindowQuota(QuotaTracker):
 
     def __init__(
         self,
-        provider_name: str = "modelscope",
+        provider_name: str = "default",
         username: str = "",
         redis_getter: Callable | None = None,
     ):
@@ -135,31 +135,6 @@ class WindowQuota(QuotaTracker):
     async def update_from_headers(self, headers: dict, model_id: str | None = None) -> None:
         headers_lower = {k.lower(): v for k, v in (headers or {}).items()}
 
-        # ModelScope 专用头
-        daily_remaining = self._to_int(headers_lower.get("modelscope-ratelimit-requests-remaining"))
-        daily_limit = self._to_int(headers_lower.get("modelscope-ratelimit-requests-limit"))
-        model_remaining = self._to_int(headers_lower.get("modelscope-ratelimit-model-requests-remaining"))
-        model_limit = self._to_int(headers_lower.get("modelscope-ratelimit-model-requests-limit"))
-
-        now = int(time.time())
-
-        if daily_limit is not None or daily_remaining is not None:
-            dim = self.register_dimension("requests_daily", window_seconds=0, limit=daily_limit or 0)
-            if daily_remaining is not None:
-                dim.remaining = daily_remaining
-                dim.used = max(0, dim.limit - daily_remaining) if dim.limit > 0 else 0
-            dim.source = "headers"
-            dim.updated_at = now
-
-        if model_id and (model_limit is not None or model_remaining is not None):
-            dim_name = f"requests_daily_model:{model_id}"
-            dim = self.register_dimension(dim_name, window_seconds=0, limit=model_limit or 0)
-            if model_remaining is not None:
-                dim.remaining = model_remaining
-                dim.used = max(0, dim.limit - model_remaining) if dim.limit > 0 else 0
-            dim.source = "headers"
-            dim.updated_at = now
-
         # 通用 x-ratelimit 头（OpenAI 格式）
         x_req_remaining = self._to_int(headers_lower.get("x-ratelimit-remaining-requests"))
         x_req_limit = self._to_int(headers_lower.get("x-ratelimit-limit-requests"))
@@ -198,7 +173,7 @@ class CountQuota(QuotaTracker):
         self,
         daily_limit=2000,
         per_model_limit=500,
-        provider_name: str = "modelscope",
+        provider_name: str = "default",
         username: str = "",
         redis_getter: Callable | None = None,
     ):

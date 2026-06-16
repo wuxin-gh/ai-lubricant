@@ -865,7 +865,6 @@ class PostgresClient:
         - seconds > 0   -> ``fixed_duration`` (freeze_seconds=seconds)
         - seconds == 0 or invalid -> skipped
         - If no valid rule exists, fall back to the default policy.
-        - For ``modelscope``, append two header exhaustion rules.
         """
         def _to_freeze_secs(seconds: int):
             if seconds == -2:
@@ -928,19 +927,6 @@ class PostgresClient:
                     "freeze_mode": mode,
                     "freeze_seconds": freeze_secs,
                 })
-
-        # modelscope: append header exhaustion rules after all cooldown rules
-        if str(provider_name or "").strip().lower() == "modelscope":
-            if not rules:
-                rules = list(cls._default_freeze_policy().get("rules", []))
-            existing_keys = {r["key"] for r in rules if r.get("condition") == "headers"}
-            ms_header_rules = [
-                {"condition": "headers", "key": "modelscope-ratelimit-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_daily", "freeze_seconds": 0},
-                {"condition": "headers", "key": "modelscope-ratelimit-model-requests-remaining", "operator": "<=", "value": "0", "freeze_mode": "account_model_daily", "freeze_seconds": 0},
-            ]
-            for hr in ms_header_rules:
-                if hr["key"] not in existing_keys:
-                    rules.append(hr)
 
         if not rules:
             return cls._default_freeze_policy()

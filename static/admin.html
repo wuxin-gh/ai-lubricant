@@ -1837,36 +1837,6 @@ function buildBuiltinChannelConfig(name, p, ctx) {
   </div></div>`;
 }
 
-function buildModelscopeChannelConfig(name, p, ctx) {
-  const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
-  return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
-    <div style="display:flex;align-items:center;gap:8px">
-      ${channelDeleteButton(name, p)}
-      <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
-      ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
-      <span style="font-size:12px">${p.enabled?'启用':'禁用'}</span>
-    </div>
-  </div><div class="card-body provider-summary-grid single">
-    <div class="kv-col">
-      <span class="key">渠道备注</span>
-      <span class="val">${esc(p.remark || '-')}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">协议 / 地址</span>
-      <span class="val">${p.protocol ? `${esc(p.protocol)} · ${esc(p.base_url || '')}` : '-'}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">账号状态</span>
-      <span class="val">${okAccounts}/${enabledAccounts} 可用 ${initFailed ? '<span class="status-badge err" style="margin-left:8px">初始化失败</span>' : ''}</span>
-    </div>
-    <div class="kv-col">
-      <span class="key">每日请求限额 (RPM)</span>
-      <span class="val" style="font-family:var(--fontM);font-weight:600;color:var(--blue)">2000</span>
-      <div style="font-size:11px;color:var(--text2);margin-top:2px">每账号每日请求硬编码限制</div>
-    </div>
-  </div></div>`;
-}
-
 function buildCustomChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
   return `<div class="card"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>

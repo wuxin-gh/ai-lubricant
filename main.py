@@ -17,7 +17,7 @@ from loguru import logger
 import config
 import model_metadata
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
@@ -136,7 +136,6 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("puter", PuterProvider)
     ModelClientPool.register_provider("gemini", GeminiProvider)
     ModelClientPool.register_provider("tabbit", TabbitProvider)
-    ModelClientPool.register_provider("modelscope", ModelScopeProvider)
     ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
     ModelClientPool.register_provider("hhhl", HhhlProvider)
     ModelClientPool.register_provider("cloudflare", CloudflareProvider)
@@ -187,7 +186,7 @@ async def lifespan(_app: FastAPI):
     })
 
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "modelscope", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
