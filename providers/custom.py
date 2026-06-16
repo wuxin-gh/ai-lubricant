@@ -1237,6 +1237,44 @@ class CustomProvider(BaseProvider):
         raise ValueError(f"unsupported protocol endpoint: {endpoint}")
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        # Task 5+6: Apply thinking system classification before building payload
+        from config import Config
+        from model_metadata import get_model_metadata
+        from message_utils import classify_thinking_system
+        
+        metadata = get_model_metadata(model_id)
+        owned_by = metadata.get("owned_by") if metadata else None
+        is_thinking = metadata.get("is_thinking", True) if metadata else True
+        reasoning_owned_by = Config.get_reasoning_owned_by()
+        system = classify_thinking_system(owned_by, reasoning_owned_by)
+        
+        # Apply system classification: merge active-system params into kwargs
+        global_enabled = kwargs.get("_thinking_global_enabled", True)
+        thinking_defaults = Config.get_thinking_defaults()
+        reasoning_defaults = Config.get_reasoning_defaults()
+        
+        classified_params = apply_thinking_system_params(
+            kwargs,
+            system=system,
+            is_thinking=is_thinking,
+            global_enabled=global_enabled,
+            thinking_defaults=thinking_defaults,
+            reasoning_defaults=reasoning_defaults,
+        )
+        kwargs.update(classified_params)
+        
+        # Task 6: codex client simulation - explicitly fill all system params
+        client_type = kwargs.get("client_type")
+        if client_type == "codex-cli":
+            if system == "reasoning":
+                for key in REASONING_PARAM_KEYS:
+                    if key not in kwargs or kwargs[key] is None:
+                        kwargs[key] = reasoning_defaults.get(key)
+            else:  # thinking
+                for key in THINKING_PARAM_KEYS:
+                    if key not in kwargs or kwargs[key] is None:
+                        kwargs[key] = thinking_defaults.get(key)
+        
         payload = {
             "model": self._upstream_model_id(model_id),
             "messages": messages,
