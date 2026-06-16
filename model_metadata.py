@@ -23,6 +23,7 @@ FALLBACK_DEFAULT_MODEL_METADATA = {
     "function_calling": False,
     "auto_search": False,
     "auto_thinking": False,
+    "is_thinking": True,
     "capabilities": {},
 }
 
@@ -282,6 +283,7 @@ def normalize_openrouter_model(item: dict) -> dict:
         "function_calling": function_calling,
         "auto_search": False,
         "auto_thinking": "reasoning" in supported or "include_reasoning" in supported,
+        "is_thinking": "reasoning" in supported or "include_reasoning" in supported,
         "capabilities": {},
     }
 
@@ -342,5 +344,6 @@ def normalize_modelsdev_model(provider_key: str, item: dict) -> dict:
         "function_calling": bool(item.get("tool_call")),
         "auto_search": False,
         "auto_thinking": bool(item.get("reasoning")),
+        "is_thinking": bool(item.get("reasoning")),
         "capabilities": {},
     }
