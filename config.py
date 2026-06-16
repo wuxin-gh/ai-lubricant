@@ -406,7 +406,7 @@ class Config:
         config = cls._load().get("redis", {})
         return {
             "prefix_key": config.get("prefix_key", "marsview"),
-            "host": config.get("host") or os.getenv("REDIS_HOST", "10.31.2.56" if not cls.is_debug() else "nas.21497624.xyz"),
+            "host": config.get("host") or os.getenv("REDIS_HOST", "10.31.2.56"),
             "port": config.get("port") if config.get("port") is not None else int(os.getenv("REDIS_PORT", 6479)),
             "db": config.get("db") if config.get("db") is not None else int(os.getenv("REDIS_DB", 8)),
             "decode_responses": config.get("decode_responses", True),
@@ -431,5 +431,5 @@ class Config:
 # 兼容旧代码
 is_debug = Config.is_debug()
 redis = Config.get_redis_config()
-tool_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14828" if is_debug else "http://10.31.2.56:14828")
-notice_url = os.getenv("TOOL_URL", "http://nas.21497624.xyz:14827" if is_debug else "http://10.31.2.56:14827")
+tool_url = os.getenv("TOOL_URL", "http://10.31.2.56:14828")
+notice_url = os.getenv("TOOL_URL", "http://10.31.2.56:14827")
