@@ -19,8 +19,64 @@ from message_utils import (
     responses_usage_to_openai_usage,
     iter_sse_payloads,
     _merge_tool_calls,
+    classify_thinking_system,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
+from config import Config
+
+
+THINKING_PARAM_KEYS = (
+    "thinking_enabled",
+    "thinking_mode",
+    "auto_thinking",
+    "thinking_format",
+    "auto_search",
+)
+REASONING_PARAM_KEYS = ("reasoning_effort", "research_mode")
+
+
+def apply_thinking_system_params(
+    kwargs: dict,
+    *,
+    system: str,
+    is_thinking: bool,
+    global_enabled: bool,
+    thinking_defaults: dict,
+    reasoning_defaults: dict,
+) -> dict:
+    """Resolve pure thinking/reasoning payload params for one model.
+
+    Return contract: a new dict containing only keys from the active system (or only
+    disable keys when ``is_thinking`` is False). Callers should merge the returned
+    dict into the outgoing upstream payload after copying client kwargs.
+
+    Priority: is_thinking > global switch > client-provided params.
+    Client-provided explicit values are keys present in ``kwargs`` with non-None
+    values; they override defaults. ``global_enabled=False`` disables default
+    filling but does not remove explicit client values for the active system.
+    """
+    if is_thinking is False:
+        if system == "reasoning":
+            return {}
+        return {
+            "thinking_enabled": False,
+            "thinking_mode": "Fast",
+            "auto_thinking": False,
+        }
+
+    if system == "reasoning":
+        return _resolve_system_params(kwargs, REASONING_PARAM_KEYS, reasoning_defaults, global_enabled)
+    return _resolve_system_params(kwargs, THINKING_PARAM_KEYS, thinking_defaults, global_enabled)
+
+
+def _resolve_system_params(kwargs: dict, keys: tuple[str, ...], defaults: dict, global_enabled: bool) -> dict:
+    resolved = {}
+    for key in keys:
+        if key in kwargs and kwargs[key] is not None:
+            resolved[key] = kwargs[key]
+        elif global_enabled and defaults.get(key) is not None:
+            resolved[key] = defaults[key]
+    return resolved
 
 
 class CustomProvider(BaseProvider):
@@ -134,8 +190,8 @@ class CustomProvider(BaseProvider):
         "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
         "metadata", "service_tier", "container", "context_management", "mcp_servers",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
-        "reasoning_effort", "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
-        "thinking_budget", "auto_search", "research_mode", "parallel_tool_calls", "store", "include",
+        "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
+        "thinking_budget", "auto_search", "reasoning_effort", "research_mode", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "user", "stream_options",
         "prompt_cache_key", "client_metadata",
     )
@@ -1183,6 +1239,48 @@ class CustomProvider(BaseProvider):
         raise ValueError(f"unsupported protocol endpoint: {endpoint}")
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
+        # Task 5+6: Apply thinking system classification before building payload
+        model_info = kwargs.get("model_info") or {}
+        if not model_info:
+            from rate_limiter import ModelClientPool
+            model_info = ModelClientPool.get_model_info(model_id) or {}
+
+        owned_by = model_info.get("owned_by", "custom")
+        is_thinking = model_info.get("is_thinking", True)
+        system = classify_thinking_system(owned_by, Config.get_reasoning_owned_by())
+
+        # Apply system classification: merge active-system params into kwargs
+        classified_params = apply_thinking_system_params(
+            kwargs,
+            system=system,
+            is_thinking=is_thinking,
+            global_enabled=Config.get_thinking_global_enabled(),
+            thinking_defaults=Config.get_thinking_defaults(),
+            reasoning_defaults=Config.get_reasoning_defaults(),
+        )
+        kwargs.update(classified_params)
+
+        # Task 4: Remove cross-system params to prevent blind forwarding
+        if system == "thinking":
+            for key in REASONING_PARAM_KEYS:
+                kwargs.pop(key, None)
+        else:  # reasoning
+            for key in THINKING_PARAM_KEYS:
+                kwargs.pop(key, None)
+
+        # Codex client simulation: explicitly fill all system params
+        if self.client_preset == "codex-cli":
+            if system == "reasoning":
+                defaults = Config.get_reasoning_defaults()
+                for key in REASONING_PARAM_KEYS:
+                    if key not in kwargs or kwargs[key] is None:
+                        kwargs[key] = defaults.get(key)
+            else:  # thinking
+                defaults = Config.get_thinking_defaults()
+                for key in THINKING_PARAM_KEYS:
+                    if key not in kwargs or kwargs[key] is None:
+                        kwargs[key] = defaults.get(key)
+
         payload = {
             "model": self._upstream_model_id(model_id),
             "messages": messages,

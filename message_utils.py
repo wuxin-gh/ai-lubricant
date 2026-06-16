@@ -707,6 +707,38 @@ def derive_auto_thinking_from_mode(mode: str) -> bool:
     return mode.lower() == "auto"
 
 
+# ──────────────────────────────────────────────
+# 思考体系分类（thinking vs reasoning）
+# ──────────────────────────────────────────────
+
+def classify_thinking_system(owned_by: Optional[str], reasoning_owned_by: list[str]) -> str:
+    """将模型按 owned_by 归类为 "reasoning" 或 "thinking" 体系。
+
+    使用 EXACT（精确）+ 大小写不敏感匹配，而非子串匹配。
+    例如 owned_by="openai" 命中 "openai"，但 owned_by="openai-proxy" 不命中 "openai"。
+
+    Args:
+        owned_by: 模型归属方标识（可能为 None / 空字符串）。
+        reasoning_owned_by: 归入 reasoning 体系的 owned_by 列表
+            （由 Config.get_reasoning_owned_by() 提供，默认 ["openai", "deepseek", "google"]）。
+
+    Returns:
+        "reasoning" 若 owned_by 精确（大小写不敏感）命中列表，否则 "thinking"。
+        owned_by 为 None / 空 -> "thinking"。
+    """
+    if not owned_by:
+        return "thinking"
+    normalized = owned_by.strip().lower()
+    if not normalized:
+        return "thinking"
+    candidates = {
+        str(item).strip().lower()
+        for item in (reasoning_owned_by or [])
+        if str(item).strip()
+    }
+    return "reasoning" if normalized in candidates else "thinking"
+
+
 def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
     """将 OpenAI 格式响应转换为 Anthropic Messages API 格式"""
     choice_list = openai_resp.get("choices") or [{}]

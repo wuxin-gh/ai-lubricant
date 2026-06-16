@@ -250,6 +250,48 @@ class Config:
             "markers": raw.get("markers", defaults["markers"]),
         }
 
+    # ==================== Reasoning & Thinking ====================
+    @classmethod
+    def get_reasoning_owned_by(cls) -> list[str]:
+        return cls._load().get("reasoning", {}).get("owned_by", ["openai", "deepseek", "google"])
+
+    @classmethod
+    def set_reasoning_owned_by(cls, value: list[str]) -> None:
+        config = cls._load()
+        reasoning = dict(config.get("reasoning", {}))
+        reasoning["owned_by"] = value
+        config["reasoning"] = reasoning
+        CONFIG_STORE.write_main(config)
+
+    @classmethod
+    def get_thinking_defaults(cls) -> dict:
+        return {
+            "thinking_mode": "Fast",
+            "thinking_enabled": False,
+            "auto_thinking": False,
+            "thinking_format": "summary",
+            "auto_search": False,
+        }
+
+    @classmethod
+    def get_reasoning_defaults(cls) -> dict:
+        return {
+            "reasoning_effort": "xhigh",
+            "research_mode": "normal",
+        }
+
+    @classmethod
+    def get_thinking_global_enabled(cls) -> bool:
+        return cls._load().get("reasoning", {}).get("thinking_global_enabled", True)
+
+    @classmethod
+    def set_thinking_global_enabled(cls, value: bool) -> None:
+        config = cls._load()
+        reasoning = dict(config.get("reasoning", {}))
+        reasoning["thinking_global_enabled"] = value
+        config["reasoning"] = reasoning
+        CONFIG_STORE.write_main(config)
+
     # ==================== Providers ====================
     @classmethod
     async def get_providers(cls) -> dict:
