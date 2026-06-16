@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 import config
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy, validate_freeze_policy
-from providers import CustomProvider, ModelScopeProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
+from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
@@ -800,7 +800,6 @@ async def _load_provider_runtime(name: str, cfg: dict):
 def _get_provider_class(name: str):
     """根据渠道名称获取对应的 Provider 类"""
     mapping = {
-        "modelscope": ModelScopeProvider,
         "kimi-ai": KimiAiProvider,
         "hhhl": HhhlProvider,
         "cloudflare": CloudflareProvider,
@@ -1490,7 +1489,7 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 不能引用其他模型组: {', '.join(nested)}")
         strategy_raw = group.get("selection_strategy")
         if strategy_raw is not None and strategy_raw not in config.SELECTION_STRATEGIES:
-            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 {', '.join(config.SELECTION_STRATEGIES)}")
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 sequential / random_member / random_all")
         _sanitize_model_group_provider_filters(group, provider_names, group_name)
         _normalize_key_scope(group, api_keys)
 
@@ -1823,6 +1822,64 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
     return response
 
 
+async def _get_account_model_cooldowns(provider_name: str, username: str) -> list[dict]:
+    """查询账号在各模型上的冷却状态；返回 list[dict] 每项含 model/remaining/until/reason。"""
+    redis = RedisLimitBackend.redis()
+    if redis is None:
+        return []
+    pattern = f"limit:cooldown:{provider_name}:{username}:model:*"
+    try:
+        scan_method = getattr(redis, "scan_iter", None)
+        if scan_method:
+            keys_iter = scan_method(match=pattern)
+            keys = []
+            if hasattr(keys_iter, "__aiter__"):
+                async for key in keys_iter:
+                    keys.append(key)
+            else:
+                keys = list(keys_iter)
+        else:
+            keys_fn = getattr(redis, "keys", None)
+            if keys_fn is None:
+                return []
+            keys = keys_fn(pattern)
+            if inspect.isawaitable(keys):
+                keys = await keys
+
+        now = time.time()
+        result = []
+        for key in keys:
+            if isinstance(key, bytes):
+                key = key.decode("utf-8", errors="replace")
+            key_str = str(key)
+            prefix = f"limit:cooldown:{provider_name}:{username}:model:"
+            if not key_str.startswith(prefix):
+                continue
+            model_id = key_str[len(prefix):]
+            if not model_id:
+                continue
+
+            ttl = await redis.ttl(key)
+            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
+            if remaining <= 0:
+                continue
+
+            raw_reason = await redis.get(key)
+            if isinstance(raw_reason, bytes):
+                raw_reason = raw_reason.decode("utf-8", errors="replace")
+            reason = str(raw_reason or "")
+
+            result.append({
+                "model": model_id,
+                "remaining": remaining,
+                "until": int(now + remaining),
+                "reason": reason,
+            })
+        return result
+    except Exception:
+        return []
+
+
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     pool = ModelClientPool.get_provider_pool(name)
     accounts = []
@@ -1854,7 +1911,17 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         else:
             client._cooldown_until = 0
             client.cooldown_reason = ""
-        in_cooldown = cooldown_remaining > 0
+        account_cooldown = cooldown_remaining > 0
+        model_cooldowns = await _get_account_model_cooldowns(name, client.username)
+        has_model_cooldown = bool(model_cooldowns)
+        if account_cooldown and has_model_cooldown:
+            cooldown_scope = "mixed"
+        elif account_cooldown:
+            cooldown_scope = "account"
+        elif has_model_cooldown:
+            cooldown_scope = "model"
+        else:
+            cooldown_scope = "none"
 
         quota_snapshot = {}
         get_quota_snapshot = getattr(client.provider, "get_quota_snapshot", None)
@@ -1899,10 +1966,12 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "disable_reason": client.disable_reason,
             "priority": client.priority,
             "weight": client.weight,
-            "cooldown": in_cooldown,
-            "cooldown_reason": cooldown_reason if in_cooldown else "",
-            "cooldown_remaining": cooldown_remaining if in_cooldown else 0,
-            "cooldown_until": int(now + cooldown_remaining) if in_cooldown else 0,
+            "cooldown": account_cooldown or has_model_cooldown,
+            "cooldown_reason": cooldown_reason if account_cooldown else "",
+            "cooldown_remaining": cooldown_remaining if account_cooldown else 0,
+            "cooldown_until": int(now + cooldown_remaining) if account_cooldown else 0,
+            "cooldown_scope": cooldown_scope,
+            "model_cooldowns": model_cooldowns,
             "daily_requests_remaining": daily_requests_remaining,
             "daily_requests_limit": daily_requests_limit,
             "model_daily_remaining": model_daily_remaining,
@@ -1944,16 +2013,24 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
                 "cooldown": False,
                 "cooldown_reason": "",
                 "cooldown_remaining": 0,
+                "cooldown_scope": "none",
+                "model_cooldowns": [],
             })
     return accounts
 
 
-def _provider_summary_response(name: str, cfg: dict) -> dict:
+async def _provider_summary_response(name: str, cfg: dict) -> dict:
     pool = ModelClientPool.get_provider_pool(name)
     clients = pool.clients if pool else []
     accounts_cfg = cfg.get("accounts", []) or []
     enabled_accounts = [a for a in accounts_cfg if a.get("switch") is not False]
     now = time.time()
+    cooldown_account_count = 0
+    for c in clients:
+        account_cooldown = now < getattr(c, "_cooldown_until", 0)
+        model_cooldowns = await _get_account_model_cooldowns(name, c.username)
+        if account_cooldown or model_cooldowns:
+            cooldown_account_count += 1
     return {
         "name": name,
         "enabled": cfg.get("enabled", True),
@@ -1966,7 +2043,7 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
         "enabled_account_count": len(enabled_accounts),
         "auth_account_count": sum(1 for c in clients if getattr(c.provider, "is_init", lambda: False)()),
         "requesting_account_count": sum(1 for c in clients if getattr(c, "_in_flight", 0) > 0),
-        "cooldown_account_count": sum(1 for c in clients if now < getattr(c, "_cooldown_until", 0)),
+        "cooldown_account_count": cooldown_account_count,
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
         "updated_at_ts": _provider_updated_at_ts(cfg),
         "models": _provider_models(name),
@@ -1977,7 +2054,7 @@ def _provider_summary_response(name: str, cfg: dict) -> dict:
 async def list_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     provider_configs = await config.Config.get_providers()
-    return [_provider_summary_response(name, provider_configs.get(name, {})) for name in _provider_names(provider_configs)]
+    return [await _provider_summary_response(name, provider_configs.get(name, {})) for name in _provider_names(provider_configs)]
 
 
 @router.delete("/providers/{name}")

@@ -739,6 +739,19 @@ setInterval(() => {
       el.textContent = '冻结剩余 ' + formatCooldownRemaining(remaining) + (reason ? ` · 冻结原因：${reason}` : '');
     }
   });
+  // 模型级冷却倒计时（保留模型名前缀，与账号级文案区分）
+  document.querySelectorAll('.model-cooldown-tag[data-cooldown-until]').forEach(el => {
+    const until = parseInt(el.getAttribute('data-cooldown-until')) || 0;
+    const remaining = Math.max(0, until - now);
+    const model = el.getAttribute('data-cooldown-model') || '';
+    if (remaining <= 0) {
+      el.textContent = (model ? model + ' · ' : '') + '已恢复';
+      el.removeAttribute('data-cooldown-until');
+    } else {
+      const reason = el.getAttribute('data-cooldown-reason') || '';
+      el.textContent = (model ? model + ' · ' : '') + '模型冻结 ' + formatCooldownRemaining(remaining) + (reason ? ` · ${reason}` : '');
+    }
+  });
 }, 1000);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const escAttr = esc;
@@ -786,7 +799,6 @@ function providerLinkTag(name, cls='on') {
 function providerTypeLabel(p) {
   const type = getChannelViewType(p);
   if (type === 'custom') return '自定义';
-  if (type === 'modelscope') return 'ModelScope';
   return '内置';
 }
 function modelCapabilityTags(m) {
@@ -1523,7 +1535,7 @@ async function renderChannelsPage() {
         <option value="">全部状态</option><option value="ok" ${f.status==='ok'?'selected':''}>正常</option><option value="requesting" ${f.status==='requesting'?'selected':''}>正在请求</option><option value="cooldown" ${f.status==='cooldown'?'selected':''}>冷却</option><option value="error" ${f.status==='error'?'selected':''}>异常</option><option value="disabled" ${f.status==='disabled'?'selected':''}>禁用</option>
       </select>
       <select id="channelTypeFilter" onchange="S.channelFilters.type=this.value;renderChannelCards()">
-        <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option><option value="modelscope" ${f.type==='modelscope'?'selected':''}>ModelScope</option>
+        <option value="">全部类型</option><option value="builtin" ${f.type==='builtin'?'selected':''}>内置</option><option value="custom" ${f.type==='custom'?'selected':''}>自定义</option>
       </select>
       <select id="channelProtocolFilter" onchange="S.channelFilters.protocol=this.value;renderChannelCards()">
         <option value="">全部自定义协议</option>
@@ -1707,7 +1719,6 @@ async function renderDashboard() {
 // ==================== 渠道详情 ====================
 // 渠道类型判断
 function getChannelViewType(p) {
-  if (p.type === 'modelscope') return 'modelscope';
   if (p.custom_channel) return 'custom';
   return 'builtin';
 }
@@ -1726,8 +1737,6 @@ function renderChannelConfig(name, p, viewType, ctx) {
   switch (viewType) {
     case 'builtin':
       return buildBuiltinChannelConfig(name, p, ctx);
-    case 'modelscope':
-      return buildModelscopeChannelConfig(name, p, ctx);
     case 'custom':
       return buildCustomChannelConfig(name, p, ctx);
     default:
@@ -2381,19 +2390,20 @@ function renderAccountList(name) {
             ${a.auth_checked_at ? `<span style="font-size:10px;color:var(--text2)" title="上次检查">${new Date(a.auth_checked_at*1000).toLocaleString()}</span>` : ''}
             <span>优先级 ${a.priority ?? '-'} / 权重 ${a.weight ?? '-'}</span>
             ${concurrentLimit > 0 ? `<span title="并发: ${concurrentUsed}/${concurrentLimit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">并发</span><span style="font-size:10px;color:${concurrentUsed>=concurrentLimit?'var(--red)':'var(--text2)'}">${concurrentUsed}/${concurrentLimit}</span></span>` : ''}
-            ${p.type !== 'modelscope' && a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
-            ${(a.tpm_limit > 0 || (p.type === 'modelscope' && (a.model_tpm_usage || []).length)) ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit || 0}" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" onclick="showModelTpmUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_tpm_usage || []).replace(/"/g,'&quot;')}, event)"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_limit > 0 ? `${a.tpm_used || 0}/${a.tpm_limit}` : '模型'}</span></span>` : ''}
-            ${renderQuotaDimensions(a, p.type === 'modelscope' ? {hide:['rpm','tpm'], clickable:true, username:a.username, providerName:name} : {})}
+            ${a.rpm_limit > 0 ? `<span title="RPM: ${a.rpm_used || 0}/${a.rpm_limit}" style="display:inline-flex;align-items:center;gap:4px"><span style="font-size:10px;color:var(--text2)">RPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(rpmPct,100)}%;background:${rpmPct>70?'var(--red)':rpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.rpm_used || 0}/${a.rpm_limit}</span></span>` : ''}
+            ${a.tpm_limit > 0 ? `<span title="TPM: ${a.tpm_used || 0}/${a.tpm_limit || 0}" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" onclick="showModelTpmUsage('${a.username.replace(/'/g,"\\'")}', ${JSON.stringify(a.model_tpm_usage || []).replace(/"/g,'&quot;')}, event)"><span style="font-size:10px;color:var(--text2)">TPM</span><span style="display:inline-block;width:40px;height:4px;background:var(--bg3);border-radius:2px;overflow:hidden"><span style="display:block;height:100%;width:${Math.min(tpmPct,100)}%;background:${tpmPct>70?'var(--red)':tpmPct>40?'var(--yellow)':'var(--green)'};border-radius:2px"></span></span><span style="font-size:10px;color:var(--text2)">${a.tpm_limit > 0 ? `${a.tpm_used || 0}/${a.tpm_limit}` : '模型'}</span></span>` : ''}
+            ${renderQuotaDimensions(a, {})}
             ${a.token_expires_at ? `<span style="font-size:10px;color:${Date.now()/1000 < a.token_expires_at ? 'var(--green)' : 'var(--red)'};">Token ${Date.now()/1000 < a.token_expires_at ? '有效' : '已过期'} ${new Date(a.token_expires_at*1000).toLocaleString()}</span>` : ''}
             ${a.has_cookies && !a.token_expires_at ? `<span style="font-size:10px;color:var(--green);">Cookie 已配置</span>` : ''}
             ${a.disable_reason ? `<span class="truncate-tooltip freeze-reason" title="${escAttr(a.disable_reason)}">冻结原因：${esc(a.disable_reason)}</span>` : ''}
             ${a.cooldown ? `<span class="cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${a.cooldown_until || (Math.floor(Date.now()/1000) + (a.cooldown_remaining || 0))}" data-cooldown-reason="${escAttr(a.cooldown_reason || '')}" title="${escAttr(((a.cooldown_reason ? '冻结原因：' + a.cooldown_reason : '点击解冻') + ' · 点击解冻'))}" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">冻结剩余 ${formatCooldownRemaining(a.cooldown_remaining)}${a.cooldown_reason ? ' · 冻结原因：' + esc(a.cooldown_reason) : ''}</span>` : ''}
+            ${(Array.isArray(a.model_cooldowns) && a.model_cooldowns.length > 0) ? a.model_cooldowns.map(mc => `<span class="model-cooldown-tag truncate-tooltip" style="max-width:260px;color:var(--yellow);cursor:pointer;text-decoration:underline" data-cooldown-until="${mc.until || (Math.floor(Date.now()/1000) + (mc.remaining || 0))}" data-cooldown-model="${escAttr(mc.model || '')}" data-cooldown-reason="${escAttr(mc.reason || '')}" title="模型冻结 · ${escAttr(mc.model || '')} · 剩余 ${formatCooldownRemaining(mc.remaining)}${mc.reason ? ' · ' + escAttr(mc.reason) : ''} · 点击解冻" onclick="clearCooldown('${name}','${a.username.replace(/'/g,"\\'")}')">${esc(mc.model || '')} · 模型冻结 ${formatCooldownRemaining(mc.remaining)}${mc.reason ? ' · ' + esc(mc.reason) : ''}</span>`).join(' ') : ''}
           </div>
         </div>
       </div>
       <div class="a-actions">
         ${toggleHtml(a.switch, `sw_${i}_${accountDomKey(a.username)}`, 'on')}
-        ${p.custom_channel || p.type === 'modelscope' ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
+        ${p.custom_channel ? '' : `<button class="btn sm ghost" title="初始化/重新认证" onclick="initAccount('${name}','${a.username.replace(/'/g,"\\'")}')">🔄</button>`}
         <button class="btn sm" onclick="editAccount('${name}','${a.username.replace(/'/g,"\\'")}')">编辑</button>
         <button class="btn sm" onclick="showTestAccounts('${name}','${a.username.replace(/'/g,"\\'")}')">测试</button>
         <button class="btn sm danger" onclick="deleteAccount('${name}','${a.username.replace(/'/g,"\\'")}')">删除</button>
@@ -3425,7 +3435,7 @@ function openGroupDetail(name) {
   const whitelistTags = (group.provider_whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blacklistTags = (group.provider_blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
   const copyAction = isNew ? '' : `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制模型组</button></div>`;
-  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${group.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${group.use_all_api_keys===false?'selected':''}>指定</option></select></div></div><div class="form-group"><label>选择策略</label><select id="gdSelectionStrategy"><option value="sequential" ${(group.selection_strategy||'sequential')==='sequential'?'selected':''}>顺序（按成员列表逐个尝试）</option><option value="random_member" ${group.selection_strategy==='random_member'?'selected':''}>渠道随机（随机抽成员，成员内按现状）</option><option value="random_all" ${group.selection_strategy==='random_all'?'selected':''}>全部随机（随机抽成员 + 渠道 + 账号）</option><option value="intelligent" ${group.selection_strategy==='intelligent'?'selected':''}>智能推荐（多维度评分选路）</option><option value="fast_intelligent" ${group.selection_strategy==='fast_intelligent'?'selected':''}>快速智能推荐（速度优先）</option></select><div class="form-hint">仅影响本组内成员 / 账号选择顺序；成员内账号权重 / 限流逻辑不变。</div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map((m, idx) => groupModelRow(m, idx === 0)).join('') || groupModelRow('', true)}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="appendGroupModelRow()">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
+  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${group.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${group.use_all_api_keys===false?'selected':''}>指定</option></select></div></div><div class="form-group"><label>选择策略</label><select id="gdSelectionStrategy"><option value="sequential" ${(group.selection_strategy||'sequential')==='sequential'?'selected':''}>顺序（按成员列表逐个尝试）</option><option value="random_member" ${group.selection_strategy==='random_member'?'selected':''}>渠道随机（随机抽成员，成员内按现状）</option><option value="random_all" ${group.selection_strategy==='random_all'?'selected':''}>全部随机（随机抽成员 + 渠道 + 账号）</option></select><div class="form-hint">仅影响本组内成员 / 账号选择顺序；成员内账号权重 / 限流逻辑不变。</div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map((m, idx) => groupModelRow(m, idx === 0)).join('') || groupModelRow('', true)}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="appendGroupModelRow()">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
     const nextName = isNew ? document.getElementById('gdName').value.trim() : name;
     if (!nextName) throw new Error('模型组名称不能为空');
     const whitelist = [...document.querySelectorAll('#whitelistTags .prov-tag')].map(el => el.dataset.name);
@@ -5028,7 +5038,6 @@ async function showAddAccount(name, preset=null) {
 
 async function editAccount(name, username) {
   const p = S.providers.find(x => x.name === name);
-  const isModelScope = p && p.type === 'modelscope';
   const isCloudflare = name === 'cloudflare';
   const isEdgeOne = name === 'edgeone-ai';
   const fullCfg = await api(`/admin/config/providers/${name}`);
@@ -5041,7 +5050,7 @@ async function editAccount(name, username) {
   const expiryText = expiry ? new Date(Number(expiry) * 1000).toLocaleString() : '无';
   const handled = new Set(['switch','username','password','account_id','name','model_name','priority','weight','rpm_limit','tpm_limit','concurrent_limit','proxy','proxy_id','price_remark','client_id','client_secret','refresh_token','access_token','expires_at','token_expires_at','_access_token_expires_at']);
   const passwordLabel = isCloudflare ? 'API Key' : (isEdgeOne ? '密码 / API Key（可空）' : 'API Key / 密码');
-  const passwordField = isModelScope ? '' : `<div class="form-group" style="margin-bottom:0"><label>${passwordLabel}</label><input id="ef_password" value="${escAttr(acc.password || '')}"></div>`;
+  const passwordField = `<div class="form-group" style="margin-bottom:0"><label>${passwordLabel}</label><input id="ef_password" value="${escAttr(acc.password || '')}"></div>`;
   const cloudflareFields = isCloudflare ? `<div class="form-group"><label>Account ID *</label><input id="ef_account_id" value="${escAttr(acc.account_id || acc.username || '')}"><div class="form-hint">用于拼接 Workers AI API 地址；API Key 仍存到 password 字段。</div></div>` : '';
   const edgeoneFields = isEdgeOne ? `<div class="form-group"><label>二级域名 name *</label><input id="ef_edgeone_name" value="${escAttr(acc.name || '')}"><div class="form-hint">只填写 edgeone.dev 前面的二级域名。</div></div><div class="form-group"><label>模型名 model_name *</label><input id="ef_edgeone_model_name" value="${escAttr(acc.model_name || 'deepseek-v4-flash')}"><div class="form-hint">填写本系统的模型名。</div></div>` : '';
   const tabbitFields = name === 'tabbit' ? `
@@ -5056,7 +5065,7 @@ async function editAccount(name, username) {
   ` : '';
   let extraFields = '';
   Object.entries(acc).forEach(([k,v]) => {
-    if (handled.has(k) || (isModelScope && k === 'password')) return;
+    if (handled.has(k)) return;
     const sv = typeof v === 'object' && v !== null ? JSON.stringify(v, null, 2) : String(v ?? '');
     const label = esc(k);
     if (sv.length > 80 || sv.includes('\n')) {
@@ -5090,8 +5099,7 @@ async function editAccount(name, username) {
     const nextUsername = document.getElementById('ef_username').value.trim();
     if (!nextUsername) throw new Error('用户名必填');
     data.username = nextUsername;
-    if (isModelScope) data.password = acc.password;
-    else setOptionalText(data, 'password', 'ef_password');
+    setOptionalText(data, 'password', 'ef_password');
     if (isCloudflare) {
       const accountId = document.getElementById('ef_account_id').value.trim();
       if (!accountId) throw new Error('Account ID 必填');
@@ -5120,7 +5128,7 @@ async function editAccount(name, username) {
       setOptionalText(data, 'access_token', 'ef_access_token');
     }
     Object.keys(acc).forEach(k => {
-      if (handled.has(k) || (isModelScope && k === 'password')) return;
+      if (handled.has(k)) return;
       const el = document.getElementById('ef_'+k);
       if (!el) return;
       const oldValue = acc[k];
