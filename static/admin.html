@@ -5128,7 +5128,7 @@ async function showTestAccounts(name, preselectedUsername='') {
       .map(r => {
         const upstream = (r.upstream_model_id || '').trim();
         const display = (r.model_id || upstream || '').trim();
-        return upstream ? {upstream, display: display || upstream, model: display || upstream} : null;
+        return upstream ? {upstream, display: display || upstream, model: upstream} : null;
       })
       .filter(Boolean);
   } else {

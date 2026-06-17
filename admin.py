@@ -3286,6 +3286,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
     model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
+    model = ModelClientPool.resolve_upstream_id(name, model)
     test_type = data.get("test_type", "health")
     results = []
     for c in pool.clients:
