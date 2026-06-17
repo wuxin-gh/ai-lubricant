@@ -231,4 +231,30 @@ class MimoCodeFreeProvider(BaseProvider):
         messages: list[dict],
         **kwargs
     ) -> dict:
-        raise NotImplementedError
+        full_content = ""
+        full_thinking = ""
+        full_usage = None
+
+        async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
+            if isinstance(chunk, dict):
+                content = chunk.get("content") or ""
+                thinking = chunk.get("thinking") or ""
+                usage = chunk.get("usage")
+                if content:
+                    full_content += content
+                if thinking:
+                    full_thinking += thinking
+                if usage:
+                    full_usage = usage
+
+        from message_utils import generate_completion_id
+        completion_id = generate_completion_id()
+        result = self.build_openai_response(
+            completion_id,
+            model_id,
+            full_content,
+            thinking=full_thinking,
+        )
+        if full_usage:
+            result["usage"] = full_usage
+        return result
