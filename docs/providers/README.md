@@ -18,6 +18,7 @@
 - [Puter 渠道](./puter.md)
 - [Gemini 渠道](./gemini.md)
 - [Tabbit 渠道](./tabbit.md)
+- [MimoCode Free 渠道](./mimocode-free.md)
 
 ## 可配置渠道
 
