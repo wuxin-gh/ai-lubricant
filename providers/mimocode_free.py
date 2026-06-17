@@ -139,6 +139,11 @@ class MimoCodeFreeProvider(BaseProvider):
             }
         ]
 
+    def _ensure_system_message(self, messages: list[dict]) -> list[dict]:
+        if messages and messages[0].get("role") == "system":
+            return messages
+        return [{"role": "system", "content": self.DEFAULT_SYSTEM_PROMPT}, *messages]
+
     async def _do_stream_chat(
         self,
         model_id: str,

@@ -210,3 +210,26 @@ async def test_bootstrap_jwt_missing_field_raises():
             await provider._bootstrap_jwt()
     assert exc.value.status_code == 502
 
+
+def test_ensure_system_message_inserts_when_first_not_system():
+    provider = MimoCodeFreeProvider("alice", "")
+    messages = [{"role": "user", "content": "hello"}]
+    result = provider._ensure_system_message(messages)
+    assert result[0]["role"] == "system"
+    assert result[0]["content"] == provider.DEFAULT_SYSTEM_PROMPT
+    assert result[1:] == messages
+
+
+def test_ensure_system_message_keeps_existing_system_at_first():
+    provider = MimoCodeFreeProvider("alice", "")
+    messages = [{"role": "system", "content": "custom"}, {"role": "user", "content": "hello"}]
+    result = provider._ensure_system_message(messages)
+    assert result == messages
+
+
+def test_ensure_system_message_empty_list():
+    provider = MimoCodeFreeProvider("alice", "")
+    result = provider._ensure_system_message([])
+    assert len(result) == 1
+    assert result[0]["role"] == "system"
+
