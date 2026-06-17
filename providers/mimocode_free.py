@@ -1,4 +1,4 @@
-"""MiMoCode Free 模型提供商"""
+﻿"""MiMoCode Free 模型提供商"""
 import os
 import time
 import json
@@ -33,3 +33,37 @@ class MimoCodeFreeProvider(BaseProvider):
     def __init__(self, username: str, password: str, proxy: str = None, device_id: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.device_id = device_id
+
+    def _generate_fingerprint(self) -> str:
+        if self.device_id:
+            return self.device_id
+        username = os.getenv("USERNAME", self.username or "unknown")
+        fingerprint_input = (
+            f"{platform.node()}|{platform.system()}|{platform.machine()}|unknown|{username}"
+        )
+        return hashlib.sha256(fingerprint_input.encode()).hexdigest()
+
+    async def init_auth(self, is_check: bool = False) -> bool:
+        return False
+
+    async def check_auth(self) -> bool:
+        return False
+
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        return []
+
+    async def _do_stream_chat(
+        self,
+        model_id: str,
+        messages: list[dict],
+        **kwargs
+    ) -> AsyncGenerator[dict, None]:
+        raise NotImplementedError
+
+    async def _do_non_stream_chat(
+        self,
+        model_id: str,
+        messages: list[dict],
+        **kwargs
+    ) -> dict:
+        raise NotImplementedError
