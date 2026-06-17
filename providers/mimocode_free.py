@@ -144,13 +144,86 @@ class MimoCodeFreeProvider(BaseProvider):
             return messages
         return [{"role": "system", "content": self.DEFAULT_SYSTEM_PROMPT}, *messages]
 
+    def _build_chat_headers(self, jwt: str) -> dict:
+        return {
+            "Authorization": f"Bearer {jwt}",
+            "X-Mimo-Source": "mimocode-cli-free",
+            "x-session-affinity": f"ses_{os.urandom(12).hex()}",
+            "Content-Type": "application/json",
+        }
+
+    def _build_chat_payload(self, messages: list[dict], **kwargs) -> dict:
+        payload = {
+            "model": "mimo-auto",
+            "stream": True,
+            "messages": self._ensure_system_message(messages),
+        }
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("top_p") is not None:
+            payload["top_p"] = kwargs["top_p"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
+        return payload
+
     async def _do_stream_chat(
         self,
         model_id: str,
         messages: list[dict],
         **kwargs
     ) -> AsyncGenerator[dict, None]:
-        raise NotImplementedError
+        jwt = await self._get_jwt()
+        url = f"{self.BASE_URL}/api/free-ai/openai/chat"
+        headers = self._build_chat_headers(jwt)
+        payload = self._build_chat_payload(messages, **kwargs)
+
+        first = True
+        async for event in self.send_sse_request(
+            "POST",
+            url,
+            headers,
+            json=payload,
+            response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_body_callback=kwargs.get("router_request_body_callback"),
+            router_response_body_callback=kwargs.get("router_response_body_callback"),
+        ):
+            if first:
+                yield {}
+                first = False
+            for line in event.splitlines():
+                line = line.strip()
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+
+                if not isinstance(chunk, dict):
+                    continue
+
+                # 处理空 choices + usage 的结束块
+                usage = chunk.get("usage")
+                choices = chunk.get("choices") or []
+                if not choices and isinstance(usage, dict):
+                    yield {"content": "", "thinking": "", "tool_calls": [], "usage": usage}
+                    continue
+
+                for choice in choices:
+                    delta = choice.get("delta") or {}
+                    finish_reason = choice.get("finish_reason")
+                    reasoning = delta.get("reasoning_content")
+                    content = delta.get("content")
+
+                    if reasoning:
+                        yield {"content": "", "thinking": reasoning, "tool_calls": []}
+                    if content:
+                        yield {"content": content, "thinking": "", "tool_calls": []}
+                    if finish_reason:
+                        yield {"content": "", "thinking": "", "tool_calls": [], "finish_reason": finish_reason}
 
     async def _do_non_stream_chat(
         self,

@@ -233,3 +233,36 @@ def test_ensure_system_message_empty_list():
     assert len(result) == 1
     assert result[0]["role"] == "system"
 
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_parses_reasoning_and_content(monkeypatch):
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev7")
+    jwt = _build_jwt({"exp": int(time.time()) + 3600})
+
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=jwt.encode())
+    monkeypatch.setattr(JdbcClient, "redis", redis_mock)
+
+    sse_events = [
+        'data: {"id":"c1","choices":[{"delta":{"reasoning_content":"think"}}]}\n\n',
+        'data: {"id":"c1","choices":[{"delta":{"content":"hello"}}]}\n\n',
+        'data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}\n\n',
+    ]
+
+    async def mock_send_sse(*args, **kwargs):
+        for event in sse_events:
+            yield event
+
+    with patch.object(provider, "send_sse_request", side_effect=mock_send_sse):
+        chunks = []
+        async for chunk in provider._do_stream_chat("mimo-auto", [{"role": "user", "content": "hi"}]):
+            chunks.append(chunk)
+
+    assert chunks[0] == {}
+    assert chunks[1] == {"thinking": "think", "content": "", "tool_calls": []}
+    assert chunks[2] == {"content": "hello", "thinking": "", "tool_calls": []}
+    assert chunks[3].get("finish_reason") == "stop"
+    assert chunks[4].get("usage") == {"prompt_tokens": 1, "completion_tokens": 2}
+
