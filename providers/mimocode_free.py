@@ -89,8 +89,27 @@ class MimoCodeFreeProvider(BaseProvider):
         return jwt
 
     async def _bootstrap_jwt(self) -> str:
-        """Bootstrap JWT — 暂未实现。"""
-        raise NotImplementedError
+        """通过设备指纹 bootstrap 获取 JWT。"""
+        url = f"{self.BASE_URL}/api/free-ai/bootstrap"
+        fingerprint = self._generate_fingerprint()
+        headers = {"Content-Type": "application/json"}
+        data = {"client": fingerprint}
+
+        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with session.post(url, json=data, headers=headers, proxy=self.proxy) as response:
+                body = await response.text()
+                if response.status >= 400:
+                    logger.warning(f"[MimoCodeFree] bootstrap 失败 status={response.status}: {body[:500]}")
+                    raise HTTPException(status_code=response.status, detail=body[:1000])
+                try:
+                    resp_json = json.loads(body)
+                except json.JSONDecodeError as e:
+                    raise HTTPException(status_code=502, detail=f"bootstrap 返回非 JSON: {body[:500]}") from e
+
+                jwt = resp_json.get("jwt")
+                if not jwt:
+                    raise HTTPException(status_code=502, detail="bootstrap 未返回 jwt")
+                return jwt
 
     async def init_auth(self, is_check: bool = False) -> bool:
         return False

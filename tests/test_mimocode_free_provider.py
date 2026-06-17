@@ -110,3 +110,69 @@ async def test_get_jwt_fetches_and_caches_when_missing(monkeypatch):
     ttl = call_args.kwargs.get("ex", call_args[1].get("ex", 0))
     assert 3500 < ttl <= 3600
 
+
+@pytest.mark.asyncio
+async def test_bootstrap_jwt_success():
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev3")
+    jwt = _build_jwt({"exp": int(time.time()) + 3600})
+
+    response = MagicMock()
+    response.status = 200
+    response.text = AsyncMock(return_value=json.dumps({"jwt": jwt}))
+
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.post = MagicMock(return_value=MagicMock(
+        __aenter__=AsyncMock(return_value=response),
+        __aexit__=AsyncMock(return_value=False),
+    ))
+
+    with patch("aiohttp.ClientSession", return_value=session):
+        result = await provider._bootstrap_jwt()
+    assert result == jwt
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_jwt_non_2xx_raises():
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev4")
+
+    response = MagicMock()
+    response.status = 429
+    response.text = AsyncMock(return_value='{"error":"rate limited"}')
+
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.post = MagicMock(return_value=MagicMock(
+        __aenter__=AsyncMock(return_value=response),
+        __aexit__=AsyncMock(return_value=False),
+    ))
+
+    with patch("aiohttp.ClientSession", return_value=session):
+        with pytest.raises(HTTPException) as exc:
+            await provider._bootstrap_jwt()
+    assert exc.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_jwt_missing_field_raises():
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev5")
+
+    response = MagicMock()
+    response.status = 200
+    response.text = AsyncMock(return_value=json.dumps({}))
+
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.post = MagicMock(return_value=MagicMock(
+        __aenter__=AsyncMock(return_value=response),
+        __aexit__=AsyncMock(return_value=False),
+    ))
+
+    with patch("aiohttp.ClientSession", return_value=session):
+        with pytest.raises(HTTPException) as exc:
+            await provider._bootstrap_jwt()
+    assert exc.value.status_code == 502
+
