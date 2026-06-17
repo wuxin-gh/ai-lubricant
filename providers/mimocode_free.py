@@ -111,14 +111,33 @@ class MimoCodeFreeProvider(BaseProvider):
                     raise HTTPException(status_code=502, detail="bootstrap 未返回 jwt")
                 return jwt
 
+    def is_init(self) -> bool:
+        return True
+
     async def init_auth(self, is_check: bool = False) -> bool:
-        return False
+        try:
+            await self._get_jwt()
+            return True
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"[MimoCodeFree] init_auth 失败: {e}")
+            raise HTTPException(status_code=502, detail=f"init_auth 失败: {e}")
 
     async def check_auth(self) -> bool:
-        return False
+        return True
 
     async def fetch_upstream_model_list(self) -> list[dict]:
-        return []
+        now = int(time.time())
+        return [
+            {
+                "id": "mimo-auto",
+                "name": "mimo-auto",
+                "owned_by": "mimocode-free",
+                "object": "model",
+                "created": now,
+            }
+        ]
 
     async def _do_stream_chat(
         self,

@@ -112,6 +112,40 @@ async def test_get_jwt_fetches_and_caches_when_missing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_init_auth_caches_jwt(monkeypatch):
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev6")
+    jwt = _build_jwt({"exp": int(time.time()) + 3600})
+
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+    redis_mock.set = AsyncMock()
+    monkeypatch.setattr(JdbcClient, "redis", redis_mock)
+
+    with patch.object(provider, "_bootstrap_jwt", new=AsyncMock(return_value=jwt)):
+        assert await provider.init_auth() is True
+
+
+def test_is_init_always_true():
+    provider = MimoCodeFreeProvider("alice", "")
+    assert provider.is_init() is True
+
+
+@pytest.mark.asyncio
+async def test_check_auth_returns_true():
+    provider = MimoCodeFreeProvider("alice", "")
+    assert await provider.check_auth() is True
+
+
+@pytest.mark.asyncio
+async def test_fetch_model_list():
+    provider = MimoCodeFreeProvider("alice", "")
+    models = await provider.fetch_upstream_model_list()
+    assert len(models) == 1
+    assert models[0]["id"] == "mimo-auto"
+    assert models[0]["owned_by"] == "mimocode-free"
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_jwt_success():
     provider = MimoCodeFreeProvider("alice", "", device_id="dev3")
     jwt = _build_jwt({"exp": int(time.time()) + 3600})
