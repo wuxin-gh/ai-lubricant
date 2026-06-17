@@ -17,7 +17,7 @@ from loguru import logger
 import config
 import model_metadata
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
@@ -140,6 +140,7 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("hhhl", HhhlProvider)
     ModelClientPool.register_provider("cloudflare", CloudflareProvider)
     ModelClientPool.register_provider("edgeone-ai", EdgeOneAIProvider)
+    ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
 
     provider_configs = await config.Config.get_providers()
     provider_configs.setdefault("hhhl", default_hhhl_config())
@@ -185,8 +186,16 @@ async def lifespan(_app: FastAPI):
         "accounts": [],
     })
 
+    provider_configs.setdefault("mimocode-free", {
+        "enabled": True,
+        "type": "builtin",
+        "remark": "MiMoCode Free (api.xiaomimimo.com)",
+        "protocol": "openai",
+        "base_url": "https://api.xiaomimimo.com",
+    })
+
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue

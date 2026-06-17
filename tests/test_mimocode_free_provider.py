@@ -7,8 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from providers import MimoCodeFreeProvider as ExportedProvider
 from providers.mimocode_free import MimoCodeFreeProvider
 from rd import JdbcClient
+
+
+def test_provider_exported():
+    assert ExportedProvider is not None
+    assert ExportedProvider.PROVIDER_NAME == "mimocode-free"
 
 
 

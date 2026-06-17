@@ -12,5 +12,6 @@ from providers.custom import CustomProvider
 from providers.kimi_ai import KimiAiProvider
 from providers.edgeone_ai import EdgeOneAIProvider
 from providers.hhhl import HhhlProvider
+from providers.mimocode_free import MimoCodeFreeProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "KimiAiProvider", "EdgeOneAIProvider", "HhhlProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "KimiAiProvider", "EdgeOneAIProvider", "HhhlProvider", "MimoCodeFreeProvider"]
