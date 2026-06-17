@@ -43,6 +43,55 @@ class MimoCodeFreeProvider(BaseProvider):
         )
         return hashlib.sha256(fingerprint_input.encode()).hexdigest()
 
+    def _parse_jwt_exp(self, jwt: str) -> int:
+        """解析 JWT payload 中的 exp 字段。"""
+        try:
+            parts = jwt.split(".")
+            if len(parts) < 2:
+                raise ValueError("JWT 格式错误")
+            payload_b64 = parts[1]
+            padding = 4 - len(payload_b64) % 4
+            if padding != 4:
+                payload_b64 += "=" * padding
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            exp = payload.get("exp")
+            if exp is None:
+                raise ValueError("JWT 无 exp 字段")
+            return int(exp)
+        except Exception as e:
+            logger.error(f"[MimoCodeFree] 解析 JWT exp 失败: {e}")
+            raise HTTPException(status_code=502, detail=f"JWT 解析失败: {e}")
+
+    def _jwt_redis_key(self) -> str:
+        return f"mimocode-free:jwt:{self._generate_fingerprint()}"
+
+    async def _get_jwt(self) -> str:
+        """从 Redis 获取 JWT，没有则 bootstrap 并写入 Redis。"""
+        redis = getattr(JdbcClient, "redis", None)
+        if redis is not None:
+            try:
+                cached = await redis.get(self._jwt_redis_key())
+                if cached:
+                    jwt = cached.decode("utf-8") if isinstance(cached, bytes) else cached
+                    logger.debug(f"[MimoCodeFree] 命中 Redis JWT: {self._jwt_redis_key()}")
+                    return jwt
+            except Exception as e:
+                logger.warning(f"[MimoCodeFree] 读取 Redis JWT 失败: {e}")
+
+        jwt = await self._bootstrap_jwt()
+        ttl = max(self._parse_jwt_exp(jwt) - int(time.time()), 1)
+        if redis is not None:
+            try:
+                await redis.set(self._jwt_redis_key(), jwt, ex=ttl)
+                logger.debug(f"[MimoCodeFree] JWT 写入 Redis TTL={ttl}: {self._jwt_redis_key()}")
+            except Exception as e:
+                logger.warning(f"[MimoCodeFree] 写入 Redis JWT 失败: {e}")
+        return jwt
+
+    async def _bootstrap_jwt(self) -> str:
+        """Bootstrap JWT — 暂未实现。"""
+        raise NotImplementedError
+
     async def init_auth(self, is_check: bool = False) -> bool:
         return False
 
