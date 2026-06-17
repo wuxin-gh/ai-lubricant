@@ -301,3 +301,40 @@ async def test_non_stream_chat_aggregates(monkeypatch):
     assert response["choices"][0]["message"].get("reasoning_content") == "think"
     assert response["usage"]["completion_tokens"] == 2
 
+
+@pytest.mark.asyncio
+async def test_chat_stream_end_to_end(monkeypatch):
+    """端到端集成测试：通过 BaseProvider.chat() 公开接口验证完整流式链路"""
+    provider = MimoCodeFreeProvider("alice", "", device_id="dev9")
+    jwt = _build_jwt({"exp": int(time.time()) + 3600})
+
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=jwt.encode())
+    monkeypatch.setattr(JdbcClient, "redis", redis_mock)
+
+    sse_events = [
+        'data: {"id":"c1","choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n',
+        'data: {"id":"c1","choices":[{"delta":{"content":"answer"}}]}\n\n',
+        'data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    ]
+
+    async def mock_send_sse(*args, **kwargs):
+        for event in sse_events:
+            yield event
+
+    with patch.object(provider, "send_sse_request", side_effect=mock_send_sse):
+        chunks = []
+        async for chunk in provider.chat("mimo-auto", [{"role": "user", "content": "hi"}], stream=True):
+            chunks.append(chunk)
+
+    # 验证输出包含完整的 SSE 序列：role chunk + 内容 + finish + [DONE]
+    assert len(chunks) >= 4, f"Expected at least 4 chunks, got {len(chunks)}"
+    # 至少一个 string chunk 包含 "role"（role chunk 标记）
+    assert any("role" in c for c in chunks if isinstance(c, str)), "No role chunk found"
+    # 至少一个 string chunk 包含 "content"（内容块）
+    assert any('"content"' in c for c in chunks if isinstance(c, str)), "No content chunk found"
+    # 包含 finish_reason
+    assert any('"finish_reason"' in c for c in chunks if isinstance(c, str)), "No finish chunk found"
+    # 包含 [DONE] 终止标记
+    assert any("[DONE]" in c for c in chunks if isinstance(c, str)), "No [DONE] marker found"
+
