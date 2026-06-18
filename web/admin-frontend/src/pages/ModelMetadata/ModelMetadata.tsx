@@ -590,8 +590,10 @@ export function ModelMetadata() {
 
   const openImportModal = useCallback((source: ImportSource, model: UnifiedModel) => {
     setFormError(null)
-    setCatalogSearch(model.model_id.split('/').pop() ?? model.model_id)
-    setModelsDevProviderFilter('')
+    const sourceInfo = getOriginalSource(model)
+    const searchTerm = sourceInfo?.upstreamModelId ?? model.model_id.split('/').pop() ?? model.model_id
+    setCatalogSearch(searchTerm)
+    setModelsDevProviderFilter(source === 'modelsdev' ? (sourceInfo?.provider ?? '') : '')
     setModal({ kind: 'import', source, model })
     void (source === 'openrouter' ? loadOpenRouterCatalog() : loadModelsDevCatalog()).catch((err) => setFormError(err instanceof Error ? err.message : '拉取目录失败'))
   }, [loadModelsDevCatalog, loadOpenRouterCatalog])
