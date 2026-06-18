@@ -47,6 +47,7 @@ class PostgresClient:
         logger.debug("asyncpg import success")
         cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
         await cls.create_tables()
+        await cls.create_agent_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
@@ -470,6 +471,130 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_relay_site_tasks_due ON relay_site_tasks(enabled, task_type)")
+
+    @classmethod
+    async def create_agent_tables(cls):
+        async with cls.pool.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_insight_index (
+                    id SERIAL PRIMARY KEY,
+                    key TEXT UNIQUE NOT NULL,
+                    value TEXT NOT NULL,
+                    category TEXT DEFAULT 'general',
+                    priority INT DEFAULT 0,
+                    expires_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_global_facts (
+                    id SERIAL PRIMARY KEY,
+                    fact_key TEXT UNIQUE NOT NULL,
+                    fact_value JSONB NOT NULL,
+                    source TEXT DEFAULT 'agent',
+                    confidence REAL DEFAULT 1.0,
+                    verified BOOLEAN DEFAULT false,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_skills (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    category TEXT,
+                    content TEXT NOT NULL,
+                    trigger_patterns TEXT[],
+                    version INT DEFAULT 1,
+                    parent_skill_id INT REFERENCES agent_skills(id),
+                    usage_count INT DEFAULT 0,
+                    success_count INT DEFAULT 0,
+                    avg_duration_ms INT DEFAULT 0,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now(),
+                    metadata JSONB DEFAULT '{}'
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_session_archives (
+                    id SERIAL PRIMARY KEY,
+                    session_id TEXT UNIQUE NOT NULL,
+                    request_log_id INT REFERENCES request_logs(id),
+                    task_description TEXT,
+                    summary TEXT,
+                    key_insights TEXT[],
+                    skills_used INT[],
+                    total_turns INT DEFAULT 0,
+                    total_duration_ms INT DEFAULT 0,
+                    success BOOLEAN,
+                    archived_at TIMESTAMPTZ DEFAULT now(),
+                    metadata JSONB DEFAULT '{}'
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_tasks (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    status TEXT DEFAULT 'pending',
+                    prompt TEXT NOT NULL,
+                    source TEXT DEFAULT 'api',
+                    model TEXT,
+                    current_turn INT DEFAULT 0,
+                    max_turns INT DEFAULT 80,
+                    total_tokens INT DEFAULT 0,
+                    error TEXT,
+                    session_id TEXT,
+                    parent_task_id UUID REFERENCES agent_tasks(id),
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    started_at TIMESTAMPTZ,
+                    completed_at TIMESTAMPTZ
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_scheduled_tasks (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    cron_expression TEXT NOT NULL,
+                    task_prompt TEXT NOT NULL,
+                    skill_id INT REFERENCES agent_skills(id),
+                    enabled BOOLEAN DEFAULT true,
+                    last_run_at TIMESTAMPTZ,
+                    next_run_at TIMESTAMPTZ,
+                    last_result TEXT,
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_config (
+                    key TEXT PRIMARY KEY,
+                    value JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_bbs_posts (
+                    id BIGSERIAL PRIMARY KEY,
+                    author TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags TEXT[] DEFAULT '{}',
+                    parent_id BIGINT REFERENCES agent_bbs_posts(id),
+                    claimed_by TEXT,
+                    claimed_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_bbs_posts_author ON agent_bbs_posts(author)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_bbs_posts_tags ON agent_bbs_posts USING gin(tags)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_bbs_posts_parent_id ON agent_bbs_posts(parent_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_bbs_posts_created_at ON agent_bbs_posts(created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_tasks_parent ON agent_tasks(parent_task_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_skills_parent ON agent_skills(parent_skill_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_skills_category ON agent_skills(category)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_tasks_created ON agent_tasks(created_at DESC)")
 
     @classmethod
     async def migrate_limit_policies_from_provider_configs(cls) -> int:

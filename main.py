@@ -3235,6 +3235,11 @@ async def videos_generations(request: Request, authorization: Optional[str] = He
     return await _media_generation_endpoint("video", request, authorization)
 
 
+from agent.api import router as agent_router
+
+app.include_router(agent_router)
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host='0.0.0.0', port=8001)
