@@ -1,0 +1,45 @@
+.layout {
+  display: flex;
+  height: 100vh;
+}
+
+.main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px clamp(12px, 1.2vw, 18px);
+  background: radial-gradient(
+      circle at top right,
+      rgba(77, 140, 247, 0.06),
+      transparent 34%
+    ),
+    var(--bg);
+}
+
+:global(body.theme-light) .content {
+  background: #ffffff;
+}
+
+.contentInner {
+  width: 100%;
+  max-width: 1920px;
+  margin: 0 auto;
+}
+
+@media (max-width: 768px) {
+  .content {
+    padding: 16px clamp(10px, 1.6vw, 12px);
+  }
+}
+
+@media (max-width: 480px) {
+  .content {
+    padding: 12px 8px;
+  }
+}

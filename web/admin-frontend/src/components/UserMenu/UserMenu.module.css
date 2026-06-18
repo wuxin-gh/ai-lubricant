@@ -1,0 +1,127 @@
+/* UserMenu 样式 - 复刻自 static/admin.html */
+
+.userMenu {
+  position: relative;
+}
+
+.userTrigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radiusL);
+  background: var(--surface2);
+  color: var(--text);
+  cursor: pointer;
+  transition: all 0.12s;
+  text-align: left;
+}
+
+.userTrigger:hover {
+  background: var(--hover);
+  color: var(--textH);
+}
+
+.userAvatar {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--primary);
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.userTriggerMain {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.userTriggerTitle {
+  font-size: 12.5px;
+  font-weight: 750;
+  color: var(--textH);
+}
+
+.userTriggerSub {
+  font-size: 10.5px;
+  color: var(--text2);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.userTriggerCaret {
+  color: var(--text2);
+  font-size: 12px;
+  transition: transform 0.12s;
+}
+
+.userMenu.open .userTriggerCaret {
+  transform: rotate(180deg);
+}
+
+.userPop {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radiusL);
+  box-shadow: var(--shadow);
+  z-index: 450;
+  backdrop-filter: blur(10px);
+}
+
+.userMenu.open .userPop {
+  display: block;
+}
+
+.userMenuItem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.12s;
+}
+
+.userMenuItem:hover {
+  background: var(--hover);
+  color: var(--textH);
+}
+
+.userMenuItem.danger {
+  color: var(--red);
+}
+
+.ico {
+  width: 16px;
+  text-align: center;
+  opacity: 0.85;
+}
+
+.userMenuSep {
+  height: 1px;
+  background: var(--border);
+  margin: 5px 3px;
+}
