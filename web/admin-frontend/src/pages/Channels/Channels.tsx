@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 
 import {
   addProviderAccount,
@@ -1592,11 +1593,13 @@ function ProviderCard({
 }
 
 export function Channels() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const providerParam = searchParams.get('provider') ?? ''
   const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(providerParam)
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | 'custom' | 'builtin'>('all')
   const [viewFilter, setViewFilter] = useState<ProviderViewFilter>('all')
@@ -1604,6 +1607,13 @@ export function Channels() {
   const [detailProvider, setDetailProvider] = useState<ProviderSummary | null>(null)
   const [editProvider, setEditProvider] = useState<ProviderSummary | null>(null)
   const [accountsProvider, setAccountsProvider] = useState<ProviderSummary | null>(null)
+
+  // 接收来自模型元数据 provider 标签的 ?provider=<name>，立即应用到搜索过滤并高亮匹配渠道
+  useEffect(() => {
+    if (providerParam) {
+      setSearch(providerParam)
+    }
+  }, [providerParam])
 
   const loadProviders = useCallback(async () => {
     setLoading(true)
@@ -1622,6 +1632,16 @@ export function Channels() {
   useEffect(() => {
     void loadProviders()
   }, [loadProviders])
+
+  useEffect(() => {
+    const provider = searchParams.get('provider')?.trim()
+    if (!provider) return
+    setSearch(provider)
+    setModelFilter('')
+    setStatusFilter('all')
+    setTypeFilter('all')
+    setViewFilter('all')
+  }, [searchParams])
 
   const handleToggleEnabled = useCallback(
     async (name: string, currentEnabled: boolean) => {
@@ -1737,7 +1757,8 @@ export function Channels() {
     }
   }, [providers])
 
-  const hasActiveFilter = search || modelFilter || statusFilter !== 'all' || typeFilter !== 'all' || viewFilter !== 'all'
+  const activeProviderQuery = searchParams.get('provider')?.trim() || ''
+  const hasActiveFilter = search || modelFilter || statusFilter !== 'all' || typeFilter !== 'all' || viewFilter !== 'all' || providerParam
 
   return (
     <AdminPage
@@ -1776,7 +1797,7 @@ export function Channels() {
         description="当前已配置的所有服务渠道"
         toolbar={
           <span style={{ fontSize: '12px', color: 'var(--text2)' }}>
-            模型 {formatNumber(summary.totalModels)} · 显示 {filteredProviders.length} / {providers.length}
+            模型 {formatNumber(summary.totalModels)} · 显示 {filteredProviders.length} / {providers.length}{activeProviderQuery ? ` · provider: ${activeProviderQuery}` : ''}
           </span>
         }
       >
@@ -1796,7 +1817,14 @@ export function Channels() {
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value)
+              if (providerParam) setSearchParams((current) => {
+                const next = new URLSearchParams(current)
+                next.delete('provider')
+                return next
+              }, { replace: true })
+            }}
             placeholder="搜索名称 / 备注 / 上游地址 / 协议"
             style={{ ...inputStyle, minWidth: '220px', maxWidth: '320px' }}
           />
@@ -1839,6 +1867,11 @@ export function Channels() {
             <option value="cloudflare">Cloudflare</option>
             <option value="other">其他协议</option>
           </select>
+          {activeProviderQuery && (
+            <span style={{ ...tagBase, borderColor: 'var(--blue)', color: 'var(--blue)', background: 'var(--tint)' }}>
+              来自模型元数据: {activeProviderQuery}
+            </span>
+          )}
           {hasActiveFilter && (
             <button
               onClick={() => {
@@ -1847,6 +1880,11 @@ export function Channels() {
                 setStatusFilter('all')
                 setTypeFilter('all')
                 setViewFilter('all')
+                if (providerParam) setSearchParams((current) => {
+                  const next = new URLSearchParams(current)
+                  next.delete('provider')
+                  return next
+                }, { replace: true })
               }}
               style={btnGhost}
             >
