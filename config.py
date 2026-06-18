@@ -7,6 +7,9 @@ from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
 
 
+MINIMAL_MODEL_PARAMS_STRIP_FIELDS = frozenset({"tool_choice", "auto_search", "auto_thinking", "stream_options"})
+
+
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
@@ -387,6 +390,12 @@ class Config:
         except (TypeError, ValueError):
             seconds = 30
         return max(0, seconds)
+
+    @classmethod
+    async def get_provider_minimal_model_params(cls, provider: str) -> bool:
+        """Returns True if provider has minimal_model_params=True, else False."""
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        return provider_config.get("minimal_model_params") is True
 
     @classmethod
     async def is_provider_enabled(cls, provider: str) -> bool:

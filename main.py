@@ -2121,6 +2121,17 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 for key in ("thinking", "thinking_mode", "thinking_enabled", "auto_thinking", "thinking_budget"):
                     if key in mapped_body:
                         attempt_kwargs[key] = mapped_body[key]
+            _minimal = await config.Config.get_provider_minimal_model_params(provider_name)
+            if _minimal:
+                for _sf in config.MINIMAL_MODEL_PARAMS_STRIP_FIELDS:
+                    attempt_kwargs.pop(_sf, None)
+                for _raw_key in ("_raw_responses_body", "_raw_anthropic_body"):
+                    _raw_body = attempt_kwargs.get(_raw_key)
+                    if isinstance(_raw_body, dict):
+                        _raw_body = dict(_raw_body)
+                        for _sf in config.MINIMAL_MODEL_PARAMS_STRIP_FIELDS:
+                            _raw_body.pop(_sf, None)
+                        attempt_kwargs[_raw_key] = _raw_body
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback

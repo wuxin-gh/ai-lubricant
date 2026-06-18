@@ -876,6 +876,7 @@ _PROVIDER_HOT_ATTRS = {
     "supports_video_generation": "supports_video_generation",
     "upstream_stream": "upstream_stream",
     "auto_update_models": "auto_update_models",
+    "minimal_model_params": "minimal_model_params",
     "timeout": "timeout_seconds",
     "client_preset": "client_preset",
     "remark": "channel_remark",
@@ -3162,7 +3163,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         "remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path",
         "supports_image_generation", "supports_video_generation",
         "account_priority", "account_weight", "upstream_stream", "auto_update_models",
-        "timeout", "health_check", "client_preset", "rate_limit"
+        "timeout", "health_check", "client_preset", "rate_limit", "minimal_model_params"
     ):
         if key in data:
             cfg[key] = data[key]
