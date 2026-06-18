@@ -1,0 +1,658 @@
+// ==================== 认证 ====================
+
+export interface LoginResponse {
+  token: string;
+  expires_in: number;
+}
+
+export interface CheckAuthResponse {
+  ok: boolean;
+}
+
+// ==================== 主配置 /admin/config/main ====================
+
+/** config.json 顶层结构（部分字段） */
+export interface MainConfig {
+  accounts?: Array<{
+    username: string;
+    password?: string;
+    proxy?: string | null;
+    switch?: boolean;
+  }>;
+  server?: {
+    host?: string;
+    port?: number;
+  };
+  admin?: {
+    password_hash?: string;
+    password_salt?: string;
+    session_duration_hours?: number;
+  };
+  api_keys?: {
+    enabled?: boolean;
+  };
+  retry?: {
+    max_retries?: number;
+    non_retryable_parameter_errors?: {
+      status_codes?: number[];
+      types?: string[];
+      codes?: string[];
+      params?: string[];
+      markers?: string[];
+    };
+  };
+  stream?: {
+    incomplete_error_enabled?: boolean;
+  };
+  rate_limit?: {
+    status_codes?: number[];
+    cooldown_seconds?: number;
+    exception_cooldown_seconds?: number;
+  };
+  logging?: {
+    level?: string;
+  };
+  model_refresh?: {
+    interval_minutes?: number;
+  };
+  message_delete?: {
+    enabled?: boolean;
+    interval_minutes?: number;
+  };
+  log_retention?: {
+    max_entries?: number;
+  };
+  data_retention?: {
+    log_days?: number;
+  };
+  postgres?: {
+    host?: string;
+    port?: number;
+    user?: string;
+    password?: string;
+    database?: string;
+  };
+  redis?: Record<string, unknown>;
+  proxies?: Array<{
+    id?: string;
+    name: string;
+    url: string;
+    username?: string;
+    password?: string;
+  }>;
+  system?: {
+    debug?: boolean;
+  };
+  model_routes?: {
+    routes?: Array<Record<string, unknown>>;
+  };
+  model_groups?: {
+    groups?: Record<string, unknown>;
+  };
+  tokenizer?: {
+    rules?: Array<Record<string, unknown>>;
+  };
+  [key: string]: unknown;
+}
+
+// ==================== 全局思考配置 /admin/config/thinking-global ====================
+
+export interface ThinkingGlobalConfig {
+  reasoning_owned_by: string[];
+  thinking_global_enabled: boolean;
+  thinking_defaults: Record<string, unknown>;
+  reasoning_defaults: Record<string, unknown>;
+}
+
+// ==================== 渠道（Provider） ====================
+
+export interface ProviderSummary extends Record<string, unknown> {
+  name: string;
+  enabled: boolean;
+  remark: string;
+  type: "custom" | "builtin";
+  custom_channel: boolean;
+  protocol: string | null;
+  base_url: string | null;
+  account_count: number;
+  enabled_account_count: number;
+  auth_account_count: number;
+  requesting_account_count: number;
+  cooldown_account_count: number;
+  disabled_account_count: number;
+  updated_at_ts: number;
+  models: string[];
+}
+
+export interface ProviderBaseConfig {
+  name: string;
+  enabled: boolean;
+  rate_limit: RateLimitConfig;
+  clear_conversation: Record<string, unknown>;
+  remark: string;
+  type: "custom" | "builtin";
+  custom_channel: boolean;
+  protocol: string | null;
+  base_url: string | null;
+  chat_path: string | null;
+  models_path: string | null;
+  image_path: string | null;
+  video_path: string | null;
+  supports_image_generation: boolean;
+  supports_video_generation: boolean;
+  account_priority: number;
+  account_weight: number;
+  upstream_stream: boolean;
+  auto_update_models: boolean;
+  timeout: number;
+  health_check: HealthCheckConfig;
+  client_preset: string;
+  models: string[];
+  hhhl_key_refresh?: Record<string, unknown>;
+}
+
+export interface ProviderModelEntry extends Record<string, unknown> {
+  upstream_model_id?: string;
+  model_id?: string;
+  id?: string;
+  name?: string;
+  max_tokens?: number | null;
+  account_tpm?: number | null;
+  tpm_per_account?: number | null;
+  thinking_mode?: string | null;
+  thinking_max_tokens?: number | null;
+  max_thinking_tokens?: number | null;
+  extra_config?: Record<string, unknown>;
+}
+
+export interface ProviderModelsResponse {
+  ok: boolean;
+  provider: string;
+  models: ProviderModelEntry[];
+}
+
+export interface ProviderModelsSaveResponse extends OkResponse {
+  count?: number;
+}
+
+export interface ProviderLimitFreezeRule {
+  condition: "status_code" | "headers" | "exception";
+  key: string;
+  operator: "==" | "!=" | "<=" | ">=" | "<" | ">" | "exists" | "";
+  value: string;
+  freeze_mode: "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration";
+  freeze_seconds: number;
+}
+
+export interface ProviderLimitPolicy {
+  provider_name?: string;
+  name: string;
+  enabled: boolean;
+  account_rpm: number;
+  account_tpm: number;
+  model_tpm: number;
+  account_concurrent: number;
+  cooldown_policy: Record<string, string>;
+  freeze_policy: {
+    enabled: boolean;
+    rules: ProviderLimitFreezeRule[];
+  };
+  extra?: Record<string, unknown>;
+}
+
+export interface ProviderLimitPolicyResponse extends OkResponse {
+  policy: ProviderLimitPolicy;
+}
+
+export interface ProviderAccountPayload extends Record<string, unknown> {
+  username: string;
+  password?: string;
+  api_key?: string;
+  key?: string;
+  proxy?: string | null;
+  switch?: boolean;
+  priority?: number;
+  weight?: number;
+  rpm_limit?: number;
+  tpm_limit?: number;
+  concurrent_limit?: number;
+}
+
+export interface ProviderUpstreamModelsResponse extends OkResponse {
+  provider?: string;
+  models?: Array<string | ProviderModelEntry>;
+  error?: string;
+}
+
+export interface ProviderAccountsActionResponse extends OkResponse {
+  username?: string;
+  message?: string;
+}
+
+export interface ProviderAccountsTestResponse extends OkResponse {
+  accounts?: Array<Record<string, unknown>>;
+  results?: Array<Record<string, unknown>>;
+}
+
+export interface RateLimitConfig {
+  rpm_per_account?: number;
+  tpm_per_account?: number;
+  tpm_per_model?: number;
+  concurrent_per_account?: number;
+  requests_per_minute_per_account?: number;
+}
+
+export interface HealthCheckConfig {
+  enabled: boolean;
+  interval_minutes: number;
+  test_model: string;
+}
+
+/** 账号冷却状态 */
+export interface ModelCooldown {
+  model: string;
+  remaining: number;
+  until: number;
+  reason: string;
+}
+
+/** 账号各模型 TPM 用量 */
+export interface ModelTpmUsage {
+  model: string;
+  used: number;
+  limit: number;
+}
+
+/** 账号额度维度快照 */
+export interface QuotaDimension {
+  name: string;
+  limit: number;
+  remaining: number;
+  used: number;
+}
+
+export interface ProviderAccount extends Record<string, unknown> {
+  username: string;
+  switch: boolean;
+  auth: boolean | null;
+  auth_checked_at: number | null;
+  auth_error: string | null;
+  rpm_limit: number;
+  tpm_limit: number;
+  concurrent_limit: number;
+  concurrent_used: number;
+  rpm_used: number;
+  rpm_available: number;
+  tpm_used: number;
+  tpm_available: number;
+  disabled: boolean;
+  disable_reason: string | null;
+  priority: number;
+  weight: number;
+  cooldown: boolean;
+  cooldown_reason: string;
+  cooldown_remaining: number;
+  cooldown_until: number;
+  cooldown_scope: "none" | "account" | "model" | "mixed";
+  model_cooldowns: ModelCooldown[];
+  daily_requests_remaining: number | null;
+  daily_requests_limit: number | null;
+  model_daily_remaining: Record<string, number>;
+  model_tpm_usage: ModelTpmUsage[];
+  quota_source: string | null;
+  quota_updated_at: number;
+  quota_redis_available: boolean | null;
+  _dimensions: QuotaDimension[];
+  has_access_token?: boolean;
+  token_expires_at?: number;
+  has_cookies?: boolean;
+}
+
+// ==================== API Keys /admin/config/api-keys ====================
+
+export interface ApiKey {
+  id: number;
+  key: string;
+  name: string;
+  rate_limit: Record<string, unknown>;
+  provider_whitelist: string[];
+  provider_blacklist: string[];
+  thinking_config: Record<string, unknown>;
+  disabled: boolean;
+  created_at: number;
+}
+
+export interface ApiKeyConfig {
+  enabled: boolean;
+  keys: ApiKey[];
+}
+
+export interface ApiKeyUsageItem extends ApiKey {
+  usage: {
+    rpm?: number;
+    tpm?: number;
+    [key: string]: unknown;
+  };
+}
+
+// ==================== 请求日志 ====================
+
+export interface RequestLog {
+  id: number;
+  request_id: string;
+  parent_log_id: number | null;
+  time: number;
+  api_key_name: string;
+  provider_name: string;
+  account_username: string;
+  model: string;
+  requested_model: string;
+  actual_model: string;
+  upstream_returned_model: string | null;
+  endpoint: string;
+  success: boolean;
+  status: string;
+  stream: boolean;
+  duration_ms: number | null;
+  first_token_ms: number | null;
+  client_type: string | null;
+  upstream_status: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  cached_tokens: number | null;
+  cache_creation_tokens: number | null;
+  has_error: boolean;
+  error_preview: string;
+}
+
+export interface RequestLogDetail extends RequestLog {
+  request_body: Record<string, unknown>;
+  request_headers: Record<string, unknown>;
+  router_request_body: Record<string, unknown>;
+  router_request_headers: Record<string, unknown>;
+  router_response_body: unknown;
+  response_body: Record<string, unknown>;
+  response_headers: Record<string, unknown>;
+  attempts: RequestLogAttempt[];
+}
+
+export interface RequestLogAttempt {
+  id: number;
+  request_id: string;
+  time: number;
+  provider_name: string;
+  account_username: string;
+  model: string;
+  actual_model: string | null;
+  upstream_returned_model: string | null;
+  endpoint: string;
+  success: boolean;
+  status: string;
+  stream: boolean;
+  duration_ms: number | null;
+  first_token_ms: number | null;
+  client_type: string | null;
+  upstream_status: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  cached_tokens: number | null;
+  cache_creation_tokens: number | null;
+  has_error: boolean;
+  error_preview: string;
+  request_body: Record<string, unknown>;
+  router_request_body: Record<string, unknown>;
+  router_response_body: unknown;
+  response_body: Record<string, unknown>;
+  router_request_headers: Record<string, unknown>;
+  response_headers: Record<string, unknown>;
+}
+
+export interface PaginatedRequestLogs {
+  total: number;
+  rows: RequestLog[];
+}
+
+// ==================== 最近日志 /admin/recent-logs ====================
+
+export interface RecentLog extends Record<string, unknown> {
+  time: number;
+  api_key: string;
+  api_key_name: string;
+  model: string;
+  endpoint: string;
+  status: string;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  duration_ms: number | null;
+  error: string | null;
+  client_type: string | null;
+}
+
+// ==================== 概览统计 /admin/stats ====================
+
+export interface ProviderStatItem {
+  name: string;
+  total_accounts: number;
+  auth_ok: number;
+  cooldown: number;
+}
+
+export interface TokenStatsEntry {
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  requests: number;
+}
+
+export interface DashboardStats {
+  grain: string;
+  summary?: {
+    requests: number;
+    total_tokens: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cached_tokens: number;
+    cache_creation_tokens: number;
+    avg_duration_ms: number;
+    error_count: number;
+    retry_count: number;
+    avg_prm: number;
+    avg_tpm: number;
+  };
+  by_provider?: Array<{
+    name: string;
+    requests: number;
+    tokens: number;
+  }>;
+  by_model?: Array<{
+    name: string;
+    requests: number;
+    tokens: number;
+  }>;
+  series?: Record<string, DashboardSeriesItem[]>;
+}
+
+export interface DashboardSeriesItem {
+  bucket: number;
+  name: string;
+  value: number;
+  problem?: string;
+}
+
+// ==================== 模型路由 ====================
+
+export interface ModelRouteProvider extends Record<string, unknown> {
+  name: string;
+  remark: string;
+  enabled: boolean;
+  accounts: string[];
+  models: string[];
+}
+
+export interface ModelRouteApiKey {
+  id: number;
+  name: string;
+  label: string;
+  disabled: boolean;
+}
+
+export interface ModelRoutingResponse {
+  model_routes: {
+    routes: Array<Record<string, unknown>>;
+  };
+  model_groups: {
+    groups: Record<string, unknown>;
+  };
+  providers: ModelRouteProvider[];
+  models: Array<Record<string, unknown>>;
+  api_keys: ModelRouteApiKey[];
+}
+
+// ==================== 中转站（Relay） ====================
+
+export interface RelaySite {
+  id: number;
+  name: string;
+  base_url: string;
+  framework: string;
+  enabled?: boolean;
+  username?: string;
+  password?: string;
+  access_token?: string;
+  user_id?: string;
+  session?: Record<string, unknown>;
+  config?: Record<string, unknown>;
+  last_checkin?: Record<string, unknown>;
+  last_balance?: Record<string, unknown>;
+  linked_provider_name?: string;
+  created_at?: number;
+  updated_at?: number;
+  tasks?: RelayTask[];
+  accounts?: RelaySiteAccount[];
+  api_keys?: RelayApiKey[];
+  bindings?: RelaySiteChannelBinding[];
+  [key: string]: unknown;
+}
+
+export interface RelaySiteDetail extends RelaySite {
+  accounts: RelaySiteAccount[];
+  api_keys: RelayApiKey[];
+  bindings: RelaySiteChannelBinding[];
+  tasks: RelayTask[];
+}
+
+export interface RelayTask {
+  id?: number;
+  relay_site_id?: number;
+  task_type?: string;
+  enabled?: boolean;
+  interval_minutes?: number;
+  last_run_at?: number;
+  last_result?: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface RelaySiteAccount {
+  id: number;
+  relay_site_id?: number;
+  access_token?: string;
+  user_id?: string;
+  balance?: Record<string, unknown>;
+  checkin_status?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface RelayApiKey {
+  id: number;
+  relay_site_id?: number;
+  account_id?: number;
+  relay_token_id?: string;
+  name?: string;
+  api_key?: string;
+  metadata?: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface RelaySiteChannelBinding {
+  id: number;
+  relay_site_id?: number;
+  api_key_id: number;
+  provider_name: string;
+  channel_base_url?: string;
+  models_path?: string;
+  remark?: string;
+  metadata?: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+// ==================== 通知 ====================
+
+export interface Notification {
+  id: number;
+  title?: string;
+  message?: string;
+  status?: string;
+  severity?: string;
+  kind?: string;
+  created_at?: number;
+  [key: string]: unknown;
+}
+
+export interface PaginatedNotifications {
+  items: Notification[];
+  total: number;
+  page: number;
+  page_size: number;
+  unread_count: number;
+}
+
+// ==================== 模型元数据 ====================
+
+export interface ModelMetadata {
+  name?: string;
+  owned_by?: string;
+  object?: string;
+  created?: number;
+  max_tokens?: number;
+  max_context_tokens?: number;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  multimodal?: string[];
+  function_calling?: boolean;
+  auto_search?: boolean;
+  auto_thinking?: boolean;
+  capabilities?: Record<string, unknown>;
+  icon_url?: string;
+}
+
+// ==================== 账号每日用量 ====================
+
+export interface AccountDailyUsageResponse {
+  ok: boolean;
+  usage: Array<Record<string, unknown>>;
+  daily_remaining: number | null;
+  daily_limit: number | null;
+  model_daily_remaining: Record<string, number>;
+  model_daily_quota: Record<string, { limit: number; remaining: number; used: number }>;
+  provider_name: string | null;
+}
+
+// ==================== 公用操作响应 ====================
+
+export interface OkResponse {
+  ok: boolean;
+}
