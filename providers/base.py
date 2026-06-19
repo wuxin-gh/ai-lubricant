@@ -299,6 +299,9 @@ class BaseProvider(ABC):
     async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
         raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持视频生成")
 
+    async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持语音合成")
+
     # ==================== 聊天接口 ====================
     async def chat(
         self,

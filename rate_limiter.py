@@ -25,6 +25,7 @@ from providers.base import BaseProvider
 _MEDIA_OPERATION_CONFIG = {
     "image_generation": {"method": "generate_image", "modality": "image"},
     "video_generation": {"method": "generate_video", "modality": "video"},
+    "tts_generation": {"method": "generate_speech", "modality": "audio"},
 }
 
 
