@@ -14,7 +14,7 @@ from loguru import logger
 
 import config
 from db import PostgresClient
-from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_freeze_rules, normalize_freeze_policy
+from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown, match_freeze_rules, normalize_freeze_policy
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
 from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
@@ -693,8 +693,19 @@ class ProviderPool:
         return self.apply_freeze_policy(username, status_code=429, reason=reason or "rate_limit")
 
     def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = "") -> str:
-        """标记账号遇到非 HTTP 异常，按 freeze_policy 设置冻结。"""
-        return self.apply_freeze_policy(username, exception=True, reason=reason or "exception")
+        """标记账号遇到异常，按 freeze_policy 设置冻结；未命中时按 cooldown_policy 兜底。"""
+        result = self.apply_freeze_policy(username, exception=True, reason=reason or "exception")
+        if not result:
+            try:
+                policy = get_effective_provider_policy_sync(self.provider_name)
+                matched = match_cooldown(None, policy.get("cooldown_policy"))
+                seconds = matched.get("seconds", 0)
+            except Exception:
+                seconds = cooldown_seconds if cooldown_seconds and cooldown_seconds > 0 else 60
+            if seconds > 0:
+                self.mark_account_cooldown(username, seconds, reason or "exception")
+                return "freeze"
+        return result
 
     def clear_account_cooldown(self, username: str):
         """清除账号冷却（解冻），同时清除 Redis 中的冷却记录"""
@@ -741,10 +752,10 @@ class ProviderPool:
         return "freeze"
 
     def handle_response_error(self, username: str | None, status_code: int, reason: str = "") -> str:
-        """请求异常的统一入口，按 freeze_policy 冻结该账号。
+        """请求异常的统一入口，按 freeze_policy 冻结该账号；未命中时按 cooldown_policy 兜底。
 
         返回值：
-        - ``"freeze"``: 命中冻结规则，已写入 Redis 冷却
+        - ``"freeze"``: 已写入 Redis 冷却
         - ``""``: 未命中或未启用
         """
         if not username:
@@ -754,6 +765,16 @@ class ProviderPool:
         except (TypeError, ValueError):
             return ""
         result = self.apply_freeze_policy(username, status_code=code, reason=reason)
+        if not result:
+            try:
+                policy = get_effective_provider_policy_sync(self.provider_name)
+                matched = match_cooldown(code, policy.get("cooldown_policy"))
+                seconds = matched.get("seconds", 0)
+            except Exception:
+                seconds = 60
+            if seconds > 0:
+                self.mark_account_cooldown(username, seconds, reason or f"http_{code}")
+                return "freeze"
         return result
 
     async def init_all(self):
@@ -1018,8 +1039,8 @@ class ModelClientPool:
             if cls._last_aggregated_hour == prev_hour_key:
                 return
 
-            logger.info(f"聚合上一小时日志: {prev_hour_key} -> {prev_hour_end.strftime('%Y-%m-%dT%H:%M:%SZ')}")
-            await PostgresClient.aggregate_hourly_logs(prev_hour_key, prev_hour_end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            logger.info(f"聚合上一小时日志: {prev_hour_start.isoformat()} -> {prev_hour_end.isoformat()}")
+            await PostgresClient.aggregate_hourly_logs(prev_hour_start, prev_hour_end)
             cls._last_aggregated_hour = prev_hour_key
             logger.info("上一小时日志聚合完成")
         except asyncio.CancelledError:
@@ -1918,8 +1939,7 @@ class ModelClientPool:
         strategy = await config.Config.get_model_group_strategy(model_id) if is_group else "sequential"
         start_idx = cls._pick_start_index(strategy, len(candidate_models))
         ordered_candidates = list(candidate_models[start_idx:] + candidate_models[:start_idx])
-        if strategy == "random_all":
-            random.shuffle(ordered_candidates)
+        # random_all: 在收集完账号候选后打乱顺序，而非打乱模型顺序
         route_entries = cls._route_entries(route)
         route_type = "route" if route else ("model_group" if is_group else "smart")
 
@@ -1974,17 +1994,6 @@ class ModelClientPool:
                     if not cls._model_provider_quota_available(routed_model, provider_name):
                         skip_reasons["provider_quota_limited"] += 1
                         continue
-                    # Check provider error rate threshold
-                    try:
-                        provider_config = (await config.Config.get_providers()).get(provider_name, {})
-                    except Exception:
-                        provider_config = {}
-                    error_rate_threshold = float(provider_config.get("error_rate_threshold", 0.3) or 0.3)
-                    channel_data = cls._channel_scores.get(provider_name, {})
-                    error_rate = channel_data.get("error_rate", 0)
-                    if error_rate > error_rate_threshold:
-                        skip_reasons["error_rate_exceeded"] += 1
-                        continue
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
                         skip_reasons["provider_pool_missing"] += 1
@@ -2008,15 +2017,18 @@ class ModelClientPool:
                             skip_reasons["account_unavailable"] += 1
                             continue
 
-                        if strategy == "intelligent":
+                        if strategy in ("intelligent", "fast_intelligent"):
                             route_info = cls._intelligent_score(provider_name, account_client, routed_model)
-                        elif strategy == "fast_intelligent":
-                            route_info = cls._fast_intelligent_score(provider_name, account_client, routed_model)
+                            if route_info["score"] <= 0:
+                                skip_reasons["candidate_score_zero"] += 1
+                                continue
+                        elif strategy == "random_all":
+                            route_info = {"score": 1.0}
                         else:
                             route_info = cls._candidate_weight(provider_name, account_client, routed_model)
-                        if route_info["score"] <= 0:
-                            skip_reasons["candidate_score_zero"] += 1
-                            continue
+                            if route_info["score"] <= 0:
+                                skip_reasons["candidate_score_zero"] += 1
+                                continue
                         route_info.update({
                             "provider": provider_name,
                             "account": account_client.username,
@@ -2042,23 +2054,14 @@ class ModelClientPool:
                             "upstream_model_id": upstream_model_id,
                             "route_info": route_info,
                         })
-                        if route:
-                            route_info["route_id"] = route.get("id")
-                            route_info["entry_provider"] = entry_provider
-                            route_info["entry_account"] = entry_account or ""
-                        candidates.append({
-                            "provider_name": provider_name,
-                            "account_client": account_client,
-                            "routed_model": routed_model,
-                            "upstream_model_id": upstream_model_id,
-                            "route_info": route_info,
-                        })
             return candidates, tpm_limited_models, dict(skip_reasons)
 
         async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
             while candidates:
                 if strategy in ("intelligent", "fast_intelligent"):
                     candidate = cls._close_score_random_pick(candidates)
+                elif strategy == "random_all":
+                    candidate = random.choice(candidates)
                 else:
                     candidate = cls._weighted_pick(candidates)
                 provider_name = candidate["provider_name"]
@@ -2077,6 +2080,8 @@ class ModelClientPool:
                 candidates, _, reasons = await collect_candidates(entry)
                 for key, count in reasons.items():
                     merged_reasons[key] += count
+                if strategy == "random_all":
+                    random.shuffle(candidates)
                 reserved = await reserve_from_candidates(candidates)
                 if reserved:
                     return reserved
@@ -2089,6 +2094,9 @@ class ModelClientPool:
             if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
+
+        if strategy == "random_all":
+            random.shuffle(candidates)
 
         reserved = await reserve_from_candidates(candidates)
         if reserved:

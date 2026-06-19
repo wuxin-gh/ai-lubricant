@@ -329,7 +329,6 @@ Redis 用途：
 - `tool_utils.py`：工具提示词生成、工具调用解析、工具消息构造。
 - `model_metadata.py` 和 `model_metadata.json`：模型元数据默认值和能力补全。
 - `notice.py`：外部通知发送。
-- `auto_tool.py`：外部工具服务辅助调用。
 - `init_db.py`：数据库初始化入口。
 - `test_api.py` 和 `script/test_openai*.py`：手工或 smoke 测试脚本。
 - `wispbyte/`：独立的 Playwright/CDP 遥测探索脚本和静态页面，不属于模型 API 主请求链路。

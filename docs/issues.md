@@ -86,7 +86,6 @@
 
 - 代码中有大量 `Xiaomi.DEBUG.*` 级别的完整请求和 SSE 内容日志，可能泄漏用户内容，建议改为 debug 且受 `system.debug` 控制。
 - 使用 `assert resp['code'] == 0` 处理上游错误，生产环境应抛明确 HTTPException。
-- Cookie 获取依赖外部 AutoTool 服务，可用性和错误处理需要文档化。
 - 工具调用不稳定，基类中存在小米专属非流式兜底，建议改成渠道能力 hook。
 - `fetch_model_list()` 对上游字段结构假设较强，缺少缺字段保护。
 

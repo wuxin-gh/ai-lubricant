@@ -10,17 +10,14 @@ Xiaomi 渠道对接 `https://aistudio.xiaomimimo.com`，通过 Cookie 使用小�
 
 账号配置字段：
 
-- `username`
-- `password`
-- `cookies`
+- `username`（标识用，不用于登录）
+- `cookies`（必填，浏览器中获取的完整 Cookie 字符串）
 - `proxy`
 
 认证流程：
 
-1. 如果配置中已有 `cookies`，从 Cookie 中提取 `xiaomichatbot_ph`。
-2. 如果没有 Cookie，调用 `AutoTool.get_aistudio_cookies(username, password)` 获取。
-3. 获取后写回 Provider 配置。
-4. 通过 `/open-apis/user/mi/get` 检查认证。
+1. 从配置的 `cookies` 中提取 `xiaomichatbot_ph`。
+2. 通过 `/open-apis/user/mi/get` 检查认证有效性。
 
 ## 模型列表
 

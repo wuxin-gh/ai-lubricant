@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from loguru import logger
 
 from providers.base import BaseProvider, make_insecure_connector
-from auto_tool import AutoTool
 from rd import JdbcClient
 
 
@@ -100,31 +99,12 @@ class XiaomiProvider(BaseProvider):
 
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
-        """初始化认证"""
-        if self.cookies is None:
-            self.cookies = await AutoTool.get_aistudio_cookies(self.username, self.password)
-            if self.cookies:
-                cookie = SimpleCookie()
-                cookie.load(self.cookies)
-                cookie_value = cookie.get('xiaomichatbot_ph')
-                if cookie_value is not None:
-                    self.xiaomichatbot_ph = cookie_value.value.replace('"', '')
-                await self._save_cookies_to_db()
+        """初始化认证 — 仅接受配置中提供的 cookies，不再自动登录获取"""
+        if not self.cookies:
+            logger.warning(f"[Xiaomi] {self.username} 未配置 cookies，跳过认证")
+            return False
 
         return await self.check_auth()
-
-    async def _save_cookies_to_db(self):
-        try:
-            from config import CONFIG_STORE
-            provider_cfg = await CONFIG_STORE.read_provider_async("xiaomi")
-            for acc in provider_cfg.get("accounts", []):
-                if acc.get("username") == self.username:
-                    acc["cookies"] = self.cookies
-                    break
-            await CONFIG_STORE.write_provider_async("xiaomi", provider_cfg)
-            logger.info(f"[Xiaomi] cookies 已保存到数据库: {self.username}")
-        except Exception as e:
-            logger.warning(f"[Xiaomi] 保存 cookies 到数据库失败: {e}")
 
     async def check_auth(self) -> bool:
         """检查认证状态"""
