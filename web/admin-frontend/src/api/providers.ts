@@ -377,3 +377,54 @@ export async function getAccountDailyUsage(
   );
   return response.data;
 }
+
+// ==================== 自定义渠道创建 API ====================
+
+/**
+ * 创建自定义渠道
+ * POST /admin/custom-providers
+ */
+export async function createCustomProvider(payload: {
+  name: string;
+  remark?: string;
+  protocol: string;
+  base_url: string;
+  accounts: Array<{ api_key?: string; password?: string; username?: string }>;
+  models: string[];
+}): Promise<OkResponse> {
+  const response = await request.post<OkResponse>(
+    "/admin/custom-providers",
+    payload,
+  );
+  return response.data;
+}
+
+/**
+ * 检测自定义渠道协议
+ * POST /admin/custom-providers/detect
+ */
+export async function detectCustomProvider(
+  raw: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const response = await request.post<Record<string, unknown>>(
+    "/admin/custom-providers/detect",
+    raw,
+  );
+  return response.data;
+}
+
+/**
+ * 预览自定义渠道上游模型
+ * POST /admin/custom-providers/upstream-models
+ */
+export async function previewCustomProviderModels(payload: {
+  protocol: string;
+  base_url: string;
+  api_key?: string;
+}): Promise<ProviderUpstreamModelsResponse> {
+  const response = await request.post<ProviderUpstreamModelsResponse>(
+    "/admin/custom-providers/upstream-models",
+    payload,
+  );
+  return response.data;
+}

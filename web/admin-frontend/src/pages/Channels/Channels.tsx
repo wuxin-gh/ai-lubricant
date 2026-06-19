@@ -5,9 +5,11 @@ import {
   addProviderAccount,
   checkProviderAccounts,
   clearProviderAccountCooldown,
+  createCustomProvider,
   deleteProvider,
   deleteProviderAccount,
   deleteProviderModel,
+  detectCustomProvider,
   getAccountDailyUsage,
   getProviderAccounts,
   getProviderDetail,
@@ -17,6 +19,7 @@ import {
   getProviderUpstreamModels,
   getProviders,
   initProviderAccount,
+  previewCustomProviderModels,
   refreshProviderModels,
   replaceProviderModels,
   runProviderHealthCheck,
@@ -1421,6 +1424,201 @@ function AccountsModal({
   )
 }
 
+const PROTOCOL_OPTIONS = [
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'qwen', label: 'Qwen' },
+  { value: 'hhhl', label: 'HHHL' },
+  { value: 'cloudflare', label: 'Cloudflare' },
+  { value: 'gemini', label: 'Gemini' },
+]
+
+function CreateCustomProviderModal({
+  open,
+  onClose,
+  onCreated,
+}: {
+  open: boolean
+  onClose: () => void
+  onCreated: () => void
+}) {
+  const [form, setForm] = useState({
+    name: '',
+    remark: '',
+    protocol: 'openai',
+    base_url: '',
+    api_key: '',
+  })
+  const [saving, setSaving] = useState(false)
+  const [detecting, setDetecting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const [previewModels, setPreviewModels] = useState<string[]>([])
+  const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
+  const [loadingPreview, setLoadingPreview] = useState(false)
+
+  useEffect(() => {
+    if (!open) {
+      setForm({ name: '', remark: '', protocol: 'openai', base_url: '', api_key: '' })
+      setError(null)
+      setSaving(false)
+      setDetecting(false)
+      setPreviewModels([])
+      setSelectedModels(new Set())
+      setLoadingPreview(false)
+    }
+  }, [open])
+
+  const handleDetect = async () => {
+    if (!form.base_url.trim()) return
+    setDetecting(true)
+    setError(null)
+    try {
+      const result = await detectCustomProvider({ base_url: form.base_url.trim() })
+      const detected = safeString(result.protocol || result.type).toLowerCase()
+      if (detected && PROTOCOL_OPTIONS.some((opt) => opt.value === detected)) {
+        setForm((prev) => ({ ...prev, protocol: detected }))
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '检测协议失败')
+    } finally {
+      setDetecting(false)
+    }
+  }
+
+  const handleFetchModels = async () => {
+    if (!form.base_url.trim() || !form.protocol) return
+    setLoadingPreview(true)
+    setError(null)
+    try {
+      const data = await previewCustomProviderModels({
+        protocol: form.protocol,
+        base_url: form.base_url.trim(),
+        api_key: form.api_key.trim() || undefined,
+      })
+      const list = Array.isArray(data.models)
+        ? data.models.map((m) => (typeof m === 'string' ? m : safeString(m.upstream_model_id || m.model_id || m.id || m.name)))
+          .filter(Boolean)
+        : []
+      setPreviewModels(list)
+      setSelectedModels(new Set(list))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '拉取上游模型失败')
+    } finally {
+      setLoadingPreview(false)
+    }
+  }
+
+  const toggleModel = (model: string) => {
+    setSelectedModels((prev) => {
+      const next = new Set(prev)
+      if (next.has(model)) next.delete(model)
+      else next.add(model)
+      return next
+    })
+  }
+
+  const handleSave = async () => {
+    if (!form.name.trim() || !form.base_url.trim()) {
+      setError('渠道名称和上游地址不能为空')
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await createCustomProvider({
+        name: form.name.trim(),
+        remark: form.remark.trim() || undefined,
+        protocol: form.protocol,
+        base_url: form.base_url.trim(),
+        accounts: form.api_key.trim() ? [{ api_key: form.api_key.trim() }] : [],
+        models: Array.from(selectedModels),
+      })
+      await onCreated()
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建渠道失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal open={open} title="新增自定义渠道" onClose={onClose} maxWidth={720}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div style={grid2Style}>
+          <div>
+            <label style={labelStyle}>渠道名称 *</label>
+            <input value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} placeholder="例如 my-openai" style={inputStyle} />
+          </div>
+          <div>
+            <label style={labelStyle}>备注</label>
+            <input value={form.remark} onChange={(e) => setForm((p) => ({ ...p, remark: e.target.value }))} placeholder="可选备注" style={inputStyle} />
+          </div>
+        </div>
+
+        <div style={grid2Style}>
+          <div>
+            <label style={labelStyle}>协议 *</label>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <select value={form.protocol} onChange={(e) => setForm((p) => ({ ...p, protocol: e.target.value }))} style={{ ...selectStyle, flex: 1 }}>
+                {PROTOCOL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+              <button onClick={() => void handleDetect()} disabled={detecting || !form.base_url.trim()} style={{ ...btnGhost, whiteSpace: 'nowrap' }}>
+                {detecting ? '检测中...' : '自动检测'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label style={labelStyle}>上游地址 (base_url) *</label>
+          <input value={form.base_url} onChange={(e) => setForm((p) => ({ ...p, base_url: e.target.value }))} placeholder="https://api.openai.com" style={inputStyle} />
+        </div>
+
+        <div>
+          <label style={labelStyle}>初始账号 API Key</label>
+          <input value={form.api_key} onChange={(e) => setForm((p) => ({ ...p, api_key: e.target.value }))} placeholder="sk-..." type="password" style={inputStyle} />
+        </div>
+
+        <SectionBlock title="模型选择" action={
+          <button onClick={() => void handleFetchModels()} disabled={loadingPreview || !form.base_url.trim()} style={btnGhost}>
+            {loadingPreview ? '拉取中...' : '拉取上游模型'}
+          </button>
+        }>
+          {previewModels.length > 0 ? (
+            <div style={{ ...panelStyle, maxHeight: '280px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '6px', fontSize: '12px', color: 'var(--text2)' }}>
+                <button onClick={() => setSelectedModels(new Set(previewModels))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '11px' }}>全选</button>
+                <button onClick={() => setSelectedModels(new Set())} style={{ ...btnGhost, padding: '2px 8px', fontSize: '11px' }}>全不选</button>
+                <span>已选 {selectedModels.size} / {previewModels.length}</span>
+              </div>
+              {previewModels.map((model) => (
+                <label key={model} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 8px', cursor: 'pointer', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--text)', background: selectedModels.has(model) ? 'var(--tint)' : 'transparent' }}>
+                  <input type="checkbox" checked={selectedModels.has(model)} onChange={() => toggleModel(model)} />
+                  <span style={{ fontFamily: 'var(--fontM)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model}</span>
+                </label>
+              ))}
+            </div>
+          ) : (
+            <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>
+              {loadingPreview ? '正在拉取模型...' : '点击「拉取上游模型」获取可用模型列表'}
+            </div>
+          )}
+        </SectionBlock>
+
+        {error && <div style={{ padding: '10px 14px', background: 'rgba(251, 113, 133, 0.1)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--red)' }}>{error}</div>}
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+          <button onClick={onClose} disabled={saving} style={btnGhost}>取消</button>
+          <button onClick={() => void handleSave()} disabled={saving || !form.name.trim() || !form.base_url.trim()} style={btnPrimary}>{saving ? '创建中...' : '创建渠道'}</button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
 function ProviderCard({
   provider,
   isLoading,
@@ -1607,6 +1805,7 @@ export function Channels() {
   const [detailProvider, setDetailProvider] = useState<ProviderSummary | null>(null)
   const [editProvider, setEditProvider] = useState<ProviderSummary | null>(null)
   const [accountsProvider, setAccountsProvider] = useState<ProviderSummary | null>(null)
+  const [createModalOpen, setCreateModalOpen] = useState(false)
 
   // 接收来自模型元数据 provider 标签的 ?provider=<name>，立即应用到搜索过滤并高亮匹配渠道
   useEffect(() => {
@@ -1765,17 +1964,25 @@ export function Channels() {
       title="渠道管理"
       description="配置和管理模型服务渠道"
       actions={
-        <button
-          onClick={() => void loadProviders()}
-          disabled={loading}
-          style={{
-            ...btnGhost,
-            cursor: loading ? 'not-allowed' : 'pointer',
-            opacity: loading ? 0.6 : 1,
-          }}
-        >
-          {loading ? '刷新中...' : '刷新'}
-        </button>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <button
+            onClick={() => setCreateModalOpen(true)}
+            style={btnPrimary}
+          >
+            新增自定义渠道
+          </button>
+          <button
+            onClick={() => void loadProviders()}
+            disabled={loading}
+            style={{
+              ...btnGhost,
+              cursor: loading ? 'not-allowed' : 'pointer',
+              opacity: loading ? 0.6 : 1,
+            }}
+          >
+            {loading ? '刷新中...' : '刷新'}
+          </button>
+        </div>
       }
     >
       <div
@@ -1947,6 +2154,12 @@ export function Channels() {
         open={accountsProvider !== null}
         provider={accountsProvider}
         onClose={() => setAccountsProvider(null)}
+      />
+
+      <CreateCustomProviderModal
+        open={createModalOpen}
+        onClose={() => setCreateModalOpen(false)}
+        onCreated={loadProviders}
       />
     </AdminPage>
   )
