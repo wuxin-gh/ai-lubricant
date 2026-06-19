@@ -282,6 +282,25 @@ class PuterProvider(BaseProvider):
             data["args"]["instructions"] = kwargs["instructions"]
         return await self._call_driver(data)
 
+    async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
+        result = await self.synthesize_speech(
+            model_id,
+            text,
+            voice=kwargs.get("voice", "alloy"),
+            response_format=kwargs.get("response_format", "mp3"),
+            provider=kwargs.get("provider", "openai"),
+            instructions=kwargs.get("instructions"),
+        )
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, (bytes, bytearray)):
+            import base64
+            return {
+                "audio": base64.b64encode(result).decode("ascii"),
+                "content_type": f"audio/{kwargs.get('response_format', 'mp3')}",
+            }
+        return {"data": [{"url": result}]}
+
     async def _call_driver(self, data: dict, **kwargs):
         url = f"{self.BASE_URL}/drivers/call"
         async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
