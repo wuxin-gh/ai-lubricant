@@ -14,6 +14,7 @@ import {
   updateApiKey,
   deleteApiKey,
   toggleApiKeyDisabled,
+  toggleApiKeysEnabled,
 } from '../../api/apiKeys'
 import type { ApiKeyConfig, ApiKeyUsageItem, ApiKey } from '../../types/admin'
 
@@ -436,6 +437,8 @@ export function ApiKeys() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   const [deletingId, setDeletingId] = useState<number | null>(null)
   const [togglingId, setTogglingId] = useState<number | null>(null)
+  const [togglingGlobal, setTogglingGlobal] = useState(false)
+  const [globalToggleError, setGlobalToggleError] = useState<string | null>(null)
 
   const fetchData = useCallback(async () => {
     setLoading(true)
@@ -516,6 +519,20 @@ export function ApiKeys() {
       setError(err instanceof Error ? err.message : '切换状态失败')
     } finally {
       setTogglingId(null)
+    }
+  }
+
+  const handleToggleGlobal = async () => {
+    if (!config) return
+    setTogglingGlobal(true)
+    setGlobalToggleError(null)
+    try {
+      await toggleApiKeysEnabled(!config.enabled)
+      await fetchData()
+    } catch (err) {
+      setGlobalToggleError(err instanceof Error ? err.message : '切换总开关失败')
+    } finally {
+      setTogglingGlobal(false)
     }
   }
 
@@ -612,6 +629,86 @@ export function ApiKeys() {
           tone={disabledKeys > 0 ? 'yellow' : 'default'}
         />
       </StatGrid>
+
+      <SectionCard
+        title="API Key 认证总开关"
+        description={
+          config?.enabled
+            ? '当前所有兼容接口请求都需要有效 API Key'
+            : '当前未强制校验 API Key'
+        }
+        toolbar={
+          <span
+            style={{
+              fontSize: '12px',
+              fontWeight: 600,
+              color: config?.enabled ? 'var(--green)' : 'var(--text2)',
+            }}
+          >
+            {config?.enabled ? '已启用' : '未启用'}
+          </span>
+        }
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '16px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              cursor: togglingGlobal ? 'not-allowed' : 'pointer',
+              color: 'var(--text)',
+              fontSize: '14px',
+              fontWeight: 600,
+              opacity: togglingGlobal ? 0.7 : 1,
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(config?.enabled)}
+              disabled={togglingGlobal}
+              onChange={handleToggleGlobal}
+              style={{ width: '16px', height: '16px', cursor: togglingGlobal ? 'not-allowed' : 'pointer' }}
+            />
+            API Key 认证总开关
+          </label>
+          <button
+            onClick={handleToggleGlobal}
+            disabled={togglingGlobal}
+            style={{
+              ...btnGhost,
+              color: config?.enabled ? 'var(--yellow)' : 'var(--green)',
+              borderColor: config?.enabled ? 'var(--yellow)' : 'var(--green)',
+              cursor: togglingGlobal ? 'not-allowed' : 'pointer',
+              opacity: togglingGlobal ? 0.6 : 1,
+            }}
+          >
+            {togglingGlobal ? '切换中...' : config?.enabled ? '关闭认证' : '启用认证'}
+          </button>
+        </div>
+        {globalToggleError && (
+          <div
+            style={{
+              marginTop: '12px',
+              padding: '10px 14px',
+              background: 'rgba(251, 113, 133, 0.1)',
+              border: '1px solid var(--red)',
+              borderRadius: 'var(--radius)',
+              fontSize: '13px',
+              color: 'var(--red)',
+            }}
+          >
+            {globalToggleError}
+          </div>
+        )}
+      </SectionCard>
 
       <SectionCard
         title="密钥列表"

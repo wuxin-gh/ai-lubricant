@@ -85,3 +85,18 @@ export async function toggleApiKeyDisabled(
   );
   return response.data;
 }
+
+/**
+ * 切换全局 API Key 认证开关
+ * PUT /admin/config/api-keys/enabled?enabled=<bool>
+ */
+export async function toggleApiKeysEnabled(
+  enabled: boolean,
+): Promise<OkResponse> {
+  const response = await request.put<OkResponse>(
+    '/admin/config/api-keys/enabled',
+    null,
+    { params: { enabled } },
+  );
+  return response.data;
+}
