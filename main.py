@@ -1,5 +1,6 @@
 """主应用"""
 import asyncio
+import base64
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
+from fastapi.responses import Response, StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 import config
@@ -2918,11 +2919,11 @@ async def token_count(request: Request, authorization: Optional[str] = Header(No
     }
 
 
-def _model_output_modalities(model: str) -> list[str]:
+async def _model_output_modalities(model: str) -> list[str]:
     model_info = ModelClientPool.get_model_info(model) or {}
     modalities = model_info.get("output_modalities")
     if not modalities:
-        metadata, _ = model_metadata.get_model_metadata(model)
+        metadata, _ = await model_metadata.get_model_metadata(model)
         modalities = metadata.get("output_modalities")
     if isinstance(modalities, str):
         modalities = [modalities]
@@ -2952,6 +2953,46 @@ def _media_generation_kwargs(body: dict, kind: str) -> dict:
         kwargs.setdefault("n", 1)
         kwargs.setdefault("response_format", "url")
     return kwargs
+
+
+def _tts_generation_kwargs(body: dict) -> dict:
+    keys = ["voice", "response_format", "speed", "instructions", "user"]
+    kwargs = {key: body[key] for key in keys if body.get(key) is not None}
+    extra_body = body.get("extra_body")
+    if isinstance(extra_body, dict):
+        kwargs.update(extra_body)
+    kwargs.setdefault("voice", "alloy")
+    kwargs.setdefault("response_format", "mp3")
+    kwargs.setdefault("speed", 1.0)
+    return kwargs
+
+
+def _audio_content_type(response_format: str | None) -> str:
+    mapping = {
+        "mp3": "audio/mpeg",
+        "opus": "audio/opus",
+        "aac": "audio/aac",
+        "flac": "audio/flac",
+        "wav": "audio/wav",
+        "pcm": "audio/pcm",
+    }
+    return mapping.get((response_format or "").lower(), "audio/mpeg")
+
+
+def _tts_result_response(result, response_format: str | None = None) -> Response | JSONResponse:
+    if isinstance(result, (bytes, bytearray)):
+        return Response(content=result, media_type=_audio_content_type(response_format))
+    if isinstance(result, dict):
+        audio = result.get("audio")
+        if isinstance(audio, str):
+            try:
+                audio_bytes = base64.b64decode(audio)
+            except Exception:
+                return JSONResponse(result)
+            ct = result.get("content_type") or _audio_content_type(response_format)
+            return Response(content=audio_bytes, media_type=ct)
+        return JSONResponse(result)
+    return JSONResponse({"created": int(time.time()), "data": [{"url": result}]})
 
 
 
@@ -3190,6 +3231,239 @@ async def _media_generation_with_retry(
     raise HTTPException(status_code=503, detail="所有账号均不可用")
 
 
+async def _tts_generation_with_retry(
+    *,
+    model: str,
+    text: str,
+    body: dict,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    client_request_path: str,
+    client_type: str,
+) -> dict | bytes:
+    operation = "tts_generation"
+    try:
+        routes = await config.Config.resolve_model_routes(model, api_key, api_key_name)
+    except Exception as e:
+        logger.warning(f"TTS 读取模型路由失败，回退单线路解析: {e}")
+        legacy_route = await config.Config.resolve_model_route(model, api_key, api_key_name)
+        routes = [legacy_route] if legacy_route else []
+    route, route_diagnostics = await ModelClientPool.pick_operation_compatible_route(model, routes, operation)
+    if route_diagnostics:
+        logger.info(f"TTS 路由筛选 model={model} operation={operation}: {' | '.join(route_diagnostics)}")
+    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
+    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    model_providers = ModelClientPool.get_model_providers(model)
+    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
+    total_attempts = max_retries + 1
+    tried_accounts = []
+    last_error = None
+    request_id = _new_request_id()
+    first_attempt_log_id = None
+    first_attempt_log_task = None
+    tts_kwargs = _tts_generation_kwargs(body)
+
+    for retry_count in range(total_attempts):
+        provider_name = None
+        username = None
+        account_client = None
+        route_info = {}
+        if first_attempt_log_id is None and first_attempt_log_task is not None:
+            try:
+                first_attempt_log_id = await first_attempt_log_task
+            except Exception as e:
+                logger.warning(f"等待首个 TTS 请求日志写入失败: {e}")
+            first_attempt_log_task = None
+        attempt_parent_log_id = first_attempt_log_id
+        attempt_start = time.time()
+        try:
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
+                model,
+                tried_accounts,
+                None,
+                route,
+                api_key,
+                operation=operation,
+            )
+            username = getattr(client, "username", None)
+            route_info = dict(getattr(account_client, "last_route_info", {}) or {})
+            route_info.setdefault("provider", provider_name)
+            route_info.setdefault("account", username)
+            route_info.setdefault("requested_model", model)
+            route_info.setdefault("routed_model", model)
+            route_info["client_type"] = client_type
+            route_info["retry"] = retry_count
+            public_model_id = route_info.get("routed_model") or model
+            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
+
+            def response_headers_callback(headers):
+                sanitized = _sanitize_headers(headers)
+                status = sanitized.get(":status") or (headers or {}).get(":status")
+                if status:
+                    route_info["upstream_status"] = str(status)
+                route_info["response_headers"] = sanitized
+
+            def router_request_headers_callback(headers):
+                route_info["router_request_headers"] = _sanitize_headers(headers)
+
+            def router_request_body_callback(payload):
+                route_info["router_request_body"] = payload
+
+            def router_response_body_callback(payload):
+                _append_limited_router_response(route_info, payload)
+
+            attempt_kwargs = dict(tts_kwargs)
+            attempt_kwargs["response_headers_callback"] = response_headers_callback
+            attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
+            attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_response_body_callback"] = router_response_body_callback
+            attempt_kwargs["client_type"] = client_type
+
+            pending_log = _build_channel_attempt_log(
+                parent_log_id=attempt_parent_log_id,
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                start_time=attempt_start,
+                duration_ms=0,
+                success=False,
+                status="requesting",
+                response_body=None,
+                error="",
+                client_request_path=client_request_path,
+                client_request_body=body,
+            )
+            route_info["log_id_task"] = _schedule_log_request(pending_log)
+            if first_attempt_log_id is None and first_attempt_log_task is None:
+                first_attempt_log_task = route_info["log_id_task"]
+
+            result = await client.generate_speech(upstream_model_id, text, **attempt_kwargs)
+            if not isinstance(result, (dict, bytes, bytearray)):
+                result = {"created": int(time.time()), "data": [{"url": result}]}
+            route_info["status"] = "success"
+            await _finalize_channel_attempt_log(
+                parent_log_id=attempt_parent_log_id,
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                client_request_path=client_request_path,
+                client_request_body=body,
+                attempt_start=attempt_start,
+                success=True,
+                status="ok",
+                response_body=result if isinstance(result, dict) else {"audio": "bytes"},
+                error="",
+                usage=_zero_usage(),
+            )
+            return result
+        except HTTPException as e:
+            last_error = e
+            if provider_name:
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
+                route_info["status"] = "error"
+                route_info["error"] = str(e.detail)
+                route_info["upstream_status"] = str(e.status_code)
+                ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                await _finalize_channel_attempt_log(
+                    parent_log_id=attempt_parent_log_id,
+                    request_id=request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=[],
+                    stream=False,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=body,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": e.detail},
+                    error=str(e.detail),
+                )
+            rate_codes = await config.Config.get_rate_limit_status_codes(provider_name) if provider_name else []
+            retryable = e.status_code == 429 or e.status_code in rate_codes or e.status_code >= 500
+            if not retryable:
+                raise e
+            if provider_name and username:
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool:
+                    pool.handle_response_error(username, e.status_code, str(e.detail))
+            continue
+        except Exception as e:
+            last_error = e
+            if provider_name:
+                error_text = str(e)
+                route_info.setdefault("provider", provider_name)
+                route_info.setdefault("account", username)
+                route_info.setdefault("requested_model", model)
+                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+                route_info.setdefault("retry", retry_count)
+                route_info["status"] = "error"
+                route_info["error"] = error_text
+                ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                await _finalize_channel_attempt_log(
+                    parent_log_id=attempt_parent_log_id,
+                    request_id=request_id,
+                    route_info=route_info,
+                    model=model,
+                    messages=[],
+                    stream=False,
+                    api_key=api_key,
+                    api_key_name=api_key_name,
+                    request_headers=request_headers,
+                    client_request_path=client_request_path,
+                    client_request_body=body,
+                    attempt_start=attempt_start,
+                    success=False,
+                    status="error",
+                    response_body={"error": error_text},
+                    error=error_text,
+                )
+                tried_accounts.append((provider_name, username))
+                pool = ModelClientPool.get_provider_pool(provider_name)
+                if pool:
+                    pool.mark_account_exception(username, reason=error_text)
+            continue
+        finally:
+            if account_client is not None:
+                await account_client.release()
+
+    if isinstance(last_error, HTTPException):
+        if _is_non_retryable_upstream_error(last_error):
+            raise last_error
+        last_provider = _last_route_field(route_info, "provider")
+        rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
+        is_rate_limit = last_error.status_code in rate_codes
+        kind = "rate_limit" if is_rate_limit else "upstream_exception"
+        detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
+        raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
+    if last_error is not None:
+        detail = _retryable_client_error_detail("retry_exhausted", max_retries)
+        raise HTTPException(status_code=502, detail=detail)
+    raise HTTPException(status_code=503, detail="所有账号均不可用")
+
+
 async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
     api_key = await _extract_api_key(request, authorization)
     request_headers = _sanitize_headers(request.headers)
@@ -3204,7 +3478,7 @@ async def _media_generation_endpoint(kind: str, request: Request, authorization:
         raise HTTPException(status_code=400, detail="缺少 prompt 参数")
 
     required_modality = "image" if kind == "image" else "video"
-    output_modalities = _model_output_modalities(model)
+    output_modalities = await _model_output_modalities(model)
     if required_modality not in output_modalities:
         raise HTTPException(status_code=400, detail=f"模型 {model} 不支持{required_modality}生成")
 
@@ -3234,6 +3508,44 @@ async def _media_generation_endpoint(kind: str, request: Request, authorization:
         await _release_api_key_limit(request)
 
 
+async def _tts_endpoint(request: Request, authorization: Optional[str]) -> Response | JSONResponse:
+    api_key = await _extract_api_key(request, authorization)
+    request_headers = _sanitize_headers(request.headers)
+    body = await request.json()
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status_code=400, detail="缺少 model 参数")
+    text = body.get("input") or body.get("text")
+    if not text:
+        raise HTTPException(status_code=400, detail="缺少 input 参数")
+
+    await _acquire_api_key_limit(request, api_key)
+    start_time = time.time()
+    api_key_name = await _api_key_name(api_key)
+    try:
+        result = await _tts_generation_with_retry(
+            model=model,
+            text=text,
+            body=body,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=request.url.path,
+            client_type=client_type,
+        )
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "ok", duration_ms=_duration_ms(start_time))
+        return _tts_result_response(result, body.get("response_format"))
+    except Exception as e:
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "error", duration_ms=_duration_ms(start_time), error=str(e))
+        raise
+    finally:
+        await _release_api_key_limit(request)
+
+
 @app.post("/v1/images/generations")
 @app.post("/images/generations")
 async def images_generations(request: Request, authorization: Optional[str] = Header(None)):
@@ -3244,6 +3556,12 @@ async def images_generations(request: Request, authorization: Optional[str] = He
 @app.post("/videos/generations")
 async def videos_generations(request: Request, authorization: Optional[str] = Header(None)):
     return await _media_generation_endpoint("video", request, authorization)
+
+
+@app.post("/v1/audio/speech")
+@app.post("/audio/speech")
+async def audio_speech(request: Request, authorization: Optional[str] = Header(None)):
+    return await _tts_endpoint(request, authorization)
 
 
 from agent.api import router as agent_router
