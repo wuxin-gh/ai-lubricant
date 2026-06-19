@@ -1,13 +1,21 @@
 import { useState, useRef, useEffect } from 'react'
-import type { MouseEvent } from 'react'
+import type { ChangeEvent, FormEvent, MouseEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useThemeStore } from '../../store/themeStore'
 import { useAuthStore } from '../../store/authStore'
-import { logout } from '../../api/auth'
+import { changePassword, extractApiErrorMessage, logout } from '../../api/auth'
 import styles from './UserMenu.module.css'
+
+const MIN_PASSWORD_LENGTH = 4
 
 export function UserMenu() {
   const [isOpen, setIsOpen] = useState(false)
+  const [isChangePwdOpen, setIsChangePwdOpen] = useState(false)
+  const [oldPassword, setOldPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [changing, setChanging] = useState(false)
+  const [changePwdError, setChangePwdError] = useState<string | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const navigate = useNavigate()
   const setTheme = useThemeStore((state) => state.setTheme)
@@ -42,10 +50,50 @@ export function UserMenu() {
     }
   }
 
-  const handleChangePwd = () => {
-    // 占位：暂不实现修改密码功能
-    console.log('修改密码功能待实现')
+  const openChangePassword = () => {
+    setOldPassword('')
+    setNewPassword('')
+    setConfirmPassword('')
+    setChangePwdError(null)
+    setIsChangePwdOpen(true)
     closeMenu()
+  }
+
+  const closeChangePassword = () => {
+    if (changing) return
+    setIsChangePwdOpen(false)
+  }
+
+  const handleChangePwd = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (changing) return
+    if (!oldPassword.trim() || !newPassword.trim() || !confirmPassword.trim()) {
+      setChangePwdError('请填写所有密码字段')
+      return
+    }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      setChangePwdError(`新密码至少 ${MIN_PASSWORD_LENGTH} 位`)
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setChangePwdError('两次输入的新密码不一致')
+      return
+    }
+    if (newPassword === oldPassword) {
+      setChangePwdError('新密码不能与旧密码相同')
+      return
+    }
+    setChanging(true)
+    setChangePwdError(null)
+    try {
+      await changePassword(oldPassword, newPassword)
+      window.alert('密码修改成功，下次登录请使用新密码。')
+      setIsChangePwdOpen(false)
+    } catch (err) {
+      setChangePwdError(extractApiErrorMessage(err, '修改密码失败'))
+    } finally {
+      setChanging(false)
+    }
   }
 
   const handleProjectDocs = () => {
@@ -142,7 +190,7 @@ export function UserMenu() {
         <button
           className={styles.userMenuItem}
           type="button"
-          onClick={handleChangePwd}
+          onClick={openChangePassword}
         >
           <span className={styles.ico}>🔐</span>修改密码
         </button>
@@ -154,6 +202,92 @@ export function UserMenu() {
           <span className={styles.ico}>↩</span>退出登录
         </button>
       </div>
+
+      {isChangePwdOpen && (
+        <div
+          className={styles.pwdOverlay}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeChangePassword()
+          }}
+        >
+          <div
+            className={styles.pwdDialog}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className={styles.pwdHeader}>
+              <h2 className={styles.pwdTitle}>修改密码</h2>
+              <button
+                type="button"
+                className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
+                onClick={closeChangePassword}
+                disabled={changing}
+              >
+                关闭
+              </button>
+            </div>
+            <form onSubmit={handleChangePwd} className={styles.pwdBody}>
+              <div className={styles.pwdField}>
+                <label className={styles.pwdLabel} htmlFor="user-old-password">旧密码</label>
+                <input
+                  id="user-old-password"
+                  className={styles.pwdInput}
+                  type="password"
+                  value={oldPassword}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setOldPassword(e.target.value)}
+                  disabled={changing}
+                  autoComplete="current-password"
+                  autoFocus
+                />
+              </div>
+              <div className={styles.pwdField}>
+                <label className={styles.pwdLabel} htmlFor="user-new-password">新密码（至少 {MIN_PASSWORD_LENGTH} 位）</label>
+                <input
+                  id="user-new-password"
+                  className={styles.pwdInput}
+                  type="password"
+                  value={newPassword}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewPassword(e.target.value)}
+                  disabled={changing}
+                  autoComplete="new-password"
+                />
+              </div>
+              <div className={styles.pwdField}>
+                <label className={styles.pwdLabel} htmlFor="user-confirm-password">确认新密码</label>
+                <input
+                  id="user-confirm-password"
+                  className={styles.pwdInput}
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setConfirmPassword(e.target.value)}
+                  disabled={changing}
+                  autoComplete="new-password"
+                />
+              </div>
+              {changePwdError && <div className={styles.pwdError}>{changePwdError}</div>}
+              <div className={styles.pwdActions}>
+                <button
+                  type="button"
+                  className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
+                  onClick={closeChangePassword}
+                  disabled={changing}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className={`${styles.pwdBtn} ${styles.pwdBtnPrimary}`}
+                  disabled={changing}
+                  style={{ opacity: changing ? 0.65 : 1 }}
+                >
+                  {changing ? '提交中...' : '保存新密码'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

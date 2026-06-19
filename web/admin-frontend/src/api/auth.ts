@@ -1,4 +1,5 @@
 import request, { saveToken, clearToken } from "./client";
+import { isAxiosError } from "axios";
 
 // ==================== 类型定义 ====================
 
@@ -13,6 +14,15 @@ export interface LoginResponse {
 
 export interface LogoutResponse {
   ok: boolean;
+}
+
+export interface ChangePasswordResponse {
+  ok: boolean;
+}
+
+export interface AxiosErrorPayload {
+  detail?: string;
+  message?: string;
 }
 
 // ==================== 认证 API ====================
@@ -45,4 +55,45 @@ export async function logout(): Promise<LogoutResponse> {
   } finally {
     clearToken();
   }
+}
+
+/**
+ * 修改管理员密码
+ * POST /admin/change-password
+ * Headers: Authorization: Bearer <token>
+ * Body: { old_password, new_password }
+ * Returns: { ok: true }
+ */
+export async function changePassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<ChangePasswordResponse> {
+  const response = await request.post<ChangePasswordResponse>(
+    "/admin/change-password",
+    {
+      old_password: oldPassword,
+      new_password: newPassword,
+    },
+  );
+  return response.data;
+}
+
+export function extractApiErrorMessage(
+  err: unknown,
+  fallback: string,
+): string {
+  if (isAxiosError<AxiosErrorPayload>(err)) {
+    const data = err.response?.data;
+    if (data && typeof data === "object") {
+      if (typeof data.detail === "string" && data.detail.trim()) {
+        return data.detail;
+      }
+      if (typeof data.message === "string" && data.message.trim()) {
+        return data.message;
+      }
+    }
+    if (err.message) return err.message;
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
 }
