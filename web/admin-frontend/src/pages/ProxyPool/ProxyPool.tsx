@@ -8,7 +8,7 @@ import {
   InfoList,
   SimpleTable,
 } from '../shared/AdminPage'
-import { addProxy, deleteProxy, getProxies } from '../../api/proxyPool'
+import { addProxy, deleteProxy, getProxies, updateProxies } from '../../api/proxyPool'
 import type { ProxyEntry, ProxyInput } from '../../api/proxyPool'
 
 const EMPTY_PROXY_FORM: ProxyInput = {
@@ -96,6 +96,9 @@ export function ProxyPool() {
   const [proxyForm, setProxyForm] = useState<ProxyInput>(EMPTY_PROXY_FORM)
   const [addLoading, setAddLoading] = useState(false)
   const [deleteLoadingId, setDeleteLoadingId] = useState<string | null>(null)
+  const [editId, setEditId] = useState<string | null>(null)
+  const [editForm, setEditForm] = useState<ProxyInput>(EMPTY_PROXY_FORM)
+  const [editLoading, setEditLoading] = useState(false)
 
   const fetchData = async () => {
     setLoading(true)
@@ -118,8 +121,33 @@ export function ProxyPool() {
     setProxyForm((prev) => ({ ...prev, [field]: value }))
   }
 
+  const updateEditFormField = (field: keyof ProxyInput, value: string) => {
+    setEditForm((prev) => ({ ...prev, [field]: value }))
+  }
+
   const resetAddForm = () => {
     setProxyForm(EMPTY_PROXY_FORM)
+    setShowAddForm(false)
+    setActionError(null)
+  }
+
+  const resetEditForm = () => {
+    setEditId(null)
+    setEditForm(EMPTY_PROXY_FORM)
+    setActionError(null)
+  }
+
+  const startEditProxy = (proxyId: string) => {
+    const proxy = proxies.find((item) => item.id === proxyId)
+    if (!proxy) return
+
+    setEditId(proxy.id)
+    setEditForm({
+      name: proxy.name,
+      url: proxy.url,
+      username: proxy.username,
+      password: proxy.password,
+    })
     setShowAddForm(false)
     setActionError(null)
   }
@@ -149,6 +177,41 @@ export function ProxyPool() {
       setActionError(err instanceof Error ? `添加代理失败: ${err.message}` : '添加代理失败')
     } finally {
       setAddLoading(false)
+    }
+  }
+
+  const handleEditProxy = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!editId) return
+
+    setActionError(null)
+
+    const payload: ProxyInput = {
+      name: editForm.name.trim(),
+      url: editForm.url.trim(),
+      username: editForm.username.trim(),
+      password: editForm.password,
+    }
+
+    if (!payload.name || !payload.url) {
+      setActionError('名称和 URL 不能为空')
+      return
+    }
+
+    setEditLoading(true)
+    try {
+      const current = await getProxies()
+      await updateProxies(
+        current.map((proxy) =>
+          proxy.id === editId ? payload : { name: proxy.name, url: proxy.url, username: proxy.username, password: proxy.password }
+        )
+      )
+      await fetchData()
+      resetEditForm()
+    } catch (err) {
+      setActionError(err instanceof Error ? `编辑代理失败: ${err.message}` : '编辑代理失败')
+    } finally {
+      setEditLoading(false)
     }
   }
 
@@ -370,6 +433,115 @@ export function ProxyPool() {
         </SectionCard>
       )}
 
+      {editId && (
+        <SectionCard title="编辑代理" description="修改代理服务器地址与认证信息">
+          <form onSubmit={handleEditProxy}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: '14px',
+              }}
+            >
+              <div>
+                <label style={labelStyle} htmlFor="edit-proxy-name">
+                  名称 *
+                </label>
+                <input
+                  id="edit-proxy-name"
+                  value={editForm.name}
+                  onChange={(event) => updateEditFormField('name', event.target.value)}
+                  placeholder="如：本地代理1"
+                  disabled={editLoading}
+                  style={inputStyle}
+                />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="edit-proxy-url">
+                  URL *
+                </label>
+                <input
+                  id="edit-proxy-url"
+                  value={editForm.url}
+                  onChange={(event) => updateEditFormField('url', event.target.value)}
+                  placeholder="http://127.0.0.1:7890"
+                  disabled={editLoading}
+                  style={inputStyle}
+                />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="edit-proxy-username">
+                  用户名
+                </label>
+                <input
+                  id="edit-proxy-username"
+                  value={editForm.username}
+                  onChange={(event) => updateEditFormField('username', event.target.value)}
+                  placeholder="代理认证用户名（可选）"
+                  disabled={editLoading}
+                  style={inputStyle}
+                />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="edit-proxy-password">
+                  密码
+                </label>
+                <input
+                  id="edit-proxy-password"
+                  value={editForm.password}
+                  onChange={(event) => updateEditFormField('password', event.target.value)}
+                  placeholder="代理认证密码（可选）"
+                  disabled={editLoading}
+                  style={inputStyle}
+                />
+              </div>
+            </div>
+
+            {actionError && (
+              <div
+                style={{
+                  marginTop: '14px',
+                  padding: '10px 12px',
+                  border: '1px solid var(--red)',
+                  borderRadius: 'var(--radius)',
+                  color: 'var(--red)',
+                  background: 'var(--surface2)',
+                  fontSize: '13px',
+                }}
+              >
+                {actionError}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
+              <button
+                type="submit"
+                disabled={editLoading}
+                style={{
+                  ...btnPrimary,
+                  cursor: editLoading ? 'not-allowed' : 'pointer',
+                  opacity: editLoading ? 0.6 : 1,
+                }}
+              >
+                {editLoading ? '保存中...' : '保存'}
+              </button>
+              <button
+                type="button"
+                onClick={resetEditForm}
+                disabled={editLoading}
+                style={{
+                  ...btnGhost,
+                  cursor: editLoading ? 'not-allowed' : 'pointer',
+                  opacity: editLoading ? 0.6 : 1,
+                }}
+              >
+                取消
+              </button>
+            </div>
+          </form>
+        </SectionCard>
+      )}
+
       <SectionCard
         title="代理列表"
         description="从 config.json 读取的代理配置"
@@ -398,21 +570,38 @@ export function ProxyPool() {
             {
               key: 'actions',
               label: '操作',
-              width: '90px',
+              width: '150px',
               render: (_value, row) => {
                 const isDeleting = deleteLoadingId === row.id
+                const isEditing = editId === row.id
+                const busy = isDeleting || addLoading || editLoading
                 return (
-                  <button
-                    onClick={() => handleDeleteProxy(row)}
-                    disabled={isDeleting || addLoading}
-                    style={{
-                      ...btnDanger,
-                      cursor: isDeleting || addLoading ? 'not-allowed' : 'pointer',
-                      opacity: isDeleting || addLoading ? 0.6 : 1,
-                    }}
-                  >
-                    {isDeleting ? '删除中...' : '删除'}
-                  </button>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      onClick={() => startEditProxy(row.id)}
+                      disabled={busy}
+                      style={{
+                        ...btnGhost,
+                        padding: '5px 12px',
+                        fontSize: '12px',
+                        cursor: busy ? 'not-allowed' : 'pointer',
+                        opacity: busy ? 0.6 : 1,
+                      }}
+                    >
+                      {isEditing ? '编辑中' : '编辑'}
+                    </button>
+                    <button
+                      onClick={() => handleDeleteProxy(row)}
+                      disabled={busy}
+                      style={{
+                        ...btnDanger,
+                        cursor: busy ? 'not-allowed' : 'pointer',
+                        opacity: busy ? 0.6 : 1,
+                      }}
+                    >
+                      {isDeleting ? '删除中...' : '删除'}
+                    </button>
+                  </div>
                 )
               },
             },
