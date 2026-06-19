@@ -229,6 +229,8 @@ class CustomProvider(BaseProvider):
         self.models_path = kwargs.get("models_path") or "/v1/models"
         self.image_path = kwargs.get("image_path") or "/v1/images/generations"
         self.video_path = kwargs.get("video_path") or "/v1/videos/generations"
+        self.speech_path = kwargs.get("speech_path") or "/v1/audio/speech"
+        self.supports_tts = bool(kwargs.get("supports_tts", False))
         self.supports_image_generation = bool(kwargs.get("supports_image_generation", False))
         self.supports_video_generation = bool(kwargs.get("supports_video_generation", False))
         self.upstream_stream = kwargs.get("upstream_stream", kwargs.get("supports_stream", True)) is not False
@@ -1505,6 +1507,18 @@ class CustomProvider(BaseProvider):
         ))
         return await self._post_media(self._video_url(), payload, "video", kwargs)
 
+    async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
+        if not self.supports_tts:
+            raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME} 不支持语音合成")
+        payload = {
+            "model": self._upstream_model_id(model_id),
+            "input": text,
+        }
+        self._copy_present(kwargs, payload, (
+            "voice", "response_format", "speed", "instructions", "user",
+        ))
+        return await self._post_media(self._speech_url(), payload, "tts", kwargs)
+
     async def _post_media(self, url: str, payload: dict, endpoint: str, kwargs: dict) -> dict:
         headers = self._headers("openai", kwargs=kwargs)
         await self.record_router_request_headers(headers, kwargs)
@@ -1543,6 +1557,9 @@ class CustomProvider(BaseProvider):
 
     def _video_url(self) -> str:
         return self._url(self.video_path or "/v1/videos/generations")
+
+    def _speech_url(self) -> str:
+        return self._url(self.speech_path or "/v1/audio/speech")
 
     def _url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):
