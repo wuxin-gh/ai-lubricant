@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from pathlib import Path
 
@@ -72,10 +73,14 @@ def test_extract_client_session_context_accepts_alternate_client_headers():
 
 def test_model_output_modalities_prefers_runtime_model_info(monkeypatch):
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: {"output_modalities": ["text", "image"]})
-    assert main._model_output_modalities("m1") == ["text", "image"]
+    assert asyncio.run(main._model_output_modalities("m1")) == ["text", "image"]
 
 
 def test_model_output_modalities_defaults_to_text(monkeypatch):
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: {})
-    monkeypatch.setattr(main.model_metadata, "get_model_metadata", lambda model: ({}, True))
-    assert main._model_output_modalities("m1") == ["text"]
+
+    async def _empty_metadata(model):
+        return ({}, True)
+
+    monkeypatch.setattr(main.model_metadata, "get_model_metadata", _empty_metadata)
+    assert asyncio.run(main._model_output_modalities("m1")) == ["text"]
