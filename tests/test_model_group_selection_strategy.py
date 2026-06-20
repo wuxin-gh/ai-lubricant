@@ -1,3 +1,4 @@
+import random
 import sys
 from pathlib import Path
 
@@ -165,6 +166,7 @@ def _patch_group(monkeypatch, strategy):
     monkeypatch.setattr(config.Config, "get_model_group_strategy", classmethod(lambda cls, model: _async_return(strategy)))
     monkeypatch.setattr(config.Config, "get_model_group_provider_filter", classmethod(lambda cls, model: _async_return((set(), set()))))
     monkeypatch.setattr(config.Config, "get_api_key_provider_filter", classmethod(lambda cls, api_key: _async_return((set(), set()))))
+    monkeypatch.setattr(config.Config, "resolve_model_route", classmethod(lambda cls, model, api_key=None: _async_return(None)))
 
 
 def test_pick_start_index_for_sequential():
@@ -201,6 +203,11 @@ class _StubAccountClient:
         self.weight = weight
         self.priority = priority
         self._cooldown_until = 0
+        self.is_frozen = False
+        self._requests = []
+        self._token_usages = []
+        self.rpm_limit = 0
+        self.tpm_limit = 0
         self.reserved_for = []
         self.provider = type("P", (), {"PROVIDER_NAME": "p1"})()
         self.last_route_info = {}
@@ -228,8 +235,8 @@ def _setup_two_members_two_accounts(monkeypatch, strategy):
         "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
     })
     pool = type("Pool", (), {})()
-    a1 = _StubAccountClient("u1", weight=1)
-    a2 = _StubAccountClient("u2", weight=1)
+    a1 = _StubAccountClient("u1", weight=1, priority=0)
+    a2 = _StubAccountClient("u2", weight=1, priority=1)
     pool.clients = [a1, a2]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
     monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
@@ -284,20 +291,33 @@ def test_media_operation_filters_chat_only_provider(monkeypatch):
 
 
 def test_random_member_strategy_picks_different_start_member_across_calls(monkeypatch):
-    a1, a2 = _setup_two_members_two_accounts(monkeypatch, "random_member")
-    # Pin _weighted_pick to candidates[0] (same as Test 1) so the test outcome
-    # is deterministic and not subject to random.uniform inside _weighted_pick.
-    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
+    """渠道随机：两个模型各有不同 provider，shuffle provider 后应轮流选到不同模型。"""
+    _patch_group(monkeypatch, "random_member")
     import rate_limiter
-    # randrange is consumed by _pick_start_index. The [1, 0, 1, 0] sequence
-    # cycles the start index between 1 and 0 — so ordered_candidates alternates
-    # between [m2, m1] and [m1, m2]. candidates[0] is always {u1, <first member>},
-    # so the picked routed_model alternates between m2 and m1.
-    seq = iter([1, 0, 1, 0])
-    monkeypatch.setattr(rate_limiter.random, "randrange", lambda n: next(seq))
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
+    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+        "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
+        "m2": [{"provider": "p2", "upstream_model_id": "m2"}],
+    })
+    pool1 = type("Pool", (), {})()
+    pool1.clients = [_StubAccountClient("u1", weight=1, priority=0)]
+    pool2 = type("Pool", (), {})()
+    pool2.clients = [_StubAccountClient("u2", weight=1, priority=0)]
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool1, "p2": pool2})
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+
+    # 第一次 shuffle 反转列表（p2 优先），第二次不反转（p1 优先）
+    call_count = [0]
+    def alternating_shuffle(lst):
+        call_count[0] += 1
+        if call_count[0] % 2 == 1:
+            lst.reverse()
+    monkeypatch.setattr(rate_limiter.random, "shuffle", alternating_shuffle)
     import asyncio
     routed_models = set()
-    for _ in range(4):
+    for _ in range(2):
         _, _, client = asyncio.run(
             ModelClientPool._get_available_client_with_provider("g1", messages=[])
         )
@@ -307,14 +327,10 @@ def test_random_member_strategy_picks_different_start_member_across_calls(monkey
 
 def test_random_all_strategy_first_call_differs_from_sequential_first(monkeypatch):
     a1, a2 = _setup_two_members_two_accounts(monkeypatch, "random_all")
-    # Pin _weighted_pick to candidates[0] so the test outcome is deterministic.
-    monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
     import rate_limiter
-    # reverse() turns [m1, m2] into [m2, m1]; candidates[0] is then {u1, m2},
-    # so the picked routed_model is m2 — which is what proves random.shuffle
-    # was actually invoked (a no-op shuffle would leave ordered=[m1, m2] and
-    # candidates[0] would be {u1, m1}).
-    monkeypatch.setattr(rate_limiter.random, "shuffle", lambda lst: lst.reverse())
+    # sequential picks u1 (priority 0) on m1.
+    # random_all uses random.choice. Pin it to return last element → u2 on m2.
+    monkeypatch.setattr(rate_limiter.random, "choice", lambda lst: lst[-1])
     import asyncio
     _, _, client = asyncio.run(
         ModelClientPool._get_available_client_with_provider("g1", messages=[])
@@ -356,5 +372,5 @@ def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatc
     ))
 
     assert client is account
-    assert account.last_route_info["score"] == 0.25
+    assert account.last_route_info["score"] == 1.0  # sequential 不再使用评分，默认 1.0
     assert account.last_route_info["route_id"] == 7

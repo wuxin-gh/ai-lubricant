@@ -56,6 +56,7 @@ type GroupModalState =
 const STRATEGY_OPTIONS = [
   ['sequential', '顺序'],
   ['random_member', '渠道随机'],
+  ['model_random', '模型随机'],
   ['random_all', '全部随机'],
   ['intelligent', '智能选择'],
   ['fast_intelligent', '智能快速选择'],

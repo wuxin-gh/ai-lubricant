@@ -13,7 +13,7 @@ MINIMAL_MODEL_PARAMS_STRIP_FIELDS = frozenset({"tool_choice", "auto_search", "au
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
-SELECTION_STRATEGIES = ("sequential", "random_member", "random_all", "intelligent", "fast_intelligent")
+SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "sequential"
 DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
     "status_codes": [413],
@@ -477,6 +477,35 @@ class Config:
     def get_log_retention_days(cls) -> int:
         val = cls._load().get("data_retention", {}).get("log_days")
         return max(1, int(val)) if val is not None else 30
+
+    # ==================== Security ====================
+    @classmethod
+    def security_enabled(cls) -> bool:
+        """安全模块是否启用"""
+        return cls._load().get("security", {}).get("enabled", True)
+
+    @classmethod
+    def security_block_on_high(cls) -> bool:
+        """high 级别风险是否阻断请求"""
+        return cls._load().get("security", {}).get("block_on_high", True)
+
+    @classmethod
+    def security_masking_enabled(cls) -> bool:
+        """凭据遮蔽是否启用"""
+        return cls._load().get("security", {}).get("masking_enabled", True)
+
+    @classmethod
+    def security_detector_enabled(cls, detector_id: str) -> bool:
+        """单个检测器是否启用"""
+        return cls._load().get("security", {}).get("detectors", {}).get(detector_id, True)
+
+    @classmethod
+    def security_input_limits(cls) -> dict:
+        """输入校验阈值"""
+        defaults = {"max_message_size_bytes": 512000, "max_messages": 500}
+        limits = cls._load().get("security", {}).get("input_limits", {})
+        defaults.update(limits)
+        return defaults
 
 
 # 兼容旧代码

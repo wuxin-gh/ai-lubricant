@@ -1792,12 +1792,9 @@ function channelDeleteButton(name, p) {
 
 function buildBuiltinChannelConfig(name, p, ctx) {
   const {okAccounts, enabledAccounts, initFailed, statusBadge} = ctx;
-  const cloudflareAutoUpdate = name === 'cloudflare' ? `<div class="kv-col">
-      <span class="key">定时更新模型列表<span class="hint-tip" data-tip="开启后定时从 Cloudflare 拉取上游模型列表；关闭后仅使用已配置模型。">?</span></span>
-      <div style="margin-top:4px">${toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')}</div>
-    </div>` : '';
   return `<div class="card" style="height:100%;width:100%;display:flex;flex-direction:column"><div class="card-header"><h3>渠道配置 ${statusBadge}</h3>
     <div style="display:flex;align-items:center;gap:8px">
+      <button class="btn sm ghost" onclick="showBuiltinConfig('${name}')">编辑基础配置</button>
       ${channelDeleteButton(name, p)}
       <button class="btn primary sm" onclick="saveChannelConfig('${name}')">保存</button>
       ${toggleHtml(p.enabled, 'provEnabledToggle', 'on')}
@@ -1807,6 +1804,10 @@ function buildBuiltinChannelConfig(name, p, ctx) {
     <div class="kv-col">
       <span class="key">渠道类型</span>
       <span class="val">内置渠道</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">渠道备注</span>
+      <span class="val">${esc(p.remark || '-')}</span>
     </div>
     <div class="kv-col">
       <span class="key">账号状态</span>
@@ -1825,6 +1826,25 @@ function buildBuiltinChannelConfig(name, p, ctx) {
       <span class="val">${p.upstream_stream === false ? '否' : '是'}</span>
     </div>
     <div class="kv-col">
+      <span class="key">请求超时</span>
+      <span class="val">${esc(p.timeout || 600)} 秒</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">定时更新模型列表</span>
+      <span class="val">${p.auto_update_models === true ? '已开启' : '已关闭'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">健康检查</span>
+      <span class="val">${p.health_check?.enabled ? `每 ${esc(p.health_check.interval_minutes || 30)} 分钟` : '未启用'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">计费方式<span class="hint-tip" data-tip="智能选择时根据请求 token 数偏好：按 token 计费适合短请求，按次计费适合长请求。">?</span></span>
+      <select id="billingMode" style="width:100%;margin-top:4px">
+        <option value="token" ${p.billing_mode==='token'||!p.billing_mode?'selected':''}>按 token 计费</option>
+        <option value="request" ${p.billing_mode==='request'?'selected':''}>按次计费</option>
+      </select>
+    </div>
+    <div class="kv-col">
       <span class="key">自动清理过期对话</span>
       <div style="margin-top:4px">${toggleHtml(p.clear_conversation?.enabled, 'clearConvToggle')}</div>
     </div>
@@ -1833,7 +1853,6 @@ function buildBuiltinChannelConfig(name, p, ctx) {
       <input type="number" id="clearConvAge" value="${p.clear_conversation?.max_age_hours||2}" style="width:100%;margin-top:4px" placeholder="小时">
     </div>
     ${renderHhhlBuiltinFields(p)}
-    ${cloudflareAutoUpdate}
   </div></div>`;
 }
 
@@ -1879,6 +1898,13 @@ function buildCustomChannelConfig(name, p, ctx) {
     <div class="kv-col">
       <span class="key">上游请求流式</span>
       <span class="val">${p.upstream_stream === false ? '否' : '是'}</span>
+    </div>
+    <div class="kv-col">
+      <span class="key">计费方式<span class="hint-tip" data-tip="智能选择时根据请求 token 数偏好：按 token 计费适合短请求，按次计费适合长请求。">?</span></span>
+      <select id="billingMode" style="width:100%;margin-top:4px">
+        <option value="token" ${p.billing_mode==='token'||!p.billing_mode?'selected':''}>按 token 计费</option>
+        <option value="request" ${p.billing_mode==='request'?'selected':''}>按次计费</option>
+      </select>
     </div>
   </div></div>`;
 }
@@ -2210,8 +2236,8 @@ async function doSaveChannelConfig(name, viewType) {
           key_freeze_seconds: parseIntField('hhhlFreezeSeconds', 86400),
         };
       }
-      const autoUpdateToggle = document.getElementById('autoUpdateModelsToggle');
-      if (autoUpdateToggle) cfg.auto_update_models = autoUpdateToggle.querySelector('input')?.checked === true;
+      const billingModeEl = document.getElementById('billingMode');
+      if (billingModeEl) cfg.billing_mode = billingModeEl.value;
       await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
 
       const clearToggle = document.getElementById('clearConvToggle');
@@ -2222,6 +2248,8 @@ async function doSaveChannelConfig(name, viewType) {
       }
     } else {
       const cfg = await api(`/admin/config/providers/${name}`);
+      const billingModeEl = document.getElementById('billingMode');
+      if (billingModeEl) cfg.billing_mode = billingModeEl.value;
       await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
     }
     const modelRows = collectProviderModels(name);
@@ -3157,7 +3185,7 @@ function routingGroupSummary(group) {
   return models.length ? models.join('、') : '暂无模型';
 }
 function strategyLabel(value) {
-  const map = {sequential:'顺序', random_member:'渠道随机', random_all:'全部随机', intelligent:'智能选择', fast_intelligent:'智能快速选择'};
+  const map = {sequential:'顺序', random_member:'渠道随机', model_random:'模型随机', random_all:'全部随机', intelligent:'智能选择', fast_intelligent:'智能快速选择'};
   return map[value] || value || '顺序';
 }
 
@@ -3166,7 +3194,7 @@ function routeCardHtml(route, i) {
   return `<div class="routing-card">
     <div class="routing-card-title"><span class="name">${esc(route.remark || route.model || '未选择模型')}</span><label class="toggle on" title="线路状态"><input type="checkbox" ${route.enabled!==false?'checked':''} onchange="toggleModelRouteEnabled(${i}, this.checked)"><span class="slider"></span></label></div>
     <div class="routing-card-sub">模型：${esc(route.model || '-')} · ${esc(routingKeyLabel(route))}</div>
-    <div class="routing-chip-row"><span class="routing-chip">${entryCount} 个顺序项</span><span class="routing-chip ${route.enabled!==false?'':'muted'}">${route.enabled!==false?'启用':'禁用'}</span></div>
+    <div class="routing-chip-row"><span class="routing-chip">${esc(strategyLabel(route.selection_strategy))}</span><span class="routing-chip">${entryCount} 个渠道</span><span class="routing-chip ${route.enabled!==false?'':'muted'}">${route.enabled!==false?'启用':'禁用'}</span></div>
     <div class="routing-summary">${esc(routingEntrySummary(route.entries))}</div>
     <div class="routing-card-actions"><span><button class="btn sm" onclick="openRouteDetail(${i})">详情</button><button class="btn danger sm" onclick="deleteModelRoute(${i})">删除</button></span></div>
   </div>`;
@@ -3322,9 +3350,9 @@ function collectRouteChannelEntries() {
 
 function openRouteDetail(i) {
   const isNew = i === null || i === undefined;
-  const route = isNew ? {enabled:true, model:'', entries:[], use_all_api_keys:true, api_key_ids:[]} : window._modelRoutes[i];
-  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label>${searchSelectHtml({id:'rdModel', value:route.model||'', placeholder:'输入或选择模型', options:modelOptionList()})}</div><div class="form-group"><label>备注名</label><input id="rdRemark" value="${escAttr(route.remark || '')}" placeholder="可选：用于列表展示的说明文字"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${route.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${route.use_all_api_keys===false?'selected':''}>指定</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><div style="max-height:340px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius)"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="position:sticky;top:0;background:var(--bg2)"><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div></div>`, async () => {
-    const nextRoute = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), remark: document.getElementById('rdRemark').value.trim(), entries: collectRouteChannelEntries(), ...readApiKeyScope()};
+  const route = isNew ? {enabled:true, model:'', entries:[], use_all_api_keys:true, api_key_ids:[], selection_strategy:'sequential'} : window._modelRoutes[i];
+  openModal(isNew ? '新增模型专用线路' : '模型专用线路详情', `<div class="form-row"><div class="form-group"><label>请求模型</label>${searchSelectHtml({id:'rdModel', value:route.model||'', placeholder:'输入或选择模型', options:modelOptionList()})}</div><div class="form-group"><label>备注名</label><input id="rdRemark" value="${escAttr(route.remark || '')}" placeholder="可选：用于列表展示的说明文字"></div></div><div class="form-row"><div class="form-group"><label>选择策略</label><select id="rdStrategy"><option value="sequential" ${route.selection_strategy==='sequential'||!route.selection_strategy?'selected':''}>顺序</option><option value="random_member" ${route.selection_strategy==='random_member'?'selected':''}>渠道随机</option><option value="random_all" ${route.selection_strategy==='random_all'?'selected':''}>全部随机</option><option value="intelligent" ${route.selection_strategy==='intelligent'?'selected':''}>智能选择</option><option value="fast_intelligent" ${route.selection_strategy==='fast_intelligent'?'selected':''}>智能快速选择</option></select></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="rdEnabled"><option value="true" ${route.enabled!==false?'selected':''}>启用</option><option value="false" ${route.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${route.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${route.use_all_api_keys===false?'selected':''}>指定</option></select></div></div>${apiKeyScopeHtml(route)}<div class="form-group"><label>支持该模型的渠道</label><div style="max-height:340px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius)"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="position:sticky;top:0;background:var(--bg2)"><th style="padding:7px;width:90px">排序</th><th style="padding:7px;width:70px">启用</th><th style="padding:7px">渠道</th><th style="padding:7px;width:100px">账号数</th></tr></thead><tbody id="routeChannelBody">${routeChannelRows(route)}</tbody></table></div></div>`, async () => {
+    const nextRoute = {...route, enabled: document.getElementById('rdEnabled').value === 'true', model: document.getElementById('rdModel').value.trim(), remark: document.getElementById('rdRemark').value.trim(), selection_strategy: document.getElementById('rdStrategy').value, entries: collectRouteChannelEntries(), ...readApiKeyScope()};
     if (isNew) window._modelRoutes.push(nextRoute); else window._modelRoutes[i] = nextRoute;
     await saveModelRouteDetail(isNew ? window._modelRoutes.length - 1 : i);
     toast('模型专用线路已保存', 'success');
@@ -3409,7 +3437,7 @@ function openGroupDetail(name) {
   const whitelistTags = (group.provider_whitelist || []).map(p => providerTagHtml(p, 'wl')).join('');
   const blacklistTags = (group.provider_blacklist || []).map(p => providerTagHtml(p, 'bl')).join('');
   const copyAction = isNew ? '' : `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn sm" onclick="openCopyModelGroup(${jsArg(name)})">复制模型组</button></div>`;
-  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${group.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${group.use_all_api_keys===false?'selected':''}>指定</option></select></div></div><div class="form-group"><label>选择策略</label><select id="gdSelectionStrategy"><option value="sequential" ${(group.selection_strategy||'sequential')==='sequential'?'selected':''}>顺序（按成员列表逐个尝试）</option><option value="random_member" ${group.selection_strategy==='random_member'?'selected':''}>渠道随机（随机抽成员，成员内按现状）</option><option value="random_all" ${group.selection_strategy==='random_all'?'selected':''}>全部随机（随机抽成员 + 渠道 + 账号）</option><option value="intelligent" ${group.selection_strategy==='intelligent'?'selected':''}>智能选择（多维度加权评分）</option><option value="fast_intelligent" ${group.selection_strategy==='fast_intelligent'?'selected':''}>智能快速选择（速度优先）</option></select><div class="form-hint">仅影响本组内成员 / 账号选择顺序；成员内账号权重 / 限流逻辑不变。</div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map((m, idx) => groupModelRow(m, idx === 0)).join('') || groupModelRow('', true)}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="appendGroupModelRow()">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
+  openModal(isNew ? '新增模型组' : '模型组详情', `${copyAction}<div class="form-row"><div class="form-group"><label>组名</label><input id="gdName" value="${escAttr(isNew ? '' : name)}" ${isNew ? '' : 'readonly'}></div><div class="form-group"><label>备注名</label><input id="gdRemark" value="${escAttr(group.remark || group.display_name || '')}" placeholder="首页/客户端列表展示名，不影响调用模型名"></div></div><div class="form-row"><div class="form-group"><label>启用</label><select id="gdEnabled"><option value="true" ${group.enabled!==false?'selected':''}>启用</option><option value="false" ${group.enabled===false?'selected':''}>禁用</option></select></div><div class="form-group"><label>可使用 API Key</label><select id="scopeAll" onchange="document.getElementById('scopeKeys').disabled=this.value==='true'"><option value="true" ${group.use_all_api_keys!==false?'selected':''}>全部</option><option value="false" ${group.use_all_api_keys===false?'selected':''}>指定</option></select></div></div><div class="form-group"><label>选择策略</label><select id="gdSelectionStrategy"><option value="sequential" ${(group.selection_strategy||'sequential')==='sequential'?'selected':''}>顺序（按成员列表逐个尝试）</option><option value="random_member" ${group.selection_strategy==='random_member'?'selected':''}>渠道随机（随机渠道，渠道内按顺序）</option><option value="model_random" ${group.selection_strategy==='model_random'?'selected':''}>模型随机（随机模型，模型内渠道随机）</option><option value="random_all" ${group.selection_strategy==='random_all'?'selected':''}>全部随机（随机抽成员 + 渠道 + 账号）</option><option value="intelligent" ${group.selection_strategy==='intelligent'?'selected':''}>智能选择（多维度加权评分）</option><option value="fast_intelligent" ${group.selection_strategy==='fast_intelligent'?'selected':''}>智能快速选择（速度优先）</option></select><div class="form-hint">仅影响本组内成员 / 账号选择顺序；成员内账号权重 / 限流逻辑不变。</div></div><div class="form-row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdHidden" ${group.hidden_in_admin||group.extra_cache?'checked':''}> 管理端模型列表隐藏</label><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="gdExtraCache" ${group.extra_cache?'checked':''}> 额外缓存模型（/v1/models 与发送消息可用）</label></div>${apiKeyScopeHtml(group)}<div class="form-group"><label>组内模型</label><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="padding:7px;width:90px">排序</th><th style="padding:7px">模型</th><th style="padding:7px;width:80px">操作</th></tr></thead><tbody id="groupModelBody">${(group.models || []).map((m, idx) => groupModelRow(m, idx === 0)).join('') || groupModelRow('', true)}</tbody></table><button class="btn sm" style="margin-top:8px" onclick="appendGroupModelRow()">+ 增加模型</button></div><div class="form-row"><div class="form-group"><label>渠道白名单 <span class="form-hint" style="display:inline">不设置则不限，设置后仅允许指定渠道</span></label><div id="whitelistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${whitelistTags}</div>${searchSelectHtml({id:'wlInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'wl', container:'whitelistTags', style:'margin-top:4px'})}</div><div class="form-group"><label>渠道黑名单 <span class="form-hint" style="display:inline">设置后禁止指定渠道</span></label><div id="blacklistTags" style="display:flex;flex-wrap:wrap;gap:4px;min-height:28px;padding:4px;border:1px solid var(--border);border-radius:4px">${blacklistTags}</div>${searchSelectHtml({id:'blInput', placeholder:'输入或选择渠道', options:providerOptions, mode:'tag', kind:'bl', container:'blacklistTags', style:'margin-top:4px'})}</div></div>`, async () => {
     const nextName = isNew ? document.getElementById('gdName').value.trim() : name;
     if (!nextName) throw new Error('模型组名称不能为空');
     const whitelist = [...document.querySelectorAll('#whitelistTags .prov-tag')].map(el => el.dataset.name);
@@ -3566,6 +3594,7 @@ async function showCustomConfig(name) {
     <div class="config-panel">
       <div class="config-panel-title"><h4>基础信息</h4><span class="meta">展示名称与协议类型</span></div>
       <div class="form-group"><label>渠道备注</label><input id="ccRemark" value="${escAttr(cfg.remark || '')}" placeholder="如：DeepSeek 官方渠道"></div>
+      <div class="form-group"><label>价格备注</label><input id="ccPriceRemark" value="${escAttr(cfg.price_remark || '')}" placeholder="如：$0.14/M tokens"></div>
       <div class="form-row">
         <div class="form-group"><label>协议</label><select id="ccProtocol" onchange="syncCcChatPath()"><option value="openai" ${(cfg.protocol||'openai')==='openai'?'selected':''}>OpenAI 兼容</option><option value="anthropic" ${cfg.protocol==='anthropic'?'selected':''}>Anthropic 兼容</option><option value="responses" ${cfg.protocol==='responses'?'selected':''}>OpenAI Responses API</option></select></div>
         <div class="form-group"><label>上游请求流式</label><select id="ccStream"><option value="true" ${(cfg.upstream_stream ?? cfg.supports_stream)!==false?'selected':''}>是</option><option value="false" ${(cfg.upstream_stream ?? cfg.supports_stream)===false?'selected':''}>否</option></select></div>
@@ -3582,6 +3611,10 @@ async function showCustomConfig(name) {
       <div class="form-row">
         <div class="form-group"><label>图片生成路径</label><input id="ccImagePath" value="${escAttr(cfg.image_path || '/v1/images/generations')}" placeholder="/v1/images/generations"></div>
         <div class="form-group"><label>视频生成路径</label><input id="ccVideoPath" value="${escAttr(cfg.video_path || '/v1/videos/generations')}" placeholder="/v1/videos/generations"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>语音合成路径</label><input id="ccSpeechPath" value="${escAttr(cfg.speech_path || '/v1/audio/speech')}" placeholder="/v1/audio/speech"></div>
+        <div class="form-group"><label>TTS 支持<span class="hint-tip" data-tip="开启后启用语音合成（Text-to-Speech）接口。">?</span></label><select id="ccSupportsTts"><option value="false" ${cfg.supports_tts!==true?'selected':''}>关闭</option><option value="true" ${cfg.supports_tts===true?'selected':''}>开启</option></select></div>
       </div>
       <div class="form-row">
         <div class="form-group"><label>定时更新模型列表<span class="hint-tip" data-tip="关闭后只跳过周期性自动刷新；模型管理卡的&quot;获取模型列表&quot;按钮仍可手动从上游拉取。">?</span></label><select id="ccAutoUpdateModels"><option value="false" ${cfg.auto_update_models!==true?'selected':''}>关闭</option><option value="true" ${cfg.auto_update_models===true?'selected':''}>开启</option></select></div>
@@ -3608,9 +3641,21 @@ async function showCustomConfig(name) {
       </div>
       <div class="form-group"><label>测试提示词</label><input id="ccHealthPrompt" value="${escAttr((cfg.health_check||{}).test_prompt || 'hi')}"></div>
     </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>余额检测</h4><span class="meta">上游余额查询配置</span></div>
+      <div class="form-row">
+        <div class="form-group"><label>余额查询地址</label><input id="ccBalanceUrl" value="${escAttr((cfg.balance||{}).url || '')}" placeholder="https://api.example.com/v1/dashboard/billing/usage"></div>
+        <div class="form-group"><label>查询方式</label><select id="ccBalanceMethod"><option value="GET" ${((cfg.balance||{}).method||'GET')==='GET'?'selected':''}>GET</option><option value="POST" ${((cfg.balance||{}).method)==='POST'?'selected':''}>POST</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>响应字段路径<span class="hint-tip" data-tip="用点号分隔的 JSON 路径，如 data.balance_info.balance">?</span></label><input id="ccBalancePath" value="${escAttr((cfg.balance||{}).response_path || '')}" placeholder="data.balance"></div>
+        <div class="form-group"><label>最低余额阈值<span class="hint-tip" data-tip="低于此值时自动冻结账号，0 表示不限制。">?</span></label><input type="number" id="ccBalanceMin" step="0.01" value="${(cfg.balance||{}).min_balance ?? 0}"></div>
+      </div>
+    </div>
   `, async () => {
     const data = {
       remark: document.getElementById('ccRemark').value.trim(),
+      price_remark: document.getElementById('ccPriceRemark')?.value.trim() || '',
       protocol: document.getElementById('ccProtocol').value,
       upstream_stream: document.getElementById('ccStream').value === 'true',
       auto_update_models: document.getElementById('ccAutoUpdateModels')?.value === 'true',
@@ -3621,6 +3666,10 @@ async function showCustomConfig(name) {
       models_path: document.getElementById('ccModelsPath').value.trim(),
       image_path: document.getElementById('ccImagePath')?.value.trim() || '/v1/images/generations',
       video_path: document.getElementById('ccVideoPath')?.value.trim() || '/v1/videos/generations',
+      speech_path: document.getElementById('ccSpeechPath')?.value.trim() || '/v1/audio/speech',
+      supports_tts: document.getElementById('ccSupportsTts')?.value === 'true',
+      supports_image_generation: cfg.supports_image_generation || false,
+      supports_video_generation: cfg.supports_video_generation || false,
       account_priority: parseIntField('ccPriority', 100),
       account_weight: parseIntField('ccWeight', 1),
       health_check: {
@@ -3630,9 +3679,81 @@ async function showCustomConfig(name) {
         test_prompt: document.getElementById('ccHealthPrompt').value || 'hi',
       },
       client_preset: document.getElementById('ccClientPreset').value,
+      balance: {
+        url: document.getElementById('ccBalanceUrl')?.value.trim() || '',
+        method: document.getElementById('ccBalanceMethod')?.value || 'GET',
+        response_path: document.getElementById('ccBalancePath')?.value.trim() || '',
+        min_balance: parseFloat(document.getElementById('ccBalanceMin')?.value) || 0,
+      },
     };
     await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     toast('自定义渠道配置已保存', 'success');
+    await refreshProviderPage(name);
+  });
+}
+
+async function showBuiltinConfig(name) {
+  const cfg = await api(`/admin/config/providers/${name}`);
+  openModal(`编辑内置渠道 - ${name}`, `
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>基础信息</h4><span class="meta">备注与显示</span></div>
+      <div class="form-group"><label>渠道备注</label><input id="bcRemark" value="${escAttr(cfg.remark || '')}" placeholder="如：Cloudflare Workers AI"></div>
+      <div class="form-group"><label>价格备注</label><input id="bcPriceRemark" value="${escAttr(cfg.price_remark || '')}" placeholder="如：$0.14/M tokens"></div>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>请求配置</h4><span class="meta">超时与模型同步</span></div>
+      <div class="form-row">
+        <div class="form-group"><label>请求超时（秒）<span class="hint-tip" data-tip="上游请求的整体超时，默认 600s。">?</span></label><input type="number" id="bcTimeout" min="1" value="${cfg.timeout || 600}"></div>
+        <div class="form-group"><label>定时更新模型列表<span class="hint-tip" data-tip="开启后定时从上游拉取模型列表；关闭后仅使用已配置模型。">?</span></label><select id="bcAutoUpdateModels"><option value="false" ${cfg.auto_update_models!==true?'selected':''}>关闭</option><option value="true" ${cfg.auto_update_models===true?'selected':''}>开启</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>最小模型适配参数<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options），适配精简 API 端点。">?</span></label><select id="bcMinimalModelParams"><option value="false" ${cfg.minimal_model_params!==true?'selected':''}>关闭</option><option value="true" ${cfg.minimal_model_params===true?'selected':''}>开启</option></select></div>
+        <div class="form-group"><label>客户端伪装<span class="hint-tip" data-tip="为出向请求注入对应客户端的 User-Agent 等标识。">?</span></label><select id="bcClientPreset">${[['none','不伪装'],['claude-code','Claude Code'],['codex-cli','Codex CLI'],['cursor','Cursor'],['cline','Cline'],['roo-code','Roo Code'],['gemini-cli','Gemini CLI']].map(([v,l]) => `<option value="${v}" ${(cfg.client_preset||'none')===v?'selected':''}>${l}</option>`).join('')}</select></div>
+      </div>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>健康检查</h4><span class="meta">自动健康检查配置</span></div>
+      <div class="form-row">
+        <div class="form-group"><label>自动测试</label><select id="bcHealthEnabled"><option value="false" ${(cfg.health_check||{}).enabled!==true?'selected':''}>关闭</option><option value="true" ${(cfg.health_check||{}).enabled===true?'selected':''}>开启</option></select></div>
+        <div class="form-group"><label>测试模型</label><input id="bcHealthModel" value="${escAttr((cfg.health_check||{}).test_model || '')}" placeholder="留空则使用第一个模型"></div>
+        <div class="form-group"><label>间隔(分钟)</label><input type="number" id="bcHealthInterval" value="${(cfg.health_check||{}).interval_minutes || 30}"></div>
+      </div>
+      <div class="form-group"><label>测试提示词</label><input id="bcHealthPrompt" value="${escAttr((cfg.health_check||{}).test_prompt || 'hi')}"></div>
+    </div>
+    <div class="config-panel">
+      <div class="config-panel-title"><h4>余额检测</h4><span class="meta">上游余额查询配置</span></div>
+      <div class="form-row">
+        <div class="form-group"><label>余额查询地址</label><input id="bcBalanceUrl" value="${escAttr((cfg.balance||{}).url || '')}" placeholder="https://api.example.com/v1/dashboard/billing/usage"></div>
+        <div class="form-group"><label>查询方式</label><select id="bcBalanceMethod"><option value="GET" ${((cfg.balance||{}).method||'GET')==='GET'?'selected':''}>GET</option><option value="POST" ${((cfg.balance||{}).method)==='POST'?'selected':''}>POST</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>响应字段路径<span class="hint-tip" data-tip="用点号分隔的 JSON 路径，如 data.balance_info.balance">?</span></label><input id="bcBalancePath" value="${escAttr((cfg.balance||{}).response_path || '')}" placeholder="data.balance"></div>
+        <div class="form-group"><label>最低余额阈值<span class="hint-tip" data-tip="低于此值时自动冻结账号，0 表示不限制。">?</span></label><input type="number" id="bcBalanceMin" step="0.01" value="${(cfg.balance||{}).min_balance ?? 0}"></div>
+      </div>
+    </div>
+  `, async () => {
+    const data = {
+      remark: document.getElementById('bcRemark').value.trim(),
+      price_remark: document.getElementById('bcPriceRemark')?.value.trim() || '',
+      timeout: parseInt(document.getElementById('bcTimeout')?.value) || 600,
+      auto_update_models: document.getElementById('bcAutoUpdateModels')?.value === 'true',
+      minimal_model_params: document.getElementById('bcMinimalModelParams')?.value === 'true',
+      client_preset: document.getElementById('bcClientPreset')?.value || 'none',
+      health_check: {
+        enabled: document.getElementById('bcHealthEnabled').value === 'true',
+        interval_minutes: parseIntField('bcHealthInterval', 30),
+        test_model: document.getElementById('bcHealthModel').value.trim(),
+        test_prompt: document.getElementById('bcHealthPrompt').value || 'hi',
+      },
+      balance: {
+        url: document.getElementById('bcBalanceUrl')?.value.trim() || '',
+        method: document.getElementById('bcBalanceMethod')?.value || 'GET',
+        response_path: document.getElementById('bcBalancePath')?.value.trim() || '',
+        min_balance: parseFloat(document.getElementById('bcBalanceMin')?.value) || 0,
+      },
+    };
+    await api(`/admin/providers/${name}/custom`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    toast('内置渠道配置已保存', 'success');
     await refreshProviderPage(name);
   });
 }

@@ -14,7 +14,7 @@ from loguru import logger
 
 import config
 from db import PostgresClient
-from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_cooldown, match_freeze_rules, normalize_freeze_policy
+from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_freeze_rules, normalize_freeze_policy
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
 from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
@@ -693,14 +693,13 @@ class ProviderPool:
         return self.apply_freeze_policy(username, status_code=429, reason=reason or "rate_limit")
 
     def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = "") -> str:
-        """标记账号遇到异常，按 freeze_policy 设置冻结；未命中时按 cooldown_policy 兜底。"""
+        """标记账号遇到异常，按 freeze_policy 设置冻结；未命中时按全局配置兜底。"""
         result = self.apply_freeze_policy(username, exception=True, reason=reason or "exception")
         if not result:
             try:
-                policy = get_effective_provider_policy_sync(self.provider_name)
-                matched = match_cooldown(None, policy.get("cooldown_policy"))
-                seconds = matched.get("seconds", 0)
-            except Exception:
+                raw = config.Config._load().get("rate_limit", {}).get("exception_cooldown_seconds")
+                seconds = int(raw) if raw is not None else 300
+            except (TypeError, ValueError):
                 seconds = cooldown_seconds if cooldown_seconds and cooldown_seconds > 0 else 60
             if seconds > 0:
                 self.mark_account_cooldown(username, seconds, reason or "exception")
@@ -752,7 +751,7 @@ class ProviderPool:
         return "freeze"
 
     def handle_response_error(self, username: str | None, status_code: int, reason: str = "") -> str:
-        """请求异常的统一入口，按 freeze_policy 冻结该账号；未命中时按 cooldown_policy 兜底。
+        """请求异常的统一入口，按 freeze_policy 冻结该账号；未命中时按全局配置兜底。
 
         返回值：
         - ``"freeze"``: 已写入 Redis 冷却
@@ -767,10 +766,9 @@ class ProviderPool:
         result = self.apply_freeze_policy(username, status_code=code, reason=reason)
         if not result:
             try:
-                policy = get_effective_provider_policy_sync(self.provider_name)
-                matched = match_cooldown(code, policy.get("cooldown_policy"))
-                seconds = matched.get("seconds", 0)
-            except Exception:
+                raw = config.Config._load().get("rate_limit", {}).get("cooldown_seconds")
+                seconds = int(raw) if raw is not None else 60
+            except (TypeError, ValueError):
                 seconds = 60
             if seconds > 0:
                 self.mark_account_cooldown(username, seconds, reason or f"http_{code}")
@@ -855,6 +853,7 @@ class ModelClientPool:
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
+    _provider_billing_mode: dict[str, str] = {}  # provider_name -> "token" | "request"
     # Per-model per-provider daily quota remaining (from upstream response headers)
     _model_provider_quota: dict[str, dict[str, int]] = {}  # model_id -> {provider_name: remaining}
     _lock = asyncio.Lock()
@@ -879,6 +878,7 @@ class ModelClientPool:
         if pool:
             rpm = await config.Config.get_provider_rpm_limit(provider_name)
             provider_config = (await config.Config.get_providers()).get(provider_name, {})
+            cls._provider_billing_mode[provider_name] = provider_config.get("billing_mode", "token")
             policy = await get_effective_provider_policy(provider_name)
             provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit")}
             provider_extra.update({
@@ -1408,6 +1408,26 @@ class ModelClientPool:
                 for uid in to_remove:
                     await PostgresClient.delete_provider_model(provider_name, uid)
 
+                # 新增模型自动加入专用线路 entries
+                for uid in to_add:
+                    model_id = upstream_map[uid]
+                    try:
+                        all_routes = await config.Config.get_model_routes()
+                        for rt in all_routes:
+                            if not isinstance(rt, dict) or not rt.get("enabled"):
+                                continue
+                            if rt.get("model") != model_id:
+                                continue
+                            entries = rt.get("entries") or []
+                            if any(e.get("provider") == provider_name for e in entries):
+                                continue
+                            entries.append({"provider": provider_name, "account": ""})
+                            rt["entries"] = entries
+                            await PostgresClient.upsert_model_route(rt["id"], rt)
+                            logger.info(f"[自动加入] 渠道 {provider_name} 新增模型 {model_id}，已自动加入专用线路 {rt['id']}")
+                    except Exception as e:
+                        logger.warning(f"[自动加入] 检查专用线路失败: {e}")
+
                 logger.debug(
                     f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
                     f"新增 {len(to_add)} 个，更新映射 {len(to_update)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
@@ -1922,6 +1942,240 @@ class ModelClientPool:
             diagnostics.append(f"route {route.get('id') or '*'} 跳过：" + "；".join(route_reasons))
         return None, diagnostics
 
+    # ── 候选收集（提取为独立方法，所有策略共用）──────────────────────
+
+    @classmethod
+    async def _collect_candidates(
+        cls,
+        model_id: str,
+        candidate_models: list[str],
+        exclude_accounts: list,
+        messages: list[dict] | None,
+        operation: str | None,
+        group_whitelist: set,
+        group_blacklist: set,
+        key_whitelist: set,
+        key_blacklist: set,
+        route: dict | None = None,
+        restrict_to_entries: list[dict] | None = None,
+    ) -> tuple[list[dict], list[str], dict[str, int]]:
+        """收集所有可用候选（provider, account）。
+
+        Args:
+            restrict_to_entries: 限制只收集这些 provider/account 的候选（用于专用线路和模型组+专用线路交互）
+        """
+        now = time.time()
+        route_type = "route" if route else "smart"
+        candidates = []
+        tpm_limited_models = []
+        skip_reasons: dict[str, int] = defaultdict(int)
+
+        # 专用线路 provider 集合（用于过滤）
+        route_provider_set = None
+        if restrict_to_entries:
+            route_provider_set = {e.get("provider") for e in restrict_to_entries if e.get("provider")}
+
+        for routed_model in candidate_models:
+            routes = cls._model_routes.get(routed_model) or []
+            if not routes:
+                skip_reasons["no_model_route"] += 1
+                continue
+            if not await cls._model_tpm_available(routed_model):
+                tpm_limited_models.append(routed_model)
+                skip_reasons["model_tpm_limited"] += 1
+                continue
+
+            for model_route in routes:
+                if not await cls._route_supports_operation(model_route, routed_model, operation):
+                    skip_reasons["operation_mismatch"] += 1
+                    continue
+                provider_name = model_route.get("provider")
+                upstream_model_id = model_route.get("upstream_model_id") or routed_model
+
+                # 专用线路过滤：只取线路内的 provider
+                if route_provider_set and provider_name not in route_provider_set:
+                    skip_reasons["entry_provider_missing"] += 1
+                    continue
+                # 模型组白名单/黑名单
+                if group_whitelist and provider_name not in group_whitelist:
+                    skip_reasons["group_provider_filtered"] += 1
+                    continue
+                if group_blacklist and provider_name in group_blacklist:
+                    skip_reasons["group_provider_filtered"] += 1
+                    continue
+                # API Key 白名单/黑名单
+                if key_whitelist and provider_name not in key_whitelist:
+                    skip_reasons["api_key_provider_filtered"] += 1
+                    continue
+                if key_blacklist and provider_name in key_blacklist:
+                    skip_reasons["api_key_provider_filtered"] += 1
+                    continue
+                if not cls._model_provider_quota_available(routed_model, provider_name):
+                    skip_reasons["provider_quota_limited"] += 1
+                    continue
+                pool = cls._provider_pools.get(provider_name)
+                if not pool:
+                    skip_reasons["provider_pool_missing"] += 1
+                    continue
+
+                for account_client in pool.clients:
+                    if not cls._provider_supports_operation(account_client.provider, provider_name, operation):
+                        skip_reasons["provider_method_missing"] += 1
+                        continue
+                    supports_system_model = getattr(account_client.provider, "supports_system_model", None)
+                    if supports_system_model and not supports_system_model(routed_model):
+                        skip_reasons["system_model_unsupported"] += 1
+                        continue
+                    if (provider_name, account_client.username) in exclude_accounts:
+                        skip_reasons["excluded_account"] += 1
+                        continue
+                    # 选择阶段过滤：冻结 + 冷却 + RPM + TPM（不含并发，并发在 reserve 时检查）
+                    if account_client.is_frozen:
+                        skip_reasons["account_frozen"] += 1
+                        continue
+                    if now < account_client._cooldown_until:
+                        skip_reasons["account_cooldown"] += 1
+                        continue
+                    if account_client.rpm_limit > 0:
+                        recent = len([t for t in account_client._requests if now - t < 60])
+                        if recent >= account_client.rpm_limit:
+                            skip_reasons["account_rpm_limited"] += 1
+                            continue
+                    if account_client.tpm_limit > 0:
+                        used = sum(n for t, n in account_client._token_usages if now - t < 60)
+                        if used >= account_client.tpm_limit:
+                            skip_reasons["account_tpm_limited"] += 1
+                            continue
+
+                    route_info = {
+                        "provider": provider_name,
+                        "account": account_client.username,
+                        "requested_model": model_id,
+                        "routed_model": routed_model,
+                        "public_model_id": routed_model,
+                        "upstream_model_id": upstream_model_id,
+                        "route_type": route_type,
+                        "operation": operation or "chat",
+                        "score": 1.0,
+                    }
+                    if route:
+                        route_info["route_id"] = route.get("id")
+                    candidates.append({
+                        "provider_name": provider_name,
+                        "account_client": account_client,
+                        "routed_model": routed_model,
+                        "upstream_model_id": upstream_model_id,
+                        "route_info": route_info,
+                    })
+        return candidates, tpm_limited_models, dict(skip_reasons)
+
+    # ── 6 种选择策略（每种一个独立方法）──────────────────────
+
+    @classmethod
+    async def _select_sequential(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """顺序：按优先级从小到大，同优先级按权重从大到小，取第一个。"""
+        if not candidates:
+            return None
+        sorted_candidates = sorted(
+            candidates,
+            key=lambda c: (c["account_client"].priority, -c["account_client"].weight)
+        )
+        return sorted_candidates[0]
+
+    @classmethod
+    async def _select_channel_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """渠道随机：先随机一个渠道（provider），取该渠道第一个候选。"""
+        if not candidates:
+            return None
+        by_provider: dict[str, list[dict]] = defaultdict(list)
+        for c in candidates:
+            by_provider[c["provider_name"]].append(c)
+        provider_names = list(by_provider.keys())
+        random.shuffle(provider_names)
+        for pname in provider_names:
+            group = by_provider[pname]
+            group.sort(key=lambda c: (c["account_client"].priority, -c["account_client"].weight))
+            return group[0]
+        return None
+
+    @classmethod
+    async def _select_model_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """模型随机：先随机一个模型，在该模型内走渠道随机。"""
+        if not candidates:
+            return None
+        by_model: dict[str, list[dict]] = defaultdict(list)
+        for c in candidates:
+            by_model[c["routed_model"]].append(c)
+        model_names = list(by_model.keys())
+        random.shuffle(model_names)
+        for mname in model_names:
+            result = await cls._select_channel_random(by_model[mname], messages)
+            if result:
+                return result
+        return None
+
+    @classmethod
+    async def _select_all_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """全部随机：随机选一个。"""
+        if not candidates:
+            return None
+        return random.choice(candidates)
+
+    @classmethod
+    def _billing_preference(cls, provider_name: str, messages: list[dict] | None) -> float:
+        """计费偏好系数：token 数少时偏好按 token 计费，token 数多时偏好按次计费。"""
+        billing_mode = cls._provider_billing_mode.get(provider_name, "token")
+        if not messages:
+            return 1.0
+        # 粗略估算 token 数：中文约 2 字符/token，英文约 4 字符/token，取折中 3
+        total_chars = sum(len(str(m.get("content", ""))) for m in messages if isinstance(m, dict))
+        estimated_tokens = total_chars // 3
+        if estimated_tokens < 1000:
+            # 短请求：偏好按 token 计费
+            return 1.2 if billing_mode == "token" else 0.8
+        elif estimated_tokens > 4000:
+            # 长请求：偏好按次计费
+            return 0.8 if billing_mode == "token" else 1.2
+        return 1.0
+
+    @classmethod
+    async def _select_intelligent(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """智能选择：多维度评分，速度 25% + 错误率 25% + 余额 20% + 优先级 15% + 权重 15%。"""
+        if not candidates:
+            return None
+        for c in candidates:
+            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"])
+            billing_factor = cls._billing_preference(c["provider_name"], messages)
+            c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        valid = [c for c in candidates if c["route_info"]["score"] > 0]
+        if not valid:
+            return None
+        return cls._close_score_random_pick(valid)
+
+    @classmethod
+    async def _select_fast_intelligent(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+        """智能快速选择：速度优先（70%），没有速度数据的也有机会。"""
+        if not candidates:
+            return None
+        for c in candidates:
+            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"])
+            billing_factor = cls._billing_preference(c["provider_name"], messages)
+            c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        valid = [c for c in candidates if c["route_info"]["score"] > 0]
+        if not valid:
+            return None
+        return cls._close_score_random_pick(valid)
+
+    @classmethod
+    async def _try_reserve(cls, candidate: dict, messages: list[dict] | None) -> tuple[BaseProvider, str, AccountClient] | None:
+        """尝试占位，成功返回 (provider, provider_name, account_client)。"""
+        if await candidate["account_client"].reserve(candidate["routed_model"], messages):
+            candidate["account_client"].last_route_info = candidate["route_info"]
+            return candidate["account_client"].provider, candidate["provider_name"], candidate["account_client"]
+        return None
+
+    # ── 主选择方法（重构后）──────────────────────
+
     @classmethod
     async def _get_available_client_with_provider(
         cls,
@@ -1935,172 +2189,127 @@ class ModelClientPool:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
         is_group = await config.Config.is_model_group(model_id)
-        candidate_models = await cls._candidate_models(model_id, route)
-        strategy = await config.Config.get_model_group_strategy(model_id) if is_group else "sequential"
-        start_idx = cls._pick_start_index(strategy, len(candidate_models))
-        ordered_candidates = list(candidate_models[start_idx:] + candidate_models[:start_idx])
-        # random_all: 在收集完账号候选后打乱顺序，而非打乱模型顺序
-        route_entries = cls._route_entries(route)
-        route_type = "route" if route else ("model_group" if is_group else "smart")
 
+        # 1. 判断模型类型，确定策略
+        if route:
+            strategy = route.get("selection_strategy", "sequential")
+        elif is_group:
+            strategy = await config.Config.get_model_group_strategy(model_id)
+        else:
+            strategy = "sequential"
+
+        # 2. 解析候选模型
+        candidate_models = await cls._candidate_models(model_id, route)
         if not candidate_models:
             raise HTTPException(status_code=400, detail=f"模型 `{model_id}` 不存在或模型组为空")
 
+        # 3. 白名单/黑名单
         group_whitelist, group_blacklist = (set(), set())
         if is_group:
             group_whitelist, group_blacklist = await config.Config.get_model_group_provider_filter(model_id)
-
         key_whitelist, key_blacklist = await config.Config.get_api_key_provider_filter(api_key)
 
-        async def collect_candidates(entry: dict | None = None) -> tuple[list[dict], list[str], dict[str, int]]:
-            entry_provider = entry.get("provider") if entry else None
-            entry_account = entry.get("account") if entry else None
-            candidates = []
-            tpm_limited_models = []
-            skip_reasons: dict[str, int] = defaultdict(int)
-            for routed_model in ordered_candidates:
-                routes = cls._model_routes.get(routed_model) or []
-                if not routes:
-                    skip_reasons["no_model_route"] += 1
-                    continue
-                if entry_provider and not any(route.get("provider") == entry_provider for route in routes):
-                    skip_reasons["entry_provider_missing"] += 1
-                    continue
-                if not await cls._model_tpm_available(routed_model):
-                    tpm_limited_models.append(routed_model)
-                    skip_reasons["model_tpm_limited"] += 1
-                    continue
+        # 策略方法映射
+        strategy_methods = {
+            "sequential": cls._select_sequential,
+            "random_member": cls._select_channel_random,
+            "model_random": cls._select_model_random,
+            "random_all": cls._select_all_random,
+            "intelligent": cls._select_intelligent,
+            "fast_intelligent": cls._select_fast_intelligent,
+        }
+        select_fn = strategy_methods.get(strategy, cls._select_sequential)
 
-                for model_route in routes:
-                    if not await cls._route_supports_operation(model_route, routed_model, operation):
-                        skip_reasons["operation_mismatch"] += 1
-                        continue
-                    provider_name = model_route.get("provider")
-                    upstream_model_id = model_route.get("upstream_model_id") or routed_model
-                    if entry_provider and provider_name != entry_provider:
-                        continue
-                    if group_whitelist and provider_name not in group_whitelist:
-                        skip_reasons["group_provider_filtered"] += 1
-                        continue
-                    if group_blacklist and provider_name in group_blacklist:
-                        skip_reasons["group_provider_filtered"] += 1
-                        continue
-                    if key_whitelist and provider_name not in key_whitelist:
-                        skip_reasons["api_key_provider_filtered"] += 1
-                        continue
-                    if key_blacklist and provider_name in key_blacklist:
-                        skip_reasons["api_key_provider_filtered"] += 1
-                        continue
-                    if not cls._model_provider_quota_available(routed_model, provider_name):
-                        skip_reasons["provider_quota_limited"] += 1
-                        continue
-                    pool = cls._provider_pools.get(provider_name)
-                    if not pool:
-                        skip_reasons["provider_pool_missing"] += 1
-                        continue
-
-                    for account_client in pool.clients:
-                        if not cls._provider_supports_operation(account_client.provider, provider_name, operation):
-                            skip_reasons["provider_method_missing"] += 1
-                            continue
-                        supports_system_model = getattr(account_client.provider, "supports_system_model", None)
-                        if supports_system_model and not supports_system_model(routed_model):
-                            skip_reasons["system_model_unsupported"] += 1
-                            continue
-                        if entry_account and account_client.username != entry_account:
-                            skip_reasons["entry_account_mismatch"] += 1
-                            continue
-                        if (provider_name, account_client.username) in exclude_accounts:
-                            skip_reasons["excluded_account"] += 1
-                            continue
-                        if not await account_client.can_accept(routed_model, messages):
-                            skip_reasons["account_unavailable"] += 1
-                            continue
-
-                        if strategy in ("intelligent", "fast_intelligent"):
-                            route_info = cls._intelligent_score(provider_name, account_client, routed_model)
-                            if route_info["score"] <= 0:
-                                skip_reasons["candidate_score_zero"] += 1
-                                continue
-                        elif strategy == "random_all":
-                            route_info = {"score": 1.0}
-                        else:
-                            route_info = cls._candidate_weight(provider_name, account_client, routed_model)
-                            if route_info["score"] <= 0:
-                                skip_reasons["candidate_score_zero"] += 1
-                                continue
-                        route_info.update({
-                            "provider": provider_name,
-                            "account": account_client.username,
-                            "requested_model": model_id,
-                            "routed_model": routed_model,
-                            "public_model_id": routed_model,
-                            "upstream_model_id": upstream_model_id,
-                            "route_type": route_type,
-                            "operation": operation or "chat",
-                            "max_tokens": int((entry or {}).get("max_tokens") or route_info.get("max_tokens") or 0),
-                            "thinking_mode": (entry or {}).get("thinking_mode") or route_info.get("thinking_mode") or "",
-                            "thinking_max_tokens": int((entry or {}).get("thinking_max_tokens") or (entry or {}).get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or 0),
-                            "max_thinking_tokens": int((entry or {}).get("max_thinking_tokens") or (entry or {}).get("thinking_max_tokens") or route_info.get("max_thinking_tokens") or route_info.get("max_thinking_tokens") or 0),
-                        })
-                        if route:
-                            route_info["route_id"] = route.get("id")
-                            route_info["entry_provider"] = entry_provider
-                            route_info["entry_account"] = entry_account or ""
-                        candidates.append({
-                            "provider_name": provider_name,
-                            "account_client": account_client,
-                            "routed_model": routed_model,
-                            "upstream_model_id": upstream_model_id,
-                            "route_info": route_info,
-                        })
-            return candidates, tpm_limited_models, dict(skip_reasons)
-
-        async def reserve_from_candidates(candidates: list[dict]) -> tuple[BaseProvider, str, AccountClient] | None:
-            while candidates:
-                if strategy in ("intelligent", "fast_intelligent"):
-                    candidate = cls._close_score_random_pick(candidates)
-                elif strategy == "random_all":
-                    candidate = random.choice(candidates)
-                else:
-                    candidate = cls._weighted_pick(candidates)
-                provider_name = candidate["provider_name"]
-                account_client = candidate["account_client"]
-                routed_model = candidate["routed_model"]
-                if await account_client.reserve(routed_model, messages):
-                    account_client.last_route_info = candidate["route_info"]
-                    return account_client.provider, provider_name, account_client
-                exclude_accounts.append((provider_name, account_client.username))
-                candidates = [c for c in candidates if c is not candidate]
-            return None
+        # 4. 根据模型类型收集候选并选择
+        route_entries = cls._route_entries(route)
 
         if route:
+            # ── 专用线路 ──
             merged_reasons: dict[str, int] = defaultdict(int)
+            tpm_limited_all = []
             for entry in route_entries:
-                candidates, _, reasons = await collect_candidates(entry)
-                for key, count in reasons.items():
-                    merged_reasons[key] += count
-                if strategy == "random_all":
-                    random.shuffle(candidates)
-                reserved = await reserve_from_candidates(candidates)
-                if reserved:
-                    return reserved
+                candidates, tpm_limited, reasons = await cls._collect_candidates(
+                    model_id, candidate_models, exclude_accounts, messages, operation,
+                    group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+                    route=route, restrict_to_entries=[entry],
+                )
+                for k, v in reasons.items():
+                    merged_reasons[k] += v
+                tpm_limited_all.extend(tpm_limited)
+                if not candidates:
+                    continue
+                selected = await select_fn(candidates, messages)
+                if selected:
+                    reserved = await cls._try_reserve(selected, messages)
+                    if reserved:
+                        return reserved
             entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
             prefix = f"模型 '{model_id}' 专用线路不可用: {entries_desc}"
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons), prefix))
 
-        candidates, tpm_limited_models, reasons = await collect_candidates()
+        if is_group and strategy == "model_random":
+            # ── 模型随机：先随机模型，再在该模型内走渠道随机 ──
+            shuffled_models = list(candidate_models)
+            random.shuffle(shuffled_models)
+            merged_reasons: dict[str, int] = defaultdict(int)
+            for member_model in shuffled_models:
+                candidates, _, reasons = await cls._collect_candidates(
+                    model_id, [member_model], exclude_accounts, messages, operation,
+                    group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+                )
+                for k, v in reasons.items():
+                    merged_reasons[k] += v
+                if not candidates:
+                    continue
+                selected = await cls._select_channel_random(candidates, messages)
+                if selected:
+                    reserved = await cls._try_reserve(selected, messages)
+                    if reserved:
+                        return reserved
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
+
+        if is_group:
+            # ── 模型组（其他策略）──
+            all_candidates = []
+            tpm_limited_all = []
+            merged_reasons: dict[str, int] = defaultdict(int)
+            for member_model in candidate_models:
+                candidates, tpm_limited, reasons = await cls._collect_candidates(
+                    model_id, [member_model], exclude_accounts, messages, operation,
+                    group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+                )
+                all_candidates.extend(candidates)
+                tpm_limited_all.extend(tpm_limited)
+                for k, v in reasons.items():
+                    merged_reasons[k] += v
+
+            if not all_candidates:
+                if tpm_limited_all and len(tpm_limited_all) == len(candidate_models):
+                    raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
+                raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
+
+            selected = await select_fn(all_candidates, messages)
+            if selected:
+                reserved = await cls._try_reserve(selected, messages)
+                if reserved:
+                    return reserved
+            raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
+
+        # ── 普通模型 ──
+        candidates, tpm_limited, reasons = await cls._collect_candidates(
+            model_id, candidate_models, exclude_accounts, messages, operation,
+            group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+        )
         if not candidates:
-            if tpm_limited_models and len(tpm_limited_models) == len(candidate_models):
+            if tpm_limited and len(tpm_limited) == len(candidate_models):
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
 
-        if strategy == "random_all":
-            random.shuffle(candidates)
-
-        reserved = await reserve_from_candidates(candidates)
-        if reserved:
-            return reserved
+        selected = await select_fn(candidates, messages)
+        if selected:
+            reserved = await cls._try_reserve(selected, messages)
+            if reserved:
+                return reserved
         return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation)
 
     @classmethod

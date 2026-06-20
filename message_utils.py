@@ -1,5 +1,6 @@
 """消息处理相关工具方法"""
 import json
+import re
 import time
 import uuid
 from typing import Any, AsyncGenerator, Optional
@@ -161,6 +162,102 @@ def _parse_openai_tool_arguments(arguments, tool_name: str):
     return parsed
 
 
+_ANTHROPIC_TOOL_ID_ALLOWED = re.compile(r"^[a-zA-Z0-9_-]+$")
+_ANTHROPIC_TOOL_ID_ILLEGAL = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def sanitize_anthropic_tool_ids_in_body(body: dict) -> dict:
+    """对 Anthropic Messages API 请求体中的 tool_use.id / tool_result.tool_use_id 做深度清洗。
+
+    遍历 ``body["messages"]`` 中每条消息的 ``content`` 列表，找到 ``tool_use`` 块
+    则对其 ``id`` 字段调用 :func:`sanitize_anthropic_tool_id`；找到 ``tool_result`` 块
+    则对其 ``tool_use_id`` 字段调用同一函数。
+
+    保证：
+      - 同一 pair（assistant tool_use + user tool_result）共享同一个原始 id，
+        经同一函数处理后仍然匹配。
+      - 不触碰其他字段（system、tools、stop_sequences、thinking 等）。
+      - 无 tool 块时返回浅拷贝，零开销。
+
+    Args:
+        body: 原始 Anthropic Messages API 请求体（dict）。
+
+    Returns:
+        一份已清洗的新 dict，结构完全一致。
+    """
+    import copy
+
+    if not isinstance(body, dict):
+        return body
+
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return copy.copy(body)
+
+    # 快速检测：是否至少有一条消息包含含 tool 块的 content
+    needs_rewrite = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result"):
+                    needs_rewrite = True
+                    break
+        if needs_rewrite:
+            break
+
+    if not needs_rewrite:
+        return copy.copy(body)
+
+    # 深度复制后逐个块清洗
+    sanitized: dict = copy.deepcopy(body)
+    for msg in sanitized.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "tool_use":
+                block["id"] = sanitize_anthropic_tool_id(block.get("id"))
+            elif block_type == "tool_result":
+                block["tool_use_id"] = sanitize_anthropic_tool_id(block.get("tool_use_id"))
+    return sanitized
+
+
+def sanitize_anthropic_tool_id(tool_id) -> str:
+    """将任意来源的 tool 调用 ID 规范化为 Anthropic 允许的格式。
+
+    Anthropic Messages API 要求 tool_use.id / tool_result.tool_use_id 仅由
+    ``[a-zA-Z0-9_-]`` 组成（正则 ``^[a-zA-Z0-9_-]+$``）。但客户端（尤其是
+    OpenAI / Responses 风格的工具命名）可能传入诸如 ``functions.todowrite:3``
+    这类含 ``.`` / ``:`` 等非法字符的 ID，直接透传会被 Anthropic 拒绝。
+
+    本函数对非法字符做确定性替换（非法字符 → ``_``），保证：
+      - 同一个输入 ID 始终映射到同一个输出 ID（tool_use 与对应 tool_result 配对不断裂）。
+      - 空值兜底生成新的合规 ID。
+
+    Args:
+        tool_id: 原始 tool 调用 ID（可能为 None / 空 / 含非法字符）。
+
+    Returns:
+        合规的 tool 调用 ID。
+    """
+    text = str(tool_id or "").strip()
+    if not text:
+        return f"toolu_{uuid.uuid4().hex[:24]}"
+    if _ANTHROPIC_TOOL_ID_ALLOWED.match(text):
+        return text
+    sanitized = _ANTHROPIC_TOOL_ID_ILLEGAL.sub("_", text)
+    # 替换后若仍为空（极端情况，如全部为非法字符且被压成空），兜底生成
+    return sanitized or f"toolu_{uuid.uuid4().hex[:24]}"
+
+
 def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]:
     """将 OpenAI assistant tool_calls 转换为 Anthropic tool_use blocks。"""
     blocks: list[dict] = []
@@ -175,7 +272,7 @@ def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]
             raise ValueError("OpenAI tool_call.function.name is required")
         blocks.append({
             "type": "tool_use",
-            "id": tool_call.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
+            "id": sanitize_anthropic_tool_id(tool_call.get("id")),
             "name": name,
             "input": _parse_openai_tool_arguments(function.get("arguments"), name),
         })
@@ -187,6 +284,7 @@ def openai_tool_message_to_anthropic_block(message: dict) -> dict:
     tool_call_id = message.get("tool_call_id") or message.get("id")
     if not tool_call_id:
         raise ValueError("OpenAI tool message is missing tool_call_id")
+    tool_call_id = sanitize_anthropic_tool_id(tool_call_id)
     return {
         "type": "tool_result",
         "tool_use_id": tool_call_id,

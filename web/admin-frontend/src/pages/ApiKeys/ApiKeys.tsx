@@ -1,11 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
+import type { CSSProperties } from 'react'
 import {
   AdminPage,
   SectionCard,
   StatGrid,
   StatCard,
   InfoList,
-  SimpleTable,
 } from '../shared/AdminPage'
 import {
   getApiKeys,
@@ -17,18 +17,6 @@ import {
   toggleApiKeysEnabled,
 } from '../../api/apiKeys'
 import type { ApiKeyConfig, ApiKeyUsageItem, ApiKey } from '../../types/admin'
-
-interface ApiKeyRow extends Record<string, unknown> {
-  id: number
-  name: string
-  keyPreview: string
-  disabled: boolean
-  rateLimit: string
-  whitelist: string
-  blacklist: string
-  rpm: string
-  tpm: string
-}
 
 // ── 表单数据 ──────────────────────────────────────────────────────────────
 
@@ -91,20 +79,86 @@ function maskKey(key: string): string {
   return `${key.slice(0, 8)}****${key.slice(-4)}`
 }
 
-function formatRateLimit(rateLimit: Record<string, unknown>): string {
-  const entries = Object.entries(rateLimit)
-  if (entries.length === 0) return '-'
-  return entries.map(([k, v]) => `${k}: ${v}`).join(', ')
+function formatNum(n: number): string {
+  return n.toLocaleString()
 }
 
-function formatProviderList(list: string[] | undefined): string {
-  if (!list || list.length === 0) return '-'
-  return list.join(', ')
+// ── 进度条指标组件 ──────────────────────────────────────────────────────────
+
+interface MetricProps {
+  label: string
+  used: number
+  limit: number
+}
+
+function UsageMetric({ label, used, limit }: MetricProps) {
+  const pct = limit > 0 ? (used / limit) * 100 : 0
+  const color = pct > 90 ? 'var(--red)' : pct > 60 ? 'var(--yellow)' : 'var(--green)'
+  const barColor = pct > 70 ? 'var(--red)' : pct > 40 ? 'var(--yellow)' : 'var(--green)'
+  const limitText = limit > 0 ? formatNum(limit) : '∞'
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px' }}>
+      <span style={{ fontWeight: 600, color: 'var(--text2)' }}>{label}:</span>
+      <span style={{ color, fontWeight: 600, fontFamily: 'var(--fontM)' }}>
+        {formatNum(used)}/{limitText}
+      </span>
+      {limit > 0 && (
+        <span style={{ display: 'inline-flex', width: '45px', height: '4px', borderRadius: '2px', background: 'var(--border)', overflow: 'hidden' }}>
+          <span style={{ width: `${Math.min(100, pct)}%`, height: '100%', borderRadius: '2px', background: barColor, transition: 'width 0.3s' }} />
+        </span>
+      )}
+    </span>
+  )
+}
+
+// ── 复制按钮 ──────────────────────────────────────────────────────────────
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const handleCopy = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        document.execCommand('copy')
+        document.body.removeChild(ta)
+      }
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch { /* ignore */ }
+  }
+  return (
+    <button
+      onClick={handleCopy}
+      type="button"
+      style={{
+        padding: '1px 7px',
+        fontSize: '10px',
+        fontWeight: 650,
+        border: '1px solid var(--border)',
+        borderRadius: 'var(--radius)',
+        background: copied ? 'var(--green)' : 'var(--bg3)',
+        color: copied ? '#fff' : 'var(--text2)',
+        cursor: 'pointer',
+        transition: 'all 0.15s',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      {copied ? '已复制' : '复制'}
+    </button>
+  )
 }
 
 // ── 按钮样式常量 ────────────────────────────────────────────────────────────
 
-const btnBase: React.CSSProperties = {
+const btnBase: CSSProperties = {
   padding: '6px 12px',
   fontSize: '12px',
   fontWeight: '600',
@@ -115,34 +169,34 @@ const btnBase: React.CSSProperties = {
   whiteSpace: 'nowrap',
 }
 
-const btnPrimary: React.CSSProperties = {
+const btnPrimary: CSSProperties = {
   ...btnBase,
   background: 'var(--blue)',
   color: '#fff',
   border: '1px solid var(--blue)',
 }
 
-const btnGhost: React.CSSProperties = {
+const btnGhost: CSSProperties = {
   ...btnBase,
   background: 'var(--bg3)',
   color: 'var(--text)',
 }
 
-const btnDanger: React.CSSProperties = {
+const btnDanger: CSSProperties = {
   ...btnBase,
   background: 'transparent',
   color: 'var(--red)',
   borderColor: 'var(--red)',
 }
 
-const btnDangerSolid: React.CSSProperties = {
+const btnDangerSolid: CSSProperties = {
   ...btnBase,
   background: 'var(--red)',
   color: '#fff',
   border: '1px solid var(--red)',
 }
 
-const inputStyle: React.CSSProperties = {
+const inputStyle: CSSProperties = {
   width: '100%',
   padding: '8px 12px',
   fontSize: '13px',
@@ -156,13 +210,53 @@ const inputStyle: React.CSSProperties = {
   fontFamily: 'var(--font)',
 }
 
-const labelStyle: React.CSSProperties = {
+const labelStyle: CSSProperties = {
   display: 'block',
   marginBottom: '6px',
   fontSize: '13px',
   fontWeight: '600',
   color: 'var(--text2)',
 }
+
+// ── 卡片样式 ──────────────────────────────────────────────────────────────
+
+const cardStyle: CSSProperties = {
+  background: 'var(--bg)',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radiusL)',
+  padding: '13px 16px',
+  marginBottom: '9px',
+  display: 'flex',
+  alignItems: 'center',
+  gap: '14px',
+  transition: 'all 0.15s',
+}
+
+const avatarStyle = (ok: boolean): CSSProperties => ({
+  width: '34px',
+  height: '34px',
+  borderRadius: 'var(--radius)',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  fontSize: '16px',
+  flexShrink: 0,
+  background: ok ? 'rgba(38,183,82,0.18)' : 'rgba(105,113,128,0.15)',
+  color: ok ? 'var(--green)' : 'var(--text2)',
+})
+
+// ── 需要展示的速率限制指标 ────────────────────────────────────────────────
+
+const USAGE_METRICS: { key: string; label: string }[] = [
+  { key: 'rpm', label: 'RPM' },
+  { key: 'rp5h', label: '5H' },
+  { key: 'rpd', label: 'RPD' },
+  { key: 'rpw', label: 'RPW' },
+  { key: 'tpm', label: 'TPM' },
+  { key: 'tpd', label: 'TPD' },
+  { key: 'tpw', label: 'TPW' },
+  { key: 'concurrent', label: '并发' },
+]
 
 // ── KeyModal 组件 ───────────────────────────────────────────────────────────
 
@@ -418,6 +512,199 @@ function KeyModal({
   )
 }
 
+// ── 单个密钥卡片 ──────────────────────────────────────────────────────────
+
+function KeyCard({
+  keyObj,
+  usage,
+  onEdit,
+  onToggle,
+  onDelete,
+  isToggling,
+  isDeleting,
+  isConfirmDelete,
+  onConfirmDelete,
+  onCancelDelete,
+}: {
+  keyObj: ApiKey
+  usage: ApiKeyUsageItem | undefined
+  onEdit: () => void
+  onToggle: () => void
+  onDelete: () => void
+  isToggling: boolean
+  isDeleting: boolean
+  isConfirmDelete: boolean
+  onConfirmDelete: () => void
+  onCancelDelete: () => void
+}) {
+  const disabled = keyObj.disabled
+  const u = usage?.usage
+
+  // 收集有值的速率指标
+  const metrics: MetricProps[] = []
+  if (u) {
+    for (const m of USAGE_METRICS) {
+      const usedKey = `${m.key}_used` as keyof typeof u
+      const limitKey = `${m.key}_limit` as keyof typeof u
+      const used = (u[usedKey] as number) || 0
+      const limit = (u[limitKey] as number) || 0
+      if (used > 0 || limit > 0) {
+        metrics.push({ label: m.label, used, limit })
+      }
+    }
+  }
+
+  // 渠道限制摘要
+  const wl = keyObj.provider_whitelist
+  const bl = keyObj.provider_blacklist
+
+  return (
+    <div style={{ ...cardStyle, opacity: disabled ? 0.5 : 1 }}>
+      {/* 头像 */}
+      <div style={avatarStyle(!disabled)}>
+        {disabled ? '✕' : '🔑'}
+      </div>
+
+      {/* 信息区 */}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        {/* 第一行：名称 + 状态 + key 预览 + 复制 */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+          <span
+            style={{
+              fontSize: '13.5px',
+              fontWeight: 700,
+              color: disabled ? 'var(--text2)' : 'var(--textH)',
+              textDecoration: disabled ? 'line-through' : 'none',
+            }}
+          >
+            {keyObj.name}
+          </span>
+          {disabled && (
+            <span style={{
+              padding: '1px 7px',
+              fontSize: '10px',
+              fontWeight: 600,
+              borderRadius: 'var(--radius)',
+              background: 'rgba(100,116,139,0.15)',
+              color: 'var(--text2)',
+            }}>
+              已停用
+            </span>
+          )}
+          <span style={{
+            fontFamily: 'var(--fontM)',
+            fontSize: '11px',
+            color: 'var(--text)',
+          }}>
+            {maskKey(keyObj.key)}
+          </span>
+          <CopyButton text={keyObj.key} />
+        </div>
+
+        {/* 第二行：速率限制指标 */}
+        {metrics.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', marginBottom: '6px', alignItems: 'center' }}>
+            {metrics.map((m) => (
+              <UsageMetric key={m.label} {...m} />
+            ))}
+          </div>
+        )}
+
+        {/* 第三行：渠道限制 */}
+        {(wl.length > 0 || bl.length > 0) && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+            {wl.length > 0 && (
+              <span style={{ fontSize: '11px', color: 'var(--text2)' }} title={wl.join(', ')}>
+                白名单: <span style={{ color: 'var(--green)' }}>{wl.join(', ')}</span>
+              </span>
+            )}
+            {bl.length > 0 && (
+              <span style={{ fontSize: '11px', color: 'var(--text2)' }} title={bl.join(', ')}>
+                黑名单: <span style={{ color: 'var(--red)' }}>{bl.join(', ')}</span>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 操作区 */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+        {/* 启用/停用开关 */}
+        <button
+          onClick={onToggle}
+          disabled={isToggling}
+          style={{
+            ...btnGhost,
+            padding: '4px 10px',
+            fontSize: '11px',
+            color: disabled ? 'var(--green)' : 'var(--yellow)',
+            borderColor: disabled ? 'var(--green)' : 'var(--yellow)',
+            cursor: isToggling ? 'not-allowed' : 'pointer',
+            opacity: isToggling ? 0.6 : 1,
+          }}
+        >
+          {isToggling ? '...' : disabled ? '启用' : '停用'}
+        </button>
+
+        {/* 编辑 */}
+        <button
+          onClick={onEdit}
+          style={{
+            ...btnGhost,
+            padding: '4px 10px',
+            fontSize: '11px',
+            color: 'var(--blue)',
+            borderColor: 'var(--blue)',
+          }}
+        >
+          编辑
+        </button>
+
+        {/* 删除/确认删除 */}
+        {isConfirmDelete ? (
+          <>
+            <button
+              onClick={onDelete}
+              disabled={isDeleting}
+              style={{
+                ...btnDangerSolid,
+                padding: '4px 10px',
+                fontSize: '11px',
+                cursor: isDeleting ? 'not-allowed' : 'pointer',
+                opacity: isDeleting ? 0.6 : 1,
+              }}
+            >
+              {isDeleting ? '删除中' : '确认删除'}
+            </button>
+            <button
+              onClick={onCancelDelete}
+              disabled={isDeleting}
+              style={{
+                ...btnGhost,
+                padding: '4px 10px',
+                fontSize: '11px',
+              }}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            onClick={onConfirmDelete}
+            style={{
+              ...btnDanger,
+              padding: '4px 10px',
+              fontSize: '11px',
+            }}
+          >
+            删除
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 // ── 主组件 ──────────────────────────────────────────────────────────────────
 
 export function ApiKeys() {
@@ -579,24 +866,6 @@ export function ApiKeys() {
   const usageMap = new Map<number, ApiKeyUsageItem>()
   usage.forEach((u) => usageMap.set(u.id, u))
 
-  const rows: ApiKeyRow[] = keys.map((key) => {
-    const u = usageMap.get(key.id)
-    return {
-      id: key.id,
-      name: key.name,
-      keyPreview: maskKey(key.key),
-      disabled: key.disabled,
-      rateLimit: formatRateLimit(key.rate_limit),
-      whitelist: formatProviderList(key.provider_whitelist),
-      blacklist: formatProviderList(key.provider_blacklist),
-      rpm: u?.usage?.rpm != null ? String(u.usage.rpm) : '-',
-      tpm: u?.usage?.tpm != null ? String(u.usage.tpm) : '-',
-    }
-  })
-
-  // 获取原始 key 对象用于编辑和切换
-  const keyById = new Map<number, ApiKey>(keys.map((k) => [k.id, k]))
-
   return (
     <AdminPage
       title="API Keys"
@@ -721,123 +990,27 @@ export function ApiKeys() {
           </span>
         }
       >
-        <SimpleTable<ApiKeyRow>
-          columns={[
-            { key: 'name', label: '名称', width: '140px' },
-            { key: 'keyPreview', label: 'Key 预览', width: '160px' },
-            {
-              key: 'disabled',
-              label: '状态',
-              width: '70px',
-              render: (value) => {
-                const disabled = value as boolean
-                return (
-                  <span
-                    style={{
-                      color: disabled ? 'var(--text2)' : 'var(--green)',
-                    }}
-                  >
-                    {disabled ? '停用' : '启用'}
-                  </span>
-                )
-              },
-            },
-            { key: 'rateLimit', label: '速率限制', width: '180px' },
-            { key: 'whitelist', label: '渠道白名单', width: '140px' },
-            { key: 'blacklist', label: '渠道黑名单', width: '140px' },
-            { key: 'rpm', label: 'RPM', width: '70px' },
-            { key: 'tpm', label: 'TPM', width: '70px' },
-            {
-              key: 'actions',
-              label: '操作',
-              width: '180px',
-              render: (_value, row) => {
-                const keyObj = keyById.get(row.id)
-                const isDeleting = deletingId === row.id
-                const isToggling = togglingId === row.id
-                const isConfirming = confirmDeleteId === row.id
-
-                return (
-                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                    {/* Toggle */}
-                    <button
-                      onClick={() => keyObj && handleToggle(keyObj)}
-                      disabled={isToggling}
-                      style={{
-                        ...btnGhost,
-                        padding: '4px 10px',
-                        fontSize: '11px',
-                        color: row.disabled ? 'var(--green)' : 'var(--yellow)',
-                        borderColor: row.disabled ? 'var(--green)' : 'var(--yellow)',
-                        cursor: isToggling ? 'not-allowed' : 'pointer',
-                        opacity: isToggling ? 0.6 : 1,
-                      }}
-                    >
-                      {isToggling ? '...' : row.disabled ? '启用' : '停用'}
-                    </button>
-
-                    {/* Edit */}
-                    <button
-                      onClick={() => keyObj && handleEdit(keyObj)}
-                      style={{
-                        ...btnGhost,
-                        padding: '4px 10px',
-                        fontSize: '11px',
-                        color: 'var(--blue)',
-                        borderColor: 'var(--blue)',
-                      }}
-                    >
-                      编辑
-                    </button>
-
-                    {/* Delete / Confirm */}
-                    {isConfirming ? (
-                      <>
-                        <button
-                          onClick={() => handleDelete(row.id)}
-                          disabled={isDeleting}
-                          style={{
-                            ...btnDangerSolid,
-                            padding: '4px 10px',
-                            fontSize: '11px',
-                            cursor: isDeleting ? 'not-allowed' : 'pointer',
-                            opacity: isDeleting ? 0.6 : 1,
-                          }}
-                        >
-                          {isDeleting ? '删除中' : '确认删除'}
-                        </button>
-                        <button
-                          onClick={() => setConfirmDeleteId(null)}
-                          disabled={isDeleting}
-                          style={{
-                            ...btnGhost,
-                            padding: '4px 10px',
-                            fontSize: '11px',
-                          }}
-                        >
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        onClick={() => setConfirmDeleteId(row.id)}
-                        style={{
-                          ...btnDanger,
-                          padding: '4px 10px',
-                          fontSize: '11px',
-                        }}
-                      >
-                        删除
-                      </button>
-                    )}
-                  </div>
-                )
-              },
-            },
-          ]}
-          rows={rows}
-          emptyText="暂无 API Key"
-        />
+        {keys.length === 0 ? (
+          <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>
+            暂无 API Key，点击「新建密钥」创建
+          </div>
+        ) : (
+          keys.map((keyObj) => (
+            <KeyCard
+              key={keyObj.id}
+              keyObj={keyObj}
+              usage={usageMap.get(keyObj.id)}
+              onEdit={() => handleEdit(keyObj)}
+              onToggle={() => handleToggle(keyObj)}
+              onDelete={() => handleDelete(keyObj.id)}
+              isToggling={togglingId === keyObj.id}
+              isDeleting={deletingId === keyObj.id}
+              isConfirmDelete={confirmDeleteId === keyObj.id}
+              onConfirmDelete={() => setConfirmDeleteId(keyObj.id)}
+              onCancelDelete={() => setConfirmDeleteId(null)}
+            />
+          ))
+        )}
       </SectionCard>
 
       <SectionCard title="安全策略" description="密钥生命周期和访问控制">

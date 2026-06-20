@@ -331,6 +331,22 @@ export interface ApiKeyUsageItem extends ApiKey {
   usage: {
     rpm?: number;
     tpm?: number;
+    rpm_used?: number;
+    rpm_limit?: number;
+    rpd_used?: number;
+    rpd_limit?: number;
+    rp5h_used?: number;
+    rp5h_limit?: number;
+    rpw_used?: number;
+    rpw_limit?: number;
+    tpm_used?: number;
+    tpm_limit?: number;
+    tpd_used?: number;
+    tpd_limit?: number;
+    tpw_used?: number;
+    tpw_limit?: number;
+    concurrent_used?: number;
+    concurrent_limit?: number;
     [key: string]: unknown;
   };
 }
@@ -655,4 +671,49 @@ export interface AccountDailyUsageResponse {
 
 export interface OkResponse {
   ok: boolean;
+}
+
+// ==================== 安全模块 ====================
+
+export interface SecurityConfig {
+  enabled: boolean;
+  block_on_high: boolean;
+  masking_enabled: boolean;
+  detectors: {
+    credential_leak: boolean;
+    prompt_injection: boolean;
+    input_validation: boolean;
+  };
+  input_limits: {
+    max_message_size_bytes: number;
+    max_messages: number;
+  };
+}
+
+export interface SecurityEvent {
+  id: number;
+  request_id?: string;
+  event_time?: string;
+  event_type?: string;
+  severity?: string;
+  tag?: string;
+  detail?: Record<string, unknown>;
+  api_key?: string;
+  model?: string;
+  source_ip?: string;
+}
+
+export interface SecurityEventsResponse {
+  items: SecurityEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface SecurityStats {
+  total: number;
+  by_severity: Record<string, number>;
+  by_tag: Record<string, number>;
+  recent: SecurityEvent[];
+  hours: number;
 }

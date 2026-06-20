@@ -20,6 +20,7 @@ from message_utils import (
     iter_sse_payloads,
     _merge_tool_calls,
     classify_thinking_system,
+    sanitize_anthropic_tool_ids_in_body,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 from config import Config
@@ -636,6 +637,7 @@ class CustomProvider(BaseProvider):
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
+            data = sanitize_anthropic_tool_ids_in_body(data)
             return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=False)
         if kwargs.get("_from_responses"):
             payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS if kwargs.get(k) is not None}
@@ -645,6 +647,7 @@ class CustomProvider(BaseProvider):
             apply_defaults = True
         openai_payload = self._build_openai_payload(model_id, messages, stream, **payload_kwargs, _skip_client_preset_body=True)
         data = self._openai_request_to_anthropic({**openai_payload, "_skip_client_preset_body": True})
+        data = sanitize_anthropic_tool_ids_in_body(data)
         return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=apply_defaults)
 
     async def _anthropic_passthrough_stream(self, model_id: str, body: dict, **kwargs):
@@ -659,6 +662,7 @@ class CustomProvider(BaseProvider):
             - 结束时 yield ``{"_passthrough_done": True, "usage": {...}, "message_id": "..."}``
         """
         data = dict(body) if isinstance(body, dict) else {}
+        data = sanitize_anthropic_tool_ids_in_body(data)
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = True
         await self.record_router_request_body(data, kwargs)
@@ -716,6 +720,7 @@ class CustomProvider(BaseProvider):
     async def _anthropic_passthrough_nonstream(self, model_id: str, body: dict, **kwargs) -> dict:
         """同协议原始 JSON 直通（非流式）。返回上游响应 dict 与转换后的 usage。"""
         data = dict(body) if isinstance(body, dict) else {}
+        data = sanitize_anthropic_tool_ids_in_body(data)
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = False
         await self.record_router_request_body(data, kwargs)

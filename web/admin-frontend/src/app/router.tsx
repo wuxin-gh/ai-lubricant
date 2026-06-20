@@ -2,8 +2,6 @@ import { createBrowserRouter, Navigate, Outlet } from 'react-router-dom'
 import { useAuthStore } from '../store/authStore'
 import Login from '../pages/Login/Login'
 import Layout from '../components/Layout/Layout'
-import { Dashboard } from '../pages/Dashboard/Dashboard'
-import { MainConfig } from '../pages/MainConfig/MainConfig'
 import { ApiKeys } from '../pages/ApiKeys/ApiKeys'
 import { ProxyPool } from '../pages/ProxyPool/ProxyPool'
 import { Channels } from '../pages/Channels/Channels'
@@ -14,6 +12,7 @@ import { RequestLogs } from '../pages/RequestLogs/RequestLogs'
 import { DataDashboard } from '../pages/DataDashboard/DataDashboard'
 import { TestModel } from '../pages/TestModel/TestModel'
 import { UsageGuide } from '../pages/UsageGuide/UsageGuide'
+import { Security } from '../pages/Security/Security'
 
 function ProtectedRoute() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
@@ -28,7 +27,7 @@ function ProtectedRoute() {
 const router = createBrowserRouter([
   {
     path: '/',
-    element: <Navigate to="/dashboard" replace />,
+    element: <Navigate to="/test-model" replace />,
   },
   {
     path: '/login',
@@ -40,8 +39,6 @@ const router = createBrowserRouter([
       {
         element: <Layout />,
         children: [
-          { path: '/dashboard', element: <Dashboard /> },
-          { path: '/main-config', element: <MainConfig /> },
           { path: '/api-keys', element: <ApiKeys /> },
           { path: '/proxy-pool', element: <ProxyPool /> },
           { path: '/channels', element: <Channels /> },
@@ -51,6 +48,7 @@ const router = createBrowserRouter([
           { path: '/request-logs', element: <RequestLogs /> },
           { path: '/data-dashboard', element: <DataDashboard /> },
           { path: '/test-model', element: <TestModel /> },
+          { path: '/security', element: <Security /> },
           { path: '/usage-guide', element: <UsageGuide /> },
         ],
       },

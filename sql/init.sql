@@ -198,3 +198,20 @@ CREATE TABLE IF NOT EXISTS operation_logs (
 CREATE INDEX IF NOT EXISTS idx_operation_logs_created_at ON operation_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action);
 CREATE INDEX IF NOT EXISTS idx_operation_logs_target ON operation_logs(target_type, target_name);
+
+CREATE TABLE IF NOT EXISTS security_events (
+    id BIGSERIAL PRIMARY KEY,
+    request_id VARCHAR(64),
+    event_time TIMESTAMPTZ DEFAULT NOW(),
+    event_type VARCHAR(64),
+    severity VARCHAR(16),
+    tag VARCHAR(128),
+    detail JSONB DEFAULT '{}',
+    api_key VARCHAR(128),
+    model VARCHAR(128),
+    source_ip VARCHAR(64)
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_tag ON security_events(tag);
+CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity);

@@ -595,6 +595,23 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_skills_parent ON agent_skills(parent_skill_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_skills_category ON agent_skills(category)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_tasks_created ON agent_tasks(created_at DESC)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS security_events (
+                    id BIGSERIAL PRIMARY KEY,
+                    request_id VARCHAR(64),
+                    event_time TIMESTAMPTZ DEFAULT NOW(),
+                    event_type VARCHAR(64),
+                    severity VARCHAR(16),
+                    tag VARCHAR(128),
+                    detail JSONB DEFAULT '{}',
+                    api_key VARCHAR(128),
+                    model VARCHAR(128),
+                    source_ip VARCHAR(64)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(event_time DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_tag ON security_events(tag)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity)")
 
     @classmethod
     async def migrate_limit_policies_from_provider_configs(cls) -> int:

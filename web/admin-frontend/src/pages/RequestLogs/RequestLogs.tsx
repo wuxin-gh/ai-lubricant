@@ -14,6 +14,12 @@ function toDateTimeLocal(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function toDateTimeLocalMillis(ts: number): string {
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 function fromDateTimeLocal(value: string): number | null {
   if (!value) return null
   const d = new Date(value)
@@ -143,7 +149,7 @@ function parseJsonRaw(value: unknown): unknown {
 
 const fieldStyle: CSSProperties = {
   padding: '6px 10px',
-  fontSize: '13px',
+  fontSize: '15px',
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius)',
   background: 'var(--bg3)',
@@ -159,7 +165,7 @@ const selectStyle: CSSProperties = {
 
 const quickButtonStyle: CSSProperties = {
   padding: '6px 10px',
-  fontSize: '12px',
+  fontSize: '14px',
   fontWeight: 650,
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius)',
@@ -171,7 +177,7 @@ const quickButtonStyle: CSSProperties = {
 
 const smallButtonStyle: CSSProperties = {
   padding: '3px 10px',
-  fontSize: '12px',
+  fontSize: '14px',
   fontWeight: 650,
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius)',
@@ -203,7 +209,7 @@ function Tag({ children, tone }: { children: ReactNode; tone?: 'on' | 'err' | 'w
         alignItems: 'center',
         gap: '4px',
         padding: '1px 6px',
-        fontSize: '10px',
+        fontSize: '12px',
         borderRadius: 'var(--radius)',
         background,
         color,
@@ -249,7 +255,7 @@ function StatusBadge({ log }: { log: RequestLog }) {
 function KVRow({ label, value, mono, title }: { label: string; value: ReactNode; mono?: boolean; title?: string }) {
   return (
     <div style={{ display: 'flex', gap: '8px', alignItems: 'baseline', minWidth: 0 }}>
-      <span style={{ fontSize: '12px', color: 'var(--text2)', fontWeight: 700, flexShrink: 0 }}>{label}</span>
+      <span style={{ fontSize: '14px', color: 'var(--text2)', fontWeight: 700, flexShrink: 0 }}>{label}</span>
       <span
         title={title}
         style={{
@@ -257,7 +263,7 @@ function KVRow({ label, value, mono, title }: { label: string; value: ReactNode;
           overflow: 'hidden',
           textOverflow: 'ellipsis',
           whiteSpace: 'nowrap',
-          fontSize: '13px',
+          fontSize: '15px',
           color: 'var(--text)',
           fontFamily: mono ? 'var(--fontM)' : undefined,
         }}
@@ -268,7 +274,52 @@ function KVRow({ label, value, mono, title }: { label: string; value: ReactNode;
   )
 }
 
-function CollapsibleSection({ title, children, open = false }: { title: string; children: ReactNode; open?: boolean }) {
+function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false)
+  const handleClick = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        document.execCommand('copy')
+        document.body.removeChild(ta)
+      }
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // 复制失败时静默忽略
+    }
+  }
+  return (
+    <button
+      onClick={handleClick}
+      title="复制全部内容"
+      style={{
+        padding: '3px 10px',
+        fontSize: '14px',
+        fontWeight: 650,
+        border: '1px solid var(--border)',
+        borderRadius: 'var(--radius)',
+        background: copied ? 'var(--green, #2ea043)' : 'var(--bg3)',
+        color: copied ? '#fff' : 'var(--textH)',
+        cursor: 'pointer',
+        transition: 'background 0.15s, color 0.15s',
+      }}
+    >
+      {copied ? '已复制' : label}
+    </button>
+  )
+}
+
+function CollapsibleSection({ title, children, open = false, copyText }: { title: string; children: ReactNode; open?: boolean; copyText?: string }) {
   return (
     <details
       open={open}
@@ -283,23 +334,28 @@ function CollapsibleSection({ title, children, open = false }: { title: string; 
       <summary
         style={{
           padding: '10px 14px',
-          fontSize: '13px',
+          fontSize: '15px',
           fontWeight: 750,
           color: 'var(--textH)',
           cursor: 'pointer',
           userSelect: 'none',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
         }}
       >
-        {title}
+        <span>{title}</span>
+        {copyText !== undefined && copyText !== '' && <CopyButton text={copyText} />}
       </summary>
-      <div style={{ padding: '12px 14px', borderTop: '1px solid var(--border)', background: 'var(--surface)' }}>{children}</div>
+      <div style={{ padding: '12px 14px', borderTop: '1px solid var(--border)', background: 'var(--surface)', maxHeight: '420px', overflowY: 'auto' }}>{children}</div>
     </details>
   )
 }
 
 function JsonView({ data }: { data: unknown }) {
   if (data === null || data === undefined) {
-    return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>无</span>
+    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
   }
 
   let text: string
@@ -309,21 +365,20 @@ function JsonView({ data }: { data: unknown }) {
     text = String(data)
   }
 
-  if (!text || text === '{}') return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>无</span>
+  if (!text || text === '{}') return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
   return (
     <pre
       style={{
         whiteSpace: 'pre-wrap',
         margin: 0,
         fontFamily: 'var(--fontM)',
-        fontSize: '12px',
+        fontSize: '14px',
         color: 'var(--text)',
         background: 'var(--bg)',
-        padding: '10px',
+        padding: '12px',
         border: '1px solid var(--border)',
         borderRadius: 'var(--radius)',
         overflow: 'auto',
-        maxHeight: '360px',
       }}
     >
       {text}
@@ -333,7 +388,7 @@ function JsonView({ data }: { data: unknown }) {
 
 function RawValueView({ value }: { value: unknown }) {
   if (value === null || value === undefined) {
-    return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>无</span>
+    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
   }
 
   let text: string
@@ -352,21 +407,20 @@ function RawValueView({ value }: { value: unknown }) {
     }
   }
 
-  if (!text.trim()) return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>空</span>
+  if (!text.trim()) return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>空</span>
   return (
     <pre
       style={{
         whiteSpace: 'pre-wrap',
         margin: 0,
         fontFamily: 'var(--fontM)',
-        fontSize: '12px',
+        fontSize: '14px',
         color: 'var(--text)',
         background: 'var(--bg)',
-        padding: '10px',
+        padding: '12px',
         border: '1px solid var(--border)',
         borderRadius: 'var(--radius)',
         overflow: 'auto',
-        maxHeight: '360px',
       }}
     >
       {text}
@@ -374,12 +428,34 @@ function RawValueView({ value }: { value: unknown }) {
   )
 }
 
+function jsonToCopyText(data: unknown): string {
+  if (data === null || data === undefined) return ''
+  try {
+    return JSON.stringify(data, null, 2)
+  } catch {
+    return String(data)
+  }
+}
+
+function rawToCopyText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    return value.map((item) => (typeof item === 'string' ? item : jsonToCopyText(item))).join('')
+  }
+  if (typeof value === 'object' && Array.isArray((value as Record<string, unknown>).events)) {
+    const events = (value as Record<string, unknown>).events as unknown[]
+    return events.map((item) => (typeof item === 'string' ? item : jsonToCopyText(item))).join('')
+  }
+  return jsonToCopyText(value)
+}
+
 function ContentBlockView({ block, index }: { block: unknown; index: number }) {
   if (typeof block === 'string') {
     return (
       <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
         <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag tone="on">text</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--text)' }}>{block}</pre>
+        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{block}</pre>
       </div>
     )
   }
@@ -388,7 +464,7 @@ function ContentBlockView({ block, index }: { block: unknown; index: number }) {
     return (
       <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
         <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag>value</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--text)' }}>{String(block)}</pre>
+        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{String(block)}</pre>
       </div>
     )
   }
@@ -399,7 +475,7 @@ function ContentBlockView({ block, index }: { block: unknown; index: number }) {
     return (
       <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
         <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag tone="on">text</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--text)' }}>{text}</pre>
+        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{text}</pre>
       </div>
     )
   }
@@ -441,7 +517,7 @@ function ContentBlockView({ block, index }: { block: unknown; index: number }) {
 
 function MessagesView({ messages }: { messages: unknown }) {
   if (!Array.isArray(messages) || messages.length === 0) {
-    return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>无</span>
+    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
   }
 
   return (
@@ -465,11 +541,11 @@ function MessagesView({ messages }: { messages: unknown }) {
               overflow: 'hidden',
             }}
           >
-            <summary style={{ padding: '8px 12px', fontSize: '12px', cursor: 'pointer', userSelect: 'none' }}>
+            <summary style={{ padding: '8px 12px', fontSize: '14px', cursor: 'pointer', userSelect: 'none' }}>
               <span style={{ color: 'var(--blue)', fontWeight: 750 }}>#{index + 1}</span>
               <span style={{ marginLeft: '8px', color: 'var(--text)', fontWeight: 700 }}>{String(record.role || 'unknown')}</span>
               <span style={{ marginLeft: '8px', color: 'var(--text2)' }}>{parts.length} 段</span>
-              {preview && <span style={{ marginLeft: '10px', color: 'var(--text2)' }}>{preview}</span>}
+              {preview && <span style={{ marginLeft: '12px', color: 'var(--text2)' }}>{preview}</span>}
             </summary>
             <div style={{ padding: '10px 12px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
               {parts.map((part, partIndex) => <ContentBlockView key={partIndex} block={part} index={partIndex} />)}
@@ -483,7 +559,7 @@ function MessagesView({ messages }: { messages: unknown }) {
 
 function AttemptsView({ attempts, currentLogId, onNavigate }: { attempts: RequestLogAttempt[]; currentLogId: number; onNavigate: (id: number) => void }) {
   if (!attempts.length) {
-    return <span style={{ color: 'var(--text2)', fontSize: '12px' }}>无重试记录</span>
+    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无重试记录</span>
   }
 
   return (
@@ -492,20 +568,20 @@ function AttemptsView({ attempts, currentLogId, onNavigate }: { attempts: Reques
         const ok = !!attempt.success
         const status = ok ? '成功' : attempt.status || '失败'
         return (
-          <div key={attempt.id || index} style={{ padding: '10px', borderRadius: '10px', background: 'var(--bg3)' }}>
+          <div key={attempt.id || index} style={{ padding: '12px', borderRadius: '12px', background: 'var(--bg3)' }}>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '6px' }}>
               {index > 0 && <span style={{ color: 'var(--text2)', marginRight: '2px' }}>→</span>}
               {attempt.id === currentLogId ? (
                 <Tag>DB #{attempt.id}</Tag>
               ) : (
-                <button onClick={() => onNavigate(attempt.id)} style={{ ...smallButtonStyle, padding: '1px 6px', fontFamily: 'var(--fontM)', fontSize: '11px' }}>
+                <button onClick={() => onNavigate(attempt.id)} style={{ ...smallButtonStyle, padding: '1px 6px', fontFamily: 'var(--fontM)', fontSize: '13px' }}>
                   DB #{attempt.id}
                 </button>
               )}
               <Tag tone={ok ? 'on' : 'err'}>{status}</Tag>
               <Tag>{attempt.provider_name || '-'} / {attempt.account_username || '-'} / {attempt.model || '-'}</Tag>
             </div>
-            <div style={{ fontSize: '12px', color: 'var(--text2)', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+            <div style={{ fontSize: '14px', color: 'var(--text2)', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
               <span>用时 {formatSeconds(attempt.duration_ms)}</span>
               <span>· TTFT {formatSeconds(attempt.first_token_ms)}</span>
               <span>· Token {(attempt.prompt_tokens || 0) + (attempt.completion_tokens || 0)}（入 {attempt.prompt_tokens || 0} / 出 {attempt.completion_tokens || 0}）</span>
@@ -513,7 +589,7 @@ function AttemptsView({ attempts, currentLogId, onNavigate }: { attempts: Reques
               {(attempt.cache_creation_tokens || 0) > 0 && <Tag tone="warn">缓存写 {attempt.cache_creation_tokens}</Tag>}
             </div>
             {!ok && attempt.error_preview && (
-              <div style={{ fontSize: '12px', color: 'var(--red)', marginTop: '6px', wordBreak: 'break-word' }}>{formatLogError(attempt.error_preview)}</div>
+              <div style={{ fontSize: '14px', color: 'var(--red)', marginTop: '6px', wordBreak: 'break-word' }}>{formatLogError(attempt.error_preview)}</div>
             )}
           </div>
         )
@@ -534,7 +610,7 @@ function Pagination({ page, totalPages, onPageChange }: { page: number; totalPag
 
   const pageButtonStyle = (active = false, disabled = false): CSSProperties => ({
     padding: '4px 10px',
-    fontSize: '12px',
+    fontSize: '14px',
     fontWeight: active ? 750 : 650,
     border: '1px solid var(--border)',
     borderRadius: 'var(--radius)',
@@ -567,36 +643,37 @@ function RequestLogRow({ log, onDetail }: { log: RequestLog; onDetail: () => voi
   const requestPath = log.endpoint || log.request_id || '-'
 
   return (
-    <tr style={{ fontSize: '12px', borderBottom: '1px solid var(--border)' }}>
-      <td style={{ padding: '5px 8px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>{new Date(log.time * 1000).toLocaleString()}</td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}><Tag>{clientTypeLabel(log.client_type)}</Tag></td>
-      <td style={{ padding: '5px 8px', verticalAlign: 'middle' }}>
+    <tr style={{ fontSize: '15px', borderBottom: '1px solid var(--border)' }}>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle', fontFamily: 'var(--fontM)', color: 'var(--text2)' }}>{log.id}</td>
+      <td style={{ padding: '6px 8px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>{new Date(log.time * 1000).toLocaleString()}</td>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><Tag>{clientTypeLabel(log.client_type)}</Tag></td>
+      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-          <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text)' }}>{log.provider_name || '-'}</span>
-          <span style={{ fontSize: '11px', color: 'var(--text2)' }}>{log.account_username || '-'}</span>
+          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text)' }}>{log.provider_name || '-'}</span>
+          <span style={{ fontSize: '13px', color: 'var(--text2)' }}>{log.account_username || '-'}</span>
         </div>
       </td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}>{log.api_key_name || '-'}</td>
-      <td style={{ padding: '5px 8px', fontFamily: 'var(--fontM)', verticalAlign: 'middle' }}>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>{log.api_key_name || '-'}</td>
+      <td style={{ padding: '6px 8px', fontFamily: 'var(--fontM)', verticalAlign: 'middle' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
           <span style={{ color: hasModelDiff ? 'var(--text2)' : 'var(--blue)', fontWeight: hasModelDiff ? 500 : 500, wordBreak: 'break-word', textDecoration: hasModelDiff ? 'line-through' : 'none', opacity: hasModelDiff ? 0.7 : 1 }}>{requestedModel}</span>
           {hasModelDiff && (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--blue)', fontSize: '11px', fontWeight: 700, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--blue)', fontSize: '13px', fontWeight: 700, flexWrap: 'wrap' }}>
               <span>→</span>
               <span style={{ wordBreak: 'break-word' }}>{actualModel}</span>
             </div>
           )}
         </div>
       </td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
         <div>
           <span style={{ fontWeight: 650 }}>{formatSeconds(log.duration_ms)}</span>
-          <span style={{ color: 'var(--text2)', fontSize: '11px', marginLeft: '4px' }}>/ {ttft}</span>
+          <span style={{ color: 'var(--text2)', fontSize: '13px', marginLeft: '4px' }}>/ {ttft}</span>
           {log.stream && <span style={{ marginLeft: '4px' }}><Tag tone="on">流</Tag></span>}
         </div>
       </td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
-        {!totalTokens ? <span style={{ color: 'var(--text2)', fontSize: '11px' }}>-</span> : (
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
+        {!totalTokens ? <span style={{ color: 'var(--text2)', fontSize: '13px' }}>-</span> : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'center' }}>
             <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'center' }}>
               <Tag tone="on">入 {log.prompt_tokens || 0}</Tag>
@@ -609,22 +686,22 @@ function RequestLogRow({ log, onDetail }: { log: RequestLog; onDetail: () => voi
           </div>
         )}
       </td>
-      <td style={{ padding: '5px 8px', verticalAlign: 'middle' }}>
+      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-          <span title={requestPath} style={{ fontFamily: 'var(--fontM)', fontSize: '10px', color: 'var(--text2)', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{requestPath}</span>
+          <span title={requestPath} style={{ fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--text2)', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{requestPath}</span>
           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <span title={log.request_id || '-'} style={{ fontFamily: 'var(--fontM)', fontSize: '10px', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{log.request_id || '-'}</span>
+            <span title={log.request_id || '-'} style={{ fontFamily: 'var(--fontM)', fontSize: '12px', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{log.request_id || '-'}</span>
             {log.parent_log_id != null && <Tag tone="on">父 #{log.parent_log_id}</Tag>}
           </div>
         </div>
       </td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}><StatusBadge log={log} /></td>
-      <td style={{ padding: '5px 8px', verticalAlign: 'middle' }}>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><StatusBadge log={log} /></td>
+      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
         {errorText ? (
           <div
             title={errorText}
             style={{
-              fontSize: '11px',
+              fontSize: '13px',
               lineHeight: 1.45,
               color: 'var(--red)',
               width: '196px',
@@ -640,9 +717,9 @@ function RequestLogRow({ log, onDetail }: { log: RequestLog; onDetail: () => voi
           >
             {errorText}
           </div>
-        ) : <span style={{ color: 'var(--text2)', fontSize: '11px' }}>-</span>}
+        ) : <span style={{ color: 'var(--text2)', fontSize: '13px' }}>-</span>}
       </td>
-      <td style={{ padding: '5px 8px', textAlign: 'center', verticalAlign: 'middle' }}><button onClick={onDetail} style={smallButtonStyle}>详情</button></td>
+      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><button onClick={onDetail} style={smallButtonStyle}>详情</button></td>
     </tr>
   )
 }
@@ -746,8 +823,8 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
           {detail && (
             <>
               <div style={{ marginBottom: '18px', padding: '14px 16px', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', background: 'var(--bg3)' }}>
-                <div style={{ fontSize: '11px', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text2)', marginBottom: '12px' }}>基础信息</div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text2)', marginBottom: '12px' }}>基础信息</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px' }}>
                   <KVRow label="ID" value={`#${detail.id ?? logId}`} mono />
                   <KVRow label="request_id" value={detail.request_id || '-'} mono title={detail.request_id || undefined} />
                   <KVRow
@@ -791,14 +868,14 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
                 </div>
               </div>
 
-              <CollapsibleSection title="请求参数"><JsonView data={requestBody} /></CollapsibleSection>
-              <CollapsibleSection title={`消息体${Array.isArray(requestBody.messages) ? ` (${requestBody.messages.length})` : ''}`}><MessagesView messages={requestBody.messages} /></CollapsibleSection>
-              <CollapsibleSection title="渠道请求体"><JsonView data={routerRequestBody} /></CollapsibleSection>
-              <CollapsibleSection title="渠道响应体"><RawValueView value={routerResponseBody} /></CollapsibleSection>
-              <CollapsibleSection title="响应体"><RawValueView value={responseBody} /></CollapsibleSection>
-              <CollapsibleSection title="请求头"><JsonView data={requestHeaders} /></CollapsibleSection>
-              <CollapsibleSection title="渠道请求头"><JsonView data={routerRequestHeaders} /></CollapsibleSection>
-              <CollapsibleSection title="响应头"><JsonView data={responseHeaders} /></CollapsibleSection>
+              <CollapsibleSection title="请求参数" copyText={jsonToCopyText(requestBody)}><JsonView data={requestBody} /></CollapsibleSection>
+              <CollapsibleSection title={`消息体${Array.isArray(requestBody.messages) ? ` (${requestBody.messages.length})` : ''}`} copyText={jsonToCopyText(requestBody.messages)}><MessagesView messages={requestBody.messages} /></CollapsibleSection>
+              <CollapsibleSection title="渠道请求体" copyText={jsonToCopyText(routerRequestBody)}><JsonView data={routerRequestBody} /></CollapsibleSection>
+              <CollapsibleSection title="渠道响应体" copyText={rawToCopyText(routerResponseBody)}><RawValueView value={routerResponseBody} /></CollapsibleSection>
+              <CollapsibleSection title="响应体" copyText={rawToCopyText(responseBody)}><RawValueView value={responseBody} /></CollapsibleSection>
+              <CollapsibleSection title="请求头" copyText={jsonToCopyText(requestHeaders)}><JsonView data={requestHeaders} /></CollapsibleSection>
+              <CollapsibleSection title="渠道请求头" copyText={jsonToCopyText(routerRequestHeaders)}><JsonView data={routerRequestHeaders} /></CollapsibleSection>
+              <CollapsibleSection title="响应头" copyText={jsonToCopyText(responseHeaders)}><JsonView data={responseHeaders} /></CollapsibleSection>
               <CollapsibleSection title={`重试记录${detail.attempts.length ? ` (${detail.attempts.length})` : ''}`}><AttemptsView attempts={detail.attempts} currentLogId={logId} onNavigate={onNavigate} /></CollapsibleSection>
             </>
           )}
@@ -811,7 +888,8 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
 export function RequestLogs() {
   const initialNow = useMemo(() => Math.floor(Date.now() / 1000), [])
   const [startInput, setStartInput] = useState(() => toDateTimeLocal(initialNow - 86400))
-  const [endInput, setEndInput] = useState(() => toDateTimeLocal(initialNow))
+  // 默认结束时间比当前时间晚 2 小时，便于覆盖时钟漂移和短时未来日志
+  const [endInput, setEndInput] = useState(() => toDateTimeLocalMillis(Date.now() + 2 * 3600 * 1000))
   const [providerFilter, setProviderFilter] = useState('')
   const [modelFilter, setModelFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -942,11 +1020,11 @@ export function RequestLogs() {
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <label style={{ fontSize: '11px', color: 'var(--text2)', fontWeight: 700 }}>开始时间</label>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>开始时间</label>
           <input type="datetime-local" value={startInput} onChange={(event) => setStartInput(event.target.value)} style={fieldStyle} />
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <label style={{ fontSize: '11px', color: 'var(--text2)', fontWeight: 700 }}>结束时间</label>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>结束时间</label>
           <input type="datetime-local" value={endInput} onChange={(event) => setEndInput(event.target.value)} style={fieldStyle} />
         </div>
         <div style={{ display: 'flex', gap: '4px', alignItems: 'flex-end' }}>
@@ -956,21 +1034,21 @@ export function RequestLogs() {
           <button onClick={() => applyQuickRange('today')} style={quickButtonStyle}>今天</button>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '140px' }}>
-          <label style={{ fontSize: '11px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
           <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)} style={selectStyle}>
             <option value="">全部</option>
             {providers.map((provider) => <option key={provider.name} value={provider.name}>{provider.remark || provider.name}</option>)}
           </select>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' }}>
-          <label style={{ fontSize: '11px', color: 'var(--text2)', fontWeight: 700 }}>模型</label>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>模型</label>
           <select value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} style={selectStyle}>
             <option value="">全部</option>
             {allModels.map((model) => <option key={model} value={model}>{model}</option>)}
           </select>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '96px' }}>
-          <label style={{ fontSize: '11px', color: 'var(--text2)', fontWeight: 700 }}>状态</label>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>状态</label>
           <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} style={selectStyle}>
             <option value="">全部</option>
             <option value="true">成功</option>
@@ -982,7 +1060,7 @@ export function RequestLogs() {
           disabled={loading}
           style={{
             padding: '7px 22px',
-            fontSize: '13px',
+            fontSize: '15px',
             fontWeight: 750,
             border: 'none',
             borderRadius: 'var(--radius)',
@@ -997,7 +1075,7 @@ export function RequestLogs() {
       </div>
 
       {error && (
-        <div style={{ padding: '12px 16px', background: 'rgba(251, 113, 133, 0.10)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', color: 'var(--red)', fontSize: '13px' }}>
+        <div style={{ padding: '12px 16px', background: 'rgba(251, 113, 133, 0.10)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', color: 'var(--red)', fontSize: '15px' }}>
           {error}
           <button onClick={() => fetchData(page, pageSize)} style={{ ...smallButtonStyle, marginLeft: '12px', color: 'var(--red)', borderColor: 'var(--red)' }}>重试</button>
         </div>
@@ -1005,8 +1083,9 @@ export function RequestLogs() {
 
       <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', overflow: 'hidden' }}>
         <div style={{ overflowX: 'auto', maxHeight: 'calc(100vh - 340px)' }}>
-          <table style={{ width: '100%', minWidth: '1355px', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+          <table style={{ width: '100%', minWidth: '1410px', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
             <colgroup>
+              <col style={{ width: '60px' }} />
               <col style={{ width: '150px' }} />
               <col style={{ width: '82px' }} />
               <col style={{ width: '130px' }} />
@@ -1020,7 +1099,8 @@ export function RequestLogs() {
               <col style={{ width: '70px' }} />
             </colgroup>
             <thead>
-              <tr style={{ fontSize: '11px', color: 'var(--text2)', textAlign: 'center', background: 'var(--bg3)' }}>
+              <tr style={{ fontSize: '14px', color: 'var(--text2)', textAlign: 'center', background: 'var(--bg3)' }}>
+                <th style={{ padding: '7px 8px' }}>ID</th>
                 <th style={{ padding: '7px 8px' }}>时间</th>
                 <th style={{ padding: '7px 8px' }}>客户端</th>
                 <th style={{ padding: '7px 8px' }}>渠道/账号</th>
@@ -1037,24 +1117,24 @@ export function RequestLogs() {
             <tbody>
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={11} style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>{loading ? '加载中...' : '暂无日志'}</td>
+                  <td colSpan={12} style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>{loading ? '加载中...' : '暂无日志'}</td>
                 </tr>
               ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} />)}
             </tbody>
           </table>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', padding: '10px 16px', borderTop: '1px solid var(--border)', background: 'var(--bg3)' }}>
-          <span style={{ fontSize: '12px', color: 'var(--text2)' }}>显示 {startIdx}-{endIdx} / {total} 条</span>
+          <span style={{ fontSize: '14px', color: 'var(--text2)' }}>显示 {startIdx}-{endIdx} / {total} 条</span>
           <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text2)' }}>每页</span>
+            <span style={{ fontSize: '14px', color: 'var(--text2)' }}>每页</span>
             <select
               value={pageSize}
               onChange={(event) => {
                 setPageSize(Number(event.target.value))
                 setPage(1)
               }}
-              style={{ padding: '3px 6px', fontSize: '12px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg3)', color: 'var(--textH)', cursor: 'pointer' }}
+              style={{ padding: '3px 6px', fontSize: '14px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg3)', color: 'var(--textH)', cursor: 'pointer' }}
             >
               {PAGE_SIZE_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}
             </select>

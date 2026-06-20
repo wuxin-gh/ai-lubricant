@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { AdminPage, SectionCard, InfoList } from '../shared/AdminPage'
 import { getMainConfig, updateMainConfig } from '../../api/dashboard'
 import type { MainConfig as MainConfigType } from '../../types/admin'
@@ -25,6 +25,8 @@ type FieldPath =
 
 type FieldType = 'text' | 'number' | 'toggle' | 'numberArray' | 'textArray'
 
+type TabKey = 'basic' | 'scheduled' | 'retry'
+
 interface FieldDef {
   path: FieldPath
   label: string
@@ -33,152 +35,202 @@ interface FieldDef {
   suffix?: string
 }
 
-interface FieldSection {
+interface FieldGroup {
+  key: string
   title: string
   description: string
   fields: FieldDef[]
 }
 
-const FIELD_SECTIONS: FieldSection[] = [
+interface ConfigTab {
+  key: TabKey
+  title: string
+  description: string
+  groups: FieldGroup[]
+}
+
+// ── Tab 分组定义（方案 C：顶部 tab + 组内并行卡片） ─────────────────────────
+const CONFIG_TABS: ConfigTab[] = [
   {
+    key: 'basic',
     title: '基础配置',
-    description: '管理后台会话与系统调试开关',
-    fields: [
+    description: '会话、调试与流式响应',
+    groups: [
       {
-        path: 'admin.session_duration_hours',
-        label: '会话时长',
-        type: 'number',
-        defaultValue: 24,
-        suffix: '小时',
+        key: 'admin',
+        title: '基础配置',
+        description: '管理后台会话与系统调试开关',
+        fields: [
+          {
+            path: 'admin.session_duration_hours',
+            label: '会话时长',
+            type: 'number',
+            defaultValue: 24,
+            suffix: '小时',
+          },
+          { path: 'system.debug', label: '调试模式', type: 'toggle', defaultValue: false },
+        ],
       },
-      { path: 'system.debug', label: '调试模式', type: 'toggle', defaultValue: false },
+      {
+        key: 'stream',
+        title: '流式响应完整性',
+        description: '流式响应不完整时是否返回错误',
+        fields: [
+          {
+            path: 'stream.incomplete_error_enabled',
+            label: '不完整响应错误',
+            type: 'toggle',
+            defaultValue: true,
+          },
+        ],
+      },
     ],
   },
   {
+    key: 'scheduled',
     title: '定时任务',
-    description: '模型刷新、消息清理与日志保留策略',
-    fields: [
+    description: '刷新、清理与保留策略',
+    groups: [
       {
-        path: 'model_refresh.interval_minutes',
-        label: '模型刷新间隔',
-        type: 'number',
-        defaultValue: 60,
-        suffix: '分钟',
-      },
-      { path: 'message_delete.enabled', label: '消息删除', type: 'toggle', defaultValue: false },
-      {
-        path: 'message_delete.interval_minutes',
-        label: '消息删除间隔',
-        type: 'number',
-        defaultValue: 30,
-        suffix: '分钟',
-      },
-      {
-        path: 'log_retention.max_entries',
-        label: '日志保留条数',
-        type: 'number',
-        defaultValue: 10000,
-        suffix: '条',
+        key: 'refresh',
+        title: '模型刷新',
+        description: '模型列表刷新周期',
+        fields: [
+          {
+            path: 'model_refresh.interval_minutes',
+            label: '模型刷新间隔',
+            type: 'number',
+            defaultValue: 60,
+            suffix: '分钟',
+          },
+        ],
       },
       {
-        path: 'data_retention.log_days',
-        label: '数据保留天数',
-        type: 'number',
-        defaultValue: 30,
-        suffix: '天',
+        key: 'cleanup',
+        title: '消息清理',
+        description: '历史消息自动清理策略',
+        fields: [
+          { path: 'message_delete.enabled', label: '消息删除', type: 'toggle', defaultValue: false },
+          {
+            path: 'message_delete.interval_minutes',
+            label: '消息删除间隔',
+            type: 'number',
+            defaultValue: 30,
+            suffix: '分钟',
+          },
+        ],
       },
-    ],
-  },
-  {
-    title: '全局重试',
-    description: '全局请求失败后的重试次数',
-    fields: [
       {
-        path: 'retry.max_retries',
-        label: '失败重试次数',
-        type: 'number',
-        defaultValue: 3,
-        suffix: '次',
-      },
-    ],
-  },
-  {
-    title: '流式响应完整性',
-    description: '流式响应不完整时是否返回错误',
-    fields: [
-      {
-        path: 'stream.incomplete_error_enabled',
-        label: '不完整响应错误',
-        type: 'toggle',
-        defaultValue: false,
+        key: 'retention',
+        title: '日志保留',
+        description: '日志与数据保留策略',
+        fields: [
+          {
+            path: 'log_retention.max_entries',
+            label: '日志保留条数',
+            type: 'number',
+            defaultValue: 10000,
+            suffix: '条',
+          },
+          {
+            path: 'data_retention.log_days',
+            label: '数据保留天数',
+            type: 'number',
+            defaultValue: 30,
+            suffix: '天',
+          },
+        ],
       },
     ],
   },
   {
-    title: '全局限频',
-    description: '上游限频状态码与全局冷却时间',
-    fields: [
+    key: 'retry',
+    title: '重试与限流',
+    description: '重试次数、限频与错误特征',
+    groups: [
       {
-        path: 'rate_limit.status_codes',
-        label: '触发状态码',
-        type: 'numberArray',
-        defaultValue: [429],
+        key: 'retry',
+        title: '全局重试',
+        description: '全局请求失败后的重试次数',
+        fields: [
+          {
+            path: 'retry.max_retries',
+            label: '失败重试次数',
+            type: 'number',
+            defaultValue: 3,
+            suffix: '次',
+          },
+        ],
       },
       {
-        path: 'rate_limit.cooldown_seconds',
-        label: '冷却时间',
-        type: 'number',
-        defaultValue: 60,
-        suffix: '秒',
+        key: 'rate_limit',
+        title: '全局冻结策略',
+        description: '请求失败时的全局冻结时间，渠道未配置冻结规则时使用',
+        fields: [
+          {
+            path: 'rate_limit.status_codes',
+            label: '触发状态码',
+            type: 'numberArray',
+            defaultValue: [429],
+          },
+          {
+            path: 'rate_limit.cooldown_seconds',
+            label: '冷却时间',
+            type: 'number',
+            defaultValue: 60,
+            suffix: '秒',
+          },
+          {
+            path: 'rate_limit.exception_cooldown_seconds',
+            label: '异常冷却',
+            type: 'number',
+            defaultValue: 300,
+            suffix: '秒',
+          },
+        ],
       },
       {
-        path: 'rate_limit.exception_cooldown_seconds',
-        label: '异常冷却',
-        type: 'number',
-        defaultValue: 300,
-        suffix: '秒',
-      },
-    ],
-  },
-  {
-    title: '不可重试上游错误',
-    description: '参数类错误命中这些特征时不再重试',
-    fields: [
-      {
-        path: 'retry.non_retryable_parameter_errors.status_codes',
-        label: '状态码',
-        type: 'numberArray',
-        defaultValue: [],
-      },
-      {
-        path: 'retry.non_retryable_parameter_errors.types',
-        label: '错误类型',
-        type: 'textArray',
-        defaultValue: [],
-      },
-      {
-        path: 'retry.non_retryable_parameter_errors.codes',
-        label: '错误代码',
-        type: 'textArray',
-        defaultValue: [],
-      },
-      {
-        path: 'retry.non_retryable_parameter_errors.params',
-        label: '参数名',
-        type: 'textArray',
-        defaultValue: [],
-      },
-      {
-        path: 'retry.non_retryable_parameter_errors.markers',
-        label: '错误标记',
-        type: 'textArray',
-        defaultValue: [],
+        key: 'non_retryable',
+        title: '不可重试上游错误',
+        description: '参数类错误命中这些特征时不再重试',
+        fields: [
+          {
+            path: 'retry.non_retryable_parameter_errors.status_codes',
+            label: '状态码',
+            type: 'numberArray',
+            defaultValue: [],
+          },
+          {
+            path: 'retry.non_retryable_parameter_errors.types',
+            label: '错误类型',
+            type: 'textArray',
+            defaultValue: [],
+          },
+          {
+            path: 'retry.non_retryable_parameter_errors.codes',
+            label: '错误代码',
+            type: 'textArray',
+            defaultValue: [],
+          },
+          {
+            path: 'retry.non_retryable_parameter_errors.params',
+            label: '参数名',
+            type: 'textArray',
+            defaultValue: [],
+          },
+          {
+            path: 'retry.non_retryable_parameter_errors.markers',
+            label: '错误标记',
+            type: 'textArray',
+            defaultValue: [],
+          },
+        ],
       },
     ],
   },
 ]
 
-const EDITABLE_FIELDS = FIELD_SECTIONS.flatMap((section) => section.fields)
+const EDITABLE_FIELDS = CONFIG_TABS.flatMap((tab) => tab.groups.flatMap((group) => group.fields))
 
 // ── 深拷贝 helper ───────────────────────────────────────────────────────────
 function deepClone<T>(obj: T): T {
@@ -256,7 +308,10 @@ function formatReadOnlyValue(field: FieldDef, value: unknown): string {
   return field.suffix ? `${text} ${field.suffix}` : text
 }
 
-function getReadOnlyTone(field: FieldDef, value: unknown): 'default' | 'muted' | 'blue' | 'green' | 'yellow' | 'red' {
+function getReadOnlyTone(
+  field: FieldDef,
+  value: unknown,
+): 'default' | 'muted' | 'blue' | 'green' | 'yellow' | 'red' {
   if (field.type === 'toggle') return value ? 'green' : 'muted'
   if (field.type === 'numberArray' || field.type === 'textArray') {
     return Array.isArray(value) && value.length > 0 ? 'default' : 'muted'
@@ -264,8 +319,50 @@ function getReadOnlyTone(field: FieldDef, value: unknown): 'default' | 'muted' |
   return 'default'
 }
 
+// ── Tab 样式 ──────────────────────────────────────────────────────────────
+const tabNavStyle: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+  gap: '10px',
+}
+
+const tabButtonStyle = (active: boolean): CSSProperties => ({
+  padding: '14px 16px',
+  textAlign: 'left',
+  background: active ? 'linear-gradient(135deg, var(--tint), var(--surface))' : 'var(--surface)',
+  border: active ? '1px solid var(--blue)' : '1px solid var(--border)',
+  borderRadius: 'var(--radiusL)',
+  boxShadow: active ? 'var(--shadow)' : 'none',
+  cursor: 'pointer',
+  transition: 'all 0.12s',
+  minWidth: 0,
+})
+
+const tabTitleStyle: CSSProperties = {
+  display: 'block',
+  marginBottom: '4px',
+  color: 'var(--textH)',
+  fontSize: '14px',
+  fontWeight: '750',
+}
+
+const tabDescStyle: CSSProperties = {
+  display: 'block',
+  color: 'var(--text2)',
+  fontSize: '12px',
+  lineHeight: 1.4,
+}
+
+// ── 组内卡片并行布局 ──────────────────────────────────────────────────
+const responsiveCardGridStyle: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(auto-fit, minmax(min(360px, 100%), 1fr))',
+  gap: '16px',
+  alignItems: 'start',
+}
+
 // ── 内联表单输入样式 ────────────────────────────────────────────────────────
-const inputStyle: React.CSSProperties = {
+const inputStyle: CSSProperties = {
   width: '100%',
   padding: '8px 12px',
   fontSize: '14px',
@@ -276,9 +373,10 @@ const inputStyle: React.CSSProperties = {
   borderRadius: 'var(--radius)',
   outline: 'none',
   transition: 'border-color 0.12s',
+  boxSizing: 'border-box',
 }
 
-const labelStyle: React.CSSProperties = {
+const labelStyle: CSSProperties = {
   fontSize: '12px',
   fontWeight: '700',
   color: 'var(--text2)',
@@ -288,13 +386,13 @@ const labelStyle: React.CSSProperties = {
   display: 'block',
 }
 
-const toggleContainerStyle: React.CSSProperties = {
+const toggleContainerStyle: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: '10px',
 }
 
-const toggleStyle = (active: boolean): React.CSSProperties => ({
+const toggleStyle = (active: boolean): CSSProperties => ({
   position: 'relative',
   width: '42px',
   height: '24px',
@@ -306,7 +404,7 @@ const toggleStyle = (active: boolean): React.CSSProperties => ({
   flexShrink: 0,
 })
 
-const toggleKnobStyle: React.CSSProperties = {
+const toggleKnobStyle: CSSProperties = {
   position: 'absolute',
   top: '2px',
   left: '2px',
@@ -317,24 +415,25 @@ const toggleKnobStyle: React.CSSProperties = {
   transition: 'transform 0.15s',
 }
 
-// ── 表单行布局 ──────────────────────────────────────────────────────────────
-const formGridStyle: React.CSSProperties = {
+// ── 编辑态表单字段网格 ──────────────────────────────────────────────────
+const formGridStyle: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: '1fr 1fr',
-  gap: '16px',
+  gridTemplateColumns: 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))',
+  gap: '14px',
 }
 
-const formFieldStyle: React.CSSProperties = {
+const formFieldStyle: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   padding: '12px',
   background: 'var(--surface2)',
   borderRadius: 'var(--radius)',
   border: '1px solid var(--border)',
+  minWidth: 0,
 }
 
 // ── 按钮 ────────────────────────────────────────────────────────────────────
-const btnBase: React.CSSProperties = {
+const btnBase: CSSProperties = {
   padding: '8px 16px',
   fontSize: '13px',
   fontWeight: '600',
@@ -344,21 +443,21 @@ const btnBase: React.CSSProperties = {
   transition: 'all 0.12s',
 }
 
-const btnPrimary: React.CSSProperties = {
+const btnPrimary: CSSProperties = {
   ...btnBase,
   background: 'var(--blue)',
   color: 'var(--bg)',
   border: '1px solid var(--blue)',
 }
 
-const btnSecondary: React.CSSProperties = {
+const btnSecondary: CSSProperties = {
   ...btnBase,
   background: 'var(--bg3)',
   color: 'var(--text)',
 }
 
 // ── Toast ───────────────────────────────────────────────────────────────────
-const toastStyle: React.CSSProperties = {
+const toastStyle: CSSProperties = {
   position: 'fixed',
   bottom: '24px',
   right: '24px',
@@ -371,6 +470,138 @@ const toastStyle: React.CSSProperties = {
   boxShadow: 'var(--shadow)',
   zIndex: 9999,
   animation: 'fadeIn 0.2s ease',
+}
+
+// ── Tag 标签样式 ───────────────────────────────────────────────────────────
+const tagContainerStyle: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: '6px',
+  padding: '6px 8px',
+  minHeight: '36px',
+  background: 'var(--bg2)',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radius)',
+  alignItems: 'center',
+  cursor: 'text',
+  transition: 'border-color 0.12s',
+}
+
+const tagStyle: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '4px',
+  padding: '2px 8px',
+  fontSize: '12px',
+  fontWeight: '600',
+  color: 'var(--textH)',
+  background: 'var(--surface2)',
+  border: '1px solid var(--border)',
+  borderRadius: '999px',
+  lineHeight: '1.6',
+}
+
+const tagRemoveStyle: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  width: '14px',
+  height: '14px',
+  border: 'none',
+  background: 'transparent',
+  color: 'var(--text2)',
+  cursor: 'pointer',
+  fontSize: '12px',
+  fontWeight: '700',
+  padding: 0,
+  lineHeight: 1,
+  borderRadius: '50%',
+  flexShrink: 0,
+}
+
+const tagInputStyle: CSSProperties = {
+  flex: '1 1 80px',
+  minWidth: '60px',
+  border: 'none',
+  outline: 'none',
+  background: 'transparent',
+  fontSize: '13px',
+  color: 'var(--text)',
+  padding: '2px 0',
+}
+
+interface TagInputProps {
+  values: (string | number)[]
+  onChange: (values: (string | number)[]) => void
+  numberMode?: boolean
+  placeholder?: string
+}
+
+function TagInput({ values, onChange, numberMode = false, placeholder = '输入后回车添加' }: TagInputProps) {
+  const [inputValue, setInputValue] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const addTag = () => {
+    const raw = inputValue.trim()
+    if (!raw) return
+    if (numberMode) {
+      const num = Number(raw)
+      if (!Number.isFinite(num)) {
+        setInputValue('')
+        return
+      }
+      if (!values.includes(num)) {
+        onChange([...values, num])
+      }
+    } else {
+      if (!values.includes(raw)) {
+        onChange([...values, raw])
+      }
+    }
+    setInputValue('')
+  }
+
+  const removeTag = (index: number) => {
+    onChange(values.filter((_, i) => i !== index))
+  }
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      addTag()
+    } else if (e.key === 'Backspace' && !inputValue && values.length > 0) {
+      onChange(values.slice(0, -1))
+    }
+  }
+
+  return (
+    <div style={tagContainerStyle} onClick={() => inputRef.current?.focus()}>
+      {values.map((v, i) => (
+        <span key={i} style={tagStyle}>
+          {String(v)}
+          <button
+            type="button"
+            style={tagRemoveStyle}
+            onClick={(e) => { e.stopPropagation(); removeTag(i) }}
+            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.color = 'var(--red)' }}
+            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.color = 'var(--text2)' }}
+          >
+            ×
+          </button>
+        </span>
+      ))}
+      <input
+        ref={inputRef}
+        type="text"
+        value={inputValue}
+        onChange={(e) => setInputValue(e.target.value)}
+        onKeyDown={handleKeyDown}
+        onBlur={addTag}
+        placeholder={values.length === 0 ? placeholder : ''}
+        style={tagInputStyle}
+      />
+    </div>
+  )
 }
 
 // ============================================================================
@@ -386,6 +617,7 @@ export function MainConfig() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<TabKey>('basic')
 
   const fetchConfig = useCallback(async () => {
     setLoading(true)
@@ -528,22 +760,15 @@ export function MainConfig() {
     }
 
     if (field.type === 'numberArray' || field.type === 'textArray') {
+      const arr = Array.isArray(value) ? value : []
       return (
         <div style={formFieldStyle}>
           <span style={labelStyle}>{field.label}</span>
-          <input
-            type="text"
-            value={arrayToText(value)}
-            onChange={(e) =>
-              handleFieldChange(
-                field.path,
-                field.type === 'numberArray'
-                  ? parseNumberArray(e.target.value)
-                  : parseTextArray(e.target.value),
-              )
-            }
-            placeholder="使用英文逗号分隔"
-            style={inputStyle}
+          <TagInput
+            values={arr}
+            onChange={(newArr) => handleFieldChange(field.path, newArr)}
+            numberMode={field.type === 'numberArray'}
+            placeholder={field.type === 'numberArray' ? '输入数字回车添加' : '输入文本回车添加'}
           />
         </div>
       )
@@ -567,14 +792,15 @@ export function MainConfig() {
     )
   }
 
-  const renderSection = (section: FieldSection) => {
+  // ── 渲染单个配置组卡片 ──────────────────────────────────────────────────
+  const renderGroup = (group: FieldGroup) => {
     const draft = formData ?? (config ? createDraftConfig(config) : null)
 
     return (
       <SectionCard
-        key={section.title}
-        title={section.title}
-        description={section.description}
+        key={group.key}
+        title={group.title}
+        description={group.description}
         toolbar={
           editing ? (
             <span style={{ fontSize: '12px', color: 'var(--blue)', fontWeight: '700' }}>
@@ -585,14 +811,16 @@ export function MainConfig() {
       >
         {editing ? (
           <div style={formGridStyle}>
-            {section.fields.map((field) => (
-              <div key={field.path}>{renderField(field)}</div>
+            {group.fields.map((field) => (
+              <div key={field.path} style={{ minWidth: 0 }}>
+                {renderField(field)}
+              </div>
             ))}
           </div>
         ) : (
           <InfoList
-            layout={section.fields.length > 3 ? undefined : 'horizontal'}
-            items={section.fields.map((field) => {
+            layout="horizontal"
+            items={group.fields.map((field) => {
               const value = draft ? getByPath(draft, field.path) : field.defaultValue
               return {
                 label: field.label,
@@ -605,6 +833,8 @@ export function MainConfig() {
       </SectionCard>
     )
   }
+
+  const activeConfig = CONFIG_TABS.find((tab) => tab.key === activeTab) ?? CONFIG_TABS[0]
 
   return (
     <>
@@ -674,7 +904,78 @@ export function MainConfig() {
           </div>
         )}
 
-        {FIELD_SECTIONS.map((section) => renderSection(section))}
+        {/* Tab 导航 */}
+        <div style={tabNavStyle}>
+          {CONFIG_TABS.map((tab) => {
+            const active = tab.key === activeTab
+            return (
+              <button
+                key={tab.key}
+                onClick={() => setActiveTab(tab.key)}
+                style={tabButtonStyle(active)}
+                aria-pressed={active}
+                type="button"
+              >
+                <span style={tabTitleStyle}>{tab.title}</span>
+                <span style={tabDescStyle}>{tab.description}</span>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Tab 内容 */}
+        {activeTab === 'scheduled' && !editing ? (
+          <SectionCard title="定时任务" description="刷新、清理与保留策略一览">
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14px' }}>
+                <thead>
+                  <tr style={{ borderBottom: '2px solid var(--border)' }}>
+                    <th style={{ padding: '10px 12px', textAlign: 'left', fontWeight: '700', color: 'var(--text2)', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>任务名</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'left', fontWeight: '700', color: 'var(--text2)', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>具体值</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'center', fontWeight: '700', color: 'var(--text2)', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>开关</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeConfig.groups.flatMap((group) =>
+                    group.fields.map((field) => {
+                      const draft = formData ?? (config ? createDraftConfig(config) : null)
+                      const value = draft ? getByPath(draft, field.path) : field.defaultValue
+                      const isToggle = field.type === 'toggle'
+                      const displayValue = isToggle
+                        ? (value ? '启用' : '禁用')
+                        : formatReadOnlyValue(field, value)
+                      return (
+                        <tr key={field.path} style={{ borderBottom: '1px solid var(--border)' }}>
+                          <td style={{ padding: '10px 12px', fontWeight: '600', color: 'var(--textH)' }}>{field.label}</td>
+                          <td style={{ padding: '10px 12px', color: 'var(--text)', fontFamily: field.type === 'number' ? 'var(--fontM)' : undefined }}>
+                            {isToggle ? '—' : displayValue}
+                          </td>
+                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                            <span style={{
+                              display: 'inline-block',
+                              padding: '2px 10px',
+                              borderRadius: '999px',
+                              fontSize: '12px',
+                              fontWeight: '700',
+                              background: value ? 'rgba(34,197,94,0.15)' : 'rgba(100,116,139,0.15)',
+                              color: value ? 'var(--green)' : 'var(--text2)',
+                            }}>
+                              {value ? '开' : '关'}
+                            </span>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </SectionCard>
+        ) : (
+          <div style={responsiveCardGridStyle}>
+            {activeConfig.groups.map((group) => renderGroup(group))}
+          </div>
+        )}
       </AdminPage>
 
       {/* Toast */}

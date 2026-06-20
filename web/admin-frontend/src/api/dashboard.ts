@@ -90,3 +90,79 @@ export async function getRecentLogs(limit = 50): Promise<RecentLog[]> {
   });
   return response.data;
 }
+
+// ==================== 通知中心 API ====================
+
+export interface Notification {
+  id: number;
+  severity: string;
+  kind: string;
+  title: string;
+  body?: string;
+  status: string;
+  created_at: string;
+}
+
+export interface NotificationSummary {
+  total: number;
+  unread: number;
+  by_severity?: Record<string, number>;
+}
+
+export interface NotificationsResponse {
+  items: Notification[];
+  total: number;
+  page: number;
+  page_size: number;
+  unread_count: number;
+}
+
+/**
+ * 查询通知列表
+ * GET /admin/notifications
+ */
+export async function getNotifications(params: {
+  page?: number;
+  page_size?: number;
+  status?: string;
+  severity?: string;
+  kind?: string;
+  q?: string;
+} = {}): Promise<NotificationsResponse> {
+  const response = await request.get<NotificationsResponse>("/admin/notifications", {
+    params: {
+      page: params.page ?? 1,
+      page_size: params.page_size ?? 20,
+      status: params.status || undefined,
+      severity: params.severity || undefined,
+      kind: params.kind || undefined,
+      q: params.q || undefined,
+    },
+  });
+  return response.data;
+}
+
+/**
+ * 获取通知统计摘要
+ * GET /admin/notifications/summary
+ */
+export async function getNotificationSummary(): Promise<NotificationSummary> {
+  const response = await request.get<NotificationSummary>("/admin/notifications/summary");
+  return response.data;
+}
+
+/**
+ * 标记所有通知为已读
+ * PUT /admin/notifications/read-all
+ */
+export async function markAllNotificationsRead(): Promise<void> {
+  await request.put("/admin/notifications/read-all");
+}
+
+/**
+ * 标记单条通知为已读
+ * PUT /admin/notifications/:id/read
+ */
+export async function markNotificationRead(id: number): Promise<void> {
+  await request.put(`/admin/notifications/${id}/read`);
+}

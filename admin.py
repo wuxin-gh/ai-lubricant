@@ -872,14 +872,18 @@ _PROVIDER_HOT_ATTRS = {
     "models_path": "models_path",
     "image_path": "image_path",
     "video_path": "video_path",
+    "speech_path": "speech_path",
     "supports_image_generation": "supports_image_generation",
     "supports_video_generation": "supports_video_generation",
+    "supports_tts": "supports_tts",
     "upstream_stream": "upstream_stream",
     "auto_update_models": "auto_update_models",
     "minimal_model_params": "minimal_model_params",
     "timeout": "timeout_seconds",
     "client_preset": "client_preset",
     "remark": "channel_remark",
+    "price_remark": "price_remark",
+    "balance": "balance_config",
     "hhhl_key_refresh": "hhhl_key_refresh",
 }
 
@@ -1853,6 +1857,7 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
         "clear_conversation": cfg.get("clear_conversation", {}),
         "remark": cfg.get("remark", ""),
+        "price_remark": cfg.get("price_remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
         "protocol": cfg.get("protocol"),
@@ -1861,8 +1866,10 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "models_path": cfg.get("models_path"),
         "image_path": cfg.get("image_path"),
         "video_path": cfg.get("video_path"),
+        "speech_path": cfg.get("speech_path"),
         "supports_image_generation": cfg.get("supports_image_generation", False),
         "supports_video_generation": cfg.get("supports_video_generation", False),
+        "supports_tts": cfg.get("supports_tts", False),
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
         "upstream_stream": cfg.get("upstream_stream", cfg.get("supports_stream", True)),
@@ -1870,6 +1877,8 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "timeout": cfg.get("timeout", 600),
         "health_check": cfg.get("health_check", {}),
         "client_preset": cfg.get("client_preset", "none"),
+        "minimal_model_params": cfg.get("minimal_model_params", False),
+        "balance": cfg.get("balance", {}),
         "models": _provider_models(name),
     }
     if name == "hhhl":
@@ -3160,10 +3169,10 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         data["upstream_stream"] = data["supports_stream"]
     changed_keys: set[str] = set()
     for key in (
-        "remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path",
-        "supports_image_generation", "supports_video_generation",
+        "remark", "price_remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path", "speech_path",
+        "supports_image_generation", "supports_video_generation", "supports_tts",
         "account_priority", "account_weight", "upstream_stream", "auto_update_models",
-        "timeout", "health_check", "client_preset", "rate_limit", "minimal_model_params"
+        "timeout", "health_check", "client_preset", "rate_limit", "minimal_model_params", "billing_mode", "balance"
     ):
         if key in data:
             cfg[key] = data[key]
@@ -3172,6 +3181,8 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         cfg["hhhl_key_refresh"] = data.get("hhhl_key_refresh") or {}
         changed_keys.add("hhhl_key_refresh")
     await _write_provider_config(name, cfg)
+    if "billing_mode" in changed_keys:
+        ModelClientPool._provider_billing_mode[name] = cfg.get("billing_mode", "token")
 
     # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池
     # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态
@@ -3367,8 +3378,15 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     "router_request_body_callback": _router_request_body_callback,
                     "router_response_body_callback": _router_response_body_callback,
                 }
+                last_usage_payload = None
                 async for chunk in c.provider.chat(model, test_messages, stream=stream, **chat_kwargs):
-                    _admin_validate_upstream_usage_payload(chunk)
+                    if stream:
+                        for data in _admin_stream_payloads(chunk):
+                            usage = _admin_extract_usage_payload(data)
+                            if usage is not None:
+                                last_usage_payload = chunk
+                    else:
+                        _admin_validate_upstream_usage_payload(chunk)
                     upstream_model = _admin_extract_response_model(chunk)
                     if upstream_model:
                         log_data["upstream_returned_model"] = upstream_model
@@ -3407,6 +3425,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                                 msg = choice.get("message") or {}
                                 if msg.get("content"):
                                     final_text += msg["content"]
+                if stream and last_usage_payload is not None:
+                    _admin_validate_upstream_usage_payload(last_usage_payload)
                 result = {"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000], "duration_ms": int((time.time() - start_time) * 1000)}
                 if usage_info:
                     result["usage"] = usage_info
@@ -3546,6 +3566,76 @@ async def clear_account_cooldown(name: str, username: str, token: str = Header(N
     pool.clear_account_cooldown(username)
     await _log_operation(token, "clear_cooldown", "account", username, {"provider": name}, None)
     return {"ok": True, "username": username}
+
+
+# ==================== OAuth Device Flow ====================
+
+@router.post("/providers/{name}/oauth/start")
+async def start_oauth_device_flow(name: str, token: str = Header(None, alias="Authorization")):
+    """启动 OAuth Device Flow（Copilot / Codex）"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    provider = pool.get_initialized_provider()
+    if not provider:
+        # 从客户端列表中取第一个
+        if pool.clients:
+            provider = pool.clients[0].provider
+        else:
+            raise HTTPException(status_code=400, detail=f"渠道 '{name}' 无可用账号，请先添加一个空账号")
+
+    start_fn = getattr(provider, "start_device_flow", None)
+    if not start_fn:
+        raise HTTPException(status_code=400, detail=f"渠道 '{name}' 不支持 OAuth Device Flow")
+
+    result = await start_fn()
+    await _log_operation(token, "oauth_start", "provider", name, {}, None)
+    return result
+
+
+@router.get("/providers/{name}/oauth/status")
+async def get_oauth_status(name: str, token: str = Header(None, alias="Authorization")):
+    """查询 OAuth Device Flow 状态"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    provider = None
+    if pool.clients:
+        provider = pool.clients[0].provider
+
+    pending = getattr(provider, "_pending_device_auth", {}) if provider else {}
+    status = pending.get("status", "idle")
+
+    result = {"status": status}
+    if status == "pending":
+        result["user_code"] = pending.get("user_code", "")
+        result["verification_uri"] = pending.get("verification_uri", "")
+        result["expires_in"] = pending.get("expires_in", 0)
+        result["elapsed"] = int(time.time() - pending.get("started_at", time.time()))
+    elif status == "authorized":
+        result["account_id"] = pending.get("account_id", "")
+        result["email"] = pending.get("email", "")
+        if name == "copilot":
+            result["user_info"] = pending.get("user_info", {})
+    elif status == "error":
+        result["error"] = pending.get("error", "unknown")
+    return result
+
+
+@router.post("/providers/{name}/oauth/cancel")
+async def cancel_oauth_device_flow(name: str, token: str = Header(None, alias="Authorization")):
+    """取消进行中的 OAuth Device Flow"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    provider = pool.clients[0].provider if pool.clients else None
+    if provider and hasattr(provider, "_pending_device_auth"):
+        provider._pending_device_auth.clear()
+        provider._pending_device_auth["status"] = "cancelled"
+    return {"ok": True}
 
 
 # ==================== 代理池管理 ====================
@@ -3979,3 +4069,170 @@ async def delete_model_metadata_entry(model_id: str, token: str = Header(None, a
     await ModelClientPool.rebuild_model_response_cache()
     await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
     return {"ok": True}
+
+
+# ==================== 安全模块管理 ====================
+
+@router.get("/security/config")
+async def get_security_config(token: str = Header(None, alias="Authorization")):
+    """获取安全配置"""
+    await _require_admin(token)
+    cfg = config.Config._load().get("security", {})
+    return {
+        "enabled": cfg.get("enabled", True),
+        "block_on_high": cfg.get("block_on_high", True),
+        "masking_enabled": cfg.get("masking_enabled", True),
+        "detectors": cfg.get("detectors", {
+            "credential_leak": True,
+            "prompt_injection": True,
+            "input_validation": True,
+        }),
+        "input_limits": cfg.get("input_limits", {
+            "max_message_size_bytes": 512000,
+            "max_messages": 500,
+        }),
+    }
+
+
+@router.put("/security/config")
+async def update_security_config(data: dict, token: str = Header(None, alias="Authorization")):
+    """更新安全配置"""
+    await _require_admin(token)
+    main_cfg = await config.CONFIG_STORE.read_main_async() if hasattr(config.CONFIG_STORE, "read_main_async") else config.Config._load()
+    if not isinstance(main_cfg, dict):
+        main_cfg = {}
+    security = main_cfg.get("security", {})
+    if not isinstance(security, dict):
+        security = {}
+
+    for key in ("enabled", "block_on_high", "masking_enabled"):
+        if key in data:
+            security[key] = bool(data[key])
+    if "detectors" in data and isinstance(data["detectors"], dict):
+        detectors = security.get("detectors", {})
+        if not isinstance(detectors, dict):
+            detectors = {}
+        detectors.update(data["detectors"])
+        security["detectors"] = detectors
+    if "input_limits" in data and isinstance(data["input_limits"], dict):
+        limits = security.get("input_limits", {})
+        if not isinstance(limits, dict):
+            limits = {}
+        limits.update(data["input_limits"])
+        security["input_limits"] = limits
+
+    main_cfg["security"] = security
+    if hasattr(config.CONFIG_STORE, "write_main_async"):
+        await config.CONFIG_STORE.write_main_async(main_cfg)
+    else:
+        config.CONFIG_STORE.write_main(main_cfg)
+
+    await _log_operation(token, "update_security_config", "security", "config", None, security)
+    return {"ok": True, "security": security}
+
+
+@router.get("/security/events")
+async def get_security_events(
+    token: str = Header(None, alias="Authorization"),
+    page: int = 1,
+    page_size: int = 50,
+    severity: Optional[str] = None,
+    tag: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+):
+    """查询安全事件日志（分页）"""
+    await _require_admin(token)
+
+    if not PostgresClient.pool:
+        return {"items": [], "total": 0, "page": page, "page_size": page_size}
+
+    conditions = []
+    params = []
+    idx = 1
+
+    if severity:
+        conditions.append(f"severity = ${idx}")
+        params.append(severity)
+        idx += 1
+    if tag:
+        conditions.append(f"tag LIKE ${idx}")
+        params.append(f"%{tag}%")
+        idx += 1
+    if start_time:
+        conditions.append(f"event_time >= ${idx}")
+        params.append(start_time)
+        idx += 1
+    if end_time:
+        conditions.append(f"event_time <= ${idx}")
+        params.append(end_time)
+        idx += 1
+
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+
+    async with PostgresClient.pool.acquire() as conn:
+        count_row = await conn.fetchrow(f"SELECT COUNT(*) as total FROM security_events{where}", *params)
+        total = count_row["total"] if count_row else 0
+
+        offset = (page - 1) * page_size
+        rows = await conn.fetch(
+            f"SELECT * FROM security_events{where} ORDER BY event_time DESC LIMIT ${idx} OFFSET ${idx + 1}",
+            *params, page_size, offset,
+        )
+
+    items = [dict(r) for r in rows]
+    for item in items:
+        if item.get("event_time"):
+            item["event_time"] = item["event_time"].isoformat()
+
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/security/stats")
+async def get_security_stats(
+    token: str = Header(None, alias="Authorization"),
+    hours: int = 24,
+):
+    """安全事件统计"""
+    await _require_admin(token)
+
+    if not PostgresClient.pool:
+        return {"total": 0, "by_severity": {}, "by_tag": {}, "recent": []}
+
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT COUNT(*) as total FROM security_events WHERE event_time >= NOW() - make_interval(hours => $1)",
+            hours,
+        )
+        total = row["total"] if row else 0
+
+        severity_rows = await conn.fetch(
+            "SELECT severity, COUNT(*) as count FROM security_events WHERE event_time >= NOW() - make_interval(hours => $1) GROUP BY severity ORDER BY count DESC",
+            hours,
+        )
+        by_severity = {r["severity"]: r["count"] for r in severity_rows}
+
+        tag_rows = await conn.fetch(
+            "SELECT tag, COUNT(*) as count FROM security_events WHERE event_time >= NOW() - make_interval(hours => $1) GROUP BY tag ORDER BY count DESC LIMIT 20",
+            hours,
+        )
+        by_tag = {r["tag"]: r["count"] for r in tag_rows}
+
+        recent_rows = await conn.fetch(
+            "SELECT * FROM security_events WHERE event_time >= NOW() - make_interval(hours => $1) ORDER BY event_time DESC LIMIT 10",
+            hours,
+        )
+        recent = []
+        for r in recent_rows:
+            item = dict(r)
+            if item.get("event_time"):
+                item["event_time"] = item["event_time"].isoformat()
+            recent.append(item)
+
+    return {
+        "total": total,
+        "by_severity": by_severity,
+        "by_tag": by_tag,
+        "recent": recent,
+        "hours": hours,
+    }

@@ -18,9 +18,11 @@ from loguru import logger
 import config
 import model_metadata
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
+from providers.copilot import default_copilot_config
+from providers.codex import default_codex_config
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
@@ -142,6 +144,8 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("cloudflare", CloudflareProvider)
     ModelClientPool.register_provider("edgeone-ai", EdgeOneAIProvider)
     ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
+    ModelClientPool.register_provider("copilot", CopilotProvider)
+    ModelClientPool.register_provider("codex", CodexProvider)
 
     provider_configs = await config.Config.get_providers()
     provider_configs.setdefault("hhhl", default_hhhl_config())
@@ -195,8 +199,11 @@ async def lifespan(_app: FastAPI):
         "base_url": "https://api.xiaomimimo.com",
     })
 
+    provider_configs.setdefault("copilot", default_copilot_config())
+    provider_configs.setdefault("codex", default_codex_config())
+
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
@@ -361,7 +368,7 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
     message = _error_message_from_detail(detail)
     extra = {}
     if isinstance(exc, NoAvailableAccountError):
-        message = RETRYABLE_CLIENT_MESSAGE
+        message = _error_message_from_detail(detail) or "无可用账号"
         extra = {"kind": "no_available_account"}
     if isinstance(detail, dict) and detail.get("kind"):
         for field in ("kind", "retries", "upstream_status"):
@@ -1452,11 +1459,39 @@ def _raise_zero_completion_usage(stream: bool) -> None:
     raise EmptyNonStreamResponseError(UPSTREAM_ZERO_COMPLETION_MESSAGE)
 
 
+def _response_has_content(data: dict) -> bool:
+    """检查响应块是否实际包含生成内容"""
+    if not isinstance(data, dict):
+        return False
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            msg = choice.get("message") or choice.get("delta")
+            if isinstance(msg, dict):
+                if msg.get("content") or msg.get("tool_calls") or msg.get("reasoning_content"):
+                    return True
+    if isinstance(data.get("content"), (list, str)) and data["content"]:
+        return True
+    if isinstance(data.get("events"), list) and data["events"]:
+        return True
+    return False
+
+
 def _validate_upstream_usage_payload(payload, stream: bool = False) -> None:
     for data in _stream_payloads(payload):
         usage = _extract_usage_payload(data)
-        if usage is not None and _usage_has_zero_completion(usage):
-            _raise_zero_completion_usage(stream)
+        if usage is None or not _usage_has_zero_completion(usage):
+            continue
+        if _response_has_content(data):
+            # 渠道返回了内容但 usage 报告零 completion tokens；
+            # 剥离不准确的 usage，让下游基于内容估算
+            for key in ("usage",):
+                if key in data:
+                    del data[key]
+            continue
+        _raise_zero_completion_usage(stream)
 
 
 def _zero_usage() -> dict:
@@ -1781,6 +1816,28 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
     body = await request.json()
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+
+    # 安全扫描：凭据泄露、提示注入、输入校验
+    from security import scan_request, ScanRequest, log_security_events
+    from config import Config as _SecConfig
+    if _SecConfig.security_enabled():
+        scan_req = ScanRequest.from_body(body, api_key=api_key)
+        scan_result = await scan_request(scan_req)
+        if scan_result.has_tags:
+            asyncio.create_task(log_security_events(
+                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
+            ))
+        if scan_result.blocked:
+            raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
+
+    # 凭据遮蔽：替换请求中的真实密钥为假值
+    mask_restore_map = {}
+    if _SecConfig.security_masking_enabled():
+        from security import mask_credentials
+        mask_result = mask_credentials(body)
+        body = mask_result.masked_body
+        mask_restore_map = mask_result.restore_map
+
     model, messages = await _validate_chat_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
@@ -2168,9 +2225,16 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             if first_attempt_log_id is None and first_attempt_log_task is None:
                 first_attempt_log_task = route_info["log_id_task"]
             attempt_kwargs["public_model_id"] = public_model_id
+            last_usage_payload = None
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 raw_chunk = chunk
-                _validate_upstream_usage_payload(raw_chunk, stream=stream)
+                if stream:
+                    for data in _stream_payloads(raw_chunk):
+                        usage = _extract_usage_payload(data)
+                        if usage is not None:
+                            last_usage_payload = raw_chunk
+                else:
+                    _validate_upstream_usage_payload(raw_chunk, stream=False)
                 upstream_model = _extract_response_model(raw_chunk)
                 if upstream_model:
                     route_info["upstream_returned_model"] = upstream_model
@@ -2190,6 +2254,8 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
                 if attempt_client_response_body is not None and isinstance(chunk, str):
                     _append_stream_log_body(attempt_client_response_body, chunk)
                 yield chunk
+            if stream and last_usage_payload is not None:
+                _validate_upstream_usage_payload(last_usage_payload, stream=True)
             if upstream_headers:
                 route_info["response_headers"] = dict(upstream_headers)
             if attempt_stream_summary is not None and attempt_usage_body is None:
@@ -2220,7 +2286,9 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except NoAvailableAccountError:
-            # acquisition 阶段失败：没碰到上游，重试无意义；直接抛给客户端，不写请求日志
+            # acquisition 阶段失败：无可用账号，继续重试
+            if retry_count < total_attempts - 1:
+                continue
             raise
         except IncompleteStreamError as e:
             last_error = e
@@ -2463,7 +2531,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
             detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
             raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
         detail = _retryable_client_error_detail("retry_exhausted", max_retries)
-        raise HTTPException(status_code=502, detail=detail)
+        raise HTTPException(status_code=429, detail=detail)
     raise HTTPException(status_code=429, detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"})
 
 
@@ -2476,6 +2544,26 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
 
     body = await request.json()
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+
+    # 安全扫描
+    from security import scan_request, ScanRequest, log_security_events
+    from config import Config as _SecConfig
+    if _SecConfig.security_enabled():
+        scan_req = ScanRequest.from_body(body, api_key=api_key)
+        scan_result = await scan_request(scan_req)
+        if scan_result.has_tags:
+            asyncio.create_task(log_security_events(
+                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
+            ))
+        if scan_result.blocked:
+            raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
+
+    # 凭据遮蔽
+    if _SecConfig.security_masking_enabled():
+        from security import mask_credentials
+        mask_result = mask_credentials(body)
+        body = mask_result.masked_body
+
     model, openai_messages, response_kwargs = await _validate_responses_request(body, api_key)
     await _acquire_api_key_limit(request, api_key)
 
@@ -2698,6 +2786,26 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
 
     body = await request.json()
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+
+    # 安全扫描
+    from security import scan_request, ScanRequest, log_security_events
+    from config import Config as _SecConfig
+    if _SecConfig.security_enabled():
+        scan_req = ScanRequest.from_body(body, api_key=api_key)
+        scan_result = await scan_request(scan_req)
+        if scan_result.has_tags:
+            asyncio.create_task(log_security_events(
+                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
+            ))
+        if scan_result.blocked:
+            raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
+
+    # 凭据遮蔽
+    if _SecConfig.security_masking_enabled():
+        from security import mask_credentials
+        mask_result = mask_credentials(body)
+        body = mask_result.masked_body
+
     model, _ = await _validate_chat_request(body, api_key)
     await _validate_context_budget(model, body, "anthropic")
     await _acquire_api_key_limit(request, api_key)
@@ -3227,7 +3335,7 @@ async def _media_generation_with_retry(
         raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
     if last_error is not None:
         detail = _retryable_client_error_detail("retry_exhausted", max_retries)
-        raise HTTPException(status_code=502, detail=detail)
+        raise HTTPException(status_code=429, detail=detail)
     raise HTTPException(status_code=503, detail="所有账号均不可用")
 
 
@@ -3460,7 +3568,7 @@ async def _tts_generation_with_retry(
         raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
     if last_error is not None:
         detail = _retryable_client_error_detail("retry_exhausted", max_retries)
-        raise HTTPException(status_code=502, detail=detail)
+        raise HTTPException(status_code=429, detail=detail)
     raise HTTPException(status_code=503, detail="所有账号均不可用")
 
 

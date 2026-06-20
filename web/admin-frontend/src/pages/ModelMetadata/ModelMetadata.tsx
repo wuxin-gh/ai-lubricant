@@ -36,6 +36,7 @@ type ViewMode = 'card' | 'table'
 type StatusFilter = 'configured' | 'missing' | 'no-route' | 'runtime' | 'all'
 type ImportSource = 'openrouter' | 'modelsdev'
 type ModalState =
+  | { kind: 'config'; model: UnifiedModel }
   | { kind: 'metadata'; mode: 'add' | 'edit'; model: UnifiedModel | null }
   | { kind: 'default' }
   | { kind: 'import'; source: ImportSource; model: UnifiedModel }
@@ -362,12 +363,15 @@ function getModelKey(model: UnifiedModel): string {
 
 function OtherParams({ model }: { model: UnifiedModel }) {
   return (
-    <div style={{ display: 'grid', gap: '8px', padding: '10px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>object</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)', overflowWrap: 'anywhere' }}>{model.object || '—'}</span></div>
-      <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>icon_url</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)', overflowWrap: 'anywhere' }}>{model.icon_url || '—'}</span></div>
-      <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>created</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)' }}>{formatCreated(model.created)}</span></div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>capabilities</b><pre style={{ margin: 0, maxHeight: '150px', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--fontM)', fontSize: '11px', color: 'var(--textH)', background: 'var(--surface2)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '8px' }}>{JSON.stringify(model.capabilities ?? {}, null, 2)}</pre></div>
-    </div>
+    <details style={{ marginTop: '4px' }}>
+      <summary style={{ cursor: 'pointer', color: 'var(--text2)', fontSize: '11px', fontWeight: 700, userSelect: 'none' }}>其他参数</summary>
+      <div style={{ display: 'grid', gap: '8px', marginTop: '8px', padding: '10px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>object</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)', overflowWrap: 'anywhere' }}>{model.object || '—'}</span></div>
+        <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>icon_url</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)', overflowWrap: 'anywhere' }}>{model.icon_url || '—'}</span></div>
+        <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: '8px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>created</b><span style={{ fontFamily: 'var(--fontM)', color: 'var(--textH)' }}>{formatCreated(model.created)}</span></div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px' }}><b style={{ color: 'var(--text2)' }}>capabilities</b><pre style={{ margin: 0, maxHeight: '150px', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--fontM)', fontSize: '11px', color: 'var(--textH)', background: 'var(--surface2)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '8px' }}>{JSON.stringify(model.capabilities ?? {}, null, 2)}</pre></div>
+      </div>
+    </details>
   )
 }
 
@@ -500,6 +504,11 @@ export function ModelMetadata() {
     available: unified.filter((model) => model._hasMeta && model._runtime).length,
     providerCount: providers.length,
   }), [data, providers.length, unified])
+
+  const openConfigModal = useCallback((model: UnifiedModel) => {
+    setFormError(null)
+    setModal({ kind: 'config', model })
+  }, [])
 
   const openMetadataModal = useCallback((mode: 'add' | 'edit', model: UnifiedModel | null = null) => {
     setForm(createFormState(model, model?.model_id ?? ''))
@@ -742,18 +751,16 @@ export function ModelMetadata() {
   const renderActions = useCallback((model: UnifiedModel) => {
     const originalSource = getOriginalSource(model)
     return (
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', justifyContent: 'flex-end' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
-          {model._hasMeta ? <><Button onClick={() => openMetadataModal('edit', model)}>编辑</Button><Button tone="danger" disabled={saving} onClick={() => void handleDelete(model)}>删除</Button></> : <Button tone="primary" onClick={() => openMetadataModal('add', model)}>创建元数据</Button>}
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', paddingLeft: '8px', borderLeft: '1px solid var(--border)' }}>
-          <Button onClick={() => openImportModal('openrouter', model)} disabled={saving}>OR 导入</Button>
-          <Button onClick={() => openImportModal('modelsdev', model)} disabled={saving}>dev 导入</Button>
-          <Button onClick={() => void autoImportFromOriginal(model)} disabled={saving || !originalSource}>原渠道</Button>
-        </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
+        <Button onClick={() => openConfigModal(model)}>配置</Button>
+        {model._hasMeta ? <><Button onClick={() => openMetadataModal('edit', model)}>编辑</Button><Button tone="danger" disabled={saving} onClick={() => void handleDelete(model)}>删除</Button></> : <Button tone="primary" onClick={() => openMetadataModal('add', model)}>创建元数据</Button>}
+        <span style={{ width: '1px', alignSelf: 'stretch', background: 'var(--border)', margin: '0 2px' }} />
+        <Button onClick={() => openImportModal('openrouter', model)} disabled={saving}>OR 导入</Button>
+        <Button onClick={() => openImportModal('modelsdev', model)} disabled={saving}>dev 导入</Button>
+        <Button onClick={() => void autoImportFromOriginal(model)} disabled={saving || !originalSource}>原渠道</Button>
       </div>
     )
-  }, [autoImportFromOriginal, handleDelete, openImportModal, openMetadataModal, saving])
+  }, [autoImportFromOriginal, handleDelete, openConfigModal, openImportModal, openMetadataModal, saving])
 
   const renderMetadataForm = (isDefaultModal: boolean, isMetadataModal: boolean) => (
     <form onSubmit={isDefaultModal ? handleSubmitDefault : handleSubmitMetadata} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -784,6 +791,60 @@ export function ModelMetadata() {
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}><Button onClick={() => setModal(null)} disabled={saving}>取消</Button><Button type="submit" tone="primary" disabled={saving}>{saving ? '保存中...' : '保存'}</Button></div>
     </form>
   )
+
+  const renderConfigModal = (model: UnifiedModel) => {
+    const statusInfo = getStatusLabel(model)
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', background: 'var(--bg2)' }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontFamily: 'var(--fontM)', fontSize: '15px', color: 'var(--textH)', fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={model.model_id}>{model.model_id}</div>
+            <div style={{ marginTop: '3px', color: 'var(--text2)', fontSize: '12px' }}>{model.name || '未配置元数据'} · owned_by {model.owned_by || '—'}</div>
+          </div>
+          <Tag tone={statusInfo.tone}>{statusInfo.label}</Tag>
+        </div>
+
+        <SectionCard title="渠道映射" description={`${model._providers.length} 个 provider / ${model._routes.length} 条路由`}>
+          {model._routes.length === 0 ? <div style={{ color: 'var(--text2)', fontSize: '13px' }}>暂无路由，模型不可调用。</div> : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {model._routes.map((route, index) => (
+                <div key={`${model.model_id}-route-${index}`} style={{ display: 'grid', gridTemplateColumns: '110px minmax(0, 1fr) auto', gap: '10px', alignItems: 'center', padding: '10px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--surface2)' }}>
+                  <span style={{ color: 'var(--blue)', fontFamily: 'var(--fontM)', fontSize: '12px' }}>{providerLabel(textValue(route.provider)) || '—'}</span>
+                  <span style={{ fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--textH)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={textValue(route.upstream_model_id) || textValue(route.routed_model) || model.model_id}>{textValue(route.upstream_model_id) || textValue(route.routed_model) || model.model_id}</span>
+                  <Button onClick={() => navigate(`/channels?provider=${encodeURIComponent(textValue(route.provider))}`)}>去渠道</Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+
+        <SectionCard title="元数据快照" description="只读展示当前入库的元数据">
+          <pre style={{ maxHeight: '35vh', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--fontM)', fontSize: '11px', color: 'var(--textH)', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '10px', margin: 0 }}>{JSON.stringify({
+            model_id: model.model_id,
+            name: model.name,
+            owned_by: model.owned_by,
+            object: model.object,
+            max_context_tokens: model.max_context_tokens,
+            max_tokens: model.max_tokens,
+            input_modalities: model.input_modalities,
+            output_modalities: model.output_modalities,
+            multimodal: model.multimodal,
+            function_calling: model.function_calling,
+            auto_thinking: model.auto_thinking,
+            auto_search: model.auto_search,
+            capabilities: model.capabilities,
+            icon_url: model.icon_url,
+            created: model.created,
+          }, null, 2)}</pre>
+        </SectionCard>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+          <Button onClick={() => openMetadataModal('edit', model)}>编辑元数据</Button>
+          <Button onClick={() => setModal(null)}>关闭</Button>
+        </div>
+      </div>
+    )
+  }
 
   const renderImportModal = (source: ImportSource, model: UnifiedModel) => {
     const isOpenRouter = source === 'openrouter'
@@ -844,12 +905,12 @@ export function ModelMetadata() {
     if (!modal) return null
     const isMetadataModal = modal.kind === 'metadata'
     const isDefaultModal = modal.kind === 'default'
-    const title = isMetadataModal ? `${modal.mode === 'edit' ? '编辑' : '新增'}模型元数据${modal.model?.model_id ? ` - ${modal.model.model_id}` : ''}` : isDefaultModal ? '默认元数据' : modal.kind === 'import' ? `${modal.source === 'openrouter' ? '从 OpenRouter 导入' : '从 models.dev 导入'} - ${modal.model.model_id}` : '全局配置'
+    const title = modal.kind === 'config' ? `模型配置 - ${modal.model.model_id}` : isMetadataModal ? `${modal.mode === 'edit' ? '编辑' : '新增'}模型元数据${modal.model?.model_id ? ` - ${modal.model.model_id}` : ''}` : isDefaultModal ? '默认元数据' : modal.kind === 'import' ? `${modal.source === 'openrouter' ? '从 OpenRouter 导入' : '从 models.dev 导入'} - ${modal.model.model_id}` : '全局配置'
     return (
       <div role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px', background: 'rgba(0,0,0,.55)' }} onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null) }}>
-        <div style={{ width: modal.kind === 'import' || modal.kind === 'global-config' ? 'min(1100px, 96vw)' : 'min(760px, 96vw)', maxHeight: '88vh', overflow: 'auto', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', boxShadow: 'var(--shadow)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', padding: '16px 18px', borderBottom: '1px solid var(--border)' }}><h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '16px' }}>{title}</h3><Button onClick={() => setModal(null)}>关闭</Button></div>
-          <div style={{ padding: '18px' }}>{modal.kind === 'import' ? renderImportModal(modal.source, modal.model) : modal.kind === 'global-config' ? renderGlobalConfigModal() : renderMetadataForm(isDefaultModal, isMetadataModal)}</div>
+        <div style={{ width: modal.kind === 'import' || modal.kind === 'global-config' || modal.kind === 'config' ? 'min(900px, 96vw)' : 'min(760px, 96vw)', maxHeight: '88vh', overflow: 'auto', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', boxShadow: 'var(--shadow)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', padding: '16px 18px', borderBottom: '1px solid var(--border)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 10 }}><h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '16px' }}>{title}</h3><Button onClick={() => setModal(null)}>关闭</Button></div>
+          <div style={{ padding: '18px' }}>{modal.kind === 'config' ? renderConfigModal(modal.model) : modal.kind === 'import' ? renderImportModal(modal.source, modal.model) : modal.kind === 'global-config' ? renderGlobalConfigModal() : renderMetadataForm(isDefaultModal, isMetadataModal)}</div>
         </div>
       </div>
     )
@@ -858,6 +919,7 @@ export function ModelMetadata() {
   return (
     <AdminPage title="模型元数据" description="模型市场：统一展示运行时模型、元数据、渠道与能力信息" actions={<><Button onClick={openDefaultModal}>默认元数据</Button><Button onClick={openGlobalConfigModal}>全局配置</Button><Button tone="primary" onClick={() => openMetadataModal('add')}>新增元数据</Button><Button onClick={() => void loadData()} disabled={loading}>{loading ? '刷新中...' : '刷新数据'}</Button></>}>
       {error && <SectionCard title="加载/操作错误"><div style={{ color: 'var(--red)' }}>{error}</div></SectionCard>}
+      <StatGrid columns={4}><StatCard label="模型数" value={stats.modelCount} tone="blue" /><StatCard label="未配置" value={stats.missing} tone={stats.missing > 0 ? 'red' : 'green'} /><StatCard label="可用模型" value={stats.available} tone="green" /><StatCard label="渠道数" value={stats.providerCount} tone="yellow" /></StatGrid>
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 320px) minmax(0, 1fr)', gap: '16px', alignItems: 'start' }}>
         <SectionCard title="筛选" description="按配置状态、渠道和输出 token 范围筛选">
           <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -875,9 +937,10 @@ export function ModelMetadata() {
           </div>
         </SectionCard>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
-          <StatGrid columns={4}><StatCard label="模型数" value={stats.modelCount} tone="blue" /><StatCard label="未配置" value={stats.missing} tone={stats.missing > 0 ? 'red' : 'green'} /><StatCard label="可用模型" value={stats.available} tone="green" /><StatCard label="渠道数" value={stats.providerCount} tone="yellow" /></StatGrid>
           <SectionCard title="模型列表" description={`显示 ${pageItems.length} / 筛选 ${filtered.length} / 全部 ${unified.length}`} toolbar={<div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}><div style={{ display: 'flex', gap: '6px', alignItems: 'center', padding: '4px', border: '1px solid var(--border)', borderRadius: '999px', background: 'var(--bg2)' }}><Button tone={viewMode === 'card' ? 'primary' : 'default'} onClick={() => setViewMode('card')}>卡片</Button><Button tone={viewMode === 'table' ? 'primary' : 'default'} onClick={() => setViewMode('table')}>表格</Button></div><div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text2)', fontSize: '12px', fontWeight: 700 }}><span>每页</span><select style={{ ...inputStyle, width: '96px', padding: '7px 9px' }} value={pageSize} onChange={(event) => setPageSize(Number.parseInt(event.target.value, 10))}>{PAGE_SIZES.map((size) => <option key={size} value={size}>{size}/页</option>)}</select></div></div>}>
+            <div style={{ maxHeight: 'calc(100vh - 280px)', minHeight: '320px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px', background: 'var(--bg2)' }}>
             {loading && !data ? <div style={{ padding: '36px', textAlign: 'center', color: 'var(--text2)' }}>加载中...</div> : viewMode === 'card' ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: '12px' }}>{pageItems.length === 0 ? <div style={{ gridColumn: '1 / -1', padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>暂无匹配模型</div> : pageItems.map((model) => { const statusInfo = getStatusLabel(model); return <div key={model.model_id} style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '16px', border: `1px solid ${model._hasMeta ? 'var(--border)' : 'rgba(251,113,133,.35)'}`, borderRadius: 'var(--radiusL)', background: model._hasMeta ? 'var(--surface2)' : 'rgba(251,113,133,.05)' }}><div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', minWidth: 0 }}><div style={{ minWidth: 0 }}><div title={model.model_id} style={{ fontFamily: 'var(--fontM)', fontSize: '13px', color: model._hasMeta ? 'var(--textH)' : 'var(--red)', fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.model_id}</div><div style={{ marginTop: '3px', color: 'var(--text2)', fontSize: '12px' }}>{model.name || (model._hasMeta ? '—' : '未配置元数据')}</div></div><Tag tone={statusInfo.tone}>{statusInfo.label}</Tag></div>{providerTags(model)}{routeLines(model)}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 12px' }}><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>context</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_context_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>max_tokens</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>owned_by</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.owned_by || '—'}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>modalities</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.multimodal.join('/') || [...model.input_modalities, ...model.output_modalities].join('/') || '—'}</b></div></div><CapabilityTags model={model} /><Button onClick={() => toggleOtherParams(getModelKey(model))}>{expandedOtherParams[getModelKey(model)] ? '收起其他参数' : '其他参数'}</Button>{expandedOtherParams[getModelKey(model)] && <OtherParams model={model} />}<div style={{ marginTop: 'auto', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>{renderActions(model)}</div></div> })}</div> : <SimpleTable<UnifiedModel> rows={pageItems} emptyText="暂无匹配模型" columns={[{ key: 'model_id', label: '模型ID', width: '200px', render: (_value, row) => <span style={{ color: row._hasMeta ? 'var(--textH)' : 'var(--red)', fontFamily: 'var(--fontM)', fontWeight: 700 }}>{row.model_id}</span> }, { key: 'name', label: '名称', width: '150px', render: (_value, row) => <span style={{ color: row.name ? 'var(--text)' : 'var(--text2)' }}>{row.name || (row._hasMeta ? '—' : '未配置')}</span> }, { key: '_providers', label: 'Provider / Route', width: '240px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>{providerTags(row)}{routeLines(row)}</div> }, { key: 'max_context_tokens', label: 'Context', width: '110px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_context_tokens)}</span> }, { key: 'max_tokens', label: 'Output', width: '100px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_tokens)}</span> }, { key: 'multimodal', label: '模态/能力', width: '180px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}><span style={{ color: 'var(--text2)', fontSize: '11px' }}>{row.multimodal.join('/') || '—'}</span><CapabilityTags model={row} /></div> }, { key: '_available', label: '状态', width: '80px', render: (_value, row) => { const statusInfo = getStatusLabel(row); return <Tag tone={statusInfo.tone}>{statusInfo.label}</Tag> } }, { key: 'other_params', label: '其他参数', width: '220px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}><Button onClick={() => toggleOtherParams(getModelKey(row))}>{expandedOtherParams[getModelKey(row)] ? '收起其他参数' : '其他参数'}</Button>{expandedOtherParams[getModelKey(row)] && <OtherParams model={row} />}</div> }, { key: '_routes', label: '操作', width: '280px', render: (_value, row) => renderActions(row) }]} />}
+            </div>
             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', marginTop: '16px', flexWrap: 'wrap', color: 'var(--text2)', fontSize: '12px' }}><Button disabled={currentPage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>上一页</Button><span>第 {currentPage} / {totalPages} 页，共 {filtered.length} 个</span><Button disabled={currentPage >= totalPages} onClick={() => setPage((value) => Math.min(totalPages, value + 1))}>下一页</Button></div>
           </SectionCard>
         </div>

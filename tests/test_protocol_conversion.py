@@ -8,6 +8,8 @@ from message_utils import (
     iter_sse_payloads,
     openai_messages_to_responses_payload,
     parse_sse_data_value,
+    sanitize_anthropic_tool_id,
+    sanitize_anthropic_tool_ids_in_body,
 )
 from providers.base import BaseProvider, IncompleteStreamError
 from providers.custom import CustomProvider
@@ -549,3 +551,58 @@ def test_task8_no_conn_marker_empty_stream_still_raises():
         asyncio.run(_collect())
 
     assert not any(_is_role_chunk(p) for p in collected)
+
+
+# ==================== Anthropic tool_use.id sanitizer ====================
+
+
+def test_sanitize_anthropic_tool_id_replaces_illegal_chars():
+    """函数式测试：含非法字符的 ID 被正确替换为 '_'。"""
+    assert sanitize_anthropic_tool_id("functions.todowrite:3") == "functions_todowrite_3"
+
+
+def test_sanitize_anthropic_tool_id_valid_unchanged():
+    """函数式测试：已合规的 ID 原样返回。"""
+    assert sanitize_anthropic_tool_id("call_1") == "call_1"
+
+
+def test_sanitize_anthropic_tool_id_empty_fallback():
+    """函数式测试：空 ID / None 兜底生成非空合规 ID。"""
+    result = sanitize_anthropic_tool_id("")
+    assert result != ""
+    import re
+    assert re.match(r"^[a-zA-Z0-9_-]+$", result), f"id={result!r} does not match Anthropic pattern"
+    result_none = sanitize_anthropic_tool_id(None)
+    assert result_none != ""
+    assert re.match(r"^[a-zA-Z0-9_-]+$", result_none)
+
+
+def test_sanitize_anthropic_tool_ids_in_body_preserves_pairing():
+    """集成测试：body 中 tool_use.id 与 tool_result.tool_use_id 经清洗后仍然匹配。"""
+    raw_body = {
+        "model": "claude-opus-4-8",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Let me check"},
+                    {"type": "tool_use", "id": "functions.todowrite:3", "name": "todowrite",
+                     "input": {"content": "test"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "functions.todowrite:3", "content": "done"},
+                ],
+            },
+        ],
+    }
+
+    sanitized = sanitize_anthropic_tool_ids_in_body(raw_body)
+
+    assert sanitized["messages"][0]["content"][1]["id"] == "functions_todowrite_3"
+    assert sanitized["messages"][1]["content"][0]["tool_use_id"] == "functions_todowrite_3"
+    assert sanitized["messages"] is not raw_body["messages"]
+    # 原始 body 未被突变
+    assert raw_body["messages"][0]["content"][1]["id"] == "functions.todowrite:3"

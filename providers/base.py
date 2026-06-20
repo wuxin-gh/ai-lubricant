@@ -471,7 +471,7 @@ class BaseProvider(ABC):
                             full_tool_calls.extend(tool_calls)
                             tc = make_openai_chunk(completion_id, model_id,
                                                     {"tool_calls": tool_calls}, None)
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_delta, count={len(tool_calls)}")
+                            # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=tool_calls_delta, count={len(tool_calls)}")
                             yield tc
 
                         if content:
@@ -502,7 +502,7 @@ class BaseProvider(ABC):
                             else:
                                 finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
                             seen_finish_output = True
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=finish, finish_reason={finish_str}")
+                            # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=finish, finish_reason={finish_str}")
                             yield finish_chunk
 
                         if usage and not seen_usage_output:
@@ -516,7 +516,7 @@ class BaseProvider(ABC):
                             }
                             usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
                             seen_usage_output = True
-                            logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
+                            # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
                             yield usage_str
 
                         if chunk_done and not seen_done_output:
@@ -585,7 +585,7 @@ class BaseProvider(ABC):
                     "usage": full_usage
                 }
                 usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
-                logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage_fallback, usage={full_usage}")
+                # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage_fallback, usage={full_usage}")
                 yield usage_str
                 seen_usage_output = True
 

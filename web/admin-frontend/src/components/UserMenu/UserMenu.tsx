@@ -4,6 +4,8 @@ import { useNavigate } from 'react-router-dom'
 import { useThemeStore } from '../../store/themeStore'
 import { useAuthStore } from '../../store/authStore'
 import { changePassword, extractApiErrorMessage, logout } from '../../api/auth'
+import { MainConfig } from '../../pages/MainConfig/MainConfig'
+import { NotificationsDialog, fetchUnreadCount } from '../NotificationsDialog/NotificationsDialog'
 import styles from './UserMenu.module.css'
 
 const MIN_PASSWORD_LENGTH = 4
@@ -11,6 +13,9 @@ const MIN_PASSWORD_LENGTH = 4
 export function UserMenu() {
   const [isOpen, setIsOpen] = useState(false)
   const [isChangePwdOpen, setIsChangePwdOpen] = useState(false)
+  const [isConfigOpen, setIsConfigOpen] = useState(false)
+  const [isNotifOpen, setIsNotifOpen] = useState(false)
+  const [unreadCount, setUnreadCount] = useState(0)
   const [oldPassword, setOldPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
@@ -103,8 +108,18 @@ export function UserMenu() {
   }
 
   const handleNotifications = () => {
-    // 占位：暂不实现通知中心
-    console.log('通知中心功能待实现')
+    setIsNotifOpen(true)
+    closeMenu()
+  }
+
+  const handleNotifClose = () => {
+    setIsNotifOpen(false)
+    // 关闭后刷新未读数
+    void fetchUnreadCount().then(setUnreadCount)
+  }
+
+  const handleOpenConfig = () => {
+    setIsConfigOpen(true)
     closeMenu()
   }
 
@@ -124,6 +139,11 @@ export function UserMenu() {
       document.removeEventListener('click', handleClickOutside)
     }
   }, [isOpen])
+
+  // 获取未读通知数
+  useEffect(() => {
+    void fetchUnreadCount().then(setUnreadCount)
+  }, [])
 
   return (
     <div
@@ -146,6 +166,13 @@ export function UserMenu() {
         <button
           className={styles.userMenuItem}
           type="button"
+          onClick={handleOpenConfig}
+        >
+          <span className={styles.ico}>⚙️</span>全局配置
+        </button>
+        <button
+          className={styles.userMenuItem}
+          type="button"
           onClick={handleProjectDocs}
         >
           <span className={styles.ico}>📚</span>项目文档
@@ -156,6 +183,7 @@ export function UserMenu() {
           onClick={handleNotifications}
         >
           <span className={styles.ico}>🔔</span>通知中心
+          {unreadCount > 0 && <span className={styles.notifBadge}>{unreadCount}</span>}
         </button>
         <div className={styles.userMenuSep}></div>
         <button
@@ -288,6 +316,37 @@ export function UserMenu() {
           </div>
         </div>
       )}
+      {isConfigOpen && (
+        <div
+          className={styles.pwdOverlay}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsConfigOpen(false)
+          }}
+        >
+          <div
+            className={styles.configDialog}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className={styles.pwdHeader}>
+              <h2 className={styles.pwdTitle}>全局配置</h2>
+              <button
+                type="button"
+                className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
+                onClick={() => setIsConfigOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+            <div className={styles.configBody}>
+              <MainConfig />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <NotificationsDialog open={isNotifOpen} onClose={handleNotifClose} />
     </div>
   )
 }
