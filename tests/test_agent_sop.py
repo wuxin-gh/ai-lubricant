@@ -30,6 +30,12 @@ REQUIRED_SOPS = {
         "add_cron",
         "due_jobs",
         "mark_result",
+        "scheduler_create",
+        "scheduler_list",
+        "scheduler_cancel",
+        "scheduler_run_now",
+        "AgentTaskRunner",
+        "APScheduler",
         "Limitations",
     ],
     "browser_sop.md": [

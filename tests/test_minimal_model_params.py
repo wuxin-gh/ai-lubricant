@@ -94,8 +94,8 @@ def _completed_log_future(*args, **kwargs):
 
 
 def test_minimal_model_params_strip_fields_constant():
-    """验证 MINIMAL_MODEL_PARAMS_STRIP_FIELDS 常量包含 4 个预期字段"""
-    expected_fields = {"tool_choice", "auto_search", "auto_thinking", "stream_options"}
+    """验证 MINIMAL_MODEL_PARAMS_STRIP_FIELDS 常量包含 5 个预期字段"""
+    expected_fields = {"tool_choice", "auto_search", "auto_thinking", "stream_options", "metadata"}
     
     assert hasattr(config, 'MINIMAL_MODEL_PARAMS_STRIP_FIELDS')
     assert isinstance(config.MINIMAL_MODEL_PARAMS_STRIP_FIELDS, frozenset)
@@ -120,7 +120,6 @@ class _CapturingClient:
 @pytest.mark.asyncio
 async def test_chat_with_retry_strips_non_essential_when_minimal_enabled():
     """当 minimal_model_params=True 时，移除 tool_choice 和 stream_options，保留 temperature"""
-    capturing_client = _CapturingClient()
     mock_account_client = MagicMock()
     mock_account_client.release = AsyncMock()
     mock_account_client.last_route_info = {}
@@ -158,17 +157,19 @@ async def test_chat_with_retry_strips_non_essential_when_minimal_enabled():
             stream_options={"include_usage": True},
             auto_search=True,
             auto_thinking=True,
+            metadata={"user_id": "u-1"},
             request_id="req123"
         ):
             result.append(chunk)
-        
+
         # 验证非必要字段被移除
         assert capturing_client.captured_kwargs is not None
         assert "tool_choice" not in capturing_client.captured_kwargs
         assert "stream_options" not in capturing_client.captured_kwargs
         assert "auto_search" not in capturing_client.captured_kwargs
         assert "auto_thinking" not in capturing_client.captured_kwargs
-        
+        assert "metadata" not in capturing_client.captured_kwargs
+
         # 验证必要字段保留
         assert capturing_client.captured_kwargs.get("temperature") == 0.7
 
@@ -269,10 +270,11 @@ async def test_chat_with_retry_preserves_all_when_minimal_disabled():
             stream_options={"include_usage": True},
             auto_search=True,
             auto_thinking=True,
+            metadata={"user_id": "u-1"},
             request_id="req123"
         ):
             result.append(chunk)
-        
+
         # 验证所有字段都保留
         assert capturing_client.captured_kwargs is not None
         assert capturing_client.captured_kwargs.get("tool_choice") == "auto"
@@ -280,6 +282,7 @@ async def test_chat_with_retry_preserves_all_when_minimal_disabled():
         assert capturing_client.captured_kwargs.get("auto_search") is True
         assert capturing_client.captured_kwargs.get("auto_thinking") is True
         assert capturing_client.captured_kwargs.get("temperature") == 0.7
+        assert capturing_client.captured_kwargs.get("metadata") == {"user_id": "u-1"}
 
 
 # ==================== Admin 层测试 ====================

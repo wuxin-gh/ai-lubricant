@@ -1,6 +1,7 @@
 import request from "./client";
 import type {
   AccountDailyUsageResponse,
+  BuiltinProviderInfo,
   OkResponse,
   ProviderAccount,
   ProviderAccountPayload,
@@ -29,53 +30,53 @@ export async function getProviders(): Promise<ProviderSummary[]> {
 
 /**
  * 获取单个渠道基本信息
- * GET /admin/providers/{name}/base
+ * GET /admin/providers/{id}/base
  */
 export async function getProviderDetail(
-  name: string,
+  id: string,
 ): Promise<ProviderBaseConfig> {
   const response = await request.get<ProviderBaseConfig>(
-    `/admin/providers/${encodeURIComponent(name)}/base`,
+    `/admin/providers/${encodeURIComponent(id)}/base`,
   );
   return response.data;
 }
 
 /**
  * 获取渠道账号列表
- * GET /admin/providers/{name}/accounts
+ * GET /admin/providers/{id}/accounts
  */
 export async function getProviderAccounts(
-  name: string,
+  id: string,
 ): Promise<ProviderAccount[]> {
   const response = await request.get<ProviderAccount[]>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts`,
   );
   return response.data;
 }
 
 /**
  * 获取渠道模型列表
- * GET /admin/providers/{name}/models
+ * GET /admin/providers/{id}/models
  */
 export async function getProviderModels(
-  name: string,
+  id: string,
 ): Promise<ProviderModelEntry[]> {
   const response = await request.get<ProviderModelsResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/models`,
+    `/admin/providers/${encodeURIComponent(id)}/models`,
   );
   return response.data.models;
 }
 
 /**
  * 整体保存渠道模型列表
- * PUT /admin/providers/{name}/models
+ * PUT /admin/providers/{id}/models
  */
 export async function replaceProviderModels(
-  name: string,
+  id: string,
   models: ProviderModelEntry[],
 ): Promise<ProviderModelsSaveResponse> {
   const response = await request.put<ProviderModelsSaveResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/models`,
+    `/admin/providers/${encodeURIComponent(id)}/models`,
     { models },
   );
   return response.data;
@@ -83,14 +84,14 @@ export async function replaceProviderModels(
 
 /**
  * 新增/更新单个模型
- * POST /admin/providers/{name}/models
+ * POST /admin/providers/{id}/models
  */
 export async function upsertProviderModel(
-  name: string,
+  id: string,
   model: ProviderModelEntry,
 ): Promise<OkResponse> {
   const response = await request.post<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/models`,
+    `/admin/providers/${encodeURIComponent(id)}/models`,
     model,
   );
   return response.data;
@@ -98,67 +99,67 @@ export async function upsertProviderModel(
 
 /**
  * 删除单个模型
- * DELETE /admin/providers/{name}/models/{upstreamModelId}
+ * DELETE /admin/providers/{id}/models/{upstreamModelId}
  */
 export async function deleteProviderModel(
-  name: string,
+  id: string,
   upstreamModelId: string,
 ): Promise<OkResponse> {
   const response = await request.delete<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/models/${encodeURIComponent(upstreamModelId)}`,
+    `/admin/providers/${encodeURIComponent(id)}/models/${encodeURIComponent(upstreamModelId)}`,
   );
   return response.data;
 }
 
 /**
  * 手动刷新渠道模型
- * POST /admin/providers/{name}/refresh-models
+ * POST /admin/providers/{id}/refresh-models
  */
 export async function refreshProviderModels(
-  name: string,
+  id: string,
 ): Promise<ProviderUpstreamModelsResponse> {
   const response = await request.post<ProviderUpstreamModelsResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/refresh-models`,
+    `/admin/providers/${encodeURIComponent(id)}/refresh-models`,
   );
   return response.data;
 }
 
 /**
  * 拉取渠道上游模型
- * GET /admin/providers/{name}/upstream-models
+ * GET /admin/providers/{id}/upstream-models
  */
 export async function getProviderUpstreamModels(
-  name: string,
+  id: string,
 ): Promise<ProviderUpstreamModelsResponse> {
   const response = await request.get<ProviderUpstreamModelsResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/upstream-models`,
+    `/admin/providers/${encodeURIComponent(id)}/upstream-models`,
   );
   return response.data;
 }
 
 /**
  * 获取渠道限流策略
- * GET /admin/providers/{name}/limit-policy
+ * GET /admin/providers/{id}/limit-policy
  */
 export async function getProviderLimitPolicy(
-  name: string,
+  id: string,
 ): Promise<ProviderLimitPolicy> {
   const response = await request.get<ProviderLimitPolicy>(
-    `/admin/providers/${encodeURIComponent(name)}/limit-policy`,
+    `/admin/providers/${encodeURIComponent(id)}/limit-policy`,
   );
   return response.data;
 }
 
 /**
  * 更新渠道限流策略
- * PUT /admin/providers/{name}/limit-policy
+ * PUT /admin/providers/{id}/limit-policy
  */
 export async function updateProviderLimitPolicy(
-  name: string,
+  id: string,
   payload: ProviderLimitPolicy,
 ): Promise<ProviderLimitPolicyResponse> {
   const response = await request.put<ProviderLimitPolicyResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/limit-policy`,
+    `/admin/providers/${encodeURIComponent(id)}/limit-policy`,
     payload,
   );
   return response.data;
@@ -166,27 +167,27 @@ export async function updateProviderLimitPolicy(
 
 /**
  * 获取渠道原始配置
- * GET /admin/config/providers/{name}
+ * GET /admin/config/providers/{id}
  */
 export async function getProviderRawConfig(
-  name: string,
+  id: string,
 ): Promise<Record<string, unknown>> {
   const response = await request.get<Record<string, unknown>>(
-    `/admin/config/providers/${encodeURIComponent(name)}`,
+    `/admin/config/providers/${encodeURIComponent(id)}`,
   );
   return response.data;
 }
 
 /**
  * 更新渠道基础配置
- * PUT /admin/providers/{name}/custom
+ * PUT /admin/providers/{id}/custom
  */
 export async function updateProviderCustomConfig(
-  name: string,
+  id: string,
   payload: Record<string, unknown>,
 ): Promise<OkResponse> {
   const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/custom`,
+    `/admin/providers/${encodeURIComponent(id)}/custom`,
     payload,
   );
   return response.data;
@@ -194,15 +195,15 @@ export async function updateProviderCustomConfig(
 
 /**
  * 更新清理会话策略
- * PUT /admin/providers/{name}/clear-conversation
+ * PUT /admin/providers/{id}/clear-conversation
  */
 export async function updateProviderClearConversation(
-  name: string,
+  id: string,
   enabled: boolean,
   maxAgeHours: number,
 ): Promise<OkResponse> {
   const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/clear-conversation`,
+    `/admin/providers/${encodeURIComponent(id)}/clear-conversation`,
     null,
     { params: { enabled, max_age_hours: maxAgeHours } },
   );
@@ -211,34 +212,34 @@ export async function updateProviderClearConversation(
 
 /**
  * 手动执行健康检查
- * POST /admin/providers/{name}/health-check
+ * POST /admin/providers/{id}/health-check
  */
 export async function runProviderHealthCheck(
-  name: string,
+  id: string,
 ): Promise<ProviderAccountsTestResponse> {
   const response = await request.post<ProviderAccountsTestResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/health-check`,
+    `/admin/providers/${encodeURIComponent(id)}/health-check`,
   );
   return response.data;
 }
 
-export async function deleteProvider(name: string): Promise<OkResponse> {
+export async function deleteProvider(id: string): Promise<OkResponse> {
   const response = await request.delete<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}`,
+    `/admin/providers/${encodeURIComponent(id)}`,
   );
   return response.data;
 }
 
 /**
  * 启用/禁用渠道
- * PUT /admin/providers/{name}/enabled?enabled=<bool>
+ * PUT /admin/providers/{id}/enabled?enabled=<bool>
  */
 export async function updateProviderEnabled(
-  name: string,
+  id: string,
   enabled: boolean,
 ): Promise<OkResponse> {
   const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/enabled`,
+    `/admin/providers/${encodeURIComponent(id)}/enabled`,
     null,
     { params: { enabled } },
   );
@@ -247,14 +248,14 @@ export async function updateProviderEnabled(
 
 /**
  * 添加渠道账号
- * PUT /admin/providers/{name}/accounts/add
+ * PUT /admin/providers/{id}/accounts/add
  */
 export async function addProviderAccount(
-  name: string,
+  id: string,
   payload: ProviderAccountPayload,
 ): Promise<ProviderAccountsActionResponse> {
   const response = await request.put<ProviderAccountsActionResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/add`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/add`,
     payload,
   );
   return response.data;
@@ -262,15 +263,15 @@ export async function addProviderAccount(
 
 /**
  * 更新渠道账号
- * PUT /admin/providers/{name}/accounts/{username}
+ * PUT /admin/providers/{id}/accounts/{username}
  */
 export async function updateProviderAccount(
-  name: string,
+  id: string,
   username: string,
   payload: ProviderAccountPayload,
 ): Promise<OkResponse> {
   const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(username)}`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}`,
     payload,
   );
   return response.data;
@@ -278,29 +279,29 @@ export async function updateProviderAccount(
 
 /**
  * 删除渠道账号
- * DELETE /admin/providers/{name}/accounts/{username}
+ * DELETE /admin/providers/{id}/accounts/{username}
  */
 export async function deleteProviderAccount(
-  name: string,
+  id: string,
   username: string,
 ): Promise<OkResponse> {
   const response = await request.delete<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(username)}`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}`,
   );
   return response.data;
 }
 
 /**
  * 切换账号开关
- * PUT /admin/providers/{name}/accounts/{username}/switch
+ * PUT /admin/providers/{id}/accounts/{username}/switch
  */
 export async function updateProviderAccountSwitch(
-  name: string,
+  id: string,
   username: string,
   enabled: boolean,
 ): Promise<OkResponse> {
   const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(username)}/switch`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}/switch`,
     null,
     { params: { switch: enabled } },
   );
@@ -309,27 +310,27 @@ export async function updateProviderAccountSwitch(
 
 /**
  * 触发账号检查
- * POST /admin/providers/{name}/check-accounts
+ * POST /admin/providers/{id}/check-accounts
  */
 export async function checkProviderAccounts(
-  name: string,
+  id: string,
 ): Promise<ProviderAccountsActionResponse> {
   const response = await request.post<ProviderAccountsActionResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/check-accounts`,
+    `/admin/providers/${encodeURIComponent(id)}/check-accounts`,
   );
   return response.data;
 }
 
 /**
  * 测试账号
- * POST /admin/providers/{name}/accounts/test
+ * POST /admin/providers/{id}/accounts/test
  */
 export async function testProviderAccounts(
-  name: string,
+  id: string,
   payload: { username?: string; model?: string; test_type?: string },
 ): Promise<ProviderAccountsTestResponse> {
   const response = await request.post<ProviderAccountsTestResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/test`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/test`,
     payload,
   );
   return response.data;
@@ -337,28 +338,28 @@ export async function testProviderAccounts(
 
 /**
  * 初始化账号
- * POST /admin/providers/{name}/accounts/{username}/init
+ * POST /admin/providers/{id}/accounts/{username}/init
  */
 export async function initProviderAccount(
-  name: string,
+  id: string,
   username: string,
 ): Promise<ProviderAccountsActionResponse> {
   const response = await request.post<ProviderAccountsActionResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(username)}/init`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}/init`,
   );
   return response.data;
 }
 
 /**
  * 清除账号冷却
- * POST /admin/providers/{name}/accounts/{username}/clear-cooldown
+ * POST /admin/providers/{id}/accounts/{username}/clear-cooldown
  */
 export async function clearProviderAccountCooldown(
-  name: string,
+  id: string,
   username: string,
 ): Promise<ProviderAccountsActionResponse> {
   const response = await request.post<ProviderAccountsActionResponse>(
-    `/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(username)}/clear-cooldown`,
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}/clear-cooldown`,
   );
   return response.data;
 }
@@ -369,11 +370,11 @@ export async function clearProviderAccountCooldown(
  */
 export async function getAccountDailyUsage(
   username: string,
-  providerName?: string,
+  providerId?: string,
 ): Promise<AccountDailyUsageResponse> {
   const response = await request.get<AccountDailyUsageResponse>(
     `/admin/accounts/${encodeURIComponent(username)}/daily-usage`,
-    { params: providerName ? { provider_name: providerName } : undefined },
+    { params: providerId ? { provider_name: providerId } : undefined },
   );
   return response.data;
 }
@@ -381,16 +382,28 @@ export async function getAccountDailyUsage(
 // ==================== 自定义渠道创建 API ====================
 
 /**
- * 创建自定义渠道
+ * 创建渠道（自定义或内置）
  * POST /admin/custom-providers
  */
 export async function createCustomProvider(payload: {
-  name: string;
+  name?: string;
   remark?: string;
-  protocol: string;
-  base_url: string;
-  accounts: Array<{ api_key?: string; password?: string; username?: string }>;
-  models: string[];
+  builtin_type?: string;
+  protocol?: string;
+  base_url?: string;
+  chat_path?: string;
+  models_path?: string;
+  image_path?: string;
+  video_path?: string;
+  timeout?: number;
+  client_preset?: string;
+  upstream_stream?: boolean;
+  auto_update_models?: boolean;
+  minimal_model_params?: boolean;
+  account_priority?: number;
+  account_weight?: number;
+  accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
+  models?: string[];
 }): Promise<OkResponse> {
   const response = await request.post<OkResponse>(
     "/admin/custom-providers",
@@ -400,15 +413,15 @@ export async function createCustomProvider(payload: {
 }
 
 /**
- * 检测自定义渠道协议
+ * 快捷检测自定义渠道（粘贴文本自动解析 URL + API Key）
  * POST /admin/custom-providers/detect
  */
 export async function detectCustomProvider(
-  raw: Record<string, unknown>,
+  raw: string,
 ): Promise<Record<string, unknown>> {
   const response = await request.post<Record<string, unknown>>(
     "/admin/custom-providers/detect",
-    raw,
+    { raw },
   );
   return response.data;
 }
@@ -418,13 +431,25 @@ export async function detectCustomProvider(
  * POST /admin/custom-providers/upstream-models
  */
 export async function previewCustomProviderModels(payload: {
-  protocol: string;
+  protocol?: string;
   base_url: string;
   api_key?: string;
+  accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
 }): Promise<ProviderUpstreamModelsResponse> {
   const response = await request.post<ProviderUpstreamModelsResponse>(
     "/admin/custom-providers/upstream-models",
     payload,
+  );
+  return response.data;
+}
+
+/**
+ * 获取可用的内置渠道类型列表
+ * GET /admin/builtin-providers
+ */
+export async function getBuiltinProviders(): Promise<BuiltinProviderInfo[]> {
+  const response = await request.get<BuiltinProviderInfo[]>(
+    "/admin/builtin-providers",
   );
   return response.data;
 }

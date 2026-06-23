@@ -3621,7 +3621,7 @@ async function showCustomConfig(name) {
         <div class="form-group"><label>请求超时（秒）<span class="hint-tip" data-tip="上游请求的整体超时，含连接、读取与流式响应；默认 600s。">?</span></label><input id="ccTimeout" type="number" min="1" value="${cfg.timeout||600}"></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>最小模型适配参数<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options），适配精简 API 端点。">?</span></label><select id="ccMinimalModelParams"><option value="false" ${cfg.minimal_model_params!==true?'selected':''}>关闭</option><option value="true" ${cfg.minimal_model_params===true?'selected':''}>开启</option></select></div>
+        <div class="form-group"><label>兼容模式<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options、metadata），适配精简 API 端点。">?</span></label><select id="ccMinimalModelParams"><option value="false" ${cfg.minimal_model_params!==true?'selected':''}>关闭</option><option value="true" ${cfg.minimal_model_params===true?'selected':''}>开启</option></select></div>
         <div class="form-group"><label></label><span></span></div>
       </div>
     </div>
@@ -3707,7 +3707,7 @@ async function showBuiltinConfig(name) {
         <div class="form-group"><label>定时更新模型列表<span class="hint-tip" data-tip="开启后定时从上游拉取模型列表；关闭后仅使用已配置模型。">?</span></label><select id="bcAutoUpdateModels"><option value="false" ${cfg.auto_update_models!==true?'selected':''}>关闭</option><option value="true" ${cfg.auto_update_models===true?'selected':''}>开启</option></select></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>最小模型适配参数<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options），适配精简 API 端点。">?</span></label><select id="bcMinimalModelParams"><option value="false" ${cfg.minimal_model_params!==true?'selected':''}>关闭</option><option value="true" ${cfg.minimal_model_params===true?'selected':''}>开启</option></select></div>
+        <div class="form-group"><label>兼容模式<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options、metadata），适配精简 API 端点。">?</span></label><select id="bcMinimalModelParams"><option value="false" ${cfg.minimal_model_params!==true?'selected':''}>关闭</option><option value="true" ${cfg.minimal_model_params===true?'selected':''}>开启</option></select></div>
         <div class="form-group"><label>客户端伪装<span class="hint-tip" data-tip="为出向请求注入对应客户端的 User-Agent 等标识。">?</span></label><select id="bcClientPreset">${[['none','不伪装'],['claude-code','Claude Code'],['codex-cli','Codex CLI'],['cursor','Cursor'],['cline','Cline'],['roo-code','Roo Code'],['gemini-cli','Gemini CLI']].map(([v,l]) => `<option value="${v}" ${(cfg.client_preset||'none')===v?'selected':''}>${l}</option>`).join('')}</select></div>
       </div>
     </div>
@@ -7162,7 +7162,7 @@ async function renderCustomCreatePage() {
         <div class="form-group"><label>请求超时（秒）</label><input id="ccTimeout" type="number" min="1" value="600"></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>最小模型适配参数<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options），适配精简 API 端点。">?</span></label><select id="ccMinimalModelParams"><option value="false" selected>关闭</option><option value="true">开启</option></select></div>
+        <div class="form-group"><label>兼容模式<span class="hint-tip" data-tip="开启后仅传递必要参数（移除 tool_choice、auto_search、auto_thinking、stream_options、metadata），适配精简 API 端点。">?</span></label><select id="ccMinimalModelParams"><option value="false" selected>关闭</option><option value="true">开启</option></select></div>
         <div class="form-group"><label></label><span></span></div>
       </div>
     </div></div>

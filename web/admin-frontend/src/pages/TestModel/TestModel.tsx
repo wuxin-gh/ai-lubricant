@@ -4,8 +4,7 @@ import { getProviders } from '../../api/providers'
 import { getApiKeys } from '../../api/apiKeys'
 import { getModelMetadata } from '../../api/modelMetadata'
 import { getToken } from '../../api/client'
-import type { ApiKey, ProviderSummary } from '../../types/admin'
-import type { ModelMetadataEntry } from '../../api/modelMetadata'
+import type { ApiKey } from '../../types/admin'
 
 // ── 类型 ──────────────────────────────────────────────────────────────────
 

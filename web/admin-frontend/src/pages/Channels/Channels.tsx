@@ -11,6 +11,7 @@ import {
   deleteProviderModel,
   detectCustomProvider,
   getAccountDailyUsage,
+  getBuiltinProviders,
   getProviderAccounts,
   getProviderDetail,
   getProviderLimitPolicy,
@@ -30,8 +31,11 @@ import {
   updateProviderEnabled,
   updateProviderLimitPolicy,
 } from '../../api/providers'
+import { getProxies } from '../../api/proxyPool'
+import type { ProxyEntry } from '../../api/proxyPool'
 import type {
   AccountDailyUsageResponse,
+  BuiltinProviderInfo,
   ProviderAccount,
   ProviderAccountPayload,
   ProviderBaseConfig,
@@ -98,7 +102,7 @@ function formatProviderType(provider: ProviderSummary): string {
 
 type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'error' | 'disabled'
 type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'hhhl' | 'cloudflare' | 'other'
-type ProviderTab = 'basic' | 'config' | 'models' | 'limits' | 'accounts'
+type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts'
 
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
   if (!provider.enabled) return 'disabled'
@@ -113,7 +117,7 @@ function getStatusLabel(status: ProviderStatus): string {
   const map: Record<ProviderStatus, string> = {
     ok: '正常',
     requesting: '正在请求',
-    cooldown: '冷却',
+    cooldown: '冻结',
     error: '异常',
     disabled: '禁用',
   }
@@ -399,41 +403,6 @@ function StatusTag({
   )
 }
 
-function InfoTag({
-  label,
-  value,
-  tone = 'default',
-}: {
-  label: string
-  value: string | number
-  tone?: 'default' | 'green' | 'red' | 'yellow' | 'blue' | 'muted'
-}) {
-  const toneMap: Record<string, string> = {
-    default: 'var(--text)',
-    green: 'var(--green)',
-    red: 'var(--red)',
-    yellow: 'var(--yellow)',
-    blue: 'var(--blue)',
-    muted: 'var(--text2)',
-  }
-  return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '4px',
-        padding: '10px 12px',
-        background: 'var(--bg2)',
-        borderRadius: 'var(--radius)',
-        border: '1px solid var(--border)',
-      }}
-    >
-      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text2)' }}>{label}</span>
-      <span style={{ fontSize: '16px', fontWeight: 700, color: toneMap[tone] }}>{value}</span>
-    </div>
-  )
-}
-
 function SectionBlock({
   title,
   children,
@@ -503,8 +472,8 @@ function AccountsTab({
     setError(null)
     try {
       const [data, cfg] = await Promise.all([
-        getProviderAccounts(provider.name),
-        getProviderRawConfig(provider.name).catch(() => null),
+        getProviderAccounts(provider.id),
+        getProviderRawConfig(provider.id).catch(() => null),
       ])
       setAccounts(data)
       setRawConfig(cfg)
@@ -585,9 +554,9 @@ function AccountsTab({
         concurrent_limit: safeNumber(form.concurrent_limit),
       }
       if (editingUsername) {
-        await updateProviderAccount(provider.name, editingUsername, payload)
+        await updateProviderAccount(provider.id, editingUsername, payload)
       } else {
-        await addProviderAccount(provider.name, payload)
+        await addProviderAccount(provider.id, payload)
       }
       await loadAccounts()
       onRefresh?.()
@@ -602,7 +571,7 @@ function AccountsTab({
   const openUsage = async (username: string) => {
     setUsageModal({ username, usage: null, loading: true, error: null })
     try {
-      const usage = await getAccountDailyUsage(username, provider?.name)
+      const usage = await getAccountDailyUsage(username, provider?.id)
       setUsageModal({ username, usage, loading: false, error: null })
     } catch (err) {
       setUsageModal({ username, usage: null, loading: false, error: err instanceof Error ? err.message : '加载每日用量失败' })
@@ -656,7 +625,7 @@ function AccountsTab({
                   if (!provider) return
                   setSaving(true)
                   try {
-                    await checkProviderAccounts(provider.name)
+                    await checkProviderAccounts(provider.id)
                     await loadAccounts()
                     onRefresh?.()
                   } catch (err) {
@@ -680,7 +649,7 @@ function AccountsTab({
                     <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>用户名</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>开关</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>认证</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>冷却</th>
+                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>冻结</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>代理</th>
                     <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>优先级</th>
                     <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>权重</th>
@@ -709,7 +678,7 @@ function AccountsTab({
                             <StatusTag label={a.auth ? '已认证' : a.auth === false ? '未认证' : '待检查'} color={a.auth ? 'var(--green)' : a.auth === false ? 'var(--yellow)' : 'var(--text2)'} />
                           </td>
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <StatusTag label={a.cooldown ? '冷却中' : '正常'} color={a.cooldown ? 'var(--yellow)' : 'var(--green)'} />
+                            <StatusTag label={a.cooldown ? '冻结中' : '正常'} color={a.cooldown ? 'var(--yellow)' : 'var(--green)'} />
                           </td>
                           <td style={{ padding: '8px 12px', textAlign: 'center', color: 'var(--text2)', fontSize: '13px' }}>{proxyText}</td>
                           <td style={{ padding: '8px 12px', textAlign: 'right', color: 'var(--text2)' }}>{a.priority}</td>
@@ -719,16 +688,16 @@ function AccountsTab({
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
                             <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
                               <button onClick={() => startEdit(a)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>编辑</button>
-                              <button onClick={() => void updateProviderAccountSwitch(provider!.name, a.username, !a.switch).then(loadAccounts).then(() => onRefresh?.())} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>{a.switch ? '禁用' : '启用'}</button>
-                              <button onClick={() => void initProviderAccount(provider!.name, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>认证</button>
-                              <button onClick={() => void clearProviderAccountCooldown(provider!.name, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>解冻</button>
+                              <button onClick={() => void updateProviderAccountSwitch(provider!.id, a.username, !a.switch).then(loadAccounts).then(() => onRefresh?.())} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>{a.switch ? '禁用' : '启用'}</button>
+                              <button onClick={() => void initProviderAccount(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>认证</button>
+                              <button onClick={() => void clearProviderAccountCooldown(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>解冻</button>
                               <button onClick={() => void openUsage(a.username)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>用量</button>
                               <button
                                 onClick={async () => {
                                   if (!provider || !window.confirm(`确定删除账号 ${a.username} 吗？`)) return
                                   setSaving(true)
                                   try {
-                                    await deleteProviderAccount(provider.name, a.username)
+                                    await deleteProviderAccount(provider.id, a.username)
                                     await loadAccounts()
                                     onRefresh?.()
                                   } catch (err) {
@@ -772,7 +741,7 @@ function AccountsTab({
   )
 }
 
-function UnifiedProviderModal({
+export function UnifiedProviderModal({
   open,
   provider,
   initialTab = 'basic',
@@ -789,7 +758,6 @@ function UnifiedProviderModal({
 
   // data state
   const [detail, setDetail] = useState<ProviderBaseConfig | null>(null)
-  const [accounts, setAccounts] = useState<ProviderAccount[]>([])
   const [models, setModels] = useState<ProviderModelEntry[]>([])
   const [limitPolicy, setLimitPolicy] = useState<ProviderLimitPolicy | null>(null)
   const [loading, setLoading] = useState(false)
@@ -808,25 +776,22 @@ function UnifiedProviderModal({
   const [freezeRules, setFreezeRules] = useState<ProviderLimitFreezeRule[]>([])
   const [upstreamModels, setUpstreamModels] = useState<string[]>([])
   const [loadingUpstreamModels, setLoadingUpstreamModels] = useState(false)
-  const [upstreamFetchDone, setUpstreamFetchDone] = useState(false)
 
   const isCustom = provider?.custom_channel ?? false
+  const providerCategory = detail ? getProviderCategory(detail.builtin_type || '') : 0
+
+  const [limitPolicyLoading, setLimitPolicyLoading] = useState(false)
+  const [modelsLoading, setModelsLoading] = useState(false)
+  void limitPolicyLoading; void modelsLoading
 
   const loadData = useCallback(async () => {
     if (!provider) return
     setLoading(true)
     setError(null)
     try {
-      const [base, accList, providerModels, policy] = await Promise.all([
-        getProviderDetail(provider.name),
-        getProviderAccounts(provider.name).catch(() => []),
-        getProviderModels(provider.name).catch(() => []),
-        getProviderLimitPolicy(provider.name).catch(() => defaultLimitPolicy(provider.name)),
-      ])
+      const base = await getProviderDetail(provider.id)
       setDetail(base)
-      setAccounts(accList)
-      setModels(providerModels.length > 0 ? providerModels.map((item) => buildModelRow(item)) : base.models.map((m) => buildModelRow({ model_id: m, upstream_model_id: m } as ProviderModelEntry)))
-      setLimitPolicy(policy)
+      setModels(base.models.map((m) => buildModelRow({ model_id: m, upstream_model_id: m } as ProviderModelEntry)))
       // init edit state
       setEnabled(safeBoolean(base.enabled))
       setRemarkText(safeString(base.remark))
@@ -837,19 +802,33 @@ function UnifiedProviderModal({
       setHcEnabled(safeBoolean(hc?.enabled))
       setHcInterval(safeNumber(hc?.interval_minutes, 30))
       setHcTestModel(safeString(hc?.test_model))
-      setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
-      setFreezeRules(
-        Array.isArray(policy.freeze_policy?.rules)
-          ? policy.freeze_policy.rules.map((r) => ({
-              condition: (r.condition || 'status_code') as ProviderLimitFreezeRule['condition'],
-              key: safeString(r.key),
-              operator: (r.operator || '==') as ProviderLimitFreezeRule['operator'],
-              value: safeString(r.value),
-              freeze_mode: (r.freeze_mode || 'fixed_duration') as ProviderLimitFreezeRule['freeze_mode'],
-              freeze_seconds: safeNumber(r.freeze_seconds, 60),
-            }))
-          : []
-      )
+
+      // load models and policy independently
+      setModelsLoading(true)
+      setLimitPolicyLoading(true)
+      getProviderModels(provider.id)
+        .then((providerModels) => setModels(providerModels.length > 0 ? providerModels.map((item) => buildModelRow(item)) : base.models.map((m) => buildModelRow({ model_id: m, upstream_model_id: m } as ProviderModelEntry))))
+        .catch(() => {})
+        .finally(() => setModelsLoading(false))
+      getProviderLimitPolicy(provider.id)
+        .then((policy) => {
+          setLimitPolicy(policy)
+          setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
+          setFreezeRules(
+            Array.isArray(policy.freeze_policy?.rules)
+              ? policy.freeze_policy.rules.map((r) => ({
+                  condition: (r.condition || 'status_code') as ProviderLimitFreezeRule['condition'],
+                  key: safeString(r.key),
+                  operator: (r.operator || '==') as ProviderLimitFreezeRule['operator'],
+                  value: safeString(r.value),
+                  freeze_mode: (r.freeze_mode || 'fixed_duration') as ProviderLimitFreezeRule['freeze_mode'],
+                  freeze_seconds: safeNumber(r.freeze_seconds, 60),
+                }))
+              : []
+          )
+        })
+        .catch(() => setLimitPolicy(defaultLimitPolicy(provider.id)))
+        .finally(() => setLimitPolicyLoading(false))
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载详情失败')
     } finally {
@@ -863,7 +842,6 @@ function UnifiedProviderModal({
       void loadData()
     } else {
       setDetail(null)
-      setAccounts([])
       setModels([])
       setLimitPolicy(null)
       setError(null)
@@ -877,7 +855,6 @@ function UnifiedProviderModal({
       setFreezePolicyEnabled(true)
       setFreezeRules([])
       setUpstreamModels([])
-      setUpstreamFetchDone(false)
     }
   }, [open, initialTab, loadData])
 
@@ -887,7 +864,7 @@ function UnifiedProviderModal({
     setError(null)
     try {
       if (enabled !== provider.enabled) {
-        await updateProviderEnabled(provider.name, enabled)
+        await updateProviderEnabled(provider.id, enabled)
       }
 
       const customPayload: Record<string, unknown> = {
@@ -914,8 +891,8 @@ function UnifiedProviderModal({
         health_check: { enabled: hcEnabled, interval_minutes: hcInterval, test_model: hcTestModel || undefined },
       }
 
-      await updateProviderCustomConfig(provider.name, customPayload)
-      await updateProviderClearConversation(provider.name, clearConvEnabled, clearConvHours)
+      await updateProviderCustomConfig(provider.id, customPayload)
+      await updateProviderClearConversation(provider.id, clearConvEnabled, clearConvHours)
 
       const nextModels = models
         .map((model) => ({
@@ -928,7 +905,7 @@ function UnifiedProviderModal({
           extra_config: parseJsonObject(stringifyJson(model.extra_config ?? {}), {}),
         }))
         .filter((model) => model.upstream_model_id)
-      await replaceProviderModels(provider.name, nextModels)
+      await replaceProviderModels(provider.id, nextModels)
 
       const nextPolicy: ProviderLimitPolicy = {
         ...limitPolicy,
@@ -943,7 +920,7 @@ function UnifiedProviderModal({
           rules: freezeRules,
         },
       }
-      await updateProviderLimitPolicy(provider.name, nextPolicy)
+      await updateProviderLimitPolicy(provider.id, nextPolicy)
 
       onRefresh?.()
       onClose()
@@ -957,14 +934,15 @@ function UnifiedProviderModal({
   const handleFetchUpstreamModels = async () => {
     if (!provider) return
     setLoadingUpstreamModels(true)
-    setUpstreamFetchDone(false)
     try {
-      const data = await getProviderUpstreamModels(provider.name)
+      const data = await getProviderUpstreamModels(provider.id)
       const list = Array.isArray(data.models) ? data.models.map(getModelDisplayName) : []
       setUpstreamModels(list)
-      setUpstreamFetchDone(true)
+      if (list.length === 0) {
+        window.alert('上游返回了 0 个模型')
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '拉取上游模型失败')
+      window.alert(err instanceof Error ? err.message : '拉取上游模型失败')
     } finally {
       setLoadingUpstreamModels(false)
     }
@@ -974,8 +952,8 @@ function UnifiedProviderModal({
     if (!provider) return
     setSaving(true)
     try {
-      await refreshProviderModels(provider.name)
-      const nextModels = await getProviderModels(provider.name)
+      await refreshProviderModels(provider.id)
+      const nextModels = await getProviderModels(provider.id)
       setModels(nextModels.map((item) => buildModelRow(item)))
       onRefresh?.()
     } catch (err) {
@@ -989,7 +967,7 @@ function UnifiedProviderModal({
     if (!provider) return
     setSaving(true)
     try {
-      await runProviderHealthCheck(provider.name)
+      await runProviderHealthCheck(provider.id)
       window.alert('已触发健康检查，请稍后刷新查看认证状态')
     } catch (err) {
       setError(err instanceof Error ? err.message : '健康检查失败')
@@ -1004,13 +982,13 @@ function UnifiedProviderModal({
 
   const tabs: Array<{ key: ProviderTab; label: string }> = [
     { key: 'basic', label: '基础配置' },
-    { key: 'config', label: '渠道配置' },
+    ...(isCustom ? [{ key: 'config' as ProviderTab, label: '协议' }] : []),
     { key: 'models', label: '模型列表' },
     { key: 'limits', label: '冻结策略' },
     { key: 'accounts', label: '账号管理' },
   ]
 
-  const title = provider ? `${provider.remark || provider.name}` : '渠道'
+  const title = provider ? `${provider.remark}` : '渠道'
 
   return (
     <Modal open={open} title={`${title} - ${tabs.find((t) => t.key === activeTab)?.label ?? ''}`} onClose={onClose} maxWidth={1180}>
@@ -1035,7 +1013,7 @@ function UnifiedProviderModal({
 
         {loading ? (
           <div style={{ color: 'var(--text2)', padding: '24px 0', fontSize: '14px' }}>正在加载...</div>
-        ) : !detail || !limitPolicy ? (
+        ) : !detail ? (
           <div style={{ color: 'var(--red)', padding: '16px 0' }}>
             <div style={{ fontSize: '14px' }}>{error || '数据不可用'}</div>
             <button onClick={() => void loadData()} style={{ ...btnGhost, marginTop: '12px' }}>重试</button>
@@ -1046,17 +1024,43 @@ function UnifiedProviderModal({
             {activeTab === 'basic' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                 <SectionBlock title="基础配置">
-                  <div style={grid2Style}>
-                    <InfoTag label="名称" value={detail.name} />
-                    <div>
-                      <label style={labelStyle}>备注</label>
-                      <input value={remarkText} onChange={(e) => setRemarkText(e.target.value)} style={inputStyle} />
-                    </div>
+                  <div>
+                    <label style={labelStyle}>渠道名称</label>
+                    <input value={remarkText} onChange={(e) => setRemarkText(e.target.value)} placeholder="给渠道起个名字" style={inputStyle} />
                   </div>
                   <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '4px' }}>
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用渠道</span>
                     <button onClick={() => setEnabled((v) => !v)} style={{ ...btnPrimary, background: enabled ? 'var(--green)' : 'var(--text2)', borderColor: enabled ? 'var(--green)' : 'var(--text2)' }}>{enabled ? '已启用' : '已禁用'}</button>
                   </div>
+                </SectionBlock>
+
+                <SectionBlock title="默认账号配置">
+                  <div style={grid2Style}>
+                    <div>
+                      <label style={labelStyle}>账号优先级</label>
+                      <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>账号权重</label>
+                      <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                  </div>
+                  {providerCategory !== 2 && (
+                    <div style={{ ...grid2Style, marginTop: '12px' }}>
+                      <div>
+                        <label style={labelStyle}>客户端伪装</label>
+                        <select value={safeString(detail.client_preset) || 'none'} onChange={(e) => setDetail((prev) => prev ? { ...prev, client_preset: e.target.value } : prev)} style={selectStyle}>
+                          {CLIENT_PRESET_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>最小模型适配</span>
+                        <button onClick={() => setDetail((prev) => prev ? { ...prev, minimal_model_params: !prev.minimal_model_params } : prev)} style={{ ...btnPrimary, background: detail.minimal_model_params ? 'var(--green)' : 'var(--text2)', borderColor: detail.minimal_model_params ? 'var(--green)' : 'var(--text2)' }}>{detail.minimal_model_params ? '开' : '关'}</button>
+                      </div>
+                    </div>
+                  )}
                 </SectionBlock>
 
                 <SectionBlock title="健康检查" action={<button onClick={handleHealthCheck} disabled={saving} style={btnGhost}>立即执行</button>}>
@@ -1096,15 +1100,15 @@ function UnifiedProviderModal({
             {/* 渠道配置 */}
             {activeTab === 'config' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                <SectionBlock title="协议配置">
+                <SectionBlock title={providerCategory > 0 ? '渠道配置（协议类参数只读）' : '协议配置'}>
                   <div style={grid2Style}>
                     <div>
                       <label style={labelStyle}>上游地址</label>
-                      <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} />
+                      <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} disabled={providerCategory > 0} />
                     </div>
                     <div>
                       <label style={labelStyle}>协议</label>
-                      <select value={safeString(detail.protocol) || 'openai'} onChange={(e) => setDetail((prev) => prev ? { ...prev, protocol: e.target.value } : prev)} style={selectStyle}>
+                      <select value={safeString(detail.protocol) || 'openai'} onChange={(e) => setDetail((prev) => prev ? { ...prev, protocol: e.target.value } : prev)} style={selectStyle} disabled={providerCategory > 0}>
                         {PROTOCOL_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>{opt.label}</option>
                         ))}
@@ -1117,39 +1121,33 @@ function UnifiedProviderModal({
                       <label style={labelStyle}>超时（秒）</label>
                       <input type="number" value={String(detail.timeout ?? 600)} onChange={(e) => setDetail((prev) => prev ? { ...prev, timeout: e.target.value === '' ? 600 : Number(e.target.value) } : prev)} style={inputStyle} />
                     </div>
-                    <div>
-                      <label style={labelStyle}>聊天路径</label>
-                      <input value={safeString(detail.chat_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, chat_path: e.target.value } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>模型列表路径</label>
-                      <input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>图片生成路径</label>
-                      <input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>视频生成路径</label>
-                      <input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>客户端预设</label>
-                      <input value={safeString(detail.client_preset)} onChange={(e) => setDetail((prev) => prev ? { ...prev, client_preset: e.target.value } : prev)} style={inputStyle} />
-                    </div>
                   </div>
-                </SectionBlock>
-                <SectionBlock title="默认账号配置">
-                  <div style={grid2Style}>
-                    <div>
-                      <label style={labelStyle}>账号优先级</label>
-                      <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>账号权重</label>
-                      <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
-                    </div>
-                  </div>
+                  {providerCategory === 0 && (
+                    <>
+                      <div style={grid2Style}>
+                        <div>
+                          <label style={labelStyle}>聊天路径</label>
+                          <input value={safeString(detail.chat_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, chat_path: e.target.value } : prev)} style={inputStyle} />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>模型列表路径</label>
+                          <input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>图片生成路径</label>
+                          <input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>视频生成路径</label>
+                          <input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} />
+                        </div>
+                      </div>
+                      <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '4px' }}>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
+                        <button onClick={() => setDetail((prev) => prev ? { ...prev, upstream_stream: !prev.upstream_stream } : prev)} style={{ ...btnPrimary, background: detail.upstream_stream ? 'var(--green)' : 'var(--text2)', borderColor: detail.upstream_stream ? 'var(--green)' : 'var(--text2)' }}>{detail.upstream_stream ? '开' : '关'}</button>
+                      </div>
+                    </>
+                  )}
                 </SectionBlock>
               </div>
             )}
@@ -1162,11 +1160,12 @@ function UnifiedProviderModal({
                   <button onClick={() => void handleFetchUpstreamModels()} disabled={loadingUpstreamModels} style={btnGhost}>{loadingUpstreamModels ? '拉取中...' : '获取上游模型'}</button>
                   <button onClick={() => void handleRefreshModels()} disabled={saving} style={btnGhost}>刷新并重载</button>
                   <button onClick={() => setModels([])} disabled={saving} style={btnDanger}>清空列表</button>
-                  <span style={{ fontSize: '13px', color: 'var(--text2)', marginLeft: 'auto' }}>共 {models.length} 个模型</span>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', marginLeft: 'auto' }}>
+                    <input type="checkbox" checked={!!detail.auto_update_models} onChange={(e) => setDetail((prev) => prev ? { ...prev, auto_update_models: e.target.checked } : prev)} />
+                    定时更新
+                  </label>
+                  <span style={{ fontSize: '13px', color: 'var(--text2)' }}>共 {models.length} 个模型</span>
                 </div>
-                {upstreamFetchDone && upstreamModels.length === 0 && (
-                  <div style={{ fontSize: '13px', color: 'var(--yellow)', padding: '8px 12px', background: 'rgba(251, 191, 36, 0.1)', borderRadius: 'var(--radius)' }}>上游返回了 0 个模型</div>
-                )}
                 {upstreamModels.length > 0 && (
                   <div style={{ ...panelStyle, display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '120px', overflow: 'auto' }}>
                     {upstreamModels.map((item) => (
@@ -1208,7 +1207,7 @@ function UnifiedProviderModal({
                                   return
                                 }
                                 try {
-                                  await deleteProviderModel(provider.name, safeString(model.upstream_model_id).trim())
+                                  await deleteProviderModel(provider.id, safeString(model.upstream_model_id).trim())
                                   setModels((prev) => prev.filter((_, i) => i !== index))
                                 } catch (err) {
                                   setError(err instanceof Error ? err.message : '删除模型失败')
@@ -1228,7 +1227,7 @@ function UnifiedProviderModal({
             )}
 
             {/* 限制策略 */}
-            {activeTab === 'limits' && (
+            {activeTab === 'limits' && limitPolicy && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                 <SectionBlock title="速率限制">
                   <div style={grid2Style}>
@@ -1339,83 +1338,326 @@ function UnifiedProviderModal({
 
 const PROTOCOL_OPTIONS = [
   { value: 'openai', label: 'OpenAI' },
-  { value: 'qwen', label: 'Qwen' },
-  { value: 'hhhl', label: 'HHHL' },
-  { value: 'cloudflare', label: 'Cloudflare' },
-  { value: 'gemini', label: 'Gemini' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'responses', label: 'Responses' },
 ]
 
-function CreateCustomProviderModal({
+const CLIENT_PRESET_OPTIONS = [
+  { value: 'none', label: '无 (none)' },
+  { value: 'claude-code', label: 'Claude Code' },
+  { value: 'codex-cli', label: 'Codex CLI' },
+  { value: 'opencode', label: 'OpenCode' },
+  { value: 'cursor', label: 'Cursor' },
+  { value: 'cline', label: 'Cline' },
+  { value: 'roo-code', label: 'Roo Code' },
+  { value: 'gemini-cli', label: 'Gemini CLI' },
+]
+
+// category: 1 = CustomProvider 继承（可改超时/定时更新/客户端伪装/兼容模式）
+// category: 2 = BaseProvider 直接继承（可改超时/定时更新）
+const BUILTIN_TYPE_OPTIONS = [
+  { value: '', label: '自定义', category: 0 },
+  { value: 'hhhl', label: 'HHHL', category: 1 },
+  { value: 'kimi-ai', label: 'Kimi AI', category: 1 },
+  { value: 'cloudflare', label: 'Cloudflare Workers AI', category: 1 },
+  { value: 'edgeone-ai', label: 'EdgeOne AI', category: 1 },
+  { value: 'copilot', label: 'GitHub Copilot', category: 1 },
+  { value: 'codex', label: 'OpenAI Codex', category: 1 },
+  { value: 'qwen', label: '通义千问', category: 2 },
+  { value: 'xiaomi', label: '小米 AI', category: 2 },
+  { value: 'eaichat', label: '中国电信 EAI', category: 2 },
+  { value: 'jiekou', label: 'Jiekou AI', category: 2 },
+  { value: 'zenmux', label: 'Zenmux AI', category: 2 },
+  { value: 'puter', label: 'Puter AI', category: 2 },
+  { value: 'gemini', label: 'Google Gemini', category: 2 },
+  { value: 'tabbit', label: 'Tabbit AI', category: 2 },
+  { value: 'mimocode-free', label: 'MiMoCode Free', category: 2 },
+]
+
+// 判断渠道类别：0=自定义，1=CustomProvider继承，2=BaseProvider继承
+function getProviderCategory(builtinType: string): number {
+  if (!builtinType) return 0
+  return BUILTIN_TYPE_OPTIONS.find((o) => o.value === builtinType)?.category ?? 0
+}
+
+// 下拉菜单图标
+const BUILTIN_ICONS: Record<string, React.ReactNode> = {
+  'hhhl': <><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></>,
+  'kimi-ai': <><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></>,
+  'cloudflare': <><path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z"/></>,
+  'edgeone-ai': <><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></>,
+  'mimocode-free': <><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></>,
+  'copilot': <><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></>,
+  'codex': <><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></>,
+  'qwen': <><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></>,
+  'xiaomi': <><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></>,
+  'gemini': <><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></>,
+  '__default': <><rect x="2" y="2" width="20" height="20" rx="3"/><path d="M7 7h10M7 12h10M7 17h6"/></>,
+}
+const BUILTIN_COLORS: Record<string, string> = {
+  'hhhl': '#f43f5e',
+  'kimi-ai': '#3b82f6',
+  'cloudflare': '#f59e0b',
+  'edgeone-ai': '#06b6d4',
+  'mimocode-free': '#8b5cf6',
+  'copilot': '#10b981',
+  'codex': '#10b981',
+  'qwen': '#ec4899',
+  'xiaomi': '#f97316',
+  'gemini': '#a78bfa',
+}
+
+// 下拉菜单项组件
+function DropdownItem({ icon, label, color, badge, onClick }: {
+  icon: React.ReactNode
+  label: string
+  color: string
+  badge?: string
+  onClick: () => void
+}) {
+  const [hovered, setHovered] = useState(false)
+  return (
+    <div
+      onClick={onClick}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        padding: '7px 12px',
+        cursor: 'pointer',
+        fontSize: '13px',
+        color: 'var(--text)',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '10px',
+        background: hovered ? 'var(--bg2, #f5f5f5)' : 'transparent',
+        transition: 'background 0.1s',
+      }}
+    >
+      <span style={{ width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">{icon}</svg>
+      </span>
+      <span style={{ flex: 1 }}>{label}</span>
+      {badge && <span style={{ fontSize: '11px', color: 'var(--text2)', background: 'var(--bg2)', padding: '1px 6px', borderRadius: '10px' }}>{badge}</span>}
+    </div>
+  )
+}
+
+// ==================== 快捷添加弹窗 ====================
+
+function QuickAddModal({
   open,
   onClose,
-  onCreated,
+  onDetected,
 }: {
   open: boolean
   onClose: () => void
-  onCreated: () => void
+  onDetected: (preset: { base_url: string; accounts: Array<{ api_key?: string; password?: string; username?: string }>; remark: string }) => void
 }) {
-  const [form, setForm] = useState({
-    name: '',
-    remark: '',
-    protocol: 'openai',
-    base_url: '',
-    api_key: '',
-  })
-  const [saving, setSaving] = useState(false)
+  const [raw, setRaw] = useState('')
   const [detecting, setDetecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const [previewModels, setPreviewModels] = useState<string[]>([])
-  const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
-  const [loadingPreview, setLoadingPreview] = useState(false)
-
   useEffect(() => {
     if (!open) {
-      setForm({ name: '', remark: '', protocol: 'openai', base_url: '', api_key: '' })
-      setError(null)
-      setSaving(false)
+      setRaw('')
       setDetecting(false)
-      setPreviewModels([])
-      setSelectedModels(new Set())
-      setLoadingPreview(false)
+      setError(null)
     }
   }, [open])
 
   const handleDetect = async () => {
-    if (!form.base_url.trim()) return
+    if (!raw.trim()) return
     setDetecting(true)
     setError(null)
     try {
-      const result = await detectCustomProvider({ base_url: form.base_url.trim() })
-      const detected = safeString(result.protocol || result.type).toLowerCase()
-      if (detected && PROTOCOL_OPTIONS.some((opt) => opt.value === detected)) {
-        setForm((prev) => ({ ...prev, protocol: detected }))
+      const result = await detectCustomProvider(raw.trim())
+      const duplicates = result.duplicate_providers as Array<Record<string, string>> | undefined
+      if (duplicates && duplicates.length > 0) {
+        setError(`已存在相同地址的渠道: ${duplicates.map((d) => d.remark || d.name).join(', ')}`)
+        return
       }
+      onDetected({
+        base_url: String(result.base_url || ''),
+        accounts: (result.accounts as Array<Record<string, string>> || []).map((a) => ({
+          api_key: a.password || a.api_key || a.key,
+          username: a.username,
+        })),
+        remark: String(result.remark || ''),
+      })
+      onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '检测协议失败')
+      setError(err instanceof Error ? err.message : '识别失败')
     } finally {
       setDetecting(false)
     }
   }
 
+  return (
+    <Modal open={open} title="快捷添加" onClose={onClose} maxWidth={720}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div style={{ fontSize: '13px', color: 'var(--text2)', lineHeight: 1.6 }}>
+          粘贴上游地址和 API Key，自动识别并创建渠道。支持以下格式：
+          <div style={{ marginTop: '6px', padding: '8px 12px', background: 'var(--bg2)', borderRadius: 'var(--radius)', fontFamily: 'var(--fontM)', fontSize: '12px', whiteSpace: 'pre-wrap' }}>
+{`• URL + API Key（每行一个）
+   https://api.example.com
+   sk-xxx
+   sk-yyy
+
+• JSON 对象
+   {"url":"https://...","key":"sk-..."}
+
+• JSON 数组（批量导入）
+   [{"url":"https://...","key":"sk-..."}]`}
+          </div>
+        </div>
+        <div>
+          <textarea
+            value={raw}
+            onChange={(e) => setRaw(e.target.value)}
+            placeholder={'https://api.example.com\nsk-xxx\nsk-yyy'}
+            style={{ ...inputStyle, minHeight: '120px', resize: 'vertical', fontFamily: 'var(--fontM)', fontSize: '13px' }}
+          />
+        </div>
+        {error && (
+          <div style={{ padding: '10px 14px', background: 'rgba(251, 113, 133, 0.1)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--red)' }}>
+            {error}
+          </div>
+        )}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+          <button onClick={onClose} disabled={detecting} style={btnGhost}>取消</button>
+          <button onClick={() => void handleDetect()} disabled={detecting || !raw.trim()} style={btnPrimary}>
+            {detecting ? '识别中...' : '识别'}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function CreateCustomProviderModal({
+  open,
+  onClose,
+  onCreated,
+  initialBuiltinType = '',
+  presetData,
+}: {
+  open: boolean
+  onClose: () => void
+  onCreated: () => void
+  initialBuiltinType?: string
+  presetData?: { base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; upstream_stream?: boolean; auto_update_models?: boolean; minimal_model_params?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null
+}) {
+  const category = getProviderCategory(initialBuiltinType)
+  const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)?.label || initialBuiltinType
+
+  type CreateAccount = { api_key: string; proxy: string; priority: number; weight: number }
+  const emptyAccount = (): CreateAccount => ({ api_key: '', proxy: '', priority: 0, weight: 1 })
+
+  const [form, setForm] = useState({
+    remark: '',
+    protocol: 'openai',
+    base_url: '',
+    chat_path: '',
+    models_path: '/v1/models',
+    image_path: '',
+    video_path: '',
+    timeout: 600,
+    client_preset: 'none',
+    upstream_stream: true,
+    auto_update_models: true,
+    minimal_model_params: false,
+    account_priority: 0,
+    account_weight: 0,
+  })
+  const [accounts, setAccounts] = useState<CreateAccount[]>([emptyAccount()])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [previewModels, setPreviewModels] = useState<string[]>([])
+  const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
+  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [proxies, setProxies] = useState<ProxyEntry[]>([])
+
+  const defaultForm = {
+    remark: '', protocol: 'openai', base_url: '',
+    chat_path: '', models_path: '/v1/models', image_path: '', video_path: '',
+    timeout: 600, client_preset: 'none', upstream_stream: true, auto_update_models: true,
+    minimal_model_params: false, account_priority: 0, account_weight: 0,
+  }
+
+  useEffect(() => {
+    if (!open) {
+      setForm(defaultForm)
+      setAccounts([emptyAccount()])
+      setError(null)
+      setSaving(false)
+      setPreviewModels([])
+      setSelectedModels(new Set())
+      setLoadingPreview(false)
+      setShowAdvanced(false)
+    } else if (presetData) {
+      setForm({
+        ...defaultForm,
+        remark: presetData.remark || '',
+        base_url: presetData.base_url || '',
+        protocol: presetData.protocol || 'openai',
+        chat_path: presetData.chat_path || '',
+        models_path: presetData.models_path || '/v1/models',
+        image_path: presetData.image_path || '',
+        video_path: presetData.video_path || '',
+        timeout: presetData.timeout ?? 600,
+        client_preset: presetData.client_preset || 'none',
+        upstream_stream: presetData.upstream_stream ?? true,
+        auto_update_models: presetData.auto_update_models ?? true,
+        minimal_model_params: presetData.minimal_model_params ?? false,
+        account_priority: presetData.account_priority ?? 0,
+        account_weight: presetData.account_weight ?? 0,
+      })
+      setAccounts(presetData.accounts?.map((a) => ({ api_key: a.api_key || '', proxy: '', priority: 0, weight: 1 })) || [emptyAccount()])
+      setSelectedModels(new Set(presetData.models || []))
+      setPreviewModels(presetData.models || [])
+    } else if (initialBuiltinType) {
+      const opt = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)
+      if (opt) {
+        setForm({ ...defaultForm, remark: opt.label || initialBuiltinType })
+      }
+    }
+  }, [open])
+
+  // 加载代理池列表
+  useEffect(() => {
+    if (open) {
+      getProxies().then(setProxies).catch(() => setProxies([]))
+    }
+  }, [open])
+
+  const updateForm = (patch: Partial<typeof form>) => setForm((p) => ({ ...p, ...patch }))
+
+  const toggleStyle = (active: boolean): React.CSSProperties => ({
+    ...btnPrimary,
+    background: active ? 'var(--green)' : 'var(--text2)',
+    borderColor: active ? 'var(--green)' : 'var(--text2)',
+    padding: '5px 12px',
+  })
+
   const handleFetchModels = async () => {
     if (!form.base_url.trim() || !form.protocol) return
+    const firstKey = accounts.find((a) => a.api_key.trim())?.api_key.trim()
     setLoadingPreview(true)
     setError(null)
     try {
       const data = await previewCustomProviderModels({
         protocol: form.protocol,
         base_url: form.base_url.trim(),
-        api_key: form.api_key.trim() || undefined,
+        accounts: firstKey ? [{ api_key: firstKey }] : [],
       })
       const list = Array.isArray(data.models)
-        ? data.models.map((m) => (typeof m === 'string' ? m : safeString(m.upstream_model_id || m.model_id || m.id || m.name)))
-          .filter(Boolean)
+        ? data.models.map((m) => (typeof m === 'string' ? m : safeString(m.upstream_model_id || m.model_id || m.id || m.name))).filter(Boolean)
         : []
       setPreviewModels(list)
       setSelectedModels(new Set(list))
     } catch (err) {
-      setError(err instanceof Error ? err.message : '拉取上游模型失败')
+      window.alert(err instanceof Error ? err.message : '拉取上游模型失败')
     } finally {
       setLoadingPreview(false)
     }
@@ -1431,19 +1673,41 @@ function CreateCustomProviderModal({
   }
 
   const handleSave = async () => {
-    if (!form.name.trim() || !form.base_url.trim()) {
-      setError('渠道名称和上游地址不能为空')
+    if (!form.remark.trim()) {
+      setError('渠道名称不能为空')
+      return
+    }
+    // 自定义渠道需要 base_url
+    if (category === 0 && !form.base_url.trim()) {
+      setError('上游地址不能为空')
       return
     }
     setSaving(true)
     setError(null)
     try {
       await createCustomProvider({
-        name: form.name.trim(),
-        remark: form.remark.trim() || undefined,
-        protocol: form.protocol,
-        base_url: form.base_url.trim(),
-        accounts: form.api_key.trim() ? [{ api_key: form.api_key.trim() }] : [],
+        builtin_type: initialBuiltinType || undefined,
+        remark: form.remark.trim(),
+        ...(category === 0 ? {
+          protocol: form.protocol,
+          base_url: form.base_url.trim(),
+          chat_path: form.chat_path.trim() || undefined,
+          models_path: form.models_path.trim() || undefined,
+          image_path: form.image_path.trim() || undefined,
+          video_path: form.video_path.trim() || undefined,
+          upstream_stream: form.upstream_stream,
+        } : {}),
+        timeout: form.timeout,
+        auto_update_models: form.auto_update_models,
+        ...(category !== 2 ? { client_preset: form.client_preset, minimal_model_params: form.minimal_model_params } : {}),
+        account_priority: form.account_priority,
+        account_weight: form.account_weight,
+        accounts: accounts.filter((a) => a.api_key.trim()).map((a) => ({
+          api_key: a.api_key.trim(),
+          ...(a.proxy.trim() ? { proxy: a.proxy.trim() } : {}),
+          priority: a.priority,
+          weight: a.weight,
+        })),
         models: Array.from(selectedModels),
       })
       await onCreated()
@@ -1455,53 +1719,187 @@ function CreateCustomProviderModal({
     }
   }
 
+  const modalTitle = category > 0 ? `新增渠道 · ${builtinLabel}` : '新增渠道'
+
   return (
-    <Modal open={open} title="新增自定义渠道" onClose={onClose} maxWidth={720}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div style={grid2Style}>
+    <Modal open={open} title={modalTitle} onClose={onClose} maxWidth={900}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+
+        {/* 基础配置 */}
+        <SectionBlock title="基础配置">
           <div>
             <label style={labelStyle}>渠道名称 *</label>
-            <input value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} placeholder="例如 my-openai" style={inputStyle} />
+            <input value={form.remark} onChange={(e) => updateForm({ remark: e.target.value })} placeholder="给渠道起个名字" style={inputStyle} />
           </div>
-          <div>
-            <label style={labelStyle}>备注</label>
-            <input value={form.remark} onChange={(e) => setForm((p) => ({ ...p, remark: e.target.value }))} placeholder="可选备注" style={inputStyle} />
-          </div>
-        </div>
+        </SectionBlock>
 
-        <div style={grid2Style}>
-          <div>
-            <label style={labelStyle}>协议 *</label>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <select value={form.protocol} onChange={(e) => setForm((p) => ({ ...p, protocol: e.target.value }))} style={{ ...selectStyle, flex: 1 }}>
-                {PROTOCOL_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-              </select>
-              <button onClick={() => void handleDetect()} disabled={detecting || !form.base_url.trim()} style={{ ...btnGhost, whiteSpace: 'nowrap' }}>
-                {detecting ? '检测中...' : '自动检测'}
-              </button>
+        {/* 账号管理 */}
+        <SectionBlock title="账号管理" action={
+          <button onClick={() => setAccounts((prev) => [...prev, emptyAccount()])} style={btnGhost}>添加账号</button>
+        }>
+          {accounts.length === 0 ? (
+            <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>点击「添加账号」添加 API Key</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {accounts.map((acc, idx) => (
+                <div key={idx} style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text2)' }}>账号 {idx + 1}</span>
+                    <button onClick={() => setAccounts((prev) => prev.filter((_, i) => i !== idx))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px', color: 'var(--red)' }}>删除</button>
+                  </div>
+                  <div style={grid2Style}>
+                    <div>
+                      <label style={labelStyle}>API Key / 密码</label>
+                      <input
+                        value={acc.api_key}
+                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, api_key: e.target.value } : a))}
+                        placeholder="sk-..."
+                        type="password"
+                        style={inputStyle}
+                      />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>代理</label>
+                      <select
+                        value={acc.proxy}
+                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, proxy: e.target.value } : a))}
+                        style={selectStyle}
+                      >
+                        <option value="">不使用代理</option>
+                        {proxies.map((proxy) => (
+                          <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.id}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label style={labelStyle}>优先级</label>
+                      <input
+                        type="number"
+                        value={String(acc.priority)}
+                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, priority: Number(e.target.value) || 0 } : a))}
+                        style={inputStyle}
+                      />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>权重</label>
+                      <input
+                        type="number"
+                        value={String(acc.weight)}
+                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, weight: Number(e.target.value) || 1 } : a))}
+                        style={inputStyle}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionBlock>
+
+        {/* 渠道配置 — 自定义渠道显示完整字段，内置渠道只显示可修改字段 */}
+        <SectionBlock title="渠道配置">
+          {category === 0 ? (
+            <>
+              <div style={grid2Style}>
+                <div>
+                  <label style={labelStyle}>上游地址 *</label>
+                  <input value={form.base_url} onChange={(e) => updateForm({ base_url: e.target.value })} placeholder="https://api.openai.com" style={inputStyle} />
+                </div>
+                <div>
+                  <label style={labelStyle}>协议</label>
+                  <select value={form.protocol} onChange={(e) => updateForm({ protocol: e.target.value })} style={selectStyle}>
+                    {PROTOCOL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={labelStyle}>超时（秒）</label>
+                  <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={labelStyle}>客户端伪装</label>
+                  <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
+                    {CLIENT_PRESET_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div onClick={() => setShowAdvanced((v) => !v)} style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--blue)', marginTop: '4px', userSelect: 'none' }}>
+                {showAdvanced ? '▾ 收起路径配置' : '▸ 路径配置'}
+              </div>
+              {showAdvanced && (
+                <div style={grid2Style}>
+                  <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                  <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
+                  <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                  <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                </div>
+              )}
+              <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
+                <button onClick={() => updateForm({ upstream_stream: !form.upstream_stream })} style={toggleStyle(form.upstream_stream)}>{form.upstream_stream ? '开' : '关'}</button>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)', marginLeft: '12px' }}>兼容模式</span>
+                <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={grid2Style}>
+                <div>
+                  <label style={labelStyle}>超时（秒）</label>
+                  <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
+                </div>
+                {category === 1 && (
+                  <div>
+                    <label style={labelStyle}>客户端伪装</label>
+                    <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
+                      {CLIENT_PRESET_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+              {category === 1 && (
+                <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
+                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>兼容模式</span>
+                  <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
+                </div>
+              )}
+            </>
+          )}
+        </SectionBlock>
+
+        {/* 默认账号配置 */}
+        <SectionBlock title="默认账号配置">
+          <div style={grid2Style}>
+            <div>
+              <label style={labelStyle}>账号优先级</label>
+              <input type="number" value={String(form.account_priority)} onChange={(e) => updateForm({ account_priority: Number(e.target.value) || 0 })} style={inputStyle} />
+            </div>
+            <div>
+              <label style={labelStyle}>账号权重</label>
+              <input type="number" value={String(form.account_weight)} onChange={(e) => updateForm({ account_weight: Number(e.target.value) || 0 })} style={inputStyle} />
             </div>
           </div>
-        </div>
+        </SectionBlock>
 
-        <div>
-          <label style={labelStyle}>上游地址 (base_url) *</label>
-          <input value={form.base_url} onChange={(e) => setForm((p) => ({ ...p, base_url: e.target.value }))} placeholder="https://api.openai.com" style={inputStyle} />
-        </div>
-
-        <div>
-          <label style={labelStyle}>初始账号 API Key</label>
-          <input value={form.api_key} onChange={(e) => setForm((p) => ({ ...p, api_key: e.target.value }))} placeholder="sk-..." type="password" style={inputStyle} />
-        </div>
-
-        <SectionBlock title="模型选择" action={
-          <button onClick={() => void handleFetchModels()} disabled={loadingPreview || !form.base_url.trim()} style={btnGhost}>
-            {loadingPreview ? '拉取中...' : '拉取上游模型'}
-          </button>
+        {/* 模型列表 */}
+        <SectionBlock title="模型列表" action={
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={form.auto_update_models} onChange={(e) => updateForm({ auto_update_models: e.target.checked })} />
+              定时更新
+            </label>
+            <button onClick={() => void handleFetchModels()} disabled={loadingPreview || !form.base_url.trim()} style={btnGhost}>
+              {loadingPreview ? '拉取中...' : '拉取上游模型'}
+            </button>
+          </div>
         }>
           {previewModels.length > 0 ? (
-            <div style={{ ...panelStyle, maxHeight: '280px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ ...panelStyle, maxHeight: '260px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <div style={{ display: 'flex', gap: '8px', marginBottom: '6px', fontSize: '12px', color: 'var(--text2)' }}>
                 <button onClick={() => setSelectedModels(new Set(previewModels))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全选</button>
                 <button onClick={() => setSelectedModels(new Set())} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全不选</button>
@@ -1525,7 +1923,7 @@ function CreateCustomProviderModal({
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
           <button onClick={onClose} disabled={saving} style={btnGhost}>取消</button>
-          <button onClick={() => void handleSave()} disabled={saving || !form.name.trim() || !form.base_url.trim()} style={btnPrimary}>{saving ? '创建中...' : '创建渠道'}</button>
+          <button onClick={() => void handleSave()} disabled={saving || !form.remark.trim()} style={btnPrimary}>{saving ? '创建中...' : '创建渠道'}</button>
         </div>
       </div>
     </Modal>
@@ -1538,21 +1936,23 @@ function ProviderCard({
   onToggle,
   onDelete,
   onDetail,
+  onCopy,
 }: {
   provider: ProviderSummary
   isLoading: boolean
-  onToggle: (name: string, enabled: boolean) => void
-  onDelete: (name: string) => void
+  onToggle: (id: string, enabled: boolean) => void
+  onDelete: (id: string) => void
   onDetail: (provider: ProviderSummary) => void
+  onCopy: (provider: ProviderSummary) => void
 }) {
   const status = getProviderStatus(provider)
   const statusColor = getStatusColor(status)
-  const title = provider.remark || provider.name
+  const title = provider.remark || '未命名渠道'
 
   const accountStats = [
     { label: '账号', value: provider.account_count ?? 0, tone: 'default' as const },
     { label: '已认证', value: provider.auth_account_count ?? 0, tone: 'green' as const },
-    { label: '冷却', value: provider.cooldown_account_count ?? 0, tone: 'yellow' as const },
+    { label: '冻结', value: provider.cooldown_account_count ?? 0, tone: 'yellow' as const },
     { label: '停用', value: provider.disabled_account_count ?? 0, tone: (provider.disabled_account_count ?? 0) > 0 ? ('red' as const) : ('muted' as const) },
   ]
 
@@ -1593,11 +1993,6 @@ function ProviderCard({
                 <span style={{ fontSize: '12px', color: 'var(--red)', fontWeight: 500, marginLeft: '8px' }}>已禁用</span>
               )}
             </div>
-            {provider.remark && (
-              <div style={{ fontSize: '12px', color: 'var(--text2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {provider.name}
-              </div>
-            )}
           </div>
           <StatusTag label={getStatusLabel(status)} color={statusColor} />
         </div>
@@ -1672,8 +2067,11 @@ function ProviderCard({
         <button onClick={() => onDetail(provider)} disabled={isLoading} style={{ ...btnGhost, color: 'var(--blue)', borderColor: 'var(--blue)', flex: 1, minWidth: '52px' }}>
           详情
         </button>
+        <button onClick={() => onCopy(provider)} disabled={isLoading} style={{ ...btnGhost, flex: 1, minWidth: '52px' }}>
+          复制
+        </button>
         <button
-          onClick={() => onToggle(provider.name, provider.enabled)}
+          onClick={() => onToggle(provider.id, provider.enabled)}
           disabled={isLoading}
           style={{
             ...btnPrimary,
@@ -1685,7 +2083,7 @@ function ProviderCard({
         >
           {provider.enabled ? '禁用' : '启用'}
         </button>
-        <button onClick={() => onDelete(provider.name)} disabled={isLoading} style={{ ...btnDanger, flex: 1, minWidth: '52px' }}>
+        <button onClick={() => onDelete(provider.id)} disabled={isLoading} style={{ ...btnDanger, flex: 1, minWidth: '52px' }}>
           删除
         </button>
       </div>
@@ -1701,13 +2099,20 @@ export function Channels() {
   const [error, setError] = useState<string | null>(null)
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
   const [search, setSearch] = useState(providerParam)
-  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'frozen' | 'authenticated' | 'unauthenticated'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | 'custom' | 'builtin'>('all')
   const [viewFilter, setViewFilter] = useState<ProviderViewFilter>('all')
   const [modelFilter, setModelFilter] = useState('')
   const [modalProvider, setModalProvider] = useState<ProviderSummary | null>(null)
   const [modalInitialTab, setModalInitialTab] = useState<ProviderTab>('overview')
   const [createModalOpen, setCreateModalOpen] = useState(false)
+  const [initialBuiltinType, setInitialBuiltinType] = useState('')
+  const [builtinProviders, setBuiltinProviders] = useState<BuiltinProviderInfo[]>([])
+  const [addDropdownOpen, setAddDropdownOpen] = useState(false)
+  const [quickAddOpen, setQuickAddOpen] = useState(false)
+  const [quickAddPreset, setQuickAddPreset] = useState<{ base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; upstream_stream?: boolean; auto_update_models?: boolean; minimal_model_params?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null>(null)
+  const [autoRefresh, setAutoRefresh] = useState(true)
+  const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null)
 
   // 接收来自模型元数据 provider 标签的 ?provider=<name>，立即应用到搜索过滤并高亮匹配渠道
   useEffect(() => {
@@ -1722,6 +2127,7 @@ export function Channels() {
     try {
       const data = await getProviders()
       setProviders(data)
+      setLastRefreshTime(new Date())
     } catch (err) {
       setError(err instanceof Error ? err.message : '获取渠道列表失败')
       setProviders([])
@@ -1734,6 +2140,37 @@ export function Channels() {
     void loadProviders()
   }, [loadProviders])
 
+  // 自动刷新
+  useEffect(() => {
+    if (!autoRefresh) return
+    const id = setInterval(() => void loadProviders(), 15_000)
+    return () => clearInterval(id)
+  }, [autoRefresh, loadProviders])
+
+  // 加载可用的内置渠道类型
+  const loadBuiltinProviders = useCallback(async () => {
+    try {
+      const data = await getBuiltinProviders()
+      setBuiltinProviders(data)
+    } catch {
+      // 静默失败
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadBuiltinProviders()
+  }, [loadBuiltinProviders])
+
+  // 选择内置渠道类型 → 打开预填表单
+  const handleSelectBuiltin = useCallback(
+    (builtinType: string) => {
+      setAddDropdownOpen(false)
+      setInitialBuiltinType(builtinType)
+      setCreateModalOpen(true)
+    },
+    [],
+  )
+
   useEffect(() => {
     const provider = searchParams.get('provider')?.trim()
     if (!provider) return
@@ -1745,10 +2182,10 @@ export function Channels() {
   }, [searchParams])
 
   const handleToggleEnabled = useCallback(
-    async (name: string, currentEnabled: boolean) => {
-      setActionLoading((prev) => ({ ...prev, [name]: true }))
+    async (id: string, currentEnabled: boolean) => {
+      setActionLoading((prev) => ({ ...prev, [id]: true }))
       try {
-        await updateProviderEnabled(name, !currentEnabled)
+        await updateProviderEnabled(id, !currentEnabled)
         await loadProviders()
       } catch (err) {
         setError(
@@ -1759,7 +2196,7 @@ export function Channels() {
       } finally {
         setActionLoading((prev) => {
           const next = { ...prev }
-          delete next[name]
+          delete next[id]
           return next
         })
       }
@@ -1768,14 +2205,14 @@ export function Channels() {
   )
 
   const handleDelete = useCallback(
-    async (name: string) => {
-      const provider = providers.find((p) => p.name === name)
-      const label = provider?.remark ? `${provider.remark} (${name})` : name
+    async (id: string) => {
+      const provider = providers.find((p) => p.id === id)
+      const label = provider?.remark || id
       if (!window.confirm(`确定删除渠道 ${label}？`)) return
 
-      setActionLoading((prev) => ({ ...prev, [name]: true }))
+      setActionLoading((prev) => ({ ...prev, [id]: true }))
       try {
-        await deleteProvider(name)
+        await deleteProvider(id)
         await loadProviders()
       } catch (err) {
         setError(
@@ -1784,12 +2221,53 @@ export function Channels() {
       } finally {
         setActionLoading((prev) => {
           const next = { ...prev }
-          delete next[name]
+          delete next[id]
           return next
         })
       }
     },
     [loadProviders, providers],
+  )
+
+  // 复制渠道：打开新增弹框并预填配置，用户点击创建才真正落库
+  const handleCopy = useCallback(
+    async (provider: ProviderSummary) => {
+      const id = provider.id
+      setActionLoading((prev) => ({ ...prev, [id]: true }))
+      try {
+        const [detail, raw] = await Promise.all([getProviderDetail(id), getProviderRawConfig(id).catch(() => null)])
+        const rawAccounts = (raw?.accounts ?? []) as Array<Record<string, unknown>>
+        setQuickAddPreset({
+          remark: `${detail.remark || '未命名渠道'} (副本)`,
+          protocol: detail.protocol,
+          base_url: detail.base_url || '',
+          chat_path: detail.chat_path,
+          models_path: detail.models_path,
+          image_path: detail.image_path,
+          video_path: detail.video_path,
+          timeout: detail.timeout,
+          client_preset: detail.client_preset,
+          upstream_stream: detail.upstream_stream,
+          auto_update_models: detail.auto_update_models,
+          minimal_model_params: detail.minimal_model_params,
+          account_priority: detail.account_priority,
+          account_weight: detail.account_weight,
+          accounts: rawAccounts.map((a) => ({ api_key: safeString(a.password ?? a.api_key ?? a.key), username: safeString(a.username) })),
+          models: detail.models ?? [],
+        })
+        setInitialBuiltinType('')
+        setCreateModalOpen(true)
+      } catch (err) {
+        setError(err instanceof Error ? `复制渠道失败: ${err.message}` : '复制渠道失败')
+      } finally {
+        setActionLoading((prev) => {
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }
+    },
+    [],
   )
 
   const openProviderModal = (provider: ProviderSummary, tab: ProviderTab) => {
@@ -1806,6 +2284,9 @@ export function Channels() {
     if (filter === 'all') return true
     if (filter === 'enabled') return p.enabled
     if (filter === 'disabled') return !p.enabled
+    if (filter === 'frozen') return (p.cooldown_account_count ?? 0) > 0
+    if (filter === 'authenticated') return (p.auth_account_count ?? 0) > 0
+    if (filter === 'unauthenticated') return (p.enabled_account_count ?? 0) > 0 && (p.auth_account_count ?? 0) === 0
     return true
   }
 
@@ -1828,7 +2309,7 @@ export function Channels() {
     if (search.trim()) {
       const query = search.toLowerCase()
       result = result.filter((p) => {
-        const haystack = `${p.name} ${p.remark || ''} ${p.base_url || ''} ${p.protocol || ''}`.toLowerCase()
+        const haystack = `${p.id} ${p.remark || ''} ${p.base_url || ''} ${p.protocol || ''}`.toLowerCase()
         return haystack.includes(query)
       })
     }
@@ -1871,18 +2352,89 @@ export function Channels() {
   const activeProviderQuery = searchParams.get('provider')?.trim() || ''
   const hasActiveFilter = search || modelFilter || statusFilter !== 'all' || typeFilter !== 'all' || viewFilter !== 'all' || providerParam
 
+  // 点击外部关闭下拉菜单
+  useEffect(() => {
+    if (!addDropdownOpen) return
+    const close = () => setAddDropdownOpen(false)
+    document.addEventListener('click', close, { once: true })
+    return () => document.removeEventListener('click', close)
+  }, [addDropdownOpen])
+
   return (
     <AdminPage
       title="渠道管理"
       description="配置和管理模型服务渠道"
       actions={
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <button
-            onClick={() => setCreateModalOpen(true)}
-            style={btnPrimary}
-          >
-            新增自定义渠道
-          </button>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <div style={{ position: 'relative', display: 'inline-block' }}>
+            <div style={{ display: 'flex' }}>
+              <button
+                onClick={() => setQuickAddOpen(true)}
+                style={{ ...btnPrimary, borderTopRightRadius: 0, borderBottomRightRadius: 0, display: 'flex', alignItems: 'center', gap: '5px' }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                快捷添加
+              </button>
+              <button
+                onClick={(e) => { e.stopPropagation(); setAddDropdownOpen((v) => !v) }}
+                style={{
+                  ...btnPrimary,
+                  borderTopLeftRadius: 0,
+                  borderBottomLeftRadius: 0,
+                  borderLeft: '1px solid rgba(255,255,255,0.2)',
+                  paddingLeft: '6px',
+                  paddingRight: '6px',
+                }}
+              >
+                ▾
+              </button>
+            </div>
+            {addDropdownOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  position: 'absolute',
+                  top: '100%',
+                  right: 0,
+                  marginTop: '4px',
+                  background: 'var(--surface, #fff)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 'var(--radius)',
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.14)',
+                  minWidth: '200px',
+                  zIndex: 100,
+                  padding: '4px 0',
+                  maxHeight: '360px',
+                  overflowY: 'auto',
+                }}
+              >
+                {/* 自定义渠道 */}
+                <DropdownItem
+                  icon={<><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 8v8M8 12h8"/></>}
+                  label="自定义渠道"
+                  color="var(--blue)"
+                  onClick={() => { setAddDropdownOpen(false); setInitialBuiltinType(''); setCreateModalOpen(true) }}
+                />
+                {/* 非自定义渠道列表 */}
+                {builtinProviders.length > 0 && (
+                  <>
+                    <div style={{ height: 1, background: 'var(--border)', margin: '4px 8px' }} />
+                    <div style={{ padding: '6px 12px 2px', fontSize: '11px', color: 'var(--text2)', fontWeight: 600, letterSpacing: '0.04em' }}>内置渠道</div>
+                    {builtinProviders.map((bp) => (
+                      <DropdownItem
+                        key={bp.name}
+                        icon={BUILTIN_ICONS[bp.name] || BUILTIN_ICONS.__default}
+                        label={bp.remark}
+                        color={BUILTIN_COLORS[bp.name] || 'var(--text2)'}
+                        badge={bp.created ? '已添加' : undefined}
+                        onClick={() => handleSelectBuiltin(bp.name)}
+                      />
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
           <button
             onClick={() => void loadProviders()}
             disabled={loading}
@@ -1890,10 +2442,36 @@ export function Channels() {
               ...btnGhost,
               cursor: loading ? 'not-allowed' : 'pointer',
               opacity: loading ? 0.6 : 1,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
             }}
           >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/></svg>
             {loading ? '刷新中...' : '刷新'}
           </button>
+          <button
+            onClick={() => setAutoRefresh((v) => !v)}
+            style={{
+              ...btnGhost,
+              background: autoRefresh ? 'var(--tint)' : 'transparent',
+              borderColor: autoRefresh ? 'var(--blue)' : 'var(--border)',
+              color: autoRefresh ? 'var(--blue)' : 'var(--text2)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '12px',
+            }}
+            title={autoRefresh ? '暂停自动刷新' : '开启自动刷新'}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            {autoRefresh ? '自动' : '手动'}
+          </button>
+          {lastRefreshTime && (
+            <span style={{ fontSize: '11px', color: 'var(--text2)' }}>
+              {lastRefreshTime.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
+          )}
         </div>
       }
     >
@@ -1933,7 +2511,7 @@ export function Channels() {
                 }, { replace: true })
               }}
               placeholder="搜索名称 / 备注 / 上游地址 / 协议"
-              style={{ ...inputStyle, width: '220px', minWidth: '220px' }}
+              style={{ ...inputStyle, width: '360px', minWidth: '320px' }}
             />
             <input
               type="text"
@@ -1950,6 +2528,9 @@ export function Channels() {
               <option value="all">全部状态</option>
               <option value="enabled">已启用</option>
               <option value="disabled">已禁用</option>
+              <option value="frozen">冻结</option>
+              <option value="authenticated">已认证</option>
+              <option value="unauthenticated">未认证</option>
             </select>
             <select
               value={typeFilter}
@@ -2011,7 +2592,7 @@ export function Channels() {
               已禁用 <b>{formatNumber(summary.disabledProviders)}</b>
             </span>
             <span style={{ fontSize: '12px', color: 'var(--yellow)', whiteSpace: 'nowrap' }}>
-              错误/冷却账号 <b>{formatNumber(summary.cooldownAccounts)}</b>
+              错误/冻结账号 <b>{formatNumber(summary.cooldownAccounts)}</b>
             </span>
           </div>
         </div>
@@ -2039,12 +2620,13 @@ export function Channels() {
           >
             {filteredProviders.map((provider) => (
               <ProviderCard
-                key={provider.name}
+                key={provider.id}
                 provider={provider}
-                isLoading={actionLoading[provider.name] ?? false}
+                isLoading={actionLoading[provider.id] ?? false}
                 onToggle={handleToggleEnabled}
                 onDelete={handleDelete}
                 onDetail={(p) => openProviderModal(p, 'overview')}
+                onCopy={handleCopy}
               />
             ))}
           </div>
@@ -2059,10 +2641,22 @@ export function Channels() {
         onRefresh={loadProviders}
       />
 
+      <QuickAddModal
+        open={quickAddOpen}
+        onClose={() => setQuickAddOpen(false)}
+        onDetected={(preset) => {
+          setQuickAddPreset(preset)
+          setInitialBuiltinType('')
+          setCreateModalOpen(true)
+        }}
+      />
+
       <CreateCustomProviderModal
         open={createModalOpen}
-        onClose={() => setCreateModalOpen(false)}
+        onClose={() => { setCreateModalOpen(false); setQuickAddPreset(null); setInitialBuiltinType('') }}
         onCreated={loadProviders}
+        initialBuiltinType={initialBuiltinType}
+        presetData={quickAddPreset}
       />
     </AdminPage>
   )

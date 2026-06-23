@@ -192,7 +192,7 @@ const CONFIG_TABS: ConfigTab[] = [
       {
         key: 'non_retryable',
         title: '不可重试上游错误',
-        description: '参数类错误命中这些特征时不再重试',
+        description: '遇到后直接透传 — 命中任一规则时直接向上游透传错误，不重试、不冻结账号',
         fields: [
           {
             path: 'retry.non_retryable_parameter_errors.status_codes',
@@ -202,25 +202,25 @@ const CONFIG_TABS: ConfigTab[] = [
           },
           {
             path: 'retry.non_retryable_parameter_errors.types',
-            label: '错误类型',
+            label: '类型(type)',
             type: 'textArray',
             defaultValue: [],
           },
           {
             path: 'retry.non_retryable_parameter_errors.codes',
-            label: '错误代码',
+            label: '错误码(code)',
             type: 'textArray',
             defaultValue: [],
           },
           {
             path: 'retry.non_retryable_parameter_errors.params',
-            label: '参数名',
+            label: '参数名(param)',
             type: 'textArray',
             defaultValue: [],
           },
           {
             path: 'retry.non_retryable_parameter_errors.markers',
-            label: '错误标记',
+            label: '文本匹配',
             type: 'textArray',
             defaultValue: [],
           },
@@ -280,20 +280,6 @@ function createDraftConfig(data: MainConfigType): Record<string, unknown> {
 
 function arrayToText(value: unknown): string {
   return Array.isArray(value) ? value.join(', ') : ''
-}
-
-function parseNumberArray(value: string): number[] {
-  return value
-    .split(',')
-    .map((item) => Number(item.trim()))
-    .filter((item) => Number.isFinite(item))
-}
-
-function parseTextArray(value: string): string[] {
-  return value
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
 }
 
 function formatReadOnlyValue(field: FieldDef, value: unknown): string {

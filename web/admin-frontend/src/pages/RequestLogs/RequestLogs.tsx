@@ -4,6 +4,7 @@ import { AdminPage } from '../shared/AdminPage'
 import { getRequestLogDetail, getRequestLogs } from '../../api/logs'
 import type { RequestLogQuery } from '../../api/logs'
 import { getProviders } from '../../api/providers'
+import { UnifiedProviderModal } from '../Channels/Channels'
 import type { ProviderSummary, RequestLog, RequestLogAttempt, RequestLogDetail } from '../../types/admin'
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
@@ -633,7 +634,7 @@ function Pagination({ page, totalPages, onPageChange }: { page: number; totalPag
   )
 }
 
-function RequestLogRow({ log, onDetail }: { log: RequestLog; onDetail: () => void }) {
+function RequestLogRow({ log, onDetail, onChannelClick }: { log: RequestLog; onDetail: () => void; onChannelClick?: (providerName: string) => void }) {
   const requestedModel = log.requested_model || log.model || '-'
   const actualModel = log.actual_model || log.model || ''
   const hasModelDiff = !!actualModel && actualModel !== requestedModel
@@ -647,9 +648,12 @@ function RequestLogRow({ log, onDetail }: { log: RequestLog; onDetail: () => voi
       <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle', fontFamily: 'var(--fontM)', color: 'var(--text2)' }}>{log.id}</td>
       <td style={{ padding: '6px 8px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>{new Date(log.time * 1000).toLocaleString()}</td>
       <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><Tag>{clientTypeLabel(log.client_type)}</Tag></td>
-      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
+      <td
+        style={{ padding: '6px 8px', verticalAlign: 'middle', cursor: 'pointer' }}
+        onClick={() => onChannelClick?.(log.provider_name)}
+      >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text)' }}>{log.provider_name || '-'}</span>
+          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--blue)', textDecoration: 'underline' }}>{log.provider_name || '-'}</span>
           <span style={{ fontSize: '13px', color: 'var(--text2)' }}>{log.account_username || '-'}</span>
         </div>
       </td>
@@ -913,6 +917,7 @@ export function RequestLogs() {
   const [error, setError] = useState<string | null>(null)
   const [data, setData] = useState<{ total: number; rows: RequestLog[] } | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
+  const [editingProvider, setEditingProvider] = useState<ProviderSummary | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -1037,7 +1042,7 @@ export function RequestLogs() {
           <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
           <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)} style={selectStyle}>
             <option value="">全部</option>
-            {providers.map((provider) => <option key={provider.name} value={provider.name}>{provider.remark || provider.name}</option>)}
+            {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.remark || '未命名渠道'}</option>)}
           </select>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' }}>
@@ -1119,7 +1124,7 @@ export function RequestLogs() {
                 <tr>
                   <td colSpan={12} style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>{loading ? '加载中...' : '暂无日志'}</td>
                 </tr>
-              ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} />)}
+              ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} onChannelClick={(name) => { const p = providers.find((it) => it.id === name); if (p) setEditingProvider(p) }} />)}
             </tbody>
           </table>
         </div>
@@ -1143,6 +1148,14 @@ export function RequestLogs() {
       </div>
 
       {detailId !== null && <DetailModal logId={detailId} onClose={() => setDetailId(null)} onNavigate={setDetailId} />}
+      {editingProvider && (
+        <UnifiedProviderModal
+          open={!!editingProvider}
+          provider={editingProvider}
+          onClose={() => setEditingProvider(null)}
+          onRefresh={() => {}}
+        />
+      )}
     </AdminPage>
   )
 }
