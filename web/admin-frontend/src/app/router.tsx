@@ -12,7 +12,6 @@ import { RequestLogs } from '../pages/RequestLogs/RequestLogs'
 import { DataDashboard } from '../pages/DataDashboard/DataDashboard'
 import { TestModel } from '../pages/TestModel/TestModel'
 import { AgentChat } from '../pages/AgentChat/AgentChat'
-import { Agents } from '../pages/Agents/Agents'
 import { UsageGuide } from '../pages/UsageGuide/UsageGuide'
 import { Security } from '../pages/Security/Security'
 import { McpMarket } from '../pages/McpMarket/McpMarket'
@@ -51,7 +50,6 @@ const router = createBrowserRouter([
           { path: '/request-logs', element: <RequestLogs /> },
           { path: '/data-dashboard', element: <DataDashboard /> },
           { path: '/test-model', element: <TestModel /> },
-          { path: '/agents', element: <Agents /> },
           { path: '/agent-chat', element: <AgentChat /> },
           { path: '/security', element: <Security /> },
           { path: '/mcp-market', element: <McpMarket /> },

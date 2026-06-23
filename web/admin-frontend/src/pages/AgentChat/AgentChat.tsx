@@ -23,7 +23,7 @@ import {
   type UpdateAgentPayload,
   type ScheduledTask,
 } from '../../api/agent'
-import { AgentsDialog } from '../Agents/AgentsDialog'
+import { AgentEditorForm } from '../Agents/AgentEditorForm'
 
 // ── 类型 ──────────────────────────────────────────────────────────────
 
@@ -308,14 +308,20 @@ function AgentSettingsDialog({ open, onClose }: { open: boolean; onClose: () => 
   const [agents, setAgents] = useState<AgentInstance[]>([])
   const [loading, setLoading] = useState(false)
   const [editingAgent, setEditingAgent] = useState<AgentInstance | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
+  const [creating, setCreating] = useState(false)
   const [error, setError] = useState('')
 
   const load = async () => {
     setLoading(true)
     setError('')
     try {
-      setAgents(await listAgents())
+      const list = await listAgents()
+      setAgents(Array.isArray(list) ? list : [])
+      // 若当前编辑的 Agent 仍存在，刷新其引用以保持右侧表单与最新状态一致
+      if (editingAgent) {
+        const fresh = (Array.isArray(list) ? list : []).find(a => a.id === editingAgent.id)
+        if (fresh) setEditingAgent(fresh)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载 Agent 失败')
     } finally {
@@ -324,44 +330,122 @@ function AgentSettingsDialog({ open, onClose }: { open: boolean; onClose: () => 
   }
 
   useEffect(() => {
-    if (open) void load()
+    if (open) {
+      void load()
+      // 打开时默认选中第一个，方便直接编辑
+      if (!editingAgent && !creating) setCreating(true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   const handleSave = async (payload: CreateAgentPayload | UpdateAgentPayload, isEdit: boolean) => {
-    if (isEdit && editingAgent) await updateAgent(editingAgent.id, payload as UpdateAgentPayload)
-    else await createAgent(payload as CreateAgentPayload)
-    await load()
+    if (isEdit && editingAgent) {
+      const updated = await updateAgent(editingAgent.id, payload as UpdateAgentPayload)
+      await load()
+      setCreating(false)
+      setEditingAgent(updated)
+    } else {
+      const created = await createAgent(payload as CreateAgentPayload)
+      await load()
+      setCreating(false)
+      setEditingAgent(created)
+    }
+  }
+
+  const handleSelect = (agent: AgentInstance) => {
+    setEditingAgent(agent)
+    setCreating(false)
+  }
+
+  const handleNew = () => {
+    setCreating(true)
+    setEditingAgent(null)
+  }
+
+  const handleDelete = async (agent: AgentInstance) => {
+    if (agent.id === 1) return
+    if (!confirm('确认删除该 Agent？')) return
+    try {
+      await deleteAgent(agent.id)
+      if (editingAgent?.id === agent.id) setEditingAgent(null)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除失败')
+    }
+  }
+
+  const handleToggle = async (agent: AgentInstance) => {
+    try {
+      await toggleAgent(agent.id)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换状态失败')
+    }
   }
 
   if (!open) return null
+
+  const showEditor = creating || editingAgent
+
   return (
     <div className="ac-dialogOverlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="ac-settingsDialog">
+      <div className="ac-settingsDialog ac-settingsMasterDetail">
         <div className="ac-dialogHead">
           <h3>Agent 设置</h3>
           <button onClick={onClose}>✕</button>
         </div>
         {error && <div className="ac-dialogError">{error}</div>}
-        <div className="ac-agentManagerHead">
-          <span>Agent 管理</span>
-          <button className="ac-addTaskBtn" onClick={() => { setEditingAgent(null); setDialogOpen(true) }}>+ 新建 Agent</button>
-        </div>
-        <div className="ac-agentList">
-          {loading ? <div className="ac-dialogEmpty">加载中...</div> : agents.length === 0 ? <div className="ac-dialogEmpty">暂无 Agent</div> : agents.map((agent) => (
-            <div key={agent.id} className="ac-agentItem">
-              <div>
-                <b>{agent.display_name || agent.name}</b>
-                <p>{agent.description || agent.model || '-'}</p>
-              </div>
-              <div className="ac-agentActions">
-                <button onClick={() => { setEditingAgent(agent); setDialogOpen(true) }}>编辑</button>
-                <button onClick={async () => { await toggleAgent(agent.id); await load() }}>{agent.enabled ? '禁用' : '启用'}</button>
-                <button disabled={agent.id === 1} onClick={async () => { if (confirm('确认删除该 Agent？')) { await deleteAgent(agent.id); await load() } }}>删除</button>
-              </div>
+        <div className="ac-masterDetailBody">
+          {/* 左侧：Agent 列表 */}
+          <aside className="ac-managerList">
+            <div className="ac-agentManagerHead">
+              <span>Agent 列表</span>
+              <button className="ac-addTaskBtn" onClick={handleNew}>+ 新建</button>
             </div>
-          ))}
+            <div className="ac-agentList">
+              {loading && agents.length === 0 ? (
+                <div className="ac-dialogEmpty">加载中...</div>
+              ) : agents.length === 0 ? (
+                <div className="ac-dialogEmpty">暂无 Agent</div>
+              ) : (
+                agents.map((agent) => {
+                  const active = !creating && editingAgent?.id === agent.id
+                  return (
+                    <div
+                      key={agent.id}
+                      className={`ac-agentItem ${active ? 'ac-agentItemActive' : ''}`}
+                      onClick={() => handleSelect(agent)}
+                    >
+                      <div className="ac-agentItemMain">
+                        <b>{agent.display_name || agent.name}</b>
+                        <p>{agent.description || agent.model || '-'}</p>
+                        <span className={`ac-agentBadge ${agent.enabled ? 'on' : 'off'}`}>{agent.enabled ? '启用' : '禁用'}</span>
+                      </div>
+                      <div className="ac-agentActions" onClick={(e) => e.stopPropagation()}>
+                        <button onClick={() => handleToggle(agent)}>{agent.enabled ? '禁用' : '启用'}</button>
+                        <button disabled={agent.id === 1} onClick={() => handleDelete(agent)}>删除</button>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </aside>
+
+          {/* 右侧：编辑器 */}
+          <section className="ac-editorPane">
+            {showEditor ? (
+              <AgentEditorForm
+                key={creating ? 'new' : editingAgent?.id}
+                agent={editingAgent}
+                onSave={handleSave}
+                onCancel={creating ? () => { setCreating(false); setEditingAgent(null) } : undefined}
+              />
+            ) : (
+              <div className="ac-dialogEmpty">从左侧选择一个 Agent 进行编辑，或点击「+ 新建」</div>
+            )}
+          </section>
         </div>
-        {dialogOpen && <AgentsDialog agent={editingAgent} onClose={() => setDialogOpen(false)} onSave={handleSave} />}
       </div>
     </div>
   )
@@ -379,9 +463,13 @@ export function AgentChat() {
   const [schedulerOpen, setSchedulerOpen] = useState(false)
   const [isDraft, setIsDraft] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [agents, setAgents] = useState<AgentInstance[]>([])
+  const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+
+  const selectedAgent = agents.find(a => a.id === selectedAgentId) || null
 
   // 加载对话列表
   const loadConversations = async () => {
@@ -394,6 +482,22 @@ export function AgentChat() {
   }
 
   useEffect(() => { loadConversations() }, [])
+
+  const loadAgents = async () => {
+    try {
+      const list = await listAgents()
+      const enabled = (Array.isArray(list) ? list : []).filter(a => a.enabled)
+      setAgents(enabled)
+      setSelectedAgentId(prev => {
+        if (prev && enabled.some(a => a.id === prev)) return prev
+        return enabled[0]?.id ?? null
+      })
+    } catch {
+      setAgents([])
+      setSelectedAgentId(null)
+    }
+  }
+  useEffect(() => { loadAgents() }, [])
 
   // 加载对话详情
   useEffect(() => {
@@ -454,7 +558,10 @@ export function AgentChat() {
     let convId = activeConvId
     if (!convId || isDraft) {
       try {
-        const conv = await createConversation({})
+        const conv = await createConversation({
+          model: selectedAgent?.model,
+          system_prompt: selectedAgent?.system_prompt,
+        })
         convId = conv.id
         setIsDraft(false)
         setActiveConvId(conv.id)
@@ -591,6 +698,26 @@ export function AgentChat() {
       description="与 Agent 进行多轮对话，支持工具调用"
       actions={
         <>
+          <div className="ac-agentSelector">
+            <span className="ac-agentSelectorLabel">Agent</span>
+            <select
+              className="ac-agentSelect"
+              value={selectedAgentId ?? ''}
+              onChange={(e) => setSelectedAgentId(e.target.value ? Number(e.target.value) : null)}
+              disabled={agents.length === 0}
+              title={selectedAgent ? `${selectedAgent.display_name || selectedAgent.name} · ${selectedAgent.model}` : '暂无可用 Agent'}
+            >
+              {agents.length === 0 ? (
+                <option value="">暂无可用 Agent</option>
+              ) : (
+                agents.map(a => (
+                  <option key={a.id} value={a.id}>
+                    {(a.display_name || a.name)} · {a.model}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
           <button className="ac-schedulerBtn" onClick={() => setSettingsOpen(true)}>
             ⚙ 设置
           </button>
@@ -626,6 +753,11 @@ export function AgentChat() {
         <section className="ac-chatArea">
           <div className="ac-chatHeader">
             <span className="ac-chatTitle">{activeConv?.title || (isDraft ? '新对话（草稿）' : '新建对话开始')}</span>
+            {selectedAgent && !activeConv?.model && (
+              <span className="ac-chatAgent" title={selectedAgent.system_prompt}>
+                {(selectedAgent.display_name || selectedAgent.name)} · {selectedAgent.model}
+              </span>
+            )}
             {activeConv?.model && <span className="ac-chatModel">{activeConv.model}</span>}
             <span className="ac-chatCount">{messages.length} 条消息</span>
           </div>
@@ -658,7 +790,7 @@ export function AgentChat() {
       </div>
 
       <SchedulerDialog open={schedulerOpen} onClose={() => setSchedulerOpen(false)} />
-      <AgentSettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <AgentSettingsDialog open={settingsOpen} onClose={() => { setSettingsOpen(false); void loadAgents() }} />
     </AdminPage>
   )
 }
@@ -696,6 +828,53 @@ const agentChatStyles = `
   background: var(--hover);
   border-color: var(--blue);
   color: var(--blue);
+}
+
+/* ── Agent Selector (切换 Agent) ── */
+.ac-agentSelector {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition: border-color 0.15s;
+}
+.ac-agentSelector:focus-within { border-color: var(--blue); }
+.ac-agentSelectorLabel {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text2);
+}
+.ac-agentSelect {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  outline: none;
+  padding: 6px 24px 6px 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--textH);
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text2) 50%),
+                    linear-gradient(135deg, var(--text2) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+.ac-agentSelect:disabled { opacity: 0.5; cursor: not-allowed; }
+.ac-agentSelect option { background: var(--surface); color: var(--text); }
+.ac-chatAgent {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--blue);
+  font-weight: 700;
 }
 
 /* ── Sidebar ── */
@@ -1127,20 +1306,107 @@ const agentChatStyles = `
   font-size: 14px;
 }
 .ac-settingsDialog {
-  width: min(720px, 96vw);
+  width: min(1180px, 96vw);
   max-height: 88vh;
-  overflow: auto;
+  overflow: hidden;
   background: var(--bg2);
   border: 1px solid var(--border);
   border-radius: var(--radiusL);
   box-shadow: var(--shadow);
 }
+.ac-settingsMasterDetail {
+  display: flex;
+  flex-direction: column;
+}
+.ac-dialogOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ac-masterDetailBody {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  min-height: 70vh;
+  border-top: 1px solid var(--border);
+}
+.ac-managerList {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  min-height: 0;
+}
+.ac-editorPane {
+  min-width: 0;
+  overflow: auto;
+  background: var(--bg2);
+  padding: 18px;
+}
+.ac-agentList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 18px 18px;
+  overflow: auto;
+}
+.ac-agentItem {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.ac-agentItemActive {
+  border-color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 10%, var(--bg));
+}
+.ac-agentItemMain { min-width: 0; }
+.ac-agentItemMain b { display: block; color: var(--textH); margin-bottom: 4px; }
+.ac-agentItemMain p { margin: 0; font-size: 12px; color: var(--text2); }
+.ac-agentBadge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.ac-agentBadge.on {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.ac-agentBadge.off {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.ac-agentActions { display: flex; gap: 6px; flex-shrink: 0; }
+.ac-agentActions button {
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.ac-agentActions button:hover { color: var(--blue); border-color: var(--blue); }
+.ac-agentActions button:disabled { opacity: 0.5; cursor: not-allowed; }
 .ac-dialogHead {
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding: 16px 18px;
-  border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
 .ac-dialogHead h3 { margin: 0; color: var(--textH); font-size: 16px; }
@@ -1155,7 +1421,7 @@ const agentChatStyles = `
   margin: 12px;
   padding: 8px 12px;
   border-radius: var(--radius);
-  background: rgba(251,113,133,.1);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
   border: 1px solid var(--red);
   color: var(--red);
   font-size: 13px;
@@ -1169,40 +1435,166 @@ const agentChatStyles = `
   color: var(--text);
 }
 .ac-agentManagerHead button { width: auto; padding: 6px 14px; font-size: 13px; }
-.ac-agentList {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 0 18px 18px;
-}
-.ac-agentItem {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 12px 14px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.ac-agentItem b { display: block; color: var(--textH); margin-bottom: 4px; }
-.ac-agentItem p { margin: 0; font-size: 12px; color: var(--text2); }
-.ac-agentActions { display: flex; gap: 6px; flex-shrink: 0; }
-.ac-agentActions button {
-  padding: 4px 10px;
-  font-size: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: var(--radius);
-  cursor: pointer;
-}
-.ac-agentActions button:hover { color: var(--blue); border-color: var(--blue); }
-.ac-agentActions button:disabled { opacity: 0.5; cursor: not-allowed; }
 .ac-dialogFooter {
   padding: 14px 22px;
   border-top: 1px solid var(--border);
 }
+
+/* Inline Agent Editor */
+.agentEditorForm {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--text);
+}
+.agentEditorHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radiusL);
+}
+.agentEditorHeader h4 { margin: 0 0 4px; color: var(--textH); font-size: 16px; }
+.agentEditorHeader p { margin: 0; color: var(--text2); font-size: 12px; line-height: 1.5; }
+.agentEditorActionsTop { display: flex; gap: 8px; flex-shrink: 0; }
+.agentPrimaryBtn,
+.agentSecondaryBtn {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.agentPrimaryBtn {
+  color: #fff;
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.agentPrimaryBtn:disabled { opacity: 0.6; cursor: not-allowed; }
+.agentSecondaryBtn {
+  color: var(--text);
+  background: var(--surface);
+}
+.agentEditorTabs {
+  display: flex;
+  gap: 6px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.agentEditorTabs button {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 12px;
+  color: var(--text2);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agentEditorTabs button.active {
+  color: var(--blue);
+  border-bottom-color: var(--blue);
+}
+.agentEditorBody {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radiusL);
+  padding: 18px;
+}
+.agentEditorError {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--red);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--red);
+  font-size: 13px;
+}
+.agentFormGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 20px;
+}
+.agentField { margin-bottom: 14px; }
+.agentField label {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text2);
+  margin-bottom: 6px;
+}
+.agentField input,
+.agentField textarea,
+.agentField select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  padding: 10px 12px;
+  font-size: 13px;
+  outline: none;
+}
+.agentField textarea { min-height: 110px; resize: vertical; }
+.agentField small {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text3, var(--text2));
+  line-height: 1.4;
+}
+.agentCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text);
+}
+.agentCheck input[type="checkbox"] {
+  width: auto;
+  accent-color: var(--blue);
+}
+.modelUsageCard,
+.agentInfoBox,
+.agentReadonlyPath {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text2);
+  line-height: 1.6;
+}
+.modelMetaLine,
+.agentStatsInline,
+.pathPills,
+.toolPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.modelMetaLine span,
+.agentStatsInline span,
+.pathPills span,
+.toolPills span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  color: var(--text);
+  font-size: 11px;
+}
+.agentStatsInline b {
+  color: var(--textH);
+}
+
 
 /* ── Task List ── */
 .ac-taskList {
