@@ -18,11 +18,8 @@ from loguru import logger
 import config
 import model_metadata
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider
 from providers.cloudflare import CloudflareProvider
-from providers.hhhl import default_hhhl_config
-from providers.copilot import default_copilot_config
-from providers.codex import default_codex_config
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
@@ -30,6 +27,8 @@ from rd import JdbcClient
 from db import PostgresClient
 from usage_utils import normalize_usage, usage_value
 from relay_admin import RelayTaskScheduler
+from agent.config import AgentConfig
+from agent.runner import AgentTaskRunner
 
 
 def _merge_default_request_params(*sources: dict | None) -> dict:
@@ -146,64 +145,12 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
     ModelClientPool.register_provider("copilot", CopilotProvider)
     ModelClientPool.register_provider("codex", CodexProvider)
+    ModelClientPool.register_provider("qoder", QoderProvider)
 
     provider_configs = await config.Config.get_providers()
-    provider_configs.setdefault("hhhl", default_hhhl_config())
-    provider_configs.setdefault("kimi-ai", {
-        "enabled": True,
-        "type": "builtin",
-        "remark": "kimi-ai.chat",
-        "protocol": "openai",
-        "base_url": "https://kimi-ai.chat",
-        "upstream_stream": True,
-        "auto_update_models": False,
-        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "kimi-k2-instruct-0905"},
-        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
-        "accounts": [],
-    })
-    provider_configs.setdefault("cloudflare", {
-        "enabled": True,
-        "type": "builtin",
-        "remark": "Cloudflare Workers AI",
-        "protocol": "openai",
-        "base_url": "",
-        "chat_path": "/chat/completions",
-        "models_path": "",
-        "supports_stream": True,
-        "auto_update_models": True,
-        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
-        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
-        "accounts": [],
-    })
-
-    provider_configs.setdefault("edgeone-ai", {
-        "enabled": True,
-        "type": "builtin",
-        "remark": "EdgeOne AI",
-        "protocol": "openai",
-        "base_url": "",
-        "chat_path": "/v1/chat/completions",
-        "models_path": "",
-        "supports_stream": True,
-        "auto_update_models": False,
-        "health_check": {"enabled": False, "interval_minutes": 30, "test_model": "deepseek-v4-flash"},
-        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
-        "accounts": [],
-    })
-
-    provider_configs.setdefault("mimocode-free", {
-        "enabled": True,
-        "type": "builtin",
-        "remark": "MiMoCode Free (api.xiaomimimo.com)",
-        "protocol": "openai",
-        "base_url": "https://api.xiaomimimo.com",
-    })
-
-    provider_configs.setdefault("copilot", default_copilot_config())
-    provider_configs.setdefault("codex", default_codex_config())
 
     # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "qoder"}
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
@@ -224,9 +171,18 @@ async def lifespan(_app: FastAPI):
     logger.info("服务启动完成")
     RelayTaskScheduler.start()
 
+    # 启动定时任务调度器
+    try:
+        main_cfg = await config.CONFIG_STORE.read_main_async() if hasattr(config.CONFIG_STORE, "read_main_async") else config.Config._load()
+        agent_cfg = AgentConfig.from_dict(main_cfg.get("agent", {}))
+    except Exception:
+        agent_cfg = AgentConfig()
+    AgentTaskRunner.start(config=agent_cfg)
+
     yield
 
     # 清理
+    await AgentTaskRunner.stop()
     await RelayTaskScheduler.stop()
     ModelClientPool.stop()
     await PostgresClient.close()
@@ -289,13 +245,16 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
 
 
 async def _extract_api_key(request: Request, authorization: Optional[str], support_x_api_key: bool = False) -> Optional[str]:
-    """提取并校验 API Key，支持 Bearer token 和可选的 x-api-key header"""
+    """提取并校验 API Key，支持 Bearer token 和可选的 x-api-key header。
+    当 support_x_api_key=True 且请求带 x-api-key 时，x-api-key 优先于登录 Bearer，
+    以便操练场等场景使用所选 API Key 而非当前登录态。"""
     api_key = None
-    if authorization and authorization.startswith("Bearer "):
-        api_key = authorization[7:]
 
-    if support_x_api_key and not api_key:
+    if support_x_api_key:
         api_key = request.headers.get("x-api-key")
+
+    if not api_key and authorization and authorization.startswith("Bearer "):
+        api_key = authorization[7:]
 
     await validate_api_key(api_key)
     return api_key
@@ -1811,7 +1770,7 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
     """聊天补全"""
 
-    api_key = await _extract_api_key(request, authorization)
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
@@ -2539,7 +2498,7 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
 @app.post("/responses")
 async def responses_api(request: Request, authorization: Optional[str] = Header(None)):
     """OpenAI Responses API 兼容接口"""
-    api_key = await _extract_api_key(request, authorization)
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
@@ -3573,7 +3532,7 @@ async def _tts_generation_with_retry(
 
 
 async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
-    api_key = await _extract_api_key(request, authorization)
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
     request_headers = _sanitize_headers(request.headers)
     body = await request.json()
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
@@ -3617,7 +3576,7 @@ async def _media_generation_endpoint(kind: str, request: Request, authorization:
 
 
 async def _tts_endpoint(request: Request, authorization: Optional[str]) -> Response | JSONResponse:
-    api_key = await _extract_api_key(request, authorization)
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
     request_headers = _sanitize_headers(request.headers)
     body = await request.json()
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
@@ -3675,6 +3634,11 @@ async def audio_speech(request: Request, authorization: Optional[str] = Header(N
 from agent.api import router as agent_router
 
 app.include_router(agent_router)
+
+from mcp.api import router as mcp_router
+
+app.include_router(mcp_router)
+
 
 
 if __name__ == "__main__":

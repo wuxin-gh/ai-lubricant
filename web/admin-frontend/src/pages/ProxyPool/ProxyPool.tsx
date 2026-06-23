@@ -72,6 +72,88 @@ const labelStyle: CSSProperties = {
   color: 'var(--text2)',
 }
 
+/* ---------- Modal ---------- */
+
+function Modal({
+  open,
+  title,
+  onClose,
+  children,
+  maxWidth = 520,
+}: {
+  open: boolean
+  title: string
+  onClose: () => void
+  children: React.ReactNode
+  maxWidth?: number
+}) {
+  if (!open) return null
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1000,
+        background: 'rgba(0,0,0,0.45)',
+        backdropFilter: 'blur(4px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '24px',
+      }}
+      onClick={onClose}
+    >
+      <div
+        style={{
+          background: 'var(--bg1)',
+          borderRadius: 'var(--radiusL)',
+          boxShadow: 'var(--shadow)',
+          width: '100%',
+          maxWidth,
+          maxHeight: '85vh',
+          overflowY: 'auto',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '16px 20px',
+            borderBottom: '1px solid var(--border)',
+            position: 'sticky',
+            top: 0,
+            background: 'var(--bg1)',
+            zIndex: 1,
+          }}
+        >
+          <span style={{ fontSize: '15px', fontWeight: '700', color: 'var(--text)' }}>{title}</span>
+          <button
+            onClick={onClose}
+            style={{
+              background: 'none',
+              border: 'none',
+              fontSize: '18px',
+              cursor: 'pointer',
+              color: 'var(--text2)',
+              padding: '4px 8px',
+              lineHeight: 1,
+            }}
+          >
+            ✕
+          </button>
+        </div>
+        <div style={{ padding: '20px', flex: 1 }}>{children}</div>
+      </div>
+    </div>
+  )
+}
+
+/* ---------- Helpers ---------- */
+
 /** 从 URL 提取协议 */
 function extractProtocol(url: string): string {
   const match = url.match(/^([a-z]+):\/\//i)
@@ -87,18 +169,20 @@ interface ProxyRow extends Record<string, unknown> {
   id: string
 }
 
+/* ---------- Component ---------- */
+
 export function ProxyPool() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
   const [proxies, setProxies] = useState<ProxyEntry[]>([])
-  const [showAddForm, setShowAddForm] = useState(false)
-  const [proxyForm, setProxyForm] = useState<ProxyInput>(EMPTY_PROXY_FORM)
-  const [addLoading, setAddLoading] = useState(false)
   const [deleteLoadingId, setDeleteLoadingId] = useState<string | null>(null)
-  const [editId, setEditId] = useState<string | null>(null)
-  const [editForm, setEditForm] = useState<ProxyInput>(EMPTY_PROXY_FORM)
-  const [editLoading, setEditLoading] = useState(false)
+
+  // Modal state
+  const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null)
+  const [editingProxy, setEditingProxy] = useState<ProxyEntry | null>(null)
+  const [formData, setFormData] = useState<ProxyInput>(EMPTY_PROXY_FORM)
+  const [saving, setSaving] = useState(false)
+  const [modalError, setModalError] = useState<string | null>(null)
 
   const fetchData = async () => {
     setLoading(true)
@@ -118,113 +202,87 @@ export function ProxyPool() {
   }, [])
 
   const updateFormField = (field: keyof ProxyInput, value: string) => {
-    setProxyForm((prev) => ({ ...prev, [field]: value }))
+    setFormData((prev) => ({ ...prev, [field]: value }))
   }
 
-  const updateEditFormField = (field: keyof ProxyInput, value: string) => {
-    setEditForm((prev) => ({ ...prev, [field]: value }))
+  const openAddModal = () => {
+    setModalMode('add')
+    setEditingProxy(null)
+    setFormData(EMPTY_PROXY_FORM)
+    setModalError(null)
   }
 
-  const resetAddForm = () => {
-    setProxyForm(EMPTY_PROXY_FORM)
-    setShowAddForm(false)
-    setActionError(null)
-  }
-
-  const resetEditForm = () => {
-    setEditId(null)
-    setEditForm(EMPTY_PROXY_FORM)
-    setActionError(null)
-  }
-
-  const startEditProxy = (proxyId: string) => {
+  const openEditModal = (proxyId: string) => {
     const proxy = proxies.find((item) => item.id === proxyId)
     if (!proxy) return
-
-    setEditId(proxy.id)
-    setEditForm({
+    setModalMode('edit')
+    setEditingProxy(proxy)
+    setFormData({
       name: proxy.name,
       url: proxy.url,
       username: proxy.username,
       password: proxy.password,
     })
-    setShowAddForm(false)
-    setActionError(null)
+    setModalError(null)
   }
 
-  const handleAddProxy = async (event: FormEvent<HTMLFormElement>) => {
+  const closeModal = () => {
+    setModalMode(null)
+    setEditingProxy(null)
+    setFormData(EMPTY_PROXY_FORM)
+    setModalError(null)
+    setSaving(false)
+  }
+
+  const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    setActionError(null)
+    setModalError(null)
 
     const payload: ProxyInput = {
-      name: proxyForm.name.trim(),
-      url: proxyForm.url.trim(),
-      username: proxyForm.username.trim(),
-      password: proxyForm.password,
+      name: formData.name.trim(),
+      url: formData.url.trim(),
+      username: formData.username.trim(),
+      password: formData.password,
     }
 
     if (!payload.name || !payload.url) {
-      setActionError('名称和 URL 不能为空')
+      setModalError('名称和 URL 不能为空')
       return
     }
 
-    setAddLoading(true)
+    setSaving(true)
     try {
-      await addProxy(payload)
-      await fetchData()
-      resetAddForm()
-    } catch (err) {
-      setActionError(err instanceof Error ? `添加代理失败: ${err.message}` : '添加代理失败')
-    } finally {
-      setAddLoading(false)
-    }
-  }
-
-  const handleEditProxy = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!editId) return
-
-    setActionError(null)
-
-    const payload: ProxyInput = {
-      name: editForm.name.trim(),
-      url: editForm.url.trim(),
-      username: editForm.username.trim(),
-      password: editForm.password,
-    }
-
-    if (!payload.name || !payload.url) {
-      setActionError('名称和 URL 不能为空')
-      return
-    }
-
-    setEditLoading(true)
-    try {
-      const current = await getProxies()
-      await updateProxies(
-        current.map((proxy) =>
-          proxy.id === editId ? payload : { name: proxy.name, url: proxy.url, username: proxy.username, password: proxy.password }
+      if (modalMode === 'add') {
+        await addProxy(payload)
+      } else if (modalMode === 'edit' && editingProxy) {
+        const current = await getProxies()
+        await updateProxies(
+          current.map((proxy) =>
+            proxy.id === editingProxy.id
+              ? payload
+              : { name: proxy.name, url: proxy.url, username: proxy.username, password: proxy.password }
+          )
         )
-      )
+      }
       await fetchData()
-      resetEditForm()
+      closeModal()
     } catch (err) {
-      setActionError(err instanceof Error ? `编辑代理失败: ${err.message}` : '编辑代理失败')
+      const action = modalMode === 'add' ? '添加' : '编辑'
+      setModalError(err instanceof Error ? `${action}代理失败: ${err.message}` : `${action}代理失败`)
     } finally {
-      setEditLoading(false)
+      setSaving(false)
     }
   }
 
   const handleDeleteProxy = async (row: ProxyRow) => {
     if (!window.confirm(`确定删除代理 ${row.name}？`)) return
 
-    setActionError(null)
     setDeleteLoadingId(row.id)
     try {
       await deleteProxy(row.id)
       await fetchData()
     } catch (err) {
-      setActionError(err instanceof Error ? `删除代理失败: ${err.message}` : '删除代理失败')
+      alert(err instanceof Error ? `删除代理失败: ${err.message}` : '删除代理失败')
     } finally {
       setDeleteLoadingId(null)
     }
@@ -291,19 +349,8 @@ export function ProxyPool() {
           >
             {loading ? '刷新中...' : '刷新数据'}
           </button>
-          <button
-            onClick={() => {
-              setShowAddForm((prev) => !prev)
-              setActionError(null)
-            }}
-            disabled={addLoading}
-            style={{
-              ...btnPrimary,
-              cursor: addLoading ? 'not-allowed' : 'pointer',
-              opacity: addLoading ? 0.6 : 1,
-            }}
-          >
-            {showAddForm ? '收起表单' : '+ 添加代理'}
+          <button onClick={openAddModal} style={btnPrimary}>
+            + 添加代理
           </button>
         </>
       }
@@ -313,234 +360,6 @@ export function ProxyPool() {
         <StatCard label="需认证" value={authCount} tone="green" />
         <StatCard label="无认证" value={noAuthCount} tone="yellow" />
       </StatGrid>
-
-      {showAddForm && (
-        <SectionCard title="添加代理" description="填写代理服务器地址与可选认证信息">
-          <form onSubmit={handleAddProxy}>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                gap: '14px',
-              }}
-            >
-              <div>
-                <label style={labelStyle} htmlFor="proxy-name">
-                  名称 *
-                </label>
-                <input
-                  id="proxy-name"
-                  value={proxyForm.name}
-                  onChange={(event) => updateFormField('name', event.target.value)}
-                  placeholder="如：本地代理1"
-                  disabled={addLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="proxy-url">
-                  URL *
-                </label>
-                <input
-                  id="proxy-url"
-                  value={proxyForm.url}
-                  onChange={(event) => updateFormField('url', event.target.value)}
-                  placeholder="http://127.0.0.1:7890"
-                  disabled={addLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="proxy-username">
-                  用户名
-                </label>
-                <input
-                  id="proxy-username"
-                  value={proxyForm.username}
-                  onChange={(event) => updateFormField('username', event.target.value)}
-                  placeholder="代理认证用户名（可选）"
-                  disabled={addLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="proxy-password">
-                  密码
-                </label>
-                <input
-                  id="proxy-password"
-                  value={proxyForm.password}
-                  onChange={(event) => updateFormField('password', event.target.value)}
-                  placeholder="代理认证密码（可选）"
-                  disabled={addLoading}
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-
-            <div style={{ marginTop: '10px', fontSize: '12px', color: 'var(--text2)' }}>
-              用户名/密码会在运行时自动拼入代理 URL；账号只能从代理池绑定代理。
-            </div>
-
-            {actionError && (
-              <div
-                style={{
-                  marginTop: '14px',
-                  padding: '10px 12px',
-                  border: '1px solid var(--red)',
-                  borderRadius: 'var(--radius)',
-                  color: 'var(--red)',
-                  background: 'var(--surface2)',
-                  fontSize: '13px',
-                }}
-              >
-                {actionError}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
-              <button
-                type="submit"
-                disabled={addLoading}
-                style={{
-                  ...btnPrimary,
-                  cursor: addLoading ? 'not-allowed' : 'pointer',
-                  opacity: addLoading ? 0.6 : 1,
-                }}
-              >
-                {addLoading ? '添加中...' : '添加代理'}
-              </button>
-              <button
-                type="button"
-                onClick={resetAddForm}
-                disabled={addLoading}
-                style={{
-                  ...btnGhost,
-                  cursor: addLoading ? 'not-allowed' : 'pointer',
-                  opacity: addLoading ? 0.6 : 1,
-                }}
-              >
-                取消
-              </button>
-            </div>
-          </form>
-        </SectionCard>
-      )}
-
-      {!showAddForm && actionError && (
-        <SectionCard title="操作失败" description="请检查后重试">
-          <div style={{ color: 'var(--red)', fontSize: '13px' }}>{actionError}</div>
-        </SectionCard>
-      )}
-
-      {editId && (
-        <SectionCard title="编辑代理" description="修改代理服务器地址与认证信息">
-          <form onSubmit={handleEditProxy}>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                gap: '14px',
-              }}
-            >
-              <div>
-                <label style={labelStyle} htmlFor="edit-proxy-name">
-                  名称 *
-                </label>
-                <input
-                  id="edit-proxy-name"
-                  value={editForm.name}
-                  onChange={(event) => updateEditFormField('name', event.target.value)}
-                  placeholder="如：本地代理1"
-                  disabled={editLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="edit-proxy-url">
-                  URL *
-                </label>
-                <input
-                  id="edit-proxy-url"
-                  value={editForm.url}
-                  onChange={(event) => updateEditFormField('url', event.target.value)}
-                  placeholder="http://127.0.0.1:7890"
-                  disabled={editLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="edit-proxy-username">
-                  用户名
-                </label>
-                <input
-                  id="edit-proxy-username"
-                  value={editForm.username}
-                  onChange={(event) => updateEditFormField('username', event.target.value)}
-                  placeholder="代理认证用户名（可选）"
-                  disabled={editLoading}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label style={labelStyle} htmlFor="edit-proxy-password">
-                  密码
-                </label>
-                <input
-                  id="edit-proxy-password"
-                  value={editForm.password}
-                  onChange={(event) => updateEditFormField('password', event.target.value)}
-                  placeholder="代理认证密码（可选）"
-                  disabled={editLoading}
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-
-            {actionError && (
-              <div
-                style={{
-                  marginTop: '14px',
-                  padding: '10px 12px',
-                  border: '1px solid var(--red)',
-                  borderRadius: 'var(--radius)',
-                  color: 'var(--red)',
-                  background: 'var(--surface2)',
-                  fontSize: '13px',
-                }}
-              >
-                {actionError}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
-              <button
-                type="submit"
-                disabled={editLoading}
-                style={{
-                  ...btnPrimary,
-                  cursor: editLoading ? 'not-allowed' : 'pointer',
-                  opacity: editLoading ? 0.6 : 1,
-                }}
-              >
-                {editLoading ? '保存中...' : '保存'}
-              </button>
-              <button
-                type="button"
-                onClick={resetEditForm}
-                disabled={editLoading}
-                style={{
-                  ...btnGhost,
-                  cursor: editLoading ? 'not-allowed' : 'pointer',
-                  opacity: editLoading ? 0.6 : 1,
-                }}
-              >
-                取消
-              </button>
-            </div>
-          </form>
-        </SectionCard>
-      )}
 
       <SectionCard
         title="代理列表"
@@ -573,12 +392,11 @@ export function ProxyPool() {
               width: '150px',
               render: (_value, row) => {
                 const isDeleting = deleteLoadingId === row.id
-                const isEditing = editId === row.id
-                const busy = isDeleting || addLoading || editLoading
+                const busy = isDeleting || saving
                 return (
                   <div style={{ display: 'flex', gap: '6px' }}>
                     <button
-                      onClick={() => startEditProxy(row.id)}
+                      onClick={() => openEditModal(row.id)}
                       disabled={busy}
                       style={{
                         ...btnGhost,
@@ -588,7 +406,7 @@ export function ProxyPool() {
                         opacity: busy ? 0.6 : 1,
                       }}
                     >
-                      {isEditing ? '编辑中' : '编辑'}
+                      编辑
                     </button>
                     <button
                       onClick={() => handleDeleteProxy(row)}
@@ -622,6 +440,124 @@ export function ProxyPool() {
           ]}
         />
       </SectionCard>
+
+      {/* Add / Edit Modal */}
+      <Modal
+        open={modalMode !== null}
+        title={modalMode === 'add' ? '添加代理' : '编辑代理'}
+        onClose={closeModal}
+      >
+        <form onSubmit={handleSave}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: '14px',
+            }}
+          >
+            <div>
+              <label style={labelStyle} htmlFor="proxy-name">
+                名称 *
+              </label>
+              <input
+                id="proxy-name"
+                value={formData.name}
+                onChange={(event) => updateFormField('name', event.target.value)}
+                placeholder="如：本地代理1"
+                disabled={saving}
+                style={inputStyle}
+              />
+            </div>
+            <div>
+              <label style={labelStyle} htmlFor="proxy-url">
+                URL *
+              </label>
+              <input
+                id="proxy-url"
+                value={formData.url}
+                onChange={(event) => updateFormField('url', event.target.value)}
+                placeholder="http://127.0.0.1:7890"
+                disabled={saving}
+                style={inputStyle}
+              />
+            </div>
+            <div>
+              <label style={labelStyle} htmlFor="proxy-username">
+                用户名
+              </label>
+              <input
+                id="proxy-username"
+                value={formData.username}
+                onChange={(event) => updateFormField('username', event.target.value)}
+                placeholder="代理认证用户名（可选）"
+                disabled={saving}
+                style={inputStyle}
+              />
+            </div>
+            <div>
+              <label style={labelStyle} htmlFor="proxy-password">
+                密码
+              </label>
+              <input
+                id="proxy-password"
+                value={formData.password}
+                onChange={(event) => updateFormField('password', event.target.value)}
+                placeholder="代理认证密码（可选）"
+                disabled={saving}
+                style={inputStyle}
+              />
+            </div>
+          </div>
+
+          {modalMode === 'add' && (
+            <div style={{ marginTop: '10px', fontSize: '12px', color: 'var(--text2)' }}>
+              用户名/密码会在运行时自动拼入代理 URL；账号只能从代理池绑定代理。
+            </div>
+          )}
+
+          {modalError && (
+            <div
+              style={{
+                marginTop: '14px',
+                padding: '10px 12px',
+                border: '1px solid var(--red)',
+                borderRadius: 'var(--radius)',
+                color: 'var(--red)',
+                background: 'var(--surface2)',
+                fontSize: '13px',
+              }}
+            >
+              {modalError}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
+            <button
+              type="submit"
+              disabled={saving}
+              style={{
+                ...btnPrimary,
+                cursor: saving ? 'not-allowed' : 'pointer',
+                opacity: saving ? 0.6 : 1,
+              }}
+            >
+              {saving ? (modalMode === 'add' ? '添加中...' : '保存中...') : modalMode === 'add' ? '添加代理' : '保存'}
+            </button>
+            <button
+              type="button"
+              onClick={closeModal}
+              disabled={saving}
+              style={{
+                ...btnGhost,
+                cursor: saving ? 'not-allowed' : 'pointer',
+                opacity: saving ? 0.6 : 1,
+              }}
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </Modal>
     </AdminPage>
   )
 }

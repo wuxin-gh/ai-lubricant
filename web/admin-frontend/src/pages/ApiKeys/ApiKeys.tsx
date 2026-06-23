@@ -1,10 +1,8 @@
-import { useState, useEffect, useCallback } from 'react'
-import type { CSSProperties } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import {
   AdminPage,
   SectionCard,
-  StatGrid,
-  StatCard,
   InfoList,
 } from '../shared/AdminPage'
 import {
@@ -16,33 +14,53 @@ import {
   toggleApiKeyDisabled,
   toggleApiKeysEnabled,
 } from '../../api/apiKeys'
-import type { ApiKeyConfig, ApiKeyUsageItem, ApiKey } from '../../types/admin'
+import { getProviders } from '../../api/providers'
+import type { ApiKeyConfig, ApiKeyUsageItem, ApiKey, ProviderSummary } from '../../types/admin'
 
 // ── 表单数据 ──────────────────────────────────────────────────────────────
 
 interface KeyFormData {
   name: string
-  rateLimitJson: string
-  whitelist: string
-  blacklist: string
+  requestsPerMinute: string
+  requestsPer5h: string
+  requestsPerDay: string
+  requestsPerWeek: string
+  tokensPerMinute: string
+  tokensPerDay: string
+  tokensPerWeek: string
+  concurrentRequests: string
+  whitelist: string[]
+  blacklist: string[]
 }
 
 const EMPTY_FORM: KeyFormData = {
   name: '',
-  rateLimitJson: '',
-  whitelist: '',
-  blacklist: '',
+  requestsPerMinute: '',
+  requestsPer5h: '',
+  requestsPerDay: '',
+  requestsPerWeek: '',
+  tokensPerMinute: '',
+  tokensPerDay: '',
+  tokensPerWeek: '',
+  concurrentRequests: '',
+  whitelist: [],
+  blacklist: [],
 }
 
 function keyToFormData(key: ApiKey): KeyFormData {
+  const rl = key.rate_limit
   return {
     name: key.name,
-    rateLimitJson:
-      Object.keys(key.rate_limit).length > 0
-        ? JSON.stringify(key.rate_limit, null, 2)
-        : '',
-    whitelist: key.provider_whitelist.join(', '),
-    blacklist: key.provider_blacklist.join(', '),
+    requestsPerMinute: rl.requests_per_minute != null ? String(rl.requests_per_minute) : rl.rpm != null ? String(rl.rpm) : '',
+    requestsPer5h: rl.requests_per_5h != null ? String(rl.requests_per_5h) : rl.requests_per_5_hours != null ? String(rl.requests_per_5_hours) : '',
+    requestsPerDay: rl.requests_per_day != null ? String(rl.requests_per_day) : rl.rpd != null ? String(rl.rpd) : '',
+    requestsPerWeek: rl.requests_per_week != null ? String(rl.requests_per_week) : rl.rpw != null ? String(rl.rpw) : '',
+    tokensPerMinute: rl.tokens_per_minute != null ? String(rl.tokens_per_minute) : rl.tpm != null ? String(rl.tpm) : '',
+    tokensPerDay: rl.tokens_per_day != null ? String(rl.tokens_per_day) : rl.tpd != null ? String(rl.tpd) : '',
+    tokensPerWeek: rl.tokens_per_week != null ? String(rl.tokens_per_week) : rl.tpw != null ? String(rl.tpw) : '',
+    concurrentRequests: rl.concurrent_requests != null ? String(rl.concurrent_requests) : rl.concurrent != null ? String(rl.concurrent) : '',
+    whitelist: key.provider_whitelist,
+    blacklist: key.provider_blacklist,
   }
 }
 
@@ -51,22 +69,28 @@ function formDataToPayload(data: KeyFormData): Record<string, unknown> {
     name: data.name.trim(),
   }
 
-  const trimmedJson = data.rateLimitJson.trim()
-  if (trimmedJson) {
-    payload.rate_limit = JSON.parse(trimmedJson)
-  } else {
-    payload.rate_limit = {}
-  }
+  const rateLimit: Record<string, number> = {}
+  const rpm = parseInt(data.requestsPerMinute, 10)
+  if (!isNaN(rpm) && rpm > 0) rateLimit.requests_per_minute = rpm
+  const rp5h = parseInt(data.requestsPer5h, 10)
+  if (!isNaN(rp5h) && rp5h > 0) rateLimit.requests_per_5h = rp5h
+  const rpd = parseInt(data.requestsPerDay, 10)
+  if (!isNaN(rpd) && rpd > 0) rateLimit.requests_per_day = rpd
+  const rpw = parseInt(data.requestsPerWeek, 10)
+  if (!isNaN(rpw) && rpw > 0) rateLimit.requests_per_week = rpw
+  const tpm = parseInt(data.tokensPerMinute, 10)
+  if (!isNaN(tpm) && tpm > 0) rateLimit.tokens_per_minute = tpm
+  const tpd = parseInt(data.tokensPerDay, 10)
+  if (!isNaN(tpd) && tpd > 0) rateLimit.tokens_per_day = tpd
+  const tpw = parseInt(data.tokensPerWeek, 10)
+  if (!isNaN(tpw) && tpw > 0) rateLimit.tokens_per_week = tpw
+  const concurrent = parseInt(data.concurrentRequests, 10)
+  if (!isNaN(concurrent) && concurrent > 0) rateLimit.concurrent_requests = concurrent
+  payload.rate_limit = rateLimit
 
-  payload.provider_whitelist = data.whitelist
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+  payload.provider_whitelist = data.whitelist.filter((s) => s.length > 0)
 
-  payload.provider_blacklist = data.blacklist
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+  payload.provider_blacklist = data.blacklist.filter((s) => s.length > 0)
 
   return payload
 }
@@ -98,7 +122,7 @@ function UsageMetric({ label, used, limit }: MetricProps) {
   const limitText = limit > 0 ? formatNum(limit) : '∞'
 
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px' }}>
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' }}>
       <span style={{ fontWeight: 600, color: 'var(--text2)' }}>{label}:</span>
       <span style={{ color, fontWeight: 600, fontFamily: 'var(--fontM)' }}>
         {formatNum(used)}/{limitText}
@@ -139,8 +163,8 @@ function CopyButton({ text }: { text: string }) {
       onClick={handleCopy}
       type="button"
       style={{
-        padding: '1px 7px',
-        fontSize: '10px',
+        padding: '2px 8px',
+        fontSize: '12px',
         fontWeight: 650,
         border: '1px solid var(--border)',
         borderRadius: 'var(--radius)',
@@ -159,8 +183,8 @@ function CopyButton({ text }: { text: string }) {
 // ── 按钮样式常量 ────────────────────────────────────────────────────────────
 
 const btnBase: CSSProperties = {
-  padding: '6px 12px',
-  fontSize: '12px',
+  padding: '7px 14px',
+  fontSize: '13px',
   fontWeight: '600',
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius)',
@@ -198,8 +222,8 @@ const btnDangerSolid: CSSProperties = {
 
 const inputStyle: CSSProperties = {
   width: '100%',
-  padding: '8px 12px',
-  fontSize: '13px',
+  padding: '9px 12px',
+  fontSize: '14px',
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius)',
   background: 'var(--bg2)',
@@ -213,7 +237,7 @@ const inputStyle: CSSProperties = {
 const labelStyle: CSSProperties = {
   display: 'block',
   marginBottom: '6px',
-  fontSize: '13px',
+  fontSize: '14px',
   fontWeight: '600',
   color: 'var(--text2)',
 }
@@ -245,6 +269,196 @@ const avatarStyle = (ok: boolean): CSSProperties => ({
   color: ok ? 'var(--green)' : 'var(--text2)',
 })
 
+// ── 渠道多选标签组件 ────────────────────────────────────────────────────────
+
+const ctsContainer: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: '6px',
+  padding: '6px 8px',
+  minHeight: '40px',
+  background: 'var(--bg2)',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radius)',
+  alignItems: 'center',
+  cursor: 'text',
+  transition: 'border-color 0.12s',
+}
+
+const ctsTag: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '4px',
+  padding: '3px 10px',
+  fontSize: '13px',
+  fontWeight: 600,
+  color: 'var(--textH)',
+  background: 'var(--surface2)',
+  border: '1px solid var(--border)',
+  borderRadius: '999px',
+  lineHeight: 1.6,
+}
+
+const ctsTagRemove: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  width: '15px',
+  height: '15px',
+  border: 'none',
+  background: 'transparent',
+  color: 'var(--text2)',
+  cursor: 'pointer',
+  fontSize: '13px',
+  fontWeight: 700,
+  padding: 0,
+  lineHeight: 1,
+  borderRadius: '50%',
+  flexShrink: 0,
+}
+
+const ctsInput: CSSProperties = {
+  flex: '1 1 80px',
+  minWidth: '60px',
+  border: 'none',
+  outline: 'none',
+  background: 'transparent',
+  fontSize: '13px',
+  color: 'var(--text)',
+  padding: '2px 0',
+}
+
+const ctsDropdown: CSSProperties = {
+  position: 'absolute',
+  top: '100%',
+  left: 0,
+  right: 0,
+  marginTop: '4px',
+  background: 'var(--surface)',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radius)',
+  boxShadow: 'var(--shadow)',
+  maxHeight: '200px',
+  overflowY: 'auto',
+  zIndex: 100,
+}
+
+const ctsOption: CSSProperties = {
+  padding: '8px 12px',
+  fontSize: '13px',
+  color: 'var(--text)',
+  cursor: 'pointer',
+  transition: 'background 0.1s',
+}
+
+function ChannelTagSelect({
+  selected,
+  onChange,
+  allChannels,
+  placeholder = '输入名称筛选渠道',
+}: {
+  selected: string[]
+  onChange: (values: string[]) => void
+  allChannels: string[]
+  placeholder?: string
+}) {
+  const [inputValue, setInputValue] = useState('')
+  const [open, setOpen] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  const filtered = useMemo(() => {
+    const q = inputValue.trim().toLowerCase()
+    const available = allChannels.filter((c) => !selected.includes(c))
+    if (!q) return available
+    return available.filter((c) => c.toLowerCase().includes(q))
+  }, [allChannels, selected, inputValue])
+
+  useEffect(() => {
+    const handleClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClick)
+    return () => document.removeEventListener('mousedown', handleClick)
+  }, [])
+
+  const addChannel = (name: string) => {
+    if (!selected.includes(name)) {
+      onChange([...selected, name])
+    }
+    setInputValue('')
+  }
+
+  const removeChannel = (index: number) => {
+    onChange(selected.filter((_, i) => i !== index))
+  }
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' && !inputValue && selected.length > 0) {
+      onChange(selected.slice(0, -1))
+    }
+    if (e.key === 'Escape') {
+      setOpen(false)
+    }
+  }
+
+  return (
+    <div ref={containerRef} style={{ position: 'relative' }}>
+      <div
+        style={ctsContainer}
+        onClick={() => { inputRef.current?.focus(); setOpen(true) }}
+      >
+        {selected.map((name, i) => (
+          <span key={name} style={ctsTag}>
+            {name}
+            <button
+              type="button"
+              style={ctsTagRemove}
+              onClick={(e) => { e.stopPropagation(); removeChannel(i) }}
+              onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.color = 'var(--red)' }}
+              onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.color = 'var(--text2)' }}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          ref={inputRef}
+          type="text"
+          value={inputValue}
+          onChange={(e) => { setInputValue(e.target.value); setOpen(true) }}
+          onFocus={() => setOpen(true)}
+          onKeyDown={handleKeyDown}
+          placeholder={selected.length === 0 ? placeholder : ''}
+          style={ctsInput}
+        />
+      </div>
+      {open && filtered.length > 0 && (
+        <div style={ctsDropdown}>
+          {filtered.map((name) => (
+            <div
+              key={name}
+              style={ctsOption}
+              onMouseDown={(e) => { e.preventDefault(); addChannel(name) }}
+              onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = 'var(--surface2)' }}
+              onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = 'transparent' }}
+            >
+              {name}
+            </div>
+          ))}
+        </div>
+      )}
+      {open && filtered.length === 0 && inputValue.trim() && (
+        <div style={{ ...ctsDropdown, padding: '12px', textAlign: 'center', color: 'var(--text2)', fontSize: '13px' }}>
+          没有匹配的渠道
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── 需要展示的速率限制指标 ────────────────────────────────────────────────
 
 const USAGE_METRICS: { key: string; label: string }[] = [
@@ -266,6 +480,7 @@ function KeyModal({
   saving,
   error,
   newKey,
+  allChannels,
   onSave,
   onClose,
 }: {
@@ -274,16 +489,15 @@ function KeyModal({
   saving: boolean
   error: string | null
   newKey: string | null
+  allChannels: string[]
   onSave: (data: KeyFormData) => void
   onClose: () => void
 }) {
   const [formData, setFormData] = useState<KeyFormData>(EMPTY_FORM)
-  const [jsonError, setJsonError] = useState<string | null>(null)
 
   useEffect(() => {
     if (open) {
       setFormData(editingKey ? keyToFormData(editingKey) : EMPTY_FORM)
-      setJsonError(null)
     }
   }, [open, editingKey])
 
@@ -294,20 +508,7 @@ function KeyModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    setJsonError(null)
-    try {
-      const payload = formDataToPayload(formData)
-      onSave({
-        ...formData,
-        rateLimitJson:
-          payload.rate_limit &&
-          Object.keys(payload.rate_limit as Record<string, unknown>).length > 0
-            ? JSON.stringify(payload.rate_limit, null, 2)
-            : formData.rateLimitJson,
-      })
-    } catch {
-      setJsonError('速率限制 JSON 格式无效')
-    }
+    onSave({ ...formData })
   }
 
   return (
@@ -411,64 +612,133 @@ function KeyModal({
                 />
               </div>
 
+              {/* 速率限制 */}
               <div style={{ marginBottom: '16px' }}>
-                <label htmlFor="key-ratelimit" style={labelStyle}>
-                  速率限制 (JSON)
-                </label>
-                <textarea
-                  id="key-ratelimit"
-                  value={formData.rateLimitJson}
-                  onChange={(e) =>
-                    setFormData({ ...formData, rateLimitJson: e.target.value })
-                  }
-                  placeholder={'{\n  "rpm": 60,\n  "tpm": 100000,\n  "rpd": 10000\n}'}
-                  rows={5}
-                  style={{
-                    ...inputStyle,
-                    fontFamily: 'var(--fontM)',
-                    fontSize: '12px',
-                    resize: 'vertical',
-                    lineHeight: 1.5,
-                  }}
-                />
-                <div style={{ fontSize: '11px', color: 'var(--text2)', marginTop: '4px' }}>
-                  可选字段：rpm, tpm, rpd, tpw, concurrent 等。留空表示不限制。
+                <label style={labelStyle}>速率限制</label>
+                <div style={{ fontSize: '12px', color: 'var(--text2)', marginBottom: '8px' }}>
+                  留空表示不限制，填 0 也视为不限制
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <div>
+                    <label htmlFor="key-rpm" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每分钟请求数</label>
+                    <input
+                      id="key-rpm"
+                      type="number"
+                      min="0"
+                      value={formData.requestsPerMinute}
+                      onChange={(e) => setFormData({ ...formData, requestsPerMinute: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-tpm" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每分钟Token数</label>
+                    <input
+                      id="key-tpm"
+                      type="number"
+                      min="0"
+                      value={formData.tokensPerMinute}
+                      onChange={(e) => setFormData({ ...formData, tokensPerMinute: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-rp5h" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每5小时请求数</label>
+                    <input
+                      id="key-rp5h"
+                      type="number"
+                      min="0"
+                      value={formData.requestsPer5h}
+                      onChange={(e) => setFormData({ ...formData, requestsPer5h: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-tpd" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每日Token数</label>
+                    <input
+                      id="key-tpd"
+                      type="number"
+                      min="0"
+                      value={formData.tokensPerDay}
+                      onChange={(e) => setFormData({ ...formData, tokensPerDay: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-rpd" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每日请求数</label>
+                    <input
+                      id="key-rpd"
+                      type="number"
+                      min="0"
+                      value={formData.requestsPerDay}
+                      onChange={(e) => setFormData({ ...formData, requestsPerDay: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-tpw" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每周Token数</label>
+                    <input
+                      id="key-tpw"
+                      type="number"
+                      min="0"
+                      value={formData.tokensPerWeek}
+                      onChange={(e) => setFormData({ ...formData, tokensPerWeek: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-rpw" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>每周请求数</label>
+                    <input
+                      id="key-rpw"
+                      type="number"
+                      min="0"
+                      value={formData.requestsPerWeek}
+                      onChange={(e) => setFormData({ ...formData, requestsPerWeek: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="key-concurrent" style={{ ...labelStyle, fontSize: '13px', marginBottom: '2px' }}>并发请求数</label>
+                    <input
+                      id="key-concurrent"
+                      type="number"
+                      min="0"
+                      value={formData.concurrentRequests}
+                      onChange={(e) => setFormData({ ...formData, concurrentRequests: e.target.value })}
+                      placeholder="不限"
+                      style={inputStyle}
+                    />
+                  </div>
                 </div>
               </div>
 
               <div style={{ marginBottom: '16px' }}>
-                <label htmlFor="key-whitelist" style={labelStyle}>
-                  渠道白名单
-                </label>
-                <input
-                  id="key-whitelist"
-                  type="text"
-                  value={formData.whitelist}
-                  onChange={(e) =>
-                    setFormData({ ...formData, whitelist: e.target.value })
-                  }
-                  placeholder="留空表示允许所有渠道，例如：provider1, provider2"
-                  style={inputStyle}
+                <label style={labelStyle}>渠道白名单</label>
+                <ChannelTagSelect
+                  selected={formData.whitelist}
+                  onChange={(values) => setFormData({ ...formData, whitelist: values as string[] })}
+                  allChannels={allChannels}
+                  placeholder="留空表示允许所有渠道"
                 />
               </div>
 
               <div style={{ marginBottom: '16px' }}>
-                <label htmlFor="key-blacklist" style={labelStyle}>
-                  渠道黑名单
-                </label>
-                <input
-                  id="key-blacklist"
-                  type="text"
-                  value={formData.blacklist}
-                  onChange={(e) =>
-                    setFormData({ ...formData, blacklist: e.target.value })
-                  }
-                  placeholder="用逗号分隔，例如：provider3, provider4"
-                  style={inputStyle}
+                <label style={labelStyle}>渠道黑名单</label>
+                <ChannelTagSelect
+                  selected={formData.blacklist}
+                  onChange={(values) => setFormData({ ...formData, blacklist: values as string[] })}
+                  allChannels={allChannels}
+                  placeholder="留空表示不屏蔽任何渠道"
                 />
               </div>
 
-              {(jsonError || error) && (
+              {error && (
                 <div
                   style={{
                     marginBottom: '16px',
@@ -480,7 +750,7 @@ function KeyModal({
                     color: 'var(--red)',
                   }}
                 >
-                  {jsonError || error}
+                  {error}
                 </div>
               )}
 
@@ -571,7 +841,7 @@ function KeyCard({
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
           <span
             style={{
-              fontSize: '13.5px',
+              fontSize: '14.5px',
               fontWeight: 700,
               color: disabled ? 'var(--text2)' : 'var(--textH)',
               textDecoration: disabled ? 'line-through' : 'none',
@@ -581,8 +851,8 @@ function KeyCard({
           </span>
           {disabled && (
             <span style={{
-              padding: '1px 7px',
-              fontSize: '10px',
+              padding: '2px 8px',
+              fontSize: '11px',
               fontWeight: 600,
               borderRadius: 'var(--radius)',
               background: 'rgba(100,116,139,0.15)',
@@ -593,7 +863,7 @@ function KeyCard({
           )}
           <span style={{
             fontFamily: 'var(--fontM)',
-            fontSize: '11px',
+            fontSize: '12px',
             color: 'var(--text)',
           }}>
             {maskKey(keyObj.key)}
@@ -614,12 +884,12 @@ function KeyCard({
         {(wl.length > 0 || bl.length > 0) && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
             {wl.length > 0 && (
-              <span style={{ fontSize: '11px', color: 'var(--text2)' }} title={wl.join(', ')}>
+              <span style={{ fontSize: '12px', color: 'var(--text2)' }} title={wl.join(', ')}>
                 白名单: <span style={{ color: 'var(--green)' }}>{wl.join(', ')}</span>
               </span>
             )}
             {bl.length > 0 && (
-              <span style={{ fontSize: '11px', color: 'var(--text2)' }} title={bl.join(', ')}>
+              <span style={{ fontSize: '12px', color: 'var(--text2)' }} title={bl.join(', ')}>
                 黑名单: <span style={{ color: 'var(--red)' }}>{bl.join(', ')}</span>
               </span>
             )}
@@ -635,8 +905,8 @@ function KeyCard({
           disabled={isToggling}
           style={{
             ...btnGhost,
-            padding: '4px 10px',
-            fontSize: '11px',
+            padding: '5px 11px',
+            fontSize: '12px',
             color: disabled ? 'var(--green)' : 'var(--yellow)',
             borderColor: disabled ? 'var(--green)' : 'var(--yellow)',
             cursor: isToggling ? 'not-allowed' : 'pointer',
@@ -651,8 +921,8 @@ function KeyCard({
           onClick={onEdit}
           style={{
             ...btnGhost,
-            padding: '4px 10px',
-            fontSize: '11px',
+            padding: '5px 11px',
+            fontSize: '12px',
             color: 'var(--blue)',
             borderColor: 'var(--blue)',
           }}
@@ -668,8 +938,8 @@ function KeyCard({
               disabled={isDeleting}
               style={{
                 ...btnDangerSolid,
-                padding: '4px 10px',
-                fontSize: '11px',
+                padding: '5px 11px',
+                fontSize: '12px',
                 cursor: isDeleting ? 'not-allowed' : 'pointer',
                 opacity: isDeleting ? 0.6 : 1,
               }}
@@ -681,8 +951,8 @@ function KeyCard({
               disabled={isDeleting}
               style={{
                 ...btnGhost,
-                padding: '4px 10px',
-                fontSize: '11px',
+                padding: '5px 11px',
+                fontSize: '12px',
               }}
             >
               取消
@@ -693,8 +963,8 @@ function KeyCard({
             onClick={onConfirmDelete}
             style={{
               ...btnDanger,
-              padding: '4px 10px',
-              fontSize: '11px',
+              padding: '5px 11px',
+              fontSize: '12px',
             }}
           >
             删除
@@ -712,6 +982,7 @@ export function ApiKeys() {
   const [error, setError] = useState<string | null>(null)
   const [config, setConfig] = useState<ApiKeyConfig | null>(null)
   const [usage, setUsage] = useState<ApiKeyUsageItem[]>([])
+  const [providers, setProviders] = useState<ProviderSummary[]>([])
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false)
@@ -727,16 +998,23 @@ export function ApiKeys() {
   const [togglingGlobal, setTogglingGlobal] = useState(false)
   const [globalToggleError, setGlobalToggleError] = useState<string | null>(null)
 
+  const allChannelNames = useMemo(
+    () => providers.map((p) => p.name).sort(),
+    [providers],
+  )
+
   const fetchData = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [configData, usageData] = await Promise.all([
+      const [configData, usageData, providersData] = await Promise.all([
         getApiKeys(),
         getApiKeyUsage(),
+        getProviders().catch(() => []),
       ])
       setConfig(configData)
       setUsage(usageData)
+      setProviders(providersData)
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载数据失败')
     } finally {
@@ -860,8 +1138,6 @@ export function ApiKeys() {
 
   const keys = config?.keys ?? []
   const totalKeys = keys.length
-  const enabledKeys = keys.filter((k) => !k.disabled).length
-  const disabledKeys = keys.filter((k) => k.disabled).length
 
   const usageMap = new Map<number, ApiKeyUsageItem>()
   usage.forEach((u) => usageMap.set(u.id, u))
@@ -889,105 +1165,63 @@ export function ApiKeys() {
         </>
       }
     >
-      <StatGrid columns={3}>
-        <StatCard label="密钥总数" value={totalKeys} tone="blue" />
-        <StatCard label="已启用" value={enabledKeys} tone="green" />
-        <StatCard
-          label="已停用"
-          value={disabledKeys}
-          tone={disabledKeys > 0 ? 'yellow' : 'default'}
-        />
-      </StatGrid>
-
-      <SectionCard
-        title="API Key 认证总开关"
-        description={
-          config?.enabled
-            ? '当前所有兼容接口请求都需要有效 API Key'
-            : '当前未强制校验 API Key'
-        }
-        toolbar={
-          <span
-            style={{
-              fontSize: '12px',
-              fontWeight: 600,
-              color: config?.enabled ? 'var(--green)' : 'var(--text2)',
-            }}
-          >
-            {config?.enabled ? '已启用' : '未启用'}
-          </span>
-        }
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '16px',
-            flexWrap: 'wrap',
-          }}
-        >
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              cursor: togglingGlobal ? 'not-allowed' : 'pointer',
-              color: 'var(--text)',
-              fontSize: '14px',
-              fontWeight: 600,
-              opacity: togglingGlobal ? 0.7 : 1,
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={Boolean(config?.enabled)}
-              disabled={togglingGlobal}
-              onChange={handleToggleGlobal}
-              style={{ width: '16px', height: '16px', cursor: togglingGlobal ? 'not-allowed' : 'pointer' }}
-            />
-            API Key 认证总开关
-          </label>
-          <button
-            onClick={handleToggleGlobal}
-            disabled={togglingGlobal}
-            style={{
-              ...btnGhost,
-              color: config?.enabled ? 'var(--yellow)' : 'var(--green)',
-              borderColor: config?.enabled ? 'var(--yellow)' : 'var(--green)',
-              cursor: togglingGlobal ? 'not-allowed' : 'pointer',
-              opacity: togglingGlobal ? 0.6 : 1,
-            }}
-          >
-            {togglingGlobal ? '切换中...' : config?.enabled ? '关闭认证' : '启用认证'}
-          </button>
-        </div>
-        {globalToggleError && (
-          <div
-            style={{
-              marginTop: '12px',
-              padding: '10px 14px',
-              background: 'rgba(251, 113, 133, 0.1)',
-              border: '1px solid var(--red)',
-              borderRadius: 'var(--radius)',
-              fontSize: '13px',
-              color: 'var(--red)',
-            }}
-          >
-            {globalToggleError}
-          </div>
-        )}
-      </SectionCard>
-
       <SectionCard
         title="密钥列表"
         description={
           config?.enabled ? 'API Key 认证已启用' : 'API Key 认证未启用'
         }
         toolbar={
-          <span style={{ fontSize: '12px', color: 'var(--text2)' }}>
-            共 {totalKeys} 个密钥
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text2)' }}>
+              共 {totalKeys} 个密钥
+            </span>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                cursor: togglingGlobal ? 'not-allowed' : 'pointer',
+                opacity: togglingGlobal ? 0.7 : 1,
+                userSelect: 'none',
+              }}
+            >
+              <span style={{ fontSize: '13px', color: 'var(--text2)' }}>
+                认证总开关
+              </span>
+              <div
+                onClick={handleToggleGlobal}
+                style={{
+                  position: 'relative',
+                  width: '40px',
+                  height: '22px',
+                  borderRadius: '11px',
+                  background: config?.enabled ? 'var(--green)' : 'var(--border)',
+                  cursor: togglingGlobal ? 'not-allowed' : 'pointer',
+                  transition: 'background 0.2s',
+                  flexShrink: 0,
+                }}
+              >
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: '2px',
+                    left: config?.enabled ? '20px' : '2px',
+                    width: '18px',
+                    height: '18px',
+                    borderRadius: '50%',
+                    background: '#fff',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
+                    transition: 'left 0.2s',
+                  }}
+                />
+              </div>
+            </label>
+            {globalToggleError && (
+              <span style={{ fontSize: '12px', color: 'var(--red)' }}>
+                {globalToggleError}
+              </span>
+            )}
+          </div>
         }
       >
         {keys.length === 0 ? (
@@ -1043,6 +1277,7 @@ export function ApiKeys() {
         saving={saving}
         error={modalError}
         newKey={newKey}
+        allChannels={allChannelNames}
         onSave={handleSave}
         onClose={() => setModalOpen(false)}
       />

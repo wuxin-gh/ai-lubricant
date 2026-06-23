@@ -10,3 +10,4 @@ gemini_webapi
 requests~=2.32.3
 cryptography~=46.0.5
 asyncpg~=0.30.0
+apscheduler>=3.10.0,<4

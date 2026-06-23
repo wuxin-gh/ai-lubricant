@@ -106,12 +106,21 @@ export interface ThinkingGlobalConfig {
 
 // ==================== 渠道（Provider） ====================
 
+export interface BuiltinProviderInfo {
+  name: string;
+  remark: string;
+  description: string;
+  created: boolean;
+}
+
 export interface ProviderSummary extends Record<string, unknown> {
+  id: string;
   name: string;
   enabled: boolean;
   remark: string;
   type: "custom" | "builtin";
   custom_channel: boolean;
+  builtin_type: string;
   protocol: string | null;
   base_url: string | null;
   account_count: number;
@@ -125,6 +134,7 @@ export interface ProviderSummary extends Record<string, unknown> {
 }
 
 export interface ProviderBaseConfig {
+  id: string;
   name: string;
   enabled: boolean;
   rate_limit: RateLimitConfig;
@@ -132,14 +142,17 @@ export interface ProviderBaseConfig {
   remark: string;
   type: "custom" | "builtin";
   custom_channel: boolean;
+  builtin_type: string;
   protocol: string | null;
   base_url: string | null;
   chat_path: string | null;
   models_path: string | null;
   image_path: string | null;
   video_path: string | null;
+  speech_path?: string | null;
   supports_image_generation: boolean;
   supports_video_generation: boolean;
+  supports_tts?: boolean;
   account_priority: number;
   account_weight: number;
   upstream_stream: boolean;
@@ -147,6 +160,8 @@ export interface ProviderBaseConfig {
   timeout: number;
   health_check: HealthCheckConfig;
   client_preset: string;
+  minimal_model_params?: boolean;
+  balance?: Record<string, unknown>;
   models: string[];
   hhhl_key_refresh?: Record<string, unknown>;
 }

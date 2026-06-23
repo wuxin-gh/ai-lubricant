@@ -23,6 +23,15 @@ from message_utils import (
     sanitize_anthropic_tool_ids_in_body,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
+from providers.gemini_proto import (
+    gemini_stream_url,
+    gemini_nonstream_url,
+    gemini_models_url,
+    build_gemini_payload,
+    parse_gemini_chunk,
+    gemini_response_to_openai,
+    normalize_gemini_models,
+)
 from config import Config
 
 
@@ -151,6 +160,7 @@ class CustomProvider(BaseProvider):
         "chat": {},
         "openai": {},
         "anthropic": {},
+        "gemini": {},
     }
 
     CLIENT_BODY_DEFAULTS: dict[str, dict[str, dict]] = {
@@ -227,7 +237,9 @@ class CustomProvider(BaseProvider):
         self.PROVIDER_NAME = kwargs.get("provider_name") or kwargs.get("channel_name") or self.PROVIDER_NAME
         self.base_url = (kwargs.get("base_url") or "").rstrip("/")
         self.chat_path = kwargs.get("chat_path")
-        self.models_path = kwargs.get("models_path") or "/v1/models"
+        self.models_path = kwargs.get("models_path") or ("/v1beta/models" if self.protocol == "gemini" else "/v1/models")
+        self.gemini_api_version = kwargs.get("gemini_api_version") or "v1beta"
+        self.auth_header_style = (kwargs.get("auth_header_style") or kwargs.get("gemini_auth_style") or "api_key_header").lower()
         self.image_path = kwargs.get("image_path") or "/v1/images/generations"
         self.video_path = kwargs.get("video_path") or "/v1/videos/generations"
         self.speech_path = kwargs.get("speech_path") or "/v1/audio/speech"
@@ -279,11 +291,24 @@ class CustomProvider(BaseProvider):
         elif self.protocol == "responses":
             payload = self._build_protocol_payload("responses", model_id, [{"role": "user", "content": "hi"}], False, max_tokens=1)
             request_headers = self._headers("responses")
+        elif self.protocol == "gemini":
+            gemini_body = build_gemini_payload(
+                model_id,
+                [{"role": "user", "content": "hi"}],
+                max_tokens=1,
+            )
+            payload = gemini_body
+            request_headers = self._headers("gemini", apply_preset=False)
         else:
             request_headers = self._headers("openai")
 
+        if self.protocol == "gemini":
+            url = self._gemini_chat_url(model_id, stream=False)
+        else:
+            url = self._chat_url()
+
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=payload, proxy=self.proxy) as response:
+            async with session.post(url, headers=request_headers, json=payload, proxy=self.proxy) as response:
                 if response.status != 200:
                     return False
                 text = await response.text()
@@ -332,10 +357,10 @@ class CustomProvider(BaseProvider):
             self._last_fetch_models_error = "base_url 未配置"
             return []
 
-        models_url = self._url(self.models_path)
+        models_url = gemini_models_url(self.base_url, self.models_path) if self.protocol == "gemini" else self._url(self.models_path)
         try:
             async with self._make_session() as session:
-                async with session.get(models_url, headers=self._headers(), proxy=self.proxy) as response:
+                async with session.get(models_url, headers=self._headers("gemini", apply_preset=False) if self.protocol == "gemini" else self._headers(), proxy=self.proxy) as response:
                     text = await response.text()
                     if response.status != 200:
                         err = f"GET {models_url} → HTTP {response.status}"
@@ -365,6 +390,8 @@ class CustomProvider(BaseProvider):
             return []
 
         self._last_fetch_models_error = ""
+        if self.protocol == "gemini":
+            return normalize_gemini_models(data, owner=self.PROVIDER_NAME or "custom")
         raw_models = data.get("data") if isinstance(data, dict) else data
         return self._normalize_models(raw_models or [])
 
@@ -426,6 +453,11 @@ class CustomProvider(BaseProvider):
         if self.protocol == "responses":
             kwargs["_from_openai"] = True
             async for chunk in self._responses_stream_chat(model_id, messages, **kwargs):
+                yield chunk
+            return
+
+        if self.protocol == "gemini":
+            async for chunk in self._gemini_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
 
@@ -545,6 +577,8 @@ class CustomProvider(BaseProvider):
         if self.protocol == "responses":
             kwargs["_from_openai"] = True
             return await self._responses_non_stream_chat(model_id, messages, **kwargs)
+        if self.protocol == "gemini":
+            return await self._gemini_non_stream_chat(model_id, messages, **kwargs)
 
         data = self._build_protocol_payload("openai", model_id, messages, False, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
@@ -896,6 +930,94 @@ class CustomProvider(BaseProvider):
             response["usage"] = self._anthropic_usage_to_openai(upstream_usage)
         return response
 
+    # ==================== Gemini 协议 ====================
+    def _gemini_chat_url(self, model_id: str, stream: bool) -> str:
+        if stream:
+            return gemini_stream_url(self.base_url, model_id, self.gemini_api_version)
+        return gemini_nonstream_url(self.base_url, model_id, self.gemini_api_version)
+
+    def _build_gemini_payload(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        prepared = self.prepare_provider_messages(messages, "")
+        return build_gemini_payload(model_id, prepared, **kwargs)
+
+    async def _gemini_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+        data = self._build_gemini_payload(model_id, messages, **kwargs)
+        await self.record_router_request_body(data, kwargs)
+        url = self._gemini_chat_url(model_id, True)
+        request_headers = self._headers("gemini", apply_preset=False, kwargs=kwargs)
+        await self.record_router_request_headers(request_headers, kwargs)
+        started = False
+        try:
+            async for event in self.send_sse_request(
+                "POST",
+                url,
+                request_headers,
+                on_headers=lambda h: self.on_response_headers(dict(h), model_id, kwargs),
+                json=data,
+                response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+                router_response_body_callback=kwargs.get("router_response_body_callback"),
+            ):
+                if not started:
+                    started = True
+                    yield {}
+                if self.is_sse_comment_only(event):
+                    continue
+                for line in event.strip().split("\n"):
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    err = obj.get("error") if isinstance(obj.get("error"), dict) else None
+                    if err:
+                        self._raise_upstream_error(err)
+                    parsed = parse_gemini_chunk(obj)
+                    if parsed["content"] or parsed["thinking"] or parsed["tool_calls"] or parsed["usage"] or parsed["finish_reason"]:
+                        yield parsed
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"[Custom.gemini.stream] upstream error: {format_aiohttp_error(e, url)}")
+            raise HTTPException(status_code=502, detail=format_aiohttp_error(e, url)) from e
+
+    async def _gemini_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
+        data = self._build_gemini_payload(model_id, messages, **kwargs)
+        await self.record_router_request_body(data, kwargs)
+        url = self._gemini_chat_url(model_id, False)
+        request_headers = self._headers("gemini", apply_preset=False, kwargs=kwargs)
+        await self.record_router_request_headers(request_headers, kwargs)
+        try:
+            async with self._make_session() as session:
+                async with session.post(url, headers=request_headers, json=data, proxy=self.proxy) as response:
+                    headers_with_status = dict(response.headers)
+                    headers_with_status[":status"] = str(response.status)
+                    await self.record_response_headers(headers_with_status, kwargs)
+                    text = await response.text()
+                    await self.record_router_response_body(text, kwargs)
+                    if response.status != 200:
+                        raise HTTPException(status_code=response.status, detail=text[:500])
+                    try:
+                        await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                    except Exception as e:
+                        await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+                    body = self._parse_json_response(text)
+                    if isinstance(body, dict) and body.get("error"):
+                        self._raise_upstream_error(body["error"])
+                    return gemini_response_to_openai(body, model_id)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"[Custom.gemini.non_stream] upstream error: {format_aiohttp_error(e, url)}")
+            raise HTTPException(status_code=502, detail=format_aiohttp_error(e, url)) from e
+
     @staticmethod
     def _extract_usage(payload: dict) -> dict | None:
         if not isinstance(payload, dict):
@@ -1088,6 +1210,8 @@ class CustomProvider(BaseProvider):
             return "claude-code"
         if endpoint == "responses":
             return "codex-cli"
+        if endpoint == "gemini":
+            return "gemini-cli"
         if endpoint in ("openai", "chat"):
             return "opencode"
         return "none"
@@ -1418,6 +1542,11 @@ class CustomProvider(BaseProvider):
         if self.protocol == "anthropic":
             headers["x-api-key"] = self.api_key
             headers["anthropic-version"] = "2023-06-01"
+        elif self.protocol == "gemini":
+            if self.auth_header_style in ("bearer", "authorization", "qoder"):
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            else:
+                headers["x-goog-api-key"] = self.api_key
         else:
             headers["Authorization"] = f"Bearer {self.api_key}"
         if not apply_preset:

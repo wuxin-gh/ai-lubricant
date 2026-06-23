@@ -311,6 +311,24 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
+        },
+        "qoder": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Qoder AI",
+            "protocol": "openai",
+            "base_url": "https://openapi.qoder.sh",
+            "chat_path": "",
+            "models_path": "/v1beta/models",
+            "upstream_stream": True,
+            "auto_update_models": True,
+            "timeout": 600,
+            "account_priority": 0,
+            "account_weight": 1,
+            "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "gemini-2.5-flash"},
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
         }
     }
     cfg = defaults.get(name)
@@ -483,15 +501,15 @@ async def _read_provider_config(name: str) -> dict:
     builtin_cfg = _builtin_provider_default_config(name)
     try:
         stored_cfg = await CONFIG_STORE.read_provider_async(name)
-        if builtin_cfg is not None:
-            merged = dict(builtin_cfg)
-            merged.update(stored_cfg or {})
-            return merged
-        return stored_cfg
+        if stored_cfg is not None:
+            if builtin_cfg is not None:
+                merged = dict(builtin_cfg)
+                merged.update(stored_cfg)
+                return merged
+            return stored_cfg
     except (FileNotFoundError, AttributeError):
-        if builtin_cfg is not None:
-            return builtin_cfg
-        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+        pass
+    raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
 
 
 async def _write_provider_config(name: str, data: dict):
@@ -511,7 +529,7 @@ def _provider_rpm(cfg: dict) -> int:
 
 
 async def _provider_config_exists_in_registry(name: str) -> bool:
-    return name in (await config.Config.get_providers()) or _builtin_provider_default_config(name) is not None
+    return name in (await config.Config.get_providers())
 
 
 async def _provider_config_exists(name: str) -> bool:
@@ -673,6 +691,22 @@ def _validate_provider_name(name: str):
         raise HTTPException(status_code=400, detail="渠道名只能包含字母、数字、下划线、中划线，长度 2-50")
 
 
+def _auto_generate_name(remark: str, existing_names: set[str]) -> str:
+    """从 remark/显示名自动生成唯一的内部 name。"""
+    text = (remark or "channel").strip().lower()
+    # 将中文和特殊字符替换为 -
+    base = re.sub(r"[^a-z0-9_-]+", "-", text).strip("-")
+    if len(base) < 2:
+        base = "ch-" + base if base else "ch"
+    base = base[:40]
+    name = base
+    counter = 2
+    while name in existing_names:
+        name = f"{base}-{counter}"
+        counter += 1
+    return name
+
+
 def _normalize_base_url_for_compare(url: str) -> str:
     value = (url or "").strip()
     return (value[:-1] if value.endswith("/") else value).lower()
@@ -781,7 +815,7 @@ async def _detect_quick_custom_provider(raw: str) -> dict:
 
 async def _load_provider_runtime(name: str, cfg: dict):
     if not ModelClientPool.get_provider_pool(name):
-        provider_class = _get_provider_class(name)
+        provider_class = _get_provider_class(name, cfg)
         ModelClientPool.register_provider(name, provider_class)
     pool = ModelClientPool.get_provider_pool(name)
     pool.clients.clear()
@@ -797,15 +831,25 @@ async def _load_provider_runtime(name: str, cfg: dict):
         await ModelClientPool.refresh_models()
 
 
-def _get_provider_class(name: str):
-    """根据渠道名称获取对应的 Provider 类"""
+def _get_provider_class(name: str, cfg: dict | None = None):
+    """根据渠道名称或配置获取对应的 Provider 类"""
     mapping = {
         "kimi-ai": KimiAiProvider,
         "hhhl": HhhlProvider,
         "cloudflare": CloudflareProvider,
         "edgeone-ai": EdgeOneAIProvider,
     }
-    return mapping.get(name, CustomProvider)
+    # 直接匹配名称
+    cls = mapping.get(name)
+    if cls:
+        return cls
+    # 从模板创建的渠道，通过 builtin_type 匹配
+    if cfg:
+        builtin_type = cfg.get("builtin_type") or cfg.get("type") or ""
+        cls = mapping.get(builtin_type)
+        if cls:
+            return cls
+    return CustomProvider
 
 
 # ==================== 热更新辅助 ====================
@@ -1048,7 +1092,14 @@ async def admin_provider_page(name: str):
 @router.get("/config/main")
 async def get_main_config(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    return _read_json(CONFIG_FILE)
+    data = _read_json(CONFIG_FILE)
+    # 合并不可重试规则默认值：配置文件未设置时返回后端默认值
+    # （兼容旧 key non_retryable_upstream_errors）
+    retry = data.get("retry") or {}
+    if "non_retryable_parameter_errors" not in retry and "non_retryable_upstream_errors" not in retry:
+        retry["non_retryable_parameter_errors"] = dict(config.DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS)
+        data["retry"] = retry
+    return data
 
 
 @router.put("/config/main")
@@ -1816,9 +1867,6 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
 
 def _provider_names(provider_configs: dict | None = None) -> list[str]:
     names = set((provider_configs or {}).keys())
-    for builtin_name in ("kimi-ai", "hhhl"):
-        if _builtin_provider_default_config(builtin_name) is not None:
-            names.add(builtin_name)
     names.update(ModelClientPool.get_provider_names())
     return sorted(names)
 
@@ -1852,6 +1900,7 @@ def _build_provider_models_map() -> dict[str, list[str]]:
 
 def _provider_base_response(name: str, cfg: dict) -> dict:
     response = {
+        "id": name,
         "name": name,
         "enabled": cfg.get("enabled", True),
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
@@ -1860,6 +1909,7 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "price_remark": cfg.get("price_remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
+        "builtin_type": cfg.get("builtin_type", ""),
         "protocol": cfg.get("protocol"),
         "base_url": cfg.get("base_url"),
         "chat_path": cfg.get("chat_path"),
@@ -2104,11 +2154,13 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
         if account_cooldown or has_model_cooldown:
             cooldown_account_count += 1
     return {
+        "id": name,
         "name": name,
         "enabled": cfg.get("enabled", True),
         "remark": cfg.get("remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
+        "builtin_type": cfg.get("builtin_type", ""),
         "protocol": cfg.get("protocol"),
         "base_url": cfg.get("base_url"),
         "account_count": len(accounts_cfg),
@@ -2301,15 +2353,44 @@ async def detect_custom_provider_input(data: dict, token: str = Header(None, ali
 @router.post("/custom-providers")
 async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    name = data.get("name", "").strip()
-    _validate_provider_name(name)
-    if await _provider_config_exists(name) or ModelClientPool.get_provider_pool(name):
-        raise HTTPException(status_code=400, detail=f"渠道 '{name}' 已存在")
 
-    if not data.get("accounts"):
-        raise HTTPException(status_code=400, detail="自定义渠道必须至少添加一个账号")
+    builtin_type = (data.get("builtin_type") or "").strip()
+    existing_configs = await config.Config.get_providers()
+    existing_names = set(existing_configs.keys()) | set(ModelClientPool.get_provider_names())
+    remark = (data.get("remark") or "").strip()
 
-    cfg = _custom_provider_config_from_payload(data)
+    if builtin_type:
+        # 内置渠道模板创建（可多次创建）
+        default_cfg = _builtin_provider_default_config(builtin_type)
+        if not default_cfg:
+            raise HTTPException(status_code=400, detail=f"未知的内置渠道类型: {builtin_type}")
+        if not remark:
+            remark = default_cfg.get("remark", builtin_type)
+        name = _auto_generate_name(remark, existing_names)
+        cfg = dict(default_cfg)
+        cfg["remark"] = remark
+        cfg["builtin_type"] = builtin_type  # 记录模板类型，供运行时匹配 Provider 类
+        # 允许用户覆盖部分字段
+        for field in ("accounts", "enabled", "protocol", "base_url"):
+            if field in data:
+                cfg[field] = data[field]
+    else:
+        # 自定义渠道创建
+        name = (data.get("name") or "").strip()
+        if not name:
+            name = _auto_generate_name(remark, existing_names)
+        else:
+            _validate_provider_name(name)
+            # 名称冲突时自动生成新名称
+            if name in existing_names:
+                name = _auto_generate_name(remark or name, existing_names)
+
+        if not data.get("accounts"):
+            raise HTTPException(status_code=400, detail="自定义渠道必须至少添加一个账号")
+
+        cfg = _custom_provider_config_from_payload(data)
+
+    cfg["remark"] = cfg.get("remark") or remark or name
     await _write_provider_config(name, cfg)
     await _load_provider_runtime(name, cfg)
     await _log_operation(token, "create_provider", "provider", name, None, cfg)
@@ -2333,6 +2414,40 @@ async def preview_custom_provider_upstream_models(data: dict, token: str = Heade
             "raw": model.get("raw"),
         })
     return {"ok": True, "provider": data.get("name") or "custom-preview", "upstream_models": upstream_models, "models": upstream_models}
+
+
+# 所有支持的内置渠道类型及其默认信息
+_BUILTIN_PROVIDER_TYPES: dict[str, dict] = {
+    "hhhl": {"remark": "HHHL", "description": "HHHL 社区渠道"},
+    "kimi-ai": {"remark": "kimi-ai.chat", "description": "Kimi AI"},
+    "cloudflare": {"remark": "Cloudflare Workers AI", "description": "Cloudflare Workers AI"},
+    "edgeone-ai": {"remark": "EdgeOne AI", "description": "EdgeOne AI"},
+    "mimocode-free": {"remark": "MiMoCode Free", "description": "MiMoCode Free (api.xiaomimimo.com)"},
+    "copilot": {"remark": "GitHub Copilot", "description": "GitHub Copilot"},
+    "codex": {"remark": "OpenAI Codex", "description": "OpenAI Codex (ChatGPT)"},
+    "qwen": {"remark": "通义千问", "description": "通义千问 (Qwen)"},
+    "xiaomi": {"remark": "小米 AI", "description": "小米 AI Studio"},
+    "eaichat": {"remark": "中国电信 EAI", "description": "中国电信 EAI Chat"},
+    "jiekou": {"remark": "Jiekou AI", "description": "Jiekou AI"},
+    "zenmux": {"remark": "Zenmux AI", "description": "Zenmux AI"},
+    "puter": {"remark": "Puter AI", "description": "Puter AI"},
+    "gemini": {"remark": "Google Gemini", "description": "Google Gemini (gemini_webapi)"},
+    "tabbit": {"remark": "Tabbit AI", "description": "Tabbit AI"},
+    "qoder": {"remark": "Qoder AI", "description": "Qoder AI (Gemini 协议, PAT 鉴权)"},
+}
+
+
+@router.get("/builtin-providers")
+async def list_builtin_providers(token: str = Header(None, alias="Authorization")):
+    """返回所有可供创建的内置渠道类型，标记已创建状态。"""
+    await _require_admin(token)
+    existing = await config.Config.get_providers()
+    result = []
+    for name, info in _BUILTIN_PROVIDER_TYPES.items():
+        cfg = existing.get(name)
+        created = bool(cfg and not _is_custom_provider_config(cfg))
+        result.append({**info, "name": name, "created": created})
+    return result
 
 
 @router.get("/custom-providers")

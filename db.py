@@ -48,6 +48,7 @@ class PostgresClient:
         cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
         await cls.create_tables()
         await cls.create_agent_tables()
+        await cls.create_multi_agent_tables()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
@@ -612,6 +613,226 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(event_time DESC)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_tag ON security_events(tag)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity)")
+            # ── Agent 对话表 ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_conversations (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    title TEXT NOT NULL DEFAULT '新对话',
+                    system_prompt TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_updated ON agent_conversations(updated_at DESC)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    conversation_id UUID NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    tool_calls JSONB,
+                    tool_results JSONB,
+                    turn_number INT NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'done',
+                    error TEXT,
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_messages_conv ON agent_messages(conversation_id, id)")
+
+    @classmethod
+    async def create_multi_agent_tables(cls):
+        """Create multi-agent tables and migrate existing data for agent isolation."""
+        async with cls.pool.acquire() as conn:
+            # ── agents 表 ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agents (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL UNIQUE,
+                    display_name VARCHAR(200),
+                    description TEXT DEFAULT '',
+                    api_key VARCHAR(500) NOT NULL,
+                    model VARCHAR(200) NOT NULL,
+                    system_prompt TEXT DEFAULT '',
+                    max_turns INT DEFAULT 80,
+                    enabled BOOLEAN DEFAULT TRUE,
+                    memory_enabled BOOLEAN DEFAULT TRUE,
+                    skill_auto_learn BOOLEAN DEFAULT TRUE,
+                    scheduler_enabled BOOLEAN DEFAULT FALSE,
+                    mcp_servers JSONB DEFAULT '[]',
+                    workspace_root VARCHAR(500) DEFAULT 'agent/workspace',
+                    allowed_roots TEXT[] DEFAULT '{agent/workspace,agent/temp}',
+                    denied_patterns TEXT[] DEFAULT '{/etc/,/var/,.env,.git/,node_modules/}',
+                    guardian_enabled BOOLEAN DEFAULT FALSE,
+                    guardian_interval INT DEFAULT 300,
+                    autonomous_enabled BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_enabled ON agents(enabled)")
+
+            # ── mcp_services 表 ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_services (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL UNIQUE,
+                    display_name VARCHAR(200),
+                    description TEXT DEFAULT '',
+                    category VARCHAR(50) DEFAULT 'custom',
+                    transport VARCHAR(20) DEFAULT 'stdio',
+                    command VARCHAR(200),
+                    args JSONB DEFAULT '[]',
+                    env_template JSONB DEFAULT '{}',
+                    url VARCHAR(500),
+                    icon VARCHAR(500),
+                    version VARCHAR(50),
+                    author VARCHAR(100),
+                    docs_url VARCHAR(500),
+                    install_command VARCHAR(500),
+                    tools_cache JSONB,
+                    tools_cached_at TIMESTAMPTZ,
+                    builtin BOOLEAN DEFAULT FALSE,
+                    enabled BOOLEAN DEFAULT TRUE,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_category ON mcp_services(category)")
+
+            # ── agent_goal_states 表 ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_goal_states (
+                    id SERIAL PRIMARY KEY,
+                    agent_id INT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    mode VARCHAR(20) NOT NULL,
+                    objective TEXT,
+                    budget_seconds INT,
+                    start_time TIMESTAMPTZ,
+                    turns_used INT DEFAULT 0,
+                    max_turns INT DEFAULT 50,
+                    status VARCHAR(20) DEFAULT 'running',
+                    state JSONB DEFAULT '{}',
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_goal_states_agent ON agent_goal_states(agent_id)")
+
+            # ── agent_subagent_messages 表 ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_subagent_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    parent_task_id UUID NOT NULL,
+                    subagent_task_id UUID NOT NULL,
+                    direction VARCHAR(10) NOT NULL,
+                    type VARCHAR(20) NOT NULL,
+                    content TEXT NOT NULL,
+                    consumed BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_subagent_msg_lookup "
+                "ON agent_subagent_messages(parent_task_id, subagent_task_id, direction, consumed)"
+            )
+
+            # ── 现有表增加 agent_id 列（幂等迁移） ──
+            # 使用 DO $$ 块确保只在列不存在时才添加
+            tables_needing_agent_id = [
+                "agent_insight_index",
+                "agent_global_facts",
+                "agent_skills",
+                "agent_session_archives",
+                "agent_tasks",
+                "agent_scheduled_tasks",
+                "agent_bbs_posts",
+                "agent_conversations",
+            ]
+            for table in tables_needing_agent_id:
+                await conn.execute(f"""
+                    DO $$ BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_name='{table}' AND column_name='agent_id'
+                        ) THEN
+                            ALTER TABLE {table} ADD COLUMN agent_id INT REFERENCES agents(id) ON DELETE CASCADE;
+                        END IF;
+                    END $$;
+                """)
+
+            # ── 确保默认 Agent 存在 ──
+            await conn.execute("""
+                INSERT INTO agents(id, name, display_name, api_key, model, description)
+                VALUES(1, 'default', 'Default Agent', 'sk-placeholder', 'gpt-4o', 'Default agent instance')
+                ON CONFLICT(id) DO NOTHING
+            """)
+            # 对齐序列，避免新建 Agent 时拿到已占用的 id=1
+            await conn.execute(
+                "SELECT setval(pg_get_serial_sequence('agents','id'), "
+                "GREATEST((SELECT COALESCE(MAX(id),0) FROM agents), 1))"
+            )
+
+            # ── 迁移现有数据到默认 Agent ──
+            for table in tables_needing_agent_id:
+                await conn.execute(f"UPDATE {table} SET agent_id=1 WHERE agent_id IS NULL")
+
+            # ── 组合唯一约束（替代原单列唯一） ──
+            # agent_insight_index: (agent_id, key) 替代 (key)
+            exists = await conn.fetchval("""
+                SELECT 1 FROM pg_indexes WHERE indexname='idx_insight_agent_key'
+            """)
+            if not exists:
+                # 先删除原 UNIQUE(key) 约束（如果存在）
+                try:
+                    await conn.execute("ALTER TABLE agent_insight_index DROP CONSTRAINT IF EXISTS agent_insight_index_key_key")
+                except Exception:
+                    pass
+                await conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_insight_agent_key ON agent_insight_index(agent_id, key)"
+                )
+
+            # agent_global_facts: (agent_id, fact_key) 替代 (fact_key)
+            exists = await conn.fetchval("""
+                SELECT 1 FROM pg_indexes WHERE indexname='idx_facts_agent_key'
+            """)
+            if not exists:
+                try:
+                    await conn.execute("ALTER TABLE agent_global_facts DROP CONSTRAINT IF EXISTS agent_global_facts_fact_key_key")
+                except Exception:
+                    pass
+                await conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_agent_key ON agent_global_facts(agent_id, fact_key)"
+                )
+
+            # agent_skills: (agent_id, name) unique
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_agent_name ON agent_skills(agent_id, name)"
+            )
+
+            # ── 补充 agent_id 索引 ──
+            agent_id_indexes = [
+                ("idx_insight_agent", "agent_insight_index(agent_id)"),
+                ("idx_facts_agent", "agent_global_facts(agent_id)"),
+                ("idx_skills_agent", "agent_skills(agent_id)"),
+                ("idx_archives_agent", "agent_session_archives(agent_id)"),
+                ("idx_tasks_agent", "agent_tasks(agent_id)"),
+                ("idx_scheduled_agent", "agent_scheduled_tasks(agent_id)"),
+                ("idx_bbs_agent", "agent_bbs_posts(agent_id)"),
+                ("idx_conv_agent", "agent_conversations(agent_id)"),
+            ]
+            for idx_name, idx_def in agent_id_indexes:
+                await conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {idx_def}")
+
+            # ── 插入内置 MCP 服务（cdp-bridge） ──
+            await conn.execute("""
+                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, version, author)
+                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'stdio', 'uvx cdp-bridge@latest', true, '0.1.19', 'Unagi-cq')
+                ON CONFLICT(name) DO NOTHING
+            """)
 
     @classmethod
     async def migrate_limit_policies_from_provider_configs(cls) -> int:
@@ -3424,3 +3645,108 @@ class PostgresClient:
                 keep_days,
             )
             logger.info(f"清理旧 hourly_log_stats: {result}")
+
+    # ── Agent 对话 CRUD ──────────────────────────────────────────────
+
+    @classmethod
+    async def create_conversation(cls, title: str = '新对话', system_prompt: str = '', model: str = '') -> dict:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """INSERT INTO agent_conversations(title, system_prompt, model)
+                   VALUES($1, $2, $3) RETURNING *""",
+                title, system_prompt, model,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def list_conversations(cls, limit: int = 50) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM agent_conversations WHERE status='active' ORDER BY updated_at DESC LIMIT $1",
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def get_conversation(cls, conv_id: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM agent_conversations WHERE id=$1", conv_id)
+        return dict(row) if row else None
+
+    @classmethod
+    async def delete_conversation(cls, conv_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("DELETE FROM agent_conversations WHERE id=$1 RETURNING id", conv_id)
+        return row is not None
+
+    @classmethod
+    async def update_conversation(cls, conv_id: str, **fields) -> dict:
+        allowed = {'title', 'system_prompt', 'model', 'status'}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return await cls.get_conversation(conv_id) or {}
+        set_parts = [f"{k}=${i+2}" for i, k in enumerate(updates)]
+        values = list(updates.values())
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE agent_conversations SET {', '.join(set_parts)}, updated_at=now() WHERE id=$1 RETURNING *",
+                conv_id, *values,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def add_message(cls, conversation_id: str, role: str, content: str = '',
+                          tool_calls=None, tool_results=None, turn_number: int = 0,
+                          status: str = 'done', error: str = None) -> dict:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """INSERT INTO agent_messages(conversation_id, role, content, tool_calls, tool_results, turn_number, status, error)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *""",
+                conversation_id, role, content,
+                json.dumps(tool_calls) if tool_calls else None,
+                json.dumps(tool_results) if tool_results else None,
+                turn_number, status, error,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def get_messages(cls, conversation_id: str) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM agent_messages WHERE conversation_id=$1 ORDER BY id ASC",
+                conversation_id,
+            )
+        result = []
+        for r in rows:
+            d = dict(r)
+            # 反序列化 JSONB 字段
+            for field in ('tool_calls', 'tool_results'):
+                val = d.get(field)
+                if isinstance(val, str):
+                    try:
+                        d[field] = json.loads(val)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+            result.append(d)
+        return result
+
+    @classmethod
+    async def update_message(cls, message_id: int, **fields) -> None:
+        allowed = {'content', 'tool_calls', 'tool_results', 'status', 'error', 'turn_number'}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        set_parts = [f"{k}=${i+2}" for i, k in enumerate(updates)]
+        values = []
+        for v in updates.values():
+            values.append(json.dumps(v) if isinstance(v, (list, dict)) else v)
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                f"UPDATE agent_messages SET {', '.join(set_parts)} WHERE id=$1",
+                message_id, *values,
+            )
+
+    @classmethod
+    async def touch_conversation(cls, conv_id: str) -> None:
+        async with cls.pool.acquire() as conn:
+            await conn.execute("UPDATE agent_conversations SET updated_at=now() WHERE id=$1", conv_id)

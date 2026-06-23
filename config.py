@@ -7,7 +7,7 @@ from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
 
 
-MINIMAL_MODEL_PARAMS_STRIP_FIELDS = frozenset({"tool_choice", "auto_search", "auto_thinking", "stream_options"})
+MINIMAL_MODEL_PARAMS_STRIP_FIELDS = frozenset({"tool_choice", "auto_search", "auto_thinking", "stream_options", "metadata"})
 
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
