@@ -467,7 +467,15 @@ class Config:
     # ==================== Data Retention ====================
     @classmethod
     def keep_response_hours(cls) -> int:
-        return cls._load().get("data_retention", {}).get("keep_response_hours", 24)
+        """响应体保留小时数。
+
+        未显式配置时跟随请求日志保留天数，避免默认 24 小时把 response_body 清空，
+        造成用户误以为 request_logs 每天被删除。
+        """
+        val = cls._load().get("data_retention", {}).get("keep_response_hours")
+        if val is not None:
+            return max(1, int(val))
+        return max(24, cls.get_log_retention_days() * 24)
 
     @classmethod
     def keep_log_days(cls) -> int:

@@ -343,15 +343,43 @@ function EventsPanel() {
 
 function StatsPanel({ stats }: { stats: SecurityStats | null }) {
   if (!stats) return null
+
+  const tagEntries = Object.entries(stats.by_tag || {})
+    .map(([tag, count]) => ({ tag, count: Number(count) || 0 }))
+    .sort((a, b) => b.count - a.count)
+  const maxCount = tagEntries.reduce((m, e) => Math.max(m, e.count), 0)
+
   return (
-    <SectionCard title="安全概览" description={`最近 ${stats.hours} 小时的安全事件统计`}>
-      <StatGrid columns={4}>
-        <StatCard label="事件总数" value={stats.total} tone="default" />
-        <StatCard label="高危事件" value={stats.by_severity?.high || 0} tone="red" />
-        <StatCard label="警告事件" value={stats.by_severity?.warn || 0} tone="yellow" />
-        <StatCard label="信息事件" value={stats.by_severity?.info || 0} tone="blue" />
-      </StatGrid>
-    </SectionCard>
+    <>
+      <SectionCard title="安全概览" description={`最近 ${stats.hours} 小时的安全事件统计`}>
+        <StatGrid columns={4}>
+          <StatCard label="事件总数" value={stats.total} tone="default" />
+          <StatCard label="高危事件" value={stats.by_severity?.high || 0} tone="red" />
+          <StatCard label="警告事件" value={stats.by_severity?.warn || 0} tone="yellow" />
+          <StatCard label="信息事件" value={stats.by_severity?.info || 0} tone="blue" />
+        </StatGrid>
+      </SectionCard>
+      <SectionCard title="规则命中分布" description={`最近 ${stats.hours} 小时按规则 tag 的命中次数（用于识别高频误杀规则）`}>
+        {tagEntries.length === 0 ? (
+          <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text2)', fontSize: 13 }}>暂无命中数据</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {tagEntries.map(({ tag, count }) => {
+              const widthPct = maxCount > 0 ? Math.max(4, Math.round((count / maxCount) * 100)) : 0
+              return (
+                <div key={tag} style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <span style={{ width: '180px', flexShrink: 0, color: 'var(--textH)', fontSize: 13 }}>{tagLabel(tag)}</span>
+                  <div style={{ flex: 1, minWidth: 0, background: 'var(--bg)', borderRadius: 'var(--radius)', border: '1px solid var(--border)', height: '20px', overflow: 'hidden' }}>
+                    <div style={{ width: `${widthPct}%`, height: '100%', background: 'linear-gradient(90deg, var(--blue), var(--tint))', borderRadius: 'var(--radius)' }} />
+                  </div>
+                  <span style={{ width: '56px', flexShrink: 0, textAlign: 'right', fontFamily: 'var(--fontM)', color: 'var(--text2)', fontSize: 13 }}>{count}</span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </SectionCard>
+    </>
   )
 }
 

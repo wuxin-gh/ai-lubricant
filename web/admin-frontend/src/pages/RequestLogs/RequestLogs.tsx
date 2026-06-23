@@ -5,7 +5,7 @@ import { getRequestLogDetail, getRequestLogs } from '../../api/logs'
 import type { RequestLogQuery } from '../../api/logs'
 import { getProviders } from '../../api/providers'
 import { UnifiedProviderModal } from '../Channels/Channels'
-import type { ProviderSummary, RequestLog, RequestLogAttempt, RequestLogDetail } from '../../types/admin'
+import type { ProviderSummary, RequestLog, RequestLogAttempt, RequestLogDetail, RequestLogSecurityEvent } from '../../types/admin'
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 
@@ -231,6 +231,10 @@ function StatusBadge({ log }: { log: RequestLog }) {
     label = '成功'
     tone = 'on'
     dot = 'var(--green)'
+  } else if (log.status === 'security_blocked') {
+    label = '安全拦截'
+    tone = 'warn'
+    dot = 'var(--yellow)'
   } else if (log.status === 'cancelled') {
     label = '已取消'
     tone = 'warn'
@@ -250,6 +254,95 @@ function StatusBadge({ log }: { log: RequestLog }) {
       <span style={{ width: '6px', height: '6px', borderRadius: '999px', background: dot }} />
       {label}
     </Tag>
+  )
+}
+
+function severityTone(severity?: string): 'err' | 'warn' | 'on' | undefined {
+  if (severity === 'high') return 'err'
+  if (severity === 'warn') return 'warn'
+  if (severity === 'info') return 'on'
+  return undefined
+}
+
+function SecurityEventsView({ events }: { events: RequestLogSecurityEvent[] }) {
+  if (!events.length) {
+    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无安全事件</span>
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+      {events.map((event) => {
+        const detail = (event.detail && typeof event.detail === 'object') ? event.detail : {}
+        const matchPreview = typeof detail.match_preview === 'string' ? detail.match_preview : ''
+        const role = typeof detail.role === 'string' ? detail.role : ''
+        const sourceIp = event.source_ip || '-'
+        const time = event.event_time ? new Date(event.event_time * 1000).toLocaleString() : '-'
+        return (
+          <div
+            key={event.id}
+            style={{
+              padding: '12px 14px',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius)',
+              background: 'var(--surface2)',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px', alignItems: 'center' }}>
+              <Tag tone={severityTone(event.severity)}>{event.severity || 'info'}</Tag>
+              <Tag tone="on">{event.tag || '-'}</Tag>
+              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>事件 ID #{event.id}</span>
+              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· {time}</span>
+              {event.request_id && (
+                <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 请求 {event.request_id}</span>
+              )}
+              {event.model && (
+                <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 模型 {event.model}</span>
+              )}
+              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 来源 IP {sourceIp}</span>
+              {role && <Tag>{role}</Tag>}
+            </div>
+            {matchPreview && (
+              <div style={{ fontSize: '13px', color: 'var(--text)', marginTop: '4px', marginBottom: '4px' }}>
+                <span style={{ color: 'var(--text2)', marginRight: '6px' }}>触发片段：</span>
+                <code
+                  style={{
+                    fontFamily: 'var(--fontM)',
+                    background: 'var(--bg)',
+                    padding: '2px 6px',
+                    borderRadius: 'var(--radius)',
+                    color: 'var(--red)',
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {matchPreview}
+                </code>
+              </div>
+            )}
+            {Object.keys(detail).length > 0 && (
+              <details style={{ marginTop: '4px' }}>
+                <summary style={{ fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', userSelect: 'none' }}>完整 detail</summary>
+                <pre
+                  style={{
+                    fontFamily: 'var(--fontM)',
+                    fontSize: '13px',
+                    background: 'var(--bg)',
+                    padding: '10px',
+                    borderRadius: 'var(--radius)',
+                    border: '1px solid var(--border)',
+                    margin: '6px 0 0 0',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    color: 'var(--text)',
+                  }}
+                >
+                  {JSON.stringify(detail, null, 2)}
+                </pre>
+              </details>
+            )}
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
@@ -707,7 +800,7 @@ function RequestLogRow({ log, onDetail, onChannelClick }: { log: RequestLog; onD
             style={{
               fontSize: '13px',
               lineHeight: 1.45,
-              color: 'var(--red)',
+              color: log.status === 'security_blocked' ? 'var(--yellow)' : 'var(--red)',
               width: '196px',
               maxWidth: '196px',
               display: '-webkit-box',
@@ -881,6 +974,16 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
               <CollapsibleSection title="渠道请求头" copyText={jsonToCopyText(routerRequestHeaders)}><JsonView data={routerRequestHeaders} /></CollapsibleSection>
               <CollapsibleSection title="响应头" copyText={jsonToCopyText(responseHeaders)}><JsonView data={responseHeaders} /></CollapsibleSection>
               <CollapsibleSection title={`重试记录${detail.attempts.length ? ` (${detail.attempts.length})` : ''}`}><AttemptsView attempts={detail.attempts} currentLogId={logId} onNavigate={onNavigate} /></CollapsibleSection>
+              <CollapsibleSection
+                title={`安全事件${detail.security_events?.length ? ` (${detail.security_events.length})` : ''}`}
+                open={(detail.security_events?.length ?? 0) > 0 || detail.status === 'security_blocked'}
+              >
+                {detail.security_events && detail.security_events.length > 0 ? (
+                  <SecurityEventsView events={detail.security_events} />
+                ) : (
+                  <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无安全事件</span>
+                )}
+              </CollapsibleSection>
             </>
           )}
         </div>

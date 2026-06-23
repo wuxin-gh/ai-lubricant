@@ -64,6 +64,7 @@ export interface MainConfig {
   };
   data_retention?: {
     log_days?: number;
+    keep_response_hours?: number;
   };
   postgres?: {
     host?: string;
@@ -406,6 +407,20 @@ export interface RequestLogDetail extends RequestLog {
   response_body: Record<string, unknown>;
   response_headers: Record<string, unknown>;
   attempts: RequestLogAttempt[];
+  security_events?: RequestLogSecurityEvent[];
+}
+
+export interface RequestLogSecurityEvent {
+  id: number;
+  request_id?: string;
+  event_type?: string;
+  severity?: string;
+  tag?: string;
+  detail?: Record<string, unknown>;
+  api_key?: string;
+  model?: string;
+  source_ip?: string;
+  event_time?: number;
 }
 
 export interface RequestLogAttempt {
