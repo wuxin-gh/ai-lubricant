@@ -715,12 +715,19 @@ class PostgresClient:
                     tools_cache JSONB,
                     tools_cached_at TIMESTAMPTZ,
                     builtin BOOLEAN DEFAULT FALSE,
+                    template BOOLEAN DEFAULT FALSE,
+                    source VARCHAR(50),
                     enabled BOOLEAN DEFAULT TRUE,
                     created_at TIMESTAMPTZ DEFAULT now(),
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
             """)
+            # 向后兼容：旧库可能没有 template/source 列，用 ALTER TABLE 兜底
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS template BOOLEAN DEFAULT FALSE")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS source VARCHAR(50)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_category ON mcp_services(category)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_template ON mcp_services(template)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_source ON mcp_services(source)")
 
             # ── agent_goal_states 表 ──
             await conn.execute("""
@@ -846,12 +853,40 @@ class PostgresClient:
             for idx_name, idx_def in agent_id_indexes:
                 await conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {idx_def}")
 
-            # ── 插入内置 MCP 服务（cdp-bridge） ──
+            # ── 插入内置 MCP 服务（cdp-bridge，开箱可用） ──
             await conn.execute("""
-                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, version, author)
-                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'stdio', 'uvx cdp-bridge@latest', true, '0.1.19', 'Unagi-cq')
+                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url)
+                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'stdio', 'uvx cdp-bridge@latest', true, false, 'official', '0.1.19', 'Unagi-cq', 'uvx cdp-bridge@latest', 'https://github.com/unagi-cq/cdp-bridge')
                 ON CONFLICT(name) DO NOTHING
             """)
+
+            # ── 插入 MCP 市场精选目录（template=true，仅作为安装模板，需用户主动安装） ──
+            catalog = [
+                # name, display_name, description, category, transport, command/url, env_template, source, version, author, install_command, docs_url
+                ('fetch', 'Fetch', 'Web content fetching and conversion for efficient LLM usage. Supports HTML/Markdown/Text extraction with length limits.', 'search', 'stdio', 'uvx mcp-server-fetch', {}, 'smithery', '2024.12.16', 'mcp-get', 'uvx mcp-server-fetch', 'https://github.com/modelcontextprotocol/servers/tree/main/src/fetch'),
+                ('filesystem', 'Filesystem', 'Read/write/search local files within allowed directories. Configurable root paths.', 'file', 'stdio', 'npx -y @modelcontextprotocol/server-filesystem', '{"allowed_directories": "/tmp"}', 'official', '0.6.3', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-filesystem', 'https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem'),
+                ('github', 'GitHub', 'GitHub API integration: repos, issues, PRs, workflows, code search. Requires a personal access token.', 'code', 'stdio', 'npx -y @modelcontextprotocol/server-github', '{"GITHUB_PERSONAL_ACCESS_TOKEN": "<your-pat>"}', 'official', '0.6.2', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-github', 'https://github.com/modelcontextprotocol/servers/tree/main/src/github'),
+                ('git', 'Git', 'Read/search Git repositories locally: status, diff, log, branch, commit, show.', 'code', 'stdio', 'uvx mcp-server-git', {}, 'smithery', '2024.12.18', 'mcp-get', 'uvx mcp-server-git', 'https://github.com/modelcontextprotocol/servers/tree/main/src/git'),
+                ('brave-search', 'Brave Search', 'Web search via Brave Search API. Returns clean results with snippets. Requires BRAVE_API_KEY.', 'search', 'stdio', 'npx -y @modelcontextprotocol/server-brave-search', '{"BRAVE_API_KEY": "<your-brave-api-key>"}', 'official', '0.6.2', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-brave-search', 'https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search'),
+                ('playwright', 'Playwright', 'Browser automation via Playwright: navigate, click, fill forms, screenshots, accessibility tree. Headless.', 'browser', 'stdio', 'npx -y @microsoft/mcp-playwright', {}, 'mcp.so', '0.0.1', 'microsoft', 'npx -y @microsoft/mcp-playwright', 'https://github.com/microsoft/playwright-mcp'),
+                ('sqlite', 'SQLite', 'Query and modify SQLite databases. Read schema, run SELECT/INSERT/UPDATE with prepared statements.', 'file', 'stdio', 'uvx mcp-server-sqlite', '{"db_path": "./data.db"}', 'official', '0.6.2', 'modelcontextprotocol', 'uvx mcp-server-sqlite', 'https://github.com/modelcontextprotocol/servers/tree/main/src/sqlite'),
+                ('memory', 'Memory', 'Knowledge graph-based persistent memory: entities, relations, observations. Useful for long-term recall.', 'code', 'stdio', 'npx -y @modelcontextprotocol/server-memory', {}, 'official', '0.6.3', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-memory', 'https://github.com/modelcontextprotocol/servers/tree/main/src/memory'),
+                ('puppeteer', 'Puppeteer', 'Browser automation via Puppeteer: navigate, click, type, screenshots, console logs.', 'browser', 'stdio', 'npx -y @modelcontextprotocol/server-puppeteer', {}, 'official', '0.6.1', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-puppeteer', 'https://github.com/modelcontextprotocol/servers/tree/main/src/puppeteer'),
+                ('time', 'Time', 'Get current time, convert timezones, parse datetime strings using IANA names.', 'custom', 'stdio', 'uvx mcp-server-time', {}, 'smithery', '2024.11.4', 'modelcontextprotocol', 'uvx mcp-server-time', 'https://github.com/modelcontextprotocol/servers/tree/main/src/time'),
+            ]
+            for row in catalog:
+                name, display_name, description, category, transport, command, env_template, source, version, author, install_command, docs_url = row
+                await conn.execute(
+                    """
+                    INSERT INTO mcp_services(
+                        name, display_name, description, category, transport, command, args, env_template,
+                        builtin, template, source, version, author, install_command, docs_url, enabled
+                    ) VALUES($1,$2,$3,$4,$5,$6,'[]'::jsonb,$7::jsonb, false, true, $8,$9,$10,$11,$12, false)
+                    ON CONFLICT(name) DO NOTHING
+                    """,
+                    name, display_name, description, category, transport, command, env_template,
+                    source, version, author, install_command, docs_url,
+                )
 
     @classmethod
     async def migrate_limit_policies_from_provider_configs(cls) -> int:

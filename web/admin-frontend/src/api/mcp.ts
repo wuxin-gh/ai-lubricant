@@ -18,6 +18,8 @@ export interface McpService {
   author: string | null;
   docs_url: string | null;
   install_command: string | null;
+  source: string | null;
+  template: boolean;
   builtin: boolean;
   enabled: boolean;
   tools_cache: McpTool[] | null;
@@ -41,17 +43,25 @@ export interface CreateMcpPayload {
   transport?: string;
   command?: string | null;
   args?: string[];
+  env_template?: Record<string, string>;
   url?: string | null;
   version?: string;
   author?: string;
   docs_url?: string;
   install_command?: string;
+  source?: string | null;
+  template?: boolean;
   enabled?: boolean;
 }
 
 export type UpdateMcpPayload = Partial<Omit<CreateMcpPayload, "name">>;
 
 // ==================== API ====================
+
+export async function listMcpCatalog(): Promise<McpService[]> {
+  const { data } = await request.get("/mcp/catalog");
+  return Array.isArray(data) ? data : data?.services ?? [];
+}
 
 export async function listMcpServices(): Promise<McpService[]> {
   const { data } = await request.get("/mcp/services");
