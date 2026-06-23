@@ -3717,6 +3717,30 @@ from mcp.api import router as mcp_router
 app.include_router(mcp_router)
 
 
+# ── Admin 前端 SPA 静态资源与路由回退 ──────────────────────────────────
+# 生产环境：将 web/admin-frontend/dist 作为 SPA 资产目录暴露，并对未匹配的
+# 浏览器路径回退到 index.html，避免刷新 /agent-chat 等子路由时 404。
+_ADMIN_DIST_DIR = BASE_DIR / "web" / "admin-frontend" / "dist"
+_ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
+
+# API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
+_API_PREFIXES = ("/admin", "/agent", "/v1", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
+
+if _ADMIN_DIST_DIR.exists():
+    app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def admin_spa_fallback(full_path: str):
+    # 命中 API 前缀时让 FastAPI 返回正常 404（由上层异常处理）
+    stripped = full_path.lstrip("/")
+    if any(stripped == prefix.lstrip("/") or stripped.startswith(prefix.lstrip("/") + "/") for prefix in _API_PREFIXES):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not _ADMIN_INDEX_FILE.exists():
+        # 没有构建产物时回退到 docs viewer，保留原行为
+        return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
+    return FileResponse(_ADMIN_INDEX_FILE)
+
 
 if __name__ == "__main__":
     import uvicorn
