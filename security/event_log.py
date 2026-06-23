@@ -39,6 +39,7 @@ async def _maybe_create_notification(
     api_key: str | None = None,
     model: str | None = None,
     request_id: str = "",
+    request_log_id: int | None = None,
 ) -> None:
     """高危事件自动创建通知（复用现有 notifications 表）"""
     if severity not in ("high", "warn"):
@@ -70,6 +71,7 @@ async def _maybe_create_notification(
             "message": message,
             "dedupe_key": f"security:{tag}:{api_key or 'anon'}",
             "dedupe_window_seconds": 300,  # 5 分钟内同类型去重
+            "request_log_id": request_log_id,
             "metadata": {
                 "tag": tag,
                 "request_id": request_id,
@@ -90,20 +92,26 @@ async def log_security_event(
     api_key: str | None = None,
     model: str | None = None,
     source_ip: str | None = None,
-) -> None:
-    """写入一条安全事件到 DB，高危事件同时创建通知"""
+    request_log_id: int | None = None,
+) -> int | None:
+    """写入一条安全事件到 DB，高危事件同时创建通知。
+
+    返回新建事件的 id（无连接或写库失败时返回 None）。
+    """
     try:
         from db import PostgresClient
         if not PostgresClient.pool:
-            return
+            return None
         async with PostgresClient.pool.acquire() as conn:
-            await conn.execute(
+            row = await conn.fetchrow(
                 """
                 INSERT INTO security_events
-                    (request_id, event_type, severity, tag, detail, api_key, model, source_ip)
-                VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+                    (request_id, request_log_id, event_type, severity, tag, detail, api_key, model, source_ip)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+                RETURNING id
                 """,
                 request_id,
+                request_log_id,
                 event_type,
                 severity,
                 tag,
@@ -112,14 +120,18 @@ async def log_security_event(
                 model,
                 source_ip,
             )
+            event_id = row["id"] if row else None
         # 高危/警告事件同步创建通知
         await _maybe_create_notification(
             tag=tag, severity=severity, detail=detail,
             api_key=api_key, model=model, request_id=request_id,
+            request_log_id=request_log_id,
         )
+        return event_id
     except Exception as e:
         # 安全日志写入失败不应阻断业务
         logger.warning(f"安全事件日志写入失败: {e}")
+        return None
 
 
 async def log_security_events(
@@ -129,11 +141,14 @@ async def log_security_events(
     api_key: str | None = None,
     model: str | None = None,
     source_ip: str | None = None,
-) -> None:
-    """批量记录一批 RiskTag"""
+    request_log_id: int | None = None,
+) -> list[int]:
+    """批量记录一批 RiskTag，返回成功写入的事件 id 列表。"""
+    event_ids: list[int] = []
     for t in tags:
-        await log_security_event(
+        eid = await log_security_event(
             request_id=request_id,
+            request_log_id=request_log_id,
             event_type="risk_detected",
             tag=t.tag,
             severity=t.severity,
@@ -142,3 +157,6 @@ async def log_security_events(
             model=model,
             source_ip=source_ip,
         )
+        if eid is not None:
+            event_ids.append(eid)
+    return event_ids

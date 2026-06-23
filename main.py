@@ -697,6 +697,70 @@ def _schedule_notification(data: dict):
     asyncio.create_task(_log_notification(data))
 
 
+def _client_ip(request: Request) -> str | None:
+    """提取客户端 IP（兼容反代场景）。"""
+    try:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        real = request.headers.get("x-real-ip")
+        if real:
+            return real.strip()
+        if request.client and request.client.host:
+            return request.client.host
+    except Exception:
+        return None
+    return None
+
+
+def _build_security_block_log_data(*, request_id, api_key, api_key_name, endpoint, body, scan_result, client_type, request_headers) -> dict:
+    """构造被安全拦截请求的日志数据，用于在 request_log 里留下拦截记录。
+
+    原代码：被安全拦截的请求仅 raise HTTPException，从未写 request_log，导致
+    前端请求日志页面看不到拦截发生过，也无法从记录里查到命中规则、触发片段。
+    """
+    return {
+        "request_id": request_id,
+        "api_key": api_key,
+        "api_key_name": api_key_name,
+        "model": body.get("model", ""),
+        "endpoint": endpoint,
+        "success": False,
+        "status": "security_blocked",
+        "stream": bool(body.get("stream")),
+        "error": scan_result.block_reason,
+        "client_type": client_type,
+        "request_body": body,
+        "request_headers": request_headers,
+    }
+
+
+async def _record_security_block(*, scan_result, request_id, api_key, api_key_name, endpoint, body, client_type, request_headers, source_ip=None) -> None:
+    """安全拦截闭环：写 request_log(security_blocked) + security_events(带 request_id 与关联 log_id) + 通知。
+
+    1) 写入一条 request_log(status=security_blocked)，便于前端请求日志能查阅；
+    2) 把每条安全事件的 request_id/关联的 request_log_id 都填好，便于从前端跳转到通知与详情；
+    3) 由 event_log.py 内部的 _maybe_create_notification 自动建通知。
+    """
+    from security import log_security_events as _log_security_events  # 延迟 import 避免顶层强依赖
+    model = body.get("model", "")
+    log_data = _build_security_block_log_data(
+        request_id=request_id, api_key=api_key, api_key_name=api_key_name,
+        endpoint=endpoint, body=body, scan_result=scan_result,
+        client_type=client_type, request_headers=request_headers,
+    )
+    # 同步等 log_id 以便关联到 security_events
+    log_id = await _log_request(log_data)
+    await _log_security_events(
+        scan_result.tags,
+        request_id=request_id,
+        api_key=api_key,
+        model=model,
+        source_ip=source_ip,
+        request_log_id=log_id,
+    )
+
+
 def _new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:12]}"
 
@@ -1777,21 +1841,26 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
 
     # 安全扫描：凭据泄露、提示注入、输入校验
-    from security import scan_request, ScanRequest, log_security_events
-    from config import Config as _SecConfig
-    if _SecConfig.security_enabled():
+    # 被安全拦截时同时写入 request_log 与 security_events，使前端请求记录 + 通知中心能查询命中详情
+    if config.Config.security_enabled():
+        from security import scan_request, ScanRequest
         scan_req = ScanRequest.from_body(body, api_key=api_key)
         scan_result = await scan_request(scan_req)
         if scan_result.has_tags:
-            asyncio.create_task(log_security_events(
-                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
-            ))
+            security_request_id = _new_request_id()
+            api_key_name_preview = await _api_key_name(api_key)
+            await _record_security_block(
+                scan_result=scan_result, request_id=security_request_id,
+                api_key=api_key, api_key_name=api_key_name_preview,
+                endpoint=request.url.path, body=body, client_type=client_type,
+                request_headers=request_headers, source_ip=_client_ip(request),
+            )
         if scan_result.blocked:
             raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
 
     # 凭据遮蔽：替换请求中的真实密钥为假值
     mask_restore_map = {}
-    if _SecConfig.security_masking_enabled():
+    if config.Config.security_masking_enabled():
         from security import mask_credentials
         mask_result = mask_credentials(body)
         body = mask_result.masked_body
@@ -2505,20 +2574,24 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
 
     # 安全扫描
-    from security import scan_request, ScanRequest, log_security_events
-    from config import Config as _SecConfig
-    if _SecConfig.security_enabled():
+    if config.Config.security_enabled():
+        from security import scan_request, ScanRequest
         scan_req = ScanRequest.from_body(body, api_key=api_key)
         scan_result = await scan_request(scan_req)
         if scan_result.has_tags:
-            asyncio.create_task(log_security_events(
-                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
-            ))
+            security_request_id = _new_request_id()
+            api_key_name_preview = await _api_key_name(api_key)
+            await _record_security_block(
+                scan_result=scan_result, request_id=security_request_id,
+                api_key=api_key, api_key_name=api_key_name_preview,
+                endpoint=request.url.path, body=body, client_type=client_type,
+                request_headers=request_headers, source_ip=_client_ip(request),
+            )
         if scan_result.blocked:
             raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
 
     # 凭据遮蔽
-    if _SecConfig.security_masking_enabled():
+    if config.Config.security_masking_enabled():
         from security import mask_credentials
         mask_result = mask_credentials(body)
         body = mask_result.masked_body
@@ -2747,20 +2820,24 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
 
     # 安全扫描
-    from security import scan_request, ScanRequest, log_security_events
-    from config import Config as _SecConfig
-    if _SecConfig.security_enabled():
+    if config.Config.security_enabled():
+        from security import scan_request, ScanRequest
         scan_req = ScanRequest.from_body(body, api_key=api_key)
         scan_result = await scan_request(scan_req)
         if scan_result.has_tags:
-            asyncio.create_task(log_security_events(
-                scan_result.tags, request_id="", api_key=api_key, model=body.get("model", ""),
-            ))
+            security_request_id = _new_request_id()
+            api_key_name_preview = await _api_key_name(api_key)
+            await _record_security_block(
+                scan_result=scan_result, request_id=security_request_id,
+                api_key=api_key, api_key_name=api_key_name_preview,
+                endpoint=request.url.path, body=body, client_type=client_type,
+                request_headers=request_headers, source_ip=_client_ip(request),
+            )
         if scan_result.blocked:
             raise HTTPException(status_code=400, detail=_openai_error(scan_result.block_reason, "security_error"))
 
     # 凭据遮蔽
-    if _SecConfig.security_masking_enabled():
+    if config.Config.security_masking_enabled():
         from security import mask_credentials
         mask_result = mask_credentials(body)
         body = mask_result.masked_body

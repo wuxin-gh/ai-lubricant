@@ -1268,14 +1268,27 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
 
 
 @router.put("/config/main/data-retention")
-async def update_data_retention_config(log_days: int = 30, token: str = Header(None, alias="Authorization")):
+async def update_data_retention_config(
+    log_days: int = 30,
+    keep_response_hours: Optional[int] = None,
+    token: str = Header(None, alias="Authorization"),
+):
     await _require_admin(token)
     if log_days < 1:
         raise HTTPException(status_code=400, detail="log_days 最小为 1")
+    if keep_response_hours is not None and keep_response_hours < 1:
+        raise HTTPException(status_code=400, detail="keep_response_hours 最小为 1")
     cfg = _read_json(CONFIG_FILE)
-    cfg.setdefault("data_retention", {})["log_days"] = log_days
+    retention = cfg.setdefault("data_retention", {})
+    retention["log_days"] = log_days
+    if keep_response_hours is not None:
+        retention["keep_response_hours"] = keep_response_hours
     _write_json(CONFIG_FILE, cfg)
-    return {"ok": True, "log_days": log_days}
+    return {
+        "ok": True,
+        "log_days": log_days,
+        "keep_response_hours": retention.get("keep_response_hours", log_days * 24),
+    }
 
 
 @router.put("/config/main/redis")

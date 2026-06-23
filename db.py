@@ -600,6 +600,7 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS security_events (
                     id BIGSERIAL PRIMARY KEY,
                     request_id VARCHAR(64),
+                    request_log_id BIGINT REFERENCES request_logs(id) ON DELETE SET NULL,
                     event_time TIMESTAMPTZ DEFAULT NOW(),
                     event_type VARCHAR(64),
                     severity VARCHAR(16),
@@ -613,6 +614,20 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(event_time DESC)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_tag ON security_events(tag)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity)")
+            await conn.execute("""
+                ALTER TABLE security_events
+                ADD COLUMN IF NOT EXISTS request_log_id BIGINT REFERENCES request_logs(id) ON DELETE SET NULL
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_security_events_request_log_id ON security_events(request_log_id)")
+            # 兼容旧 SQL 初始化文件的同步：旧版 init.sql 没带 request_log_id
+            await conn.execute("""
+                UPDATE security_events se
+                SET request_log_id = rl.id
+                FROM request_logs rl
+                WHERE se.request_id = rl.request_id
+                  AND se.request_log_id IS NULL
+                  AND se.request_id <> ''
+            """)
             # ── Agent 对话表 ──
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_conversations (
@@ -1922,6 +1937,27 @@ class PostgresClient:
                 """,
                 log_id,
             )
+
+            # 关联安全事件：通过 request_log_id 直接关联，或回退到 request_id 匹配
+            security_rows = await conn.fetch(
+                """
+                SELECT id, request_id, event_type, severity, tag, detail,
+                       api_key, model, source_ip,
+                       extract(epoch from event_time)::float AS event_time
+                FROM security_events
+                WHERE request_log_id = $1
+                   OR (request_log_id IS NULL AND request_id = $2 AND request_id <> '')
+                ORDER BY event_time DESC, id DESC
+                """,
+                log_id,
+                data.get("request_id"),
+            )
+        security_events = []
+        for r in security_rows:
+            item = dict(r)
+            item["detail"] = cls._loads_json(item.get("detail"), {})
+            security_events.append(item)
+        data["security_events"] = security_events
         attempts = []
         for r in attempt_rows:
             item = dict(r)

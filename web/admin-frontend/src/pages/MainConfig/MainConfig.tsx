@@ -12,6 +12,8 @@ type FieldPath =
   | 'message_delete.interval_minutes'
   | 'log_retention.max_entries'
   | 'data_retention.log_days'
+  | 'data_retention.keep_response_hours'
+  | 'data_retention.keep_response_hours'
   | 'retry.max_retries'
   | 'stream.incomplete_error_enabled'
   | 'rate_limit.status_codes'
@@ -138,6 +140,20 @@ const CONFIG_TABS: ConfigTab[] = [
             type: 'number',
             defaultValue: 30,
             suffix: '天',
+          },
+          {
+            path: 'data_retention.keep_response_hours',
+            label: '响应体保留',
+            type: 'number',
+            defaultValue: 720,
+            suffix: '小时',
+          },
+          {
+            path: 'data_retention.keep_response_hours',
+            label: '响应体保留',
+            type: 'number',
+            defaultValue: 720,
+            suffix: '小时',
           },
         ],
       },
