@@ -180,6 +180,46 @@ function stringifyJson(value: unknown): string {
   return JSON.stringify(value ?? {}, null, 2)
 }
 
+// 冻结规则简写：用于折叠态展示
+const FREEZE_MODE_LABEL: Record<string, string> = {
+  fixed_duration: '固定时长',
+  account_daily: '账号每日限额',
+  account_model_daily: '账号模型每日限额',
+  account_permanent: '永久冻结',
+}
+
+function freezeRuleSummary(rule: ProviderLimitFreezeRule): string {
+  const modeText = FREEZE_MODE_LABEL[rule.freeze_mode] || rule.freeze_mode
+  const durationText = rule.freeze_mode === 'fixed_duration'
+    ? `${rule.freeze_seconds}秒`
+    : modeText
+  const condMap: Record<string, string> = { status_code: '状态码', headers: '响应头', exception: '异常' }
+  const condText = condMap[rule.condition] || rule.condition
+  if (rule.condition === 'status_code') {
+    return `${condText}${rule.value || ''}的冻结${durationText}`
+  }
+  if (rule.condition === 'headers') {
+    return `${condText}${rule.key ? `「${rule.key}」` : ''}${rule.operator === 'exists' ? '存在' : `${rule.operator}${rule.value || ''}`}的冻结${durationText}`
+  }
+  return `${condText}触发的冻结${durationText}`
+}
+
+// 账号状态聚合：返回 {label, color}
+type AccountBadge = { label: string; color: string }
+function getAccountBadge(a: ProviderAccount): AccountBadge {
+  if (a.cooldown) return { label: '已冻结', color: 'var(--yellow)' }
+  if (a.switch === false) return { label: '已禁用', color: 'var(--text2)' }
+  if (a.auth === true) return { label: '已认证', color: 'var(--green)' }
+  if (a.auth === false) return { label: '未认证', color: 'var(--red)' }
+  return { label: '待检查', color: 'var(--text2)' }
+}
+
+function shortenReason(reason: string, max = 14): string {
+  const text = safeString(reason).trim()
+  if (!text) return '—'
+  return text.length > max ? `${text.slice(0, max)}…` : text
+}
+
 function buildModelRow(model?: ProviderModelEntry): ProviderModelEntry {
   return {
     upstream_model_id: safeString(model?.upstream_model_id || model?.id || model?.name),
@@ -534,6 +574,80 @@ function parseExtraField(prev: unknown, text: string): unknown {
   return text
 }
 
+function BuiltinTypeTag({ builtinType }: { builtinType?: string | null }) {
+  if (!builtinType) {
+    return (
+      <span style={{ ...tagBase, fontSize: '11px', borderColor: 'var(--text2)', color: 'var(--text2)' }}>
+        自定义
+      </span>
+    )
+  }
+  const color = BUILTIN_COLORS[builtinType] || 'var(--text2)'
+  const label = BUILTIN_TYPE_OPTIONS.find((o) => o.value === builtinType)?.label || builtinType
+  return (
+    <span
+      style={{
+        ...tagBase,
+        fontSize: '11px',
+        borderColor: color,
+        background: `${color}22`,
+        color,
+      }}
+    >
+      {label}
+    </span>
+  )
+}
+
+// 复用的小型 Switch 控件
+function Switch({
+  checked,
+  onChange,
+  disabled,
+  ariaLabel,
+}: {
+  checked: boolean
+  onChange: (next: boolean) => void
+  disabled?: boolean
+  ariaLabel?: string
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      onClick={() => !disabled && onChange(!checked)}
+      disabled={disabled}
+      style={{
+        flexShrink: 0,
+        width: '42px',
+        height: '24px',
+        padding: '2px',
+        border: '1px solid var(--border)',
+        borderRadius: '999px',
+        background: checked ? 'var(--green)' : 'var(--bg3)',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.6 : 1,
+        transition: 'all 0.12s',
+      }}
+    >
+      <span
+        style={{
+          display: 'block',
+          width: '18px',
+          height: '18px',
+          borderRadius: '50%',
+          background: '#fff',
+          transform: checked ? 'translateX(18px)' : 'translateX(0)',
+          transition: 'transform 0.12s',
+          boxShadow: '0 1px 2px rgba(0,0,0,0.2)',
+        }}
+      />
+    </button>
+  )
+}
+
 function AccountsTab({
   provider,
   active,
@@ -555,6 +669,8 @@ function AccountsTab({
   const [extraFields, setExtraFields] = useState<Record<string, unknown>>({})
   const [testModal, setTestModal] = useState<{ username: string } | null>(null)
   const [usageModal, setUsageModal] = useState<{ username: string; usage: AccountDailyUsageResponse | null; loading: boolean; error: string | null } | null>(null)
+  const [initiating, setInitiating] = useState<Record<string, boolean>>({})
+  const [thawing, setThawing] = useState<Record<string, boolean>>({})
 
   const providerId = provider?.id ?? ''
   const isCloudflare = providerId === 'cloudflare'
@@ -586,14 +702,7 @@ function AccountsTab({
     if (active) {
       void loadAccounts()
     } else {
-      setAccounts([])
-      setRawConfig(null)
-      setProxies([])
-      setError(null)
-      setIsEditing(false)
-      setEditingUsername(null)
-      setForm({ username: '', switch: true, proxy: '' })
-      setExtraFields({})
+      // 切到其他 tab 时不清空账号数据，避免来回切换时反复拉接口
       setTestModal(null)
       setUsageModal(null)
     }
@@ -921,7 +1030,7 @@ function AccountsTab({
         ) : (
           /* ── 列表态 ── */
           <>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
               <button onClick={startCreate} style={btnPrimary}>新增账号</button>
               <button onClick={() => { void loadAccounts(); onRefresh?.() }} disabled={loading} style={btnGhost}>{loading ? '刷新中...' : '刷新'}</button>
               <button
@@ -943,6 +1052,44 @@ function AccountsTab({
               >
                 检查账号
               </button>
+              <button
+                onClick={async () => {
+                  if (!provider) return
+                  setSaving(true)
+                  try {
+                    await clearAllProviderCooldowns(provider.id)
+                    await loadAccounts()
+                    onRefresh?.()
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : '全部解冻失败')
+                  } finally {
+                    setSaving(false)
+                  }
+                }}
+                disabled={saving || accounts.length === 0}
+                style={btnGhost}
+              >
+                全部解冻
+              </button>
+              <button
+                onClick={async () => {
+                  if (!provider || !window.confirm('确定批量禁用当前渠道的全部账号吗？')) return
+                  setSaving(true)
+                  try {
+                    await batchSetProviderAccountSwitch(provider.id, { switch: false })
+                    await loadAccounts()
+                    onRefresh?.()
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : '批量禁用失败')
+                  } finally {
+                    setSaving(false)
+                  }
+                }}
+                disabled={saving || accounts.length === 0}
+                style={btnDanger}
+              >
+                批量禁用账号
+              </button>
               <span style={{ fontSize: '13px', color: 'var(--text2)', marginLeft: 'auto' }}>共 {accounts.length} 个账号</span>
             </div>
 
@@ -951,51 +1098,114 @@ function AccountsTab({
                 <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0 }}>
                   <tr>
                     <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>用户名</th>
+                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>状态</th>
+                    <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>冻结原因</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>开关</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>认证</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>冻结</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>代理</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>优先级</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>权重</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>RPM</th>
-                    <th style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 600 }}>TPM</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {accounts.length === 0 ? (
                     <tr>
-                      <td colSpan={10} style={{ padding: '24px', textAlign: 'center', color: 'var(--text2)' }}>
+                      <td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--text2)' }}>
                         {loading ? '加载中...' : '暂无账号，点击上方按钮新增'}
                       </td>
                     </tr>
                   ) : (
                     accounts.map((a) => {
-                      const proxyText = a.proxy === null || a.proxy === undefined || a.proxy === '' ? '—' : String(a.proxy)
+                      const badge = getAccountBadge(a)
+                      const reason = shortenReason(a.cooldown_reason || a.auth_error || a.disable_reason || '')
+                      const rowSaving = saving || initiating[a.username] || thawing[a.username]
                       return (
                         <tr key={a.username} style={{ borderBottom: '1px solid var(--border)' }}>
-                          <td style={{ padding: '8px 12px', color: 'var(--text)' }}>{a.username}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <StatusTag label={a.switch ? '开' : '关'} color={a.switch ? 'var(--green)' : 'var(--text2)'} fill={a.switch} />
+                          <td style={{ padding: '8px 12px', color: 'var(--text)' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                              <span style={{ fontWeight: 650 }}>{a.username}</span>
+                              {a.proxy ? <span style={{ color: 'var(--text2)', fontSize: '12px' }}>代理：{String(a.proxy)}</span> : null}
+                            </div>
                           </td>
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <StatusTag label={a.auth ? '已认证' : a.auth === false ? '未认证' : '待检查'} color={a.auth ? 'var(--green)' : a.auth === false ? 'var(--yellow)' : 'var(--text2)'} />
+                            <StatusTag label={badge.label} color={badge.color} fill={a.cooldown} />
+                          </td>
+                          <td title={a.cooldown_reason || a.auth_error || a.disable_reason || ''} style={{ padding: '8px 12px', color: reason === '—' ? 'var(--text2)' : 'var(--text)', fontSize: '13px' }}>{reason}</td>
+                          <td style={{ padding: '8px 12px', textAlign: 'center' }}>
+                            <button
+                              role="switch"
+                              aria-checked={a.switch !== false}
+                              onClick={async () => {
+                                if (!provider) return
+                                setSaving(true)
+                                try {
+                                  await updateProviderAccountSwitch(provider.id, a.username, a.switch === false)
+                                  await loadAccounts()
+                                  onRefresh?.()
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : '切换账号开关失败')
+                                } finally {
+                                  setSaving(false)
+                                }
+                              }}
+                              disabled={rowSaving}
+                              style={{
+                                width: '42px',
+                                height: '24px',
+                                padding: '2px',
+                                border: '1px solid var(--border)',
+                                borderRadius: '999px',
+                                background: a.switch !== false ? 'var(--green)' : 'var(--bg3)',
+                                cursor: rowSaving ? 'not-allowed' : 'pointer',
+                                opacity: rowSaving ? 0.7 : 1,
+                                transition: 'all 0.12s',
+                              }}
+                            >
+                              <span style={{ display: 'block', width: '18px', height: '18px', borderRadius: '50%', background: '#fff', transform: a.switch !== false ? 'translateX(18px)' : 'translateX(0)', transition: 'transform 0.12s', boxShadow: '0 1px 2px rgba(0,0,0,0.2)' }} />
+                            </button>
                           </td>
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <StatusTag label={a.cooldown ? '冻结中' : '正常'} color={a.cooldown ? 'var(--yellow)' : 'var(--green)'} />
-                          </td>
-                          <td style={{ padding: '8px 12px', textAlign: 'center', color: 'var(--text2)', fontSize: '13px' }}>{proxyText}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'right', color: 'var(--text2)' }}>{a.priority}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'right', color: 'var(--text2)' }}>{a.weight}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'right', color: 'var(--text2)' }}>{formatNumber(a.rpm_limit)}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'right', color: 'var(--text2)' }}>{formatNumber(a.tpm_limit)}</td>
-                          <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
+                            <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
                               <button onClick={() => startEdit(a)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>编辑</button>
                               <button onClick={() => openTest(a.username)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>测试</button>
-                              <button onClick={() => void updateProviderAccountSwitch(provider!.id, a.username, !a.switch).then(loadAccounts).then(() => onRefresh?.())} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>{a.switch ? '禁用' : '启用'}</button>
-                              <button onClick={() => void initProviderAccount(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>认证</button>
-                              <button onClick={() => void clearProviderAccountCooldown(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>解冻</button>
+                              {a.auth !== true && (
+                                <button
+                                  onClick={async () => {
+                                    if (!provider) return
+                                    setInitiating((prev) => ({ ...prev, [a.username]: true }))
+                                    try {
+                                      await initProviderAccount(provider.id, a.username)
+                                      await loadAccounts()
+                                    } catch (err) {
+                                      setError(err instanceof Error ? err.message : '认证账号失败')
+                                    } finally {
+                                      setInitiating((prev) => ({ ...prev, [a.username]: false }))
+                                    }
+                                  }}
+                                  disabled={rowSaving}
+                                  style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}
+                                >
+                                  认证
+                                </button>
+                              )}
+                              {a.cooldown && (
+                                <button
+                                  onClick={async () => {
+                                    if (!provider) return
+                                    setThawing((prev) => ({ ...prev, [a.username]: true }))
+                                    try {
+                                      await clearProviderAccountCooldown(provider.id, a.username)
+                                      await loadAccounts()
+                                      onRefresh?.()
+                                    } catch (err) {
+                                      setError(err instanceof Error ? err.message : '解冻账号失败')
+                                    } finally {
+                                      setThawing((prev) => ({ ...prev, [a.username]: false }))
+                                    }
+                                  }}
+                                  disabled={rowSaving}
+                                  style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}
+                                >
+                                  解冻
+                                </button>
+                              )}
                               <button onClick={() => void openUsage(a.username)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>用量</button>
                               <button
                                 onClick={async () => {
@@ -1327,6 +1537,8 @@ export function UnifiedProviderModal({
   const [hcTestModel, setHcTestModel] = useState('')
   const [freezePolicyEnabled, setFreezePolicyEnabled] = useState(true)
   const [freezeRules, setFreezeRules] = useState<ProviderLimitFreezeRule[]>([])
+  const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
+  const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
   const [upstreamModels, setUpstreamModels] = useState<string[]>([])
   const [loadingUpstreamModels, setLoadingUpstreamModels] = useState(false)
 
@@ -1814,7 +2026,7 @@ export function UnifiedProviderModal({
                   </div>
                 </SectionBlock>
 
-                <SectionBlock title="冻结策略" action={<button onClick={() => setFreezeRules((prev) => [...prev, { condition: 'status_code', key: '', operator: '==', value: '429', freeze_mode: 'fixed_duration', freeze_seconds: 60 }])} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>添加规则</button>}>
+                <SectionBlock title="冻结策略" action={<button onClick={() => setFreezeRules((prev) => { const next = [...prev, { condition: 'status_code' as const, key: '', operator: '==' as const, value: '429', freeze_mode: 'fixed_duration' as const, freeze_seconds: 60 }]; setExpandedFreezeRules((s) => new Set([...s, prev.length])); return next; })} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>添加规则</button>}>
                   <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用冻结策略</span>
@@ -1823,59 +2035,84 @@ export function UnifiedProviderModal({
                     {freezeRules.length === 0 && (
                       <div style={{ fontSize: '13px', color: 'var(--text2)', textAlign: 'center', padding: '8px' }}>暂无冻结规则</div>
                     )}
-                    {freezeRules.map((rule, idx) => (
-                      <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--textH)' }}>规则 {idx + 1}</span>
-                          <button onClick={() => setFreezeRules((prev) => prev.filter((_, i) => i !== idx))} style={{ ...btnDanger, padding: '3px 8px', fontSize: '12px' }}>删除</button>
-                        </div>
-                        <div style={grid2Style}>
-                          <div>
-                            <label style={labelStyle}>触发条件</label>
-                            <select value={rule.condition} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, condition: e.target.value as ProviderLimitFreezeRule['condition'] } : item))} style={selectStyle}>
-                              <option value="status_code">状态码</option>
-                              <option value="headers">响应头</option>
-                              <option value="exception">异常</option>
-                            </select>
+                    {freezeRules.map((rule, idx) => {
+                      const expanded = expandedFreezeRules.has(idx)
+                      const summary = freezeRuleSummary(rule)
+                      return (
+                        <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
+                          <div
+                            role="button"
+                            onClick={() => setExpandedFreezeRules((prev) => {
+                              const next = new Set(prev)
+                              if (next.has(idx)) next.delete(idx)
+                              else next.add(idx)
+                              return next
+                            })}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                              <span style={{ color: 'var(--text2)', fontSize: '12px', flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
+                              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--textH)' }}>规则 {idx + 1}</span>
+                              {!expanded && <span style={{ color: 'var(--text2)', fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>}
+                            </div>
+                            <button
+                              onClick={(e) => { e.stopPropagation(); setFreezeRules((prev) => prev.filter((_, i) => i !== idx)) }}
+                              style={{ ...btnDanger, padding: '3px 8px', fontSize: '12px' }}
+                            >删除</button>
                           </div>
-                          <div>
-                            <label style={labelStyle}>比较运算</label>
-                            <select value={rule.operator} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, operator: e.target.value as ProviderLimitFreezeRule['operator'] } : item))} style={selectStyle}>
-                              <option value="==">等于 (==)</option>
-                              <option value="!=">不等于 (!=)</option>
-                              <option value="<=">小于等于 (≤)</option>
-                              <option value=">=">大于等于 (≥)</option>
-                              <option value="<">小于 (&lt;)</option>
-                              <option value=">">大于 (&gt;)</option>
-                              <option value="exists">存在</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label style={labelStyle}>匹配字段</label>
-                            <input value={rule.key} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, key: e.target.value } : item))} placeholder="headers 条件时填 header 名" style={inputStyle} />
-                          </div>
-                          <div>
-                            <label style={labelStyle}>匹配值</label>
-                            <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder="如 429" style={inputStyle} />
-                          </div>
-                          <div>
-                            <label style={labelStyle}>冻结方式</label>
-                            <select value={rule.freeze_mode} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_mode: e.target.value as ProviderLimitFreezeRule['freeze_mode'] } : item))} style={selectStyle}>
-                              <option value="fixed_duration">固定时长</option>
-                              <option value="account_daily">账号每日限额</option>
-                              <option value="account_model_daily">账号模型每日限额</option>
-                              <option value="account_permanent">账号永久冻结</option>
-                            </select>
-                          </div>
-                          {rule.freeze_mode === 'fixed_duration' && (
-                            <div>
-                              <label style={labelStyle}>冻结秒数</label>
-                              <input type="number" value={String(rule.freeze_seconds)} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_seconds: safeNumber(e.target.value, 60) } : item))} style={inputStyle} />
+                          {!expanded && (
+                            <div style={{ fontSize: '12px', color: 'var(--text2)' }}>{summary}</div>
+                          )}
+                          {expanded && (
+                            <div style={grid2Style}>
+                              <div>
+                                <label style={labelStyle}>触发条件</label>
+                                <select value={rule.condition} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, condition: e.target.value as ProviderLimitFreezeRule['condition'] } : item))} style={selectStyle}>
+                                  <option value="status_code">状态码</option>
+                                  <option value="headers">响应头</option>
+                                  <option value="exception">异常</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label style={labelStyle}>比较运算</label>
+                                <select value={rule.operator} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, operator: e.target.value as ProviderLimitFreezeRule['operator'] } : item))} style={selectStyle}>
+                                  <option value="==">等于 (==)</option>
+                                  <option value="!=">不等于 (!=)</option>
+                                  <option value="<=">小于等于 (≤)</option>
+                                  <option value=">=">大于等于 (≥)</option>
+                                  <option value="<">小于 (&lt;)</option>
+                                  <option value=">">大于 (&gt;)</option>
+                                  <option value="exists">存在</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label style={labelStyle}>匹配字段</label>
+                                <input value={rule.key} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, key: e.target.value } : item))} placeholder="headers 条件时填 header 名" style={inputStyle} />
+                              </div>
+                              <div>
+                                <label style={labelStyle}>匹配值</label>
+                                <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder="如 429" style={inputStyle} />
+                              </div>
+                              <div>
+                                <label style={labelStyle}>冻结方式</label>
+                                <select value={rule.freeze_mode} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_mode: e.target.value as ProviderLimitFreezeRule['freeze_mode'] } : item))} style={selectStyle}>
+                                  <option value="fixed_duration">固定时长</option>
+                                  <option value="account_daily">账号每日限额</option>
+                                  <option value="account_model_daily">账号模型每日限额</option>
+                                  <option value="account_permanent">账号永久冻结</option>
+                                </select>
+                              </div>
+                              {rule.freeze_mode === 'fixed_duration' && (
+                                <div>
+                                  <label style={labelStyle}>冻结秒数</label>
+                                  <input type="number" value={String(rule.freeze_seconds)} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_seconds: safeNumber(e.target.value, 60) } : item))} style={inputStyle} />
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </SectionBlock>
               </div>
@@ -2118,14 +2355,14 @@ function CreateCustomProviderModal({
   const category = getProviderCategory(initialBuiltinType)
   const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)?.label || initialBuiltinType
 
-  type CreateAccount = { api_key: string; proxy: string; priority: number; weight: number }
-  const emptyAccount = (): CreateAccount => ({ api_key: '', proxy: '', priority: 0, weight: 1 })
+  type CreateAccount = { username: string; api_key: string; proxy: string; priority: number; weight: number }
+  const emptyAccount = (): CreateAccount => ({ username: '', api_key: '', proxy: '', priority: 0, weight: 1 })
 
   const [form, setForm] = useState({
     remark: '',
     protocol: 'openai',
     base_url: '',
-    chat_path: '',
+    chat_path: '/v1/chat/completions',
     models_path: '/v1/models',
     image_path: '',
     video_path: '',
@@ -2143,13 +2380,13 @@ function CreateCustomProviderModal({
   const [previewModels, setPreviewModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
   const [loadingPreview, setLoadingPreview] = useState(false)
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(true)
   const [proxies, setProxies] = useState<ProxyEntry[]>([])
   const [activeTab, setActiveTab] = useState<'basic' | 'config' | 'models' | 'accounts'>('basic')
 
   const defaultForm = {
     remark: '', protocol: 'openai', base_url: '',
-    chat_path: '', models_path: '/v1/models', image_path: '', video_path: '',
+    chat_path: '/v1/chat/completions', models_path: '/v1/models', image_path: '', video_path: '',
     timeout: 600, client_preset: 'none', upstream_stream: true, auto_update_models: true,
     minimal_model_params: false, account_priority: 0, account_weight: 0,
   }
@@ -2272,7 +2509,8 @@ function CreateCustomProviderModal({
         ...(category !== 2 ? { client_preset: form.client_preset, minimal_model_params: form.minimal_model_params } : {}),
         account_priority: form.account_priority,
         account_weight: form.account_weight,
-        accounts: accounts.filter((a) => a.api_key.trim()).map((a) => ({
+        accounts: accounts.filter((a) => a.api_key.trim()).map((a, i) => ({
+          username: a.username.trim() || `key-${i + 1}`,
           api_key: a.api_key.trim(),
           ...(a.proxy.trim() ? { proxy: a.proxy.trim() } : {}),
           priority: a.priority,
@@ -2383,7 +2621,7 @@ function CreateCustomProviderModal({
                   </div>
                   {showAdvanced && (
                     <div style={grid2Style}>
-                      <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                      <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="/v1/chat/completions" style={inputStyle} /></div>
                       <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
                       <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
                       <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
@@ -2481,6 +2719,15 @@ function CreateCustomProviderModal({
                         <button onClick={() => setAccounts((prev) => prev.filter((_, i) => i !== idx))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px', color: 'var(--red)' }}>删除</button>
                       </div>
                       <div style={grid2Style}>
+                        <div>
+                          <label style={labelStyle}>账户名（Key 标识）</label>
+                          <input
+                            value={acc.username}
+                            onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, username: e.target.value } : a))}
+                            placeholder="留空自动生成（如 key-1）"
+                            style={inputStyle}
+                          />
+                        </div>
                         <div>
                           <label style={labelStyle}>API Key / 密码</label>
                           <input
@@ -2601,6 +2848,11 @@ function ProviderCard({
               }}
             >
               {title}
+              {!provider.custom_channel && provider.builtin_type && (
+                <span style={{ marginLeft: '8px' }}>
+                  <BuiltinTypeTag builtinType={provider.builtin_type} />
+                </span>
+              )}
               {status === 'disabled' && (
                 <span style={{ fontSize: '12px', color: 'var(--red)', fontWeight: 500, marginLeft: '8px' }}>已禁用</span>
               )}

@@ -177,7 +177,7 @@ const selectStyle: CSSProperties = {
 }
 
 const quickButtonStyle: CSSProperties = {
-  padding: '6px 10px',
+  padding: '8px 14px',
   fontSize: '14px',
   fontWeight: 650,
   border: '1px solid var(--border)',
@@ -186,6 +186,18 @@ const quickButtonStyle: CSSProperties = {
   color: 'var(--text2)',
   cursor: 'pointer',
   whiteSpace: 'nowrap',
+  minHeight: '38px',
+}
+
+const quickGroupStyle: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  background: 'var(--bg2)',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radius)',
+  padding: '2px',
+  gap: '2px',
+  height: '38px',
 }
 
 const smallButtonStyle: CSSProperties = {
@@ -739,7 +751,7 @@ function Pagination({ page, totalPages, onPageChange }: { page: number; totalPag
   )
 }
 
-function RequestLogRow({ log, onDetail, onChannelClick }: { log: RequestLog; onDetail: () => void; onChannelClick?: (providerName: string) => void }) {
+function RequestLogRow({ log, onDetail, onChannelClick, providerNameMap }: { log: RequestLog; onDetail: () => void; onChannelClick?: (providerName: string) => void; providerNameMap?: Map<string, string> }) {
   const requestedModel = log.requested_model || log.model || '-'
   const actualModel = log.actual_model || log.model || ''
   const hasModelDiff = !!actualModel && actualModel !== requestedModel
@@ -747,6 +759,8 @@ function RequestLogRow({ log, onDetail, onChannelClick }: { log: RequestLog; onD
   const totalTokens = (log.prompt_tokens || 0) + (log.completion_tokens || 0) + (log.cached_tokens || 0) + (log.cache_creation_tokens || 0)
   const errorText = formatLogError(log.error_preview)
   const requestPath = log.endpoint || log.request_id || '-'
+  const providerId = log.provider_name || ''
+  const providerDisplay = (providerNameMap?.get(providerId) || providerId) || '-'
 
   return (
     <tr style={{ fontSize: '15px', borderBottom: '1px solid var(--border)' }}>
@@ -758,7 +772,7 @@ function RequestLogRow({ log, onDetail, onChannelClick }: { log: RequestLog; onD
         onClick={() => onChannelClick?.(log.provider_name)}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--blue)', textDecoration: 'underline' }}>{log.provider_name || '-'}</span>
+          <span title={providerId} style={{ fontSize: '14px', fontWeight: 700, color: 'var(--blue)', textDecoration: 'underline' }}>{providerDisplay}</span>
           <span style={{ fontSize: '13px', color: 'var(--text2)' }}>{log.account_username || '-'}</span>
         </div>
       </td>
@@ -1046,12 +1060,27 @@ export function RequestLogs() {
     }
   }, [])
 
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>()
+    providers.forEach((provider) => map.set(provider.id, provider.remark || provider.id))
+    return map
+  }, [providers])
+
   const allModels = useMemo(() => {
     const modelSet = new Set<string>()
     providers.forEach((provider) => {
       ;(provider.models || []).forEach((model) => modelSet.add(model))
     })
     return Array.from(modelSet).sort()
+  }, [providers])
+
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>()
+    providers.forEach((p) => {
+      const label = (p.remark && p.remark.trim()) || (p as { name?: string }).name || p.id
+      if (p.id) map.set(p.id, label)
+    })
+    return map
   }, [providers])
 
   const buildQuery = useCallback((targetPage: number, targetPageSize: number): RequestLogQuery => {
@@ -1089,14 +1118,14 @@ export function RequestLogs() {
   const applyQuickRange = (shortcut: '1h' | '6h' | '24h' | 'today') => {
     const now = Math.floor(Date.now() / 1000)
     let start = now - 86400
-    let end = now
+    // 结束时间统一为「当前+2小时」，便于覆盖时钟漂移和短时未来日志
+    const end = now + 2 * 3600
     if (shortcut === '1h') start = now - 3600
     if (shortcut === '6h') start = now - 6 * 3600
     if (shortcut === '24h') start = now - 86400
     if (shortcut === 'today') {
       const d = new Date()
       start = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0).getTime() / 1000)
-      end = now
     }
     setStartInput(toDateTimeLocal(start))
     setEndInput(toDateTimeLocal(end))
@@ -1147,11 +1176,14 @@ export function RequestLogs() {
           <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>结束时间</label>
           <input type="datetime-local" value={endInput} onChange={(event) => setEndInput(event.target.value)} style={fieldStyle} />
         </div>
-        <div style={{ display: 'flex', gap: '4px', alignItems: 'flex-end' }}>
-          <button onClick={() => applyQuickRange('1h')} style={quickButtonStyle}>1h</button>
-          <button onClick={() => applyQuickRange('6h')} style={quickButtonStyle}>6h</button>
-          <button onClick={() => applyQuickRange('24h')} style={quickButtonStyle}>24h</button>
-          <button onClick={() => applyQuickRange('today')} style={quickButtonStyle}>今天</button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>快捷</label>
+          <div style={quickGroupStyle}>
+            <button onClick={() => applyQuickRange('1h')} style={quickButtonStyle}>1h</button>
+            <button onClick={() => applyQuickRange('6h')} style={quickButtonStyle}>6h</button>
+            <button onClick={() => applyQuickRange('24h')} style={quickButtonStyle}>24h</button>
+            <button onClick={() => applyQuickRange('today')} style={quickButtonStyle}>今天</button>
+          </div>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' }}>
           <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
@@ -1253,7 +1285,7 @@ export function RequestLogs() {
                 <tr>
                   <td colSpan={12} style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>{loading ? '加载中...' : '暂无日志'}</td>
                 </tr>
-              ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} onChannelClick={(name) => { const p = providers.find((it) => it.id === name); if (p) setEditingProvider(p) }} />)}
+              ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} onChannelClick={(name) => { const p = providers.find((it) => it.id === name); if (p) setEditingProvider(p) }} providerNameMap={providerNameMap} />)}
             </tbody>
           </table>
         </div>

@@ -3786,58 +3786,6 @@ async def batch_set_account_switch(name: str, data: dict, token: str = Header(No
     return {"ok": True, "changed": len(changed)}
 
 
-@router.post("/providers/{name}/accounts/clear-all-cooldowns")
-async def clear_all_cooldowns(name: str, token: str = Header(None, alias="Authorization")):
-    """批量清除渠道下所有账号的冻结状态（账号级 + 模型级冷却）。"""
-    await _require_admin(token)
-    pool = ModelClientPool.get_provider_pool(name)
-    if not pool:
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    cleared = pool.clear_all_cooldowns()
-    await _log_operation(token, "clear_all_cooldowns", "provider", name, {"provider": name, "cleared": cleared}, None)
-    return {"ok": True, "cleared": cleared}
-
-
-@router.put("/providers/{name}/accounts/batch-switch")
-async def batch_set_account_switch(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    """批量开启/关闭账号开关（switch）。"""
-    await _require_admin(token)
-    switch_flag = bool(data.get("switch"))
-    usernames = data.get("usernames") or []
-    if usernames and not isinstance(usernames, list):
-        raise HTTPException(status_code=400, detail="usernames 必须为数组")
-    target_set = {str(u) for u in usernames} if usernames else None
-
-    cfg = await _read_provider_config(name)
-    accounts = cfg.get("accounts", [])
-    changed: list[dict] = []
-    for acc in accounts:
-        uname = acc.get("username")
-        if not uname:
-            continue
-        if target_set is not None and uname not in target_set:
-            continue
-        if acc.get("switch") is not switch_flag:
-            changed.append({"username": uname, "switch": switch_flag})
-            acc["switch"] = switch_flag
-
-    if not changed:
-        return {"ok": True, "changed": 0}
-
-    await _write_provider_config(name, cfg)
-    rpm = _provider_rpm(cfg)
-    extra = _provider_extra(name, cfg)
-    for item in changed:
-        if item["switch"]:
-            raw = next((a for a in accounts if a.get("username") == item["username"]), None)
-            if raw:
-                _reload_account_into_pool(name, raw, rpm, extra)
-        else:
-            _remove_account_from_pool(name, item["username"])
-    await _log_operation(token, "batch_switch", "account", name, {"provider": name, "changed": changed}, None)
-    return {"ok": True, "changed": len(changed)}
-
-
 # ==================== OAuth Device Flow ====================
 
 @router.post("/providers/{name}/oauth/start")
