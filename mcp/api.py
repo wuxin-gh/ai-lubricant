@@ -29,6 +29,8 @@ class CreateMCPServiceRequest(BaseModel):
     author: str | None = None
     docs_url: str | None = None
     install_command: str | None = None
+    source: str | None = None
+    template: bool = False
     enabled: bool = True
 
 
@@ -51,13 +53,24 @@ class UpdateMCPServiceRequest(BaseModel):
 
 # ── CRUD endpoints ──
 
-@router.get("/services")
-async def list_services() -> list[dict]:
+@router.get("/catalog")
+async def list_catalog() -> list[dict]:
     from db import PostgresClient
     if not PostgresClient.pool:
         return []
     async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch("SELECT * FROM mcp_services ORDER BY builtin DESC, id ASC")
+        rows = await conn.fetch("SELECT * FROM mcp_services WHERE template=TRUE ORDER BY source NULLS LAST, category, name")
+    return [_service_row_to_dict(row) for row in rows]
+
+
+@router.get("/services")
+async def list_services() -> list[dict]:
+    """列出已安装的 MCP 服务（不包含 template=true 的市场目录项）。"""
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM mcp_services WHERE template=FALSE ORDER BY builtin DESC, id ASC")
     return [_service_row_to_dict(row) for row in rows]
 
 
@@ -84,8 +97,8 @@ async def create_service(request: CreateMCPServiceRequest) -> dict:
                 """
                 INSERT INTO mcp_services(
                     name, display_name, description, category, transport, command, args, env_template,
-                    url, icon, version, author, docs_url, install_command, enabled
-                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15)
+                    url, icon, version, author, docs_url, install_command, source, template, enabled
+                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17)
                 RETURNING *
                 """,
                 request.name,
@@ -102,6 +115,8 @@ async def create_service(request: CreateMCPServiceRequest) -> dict:
                 request.author,
                 request.docs_url,
                 request.install_command,
+                request.source,
+                request.template,
                 request.enabled,
             )
             return _service_row_to_dict(row)
