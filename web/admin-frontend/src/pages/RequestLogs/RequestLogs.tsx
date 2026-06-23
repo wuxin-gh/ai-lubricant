@@ -1062,7 +1062,10 @@ export function RequestLogs() {
 
   const providerNameMap = useMemo(() => {
     const map = new Map<string, string>()
-    providers.forEach((provider) => map.set(provider.id, provider.remark || provider.id))
+    providers.forEach((p) => {
+      const label = (p.remark && p.remark.trim()) || (p as { name?: string }).name || p.id
+      if (p.id) map.set(p.id, label)
+    })
     return map
   }, [providers])
 
@@ -1072,15 +1075,6 @@ export function RequestLogs() {
       ;(provider.models || []).forEach((model) => modelSet.add(model))
     })
     return Array.from(modelSet).sort()
-  }, [providers])
-
-  const providerNameMap = useMemo(() => {
-    const map = new Map<string, string>()
-    providers.forEach((p) => {
-      const label = (p.remark && p.remark.trim()) || (p as { name?: string }).name || p.id
-      if (p.id) map.set(p.id, label)
-    })
-    return map
   }, [providers])
 
   const buildQuery = useCallback((targetPage: number, targetPageSize: number): RequestLogQuery => {

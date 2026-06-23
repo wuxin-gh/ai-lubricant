@@ -1538,7 +1538,6 @@ export function UnifiedProviderModal({
   const [freezePolicyEnabled, setFreezePolicyEnabled] = useState(true)
   const [freezeRules, setFreezeRules] = useState<ProviderLimitFreezeRule[]>([])
   const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
-  const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
   const [upstreamModels, setUpstreamModels] = useState<string[]>([])
   const [loadingUpstreamModels, setLoadingUpstreamModels] = useState(false)
 
