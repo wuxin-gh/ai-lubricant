@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
 import {
   addProviderAccount,
+  batchSetProviderAccountSwitch,
   checkProviderAccounts,
+  clearAllProviderCooldowns,
   clearProviderAccountCooldown,
   createCustomProvider,
   deleteProvider,
@@ -24,6 +26,7 @@ import {
   refreshProviderModels,
   replaceProviderModels,
   runProviderHealthCheck,
+  testProviderAccounts,
   updateProviderAccount,
   updateProviderAccountSwitch,
   updateProviderClearConversation,
@@ -101,7 +104,7 @@ function formatProviderType(provider: ProviderSummary): string {
 }
 
 type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'error' | 'disabled'
-type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'hhhl' | 'cloudflare' | 'other'
+type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'hhhl' | 'cloudflare' | 'gemini' | 'other'
 type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts'
 
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
@@ -370,8 +373,23 @@ function Modal({
           <h2 style={{ margin: 0, fontSize: '17px', fontWeight: 750, color: 'var(--textH)' }}>
             {title}
           </h2>
-          <button onClick={onClose} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>
-            关闭
+          <button
+            onClick={onClose}
+            aria-label="关闭"
+            style={{
+              width: '32px',
+              height: '32px',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius)',
+              background: 'var(--bg3)',
+              color: 'var(--text2)',
+              fontSize: '20px',
+              lineHeight: 1,
+              cursor: 'pointer',
+              padding: 0,
+            }}
+          >
+            ×
           </button>
         </div>
         <div style={{ padding: '24px' }}>{children}</div>
@@ -447,6 +465,75 @@ function JsonPreview({ title, value }: { title: string; value: unknown }) {
   )
 }
 
+// 已经被账号编辑表单显式处理的字段。老页面 (static/admin.html:5152) 也定义过同样的集合。
+const ACCOUNT_HANDLED_KEYS = new Set([
+  'switch',
+  'username',
+  'password',
+  'account_id',
+  'name',
+  'model_name',
+  'priority',
+  'weight',
+  'rpm_limit',
+  'tpm_limit',
+  'concurrent_limit',
+  'proxy',
+  'proxy_id',
+  'price_remark',
+  'client_id',
+  'client_secret',
+  'refresh_token',
+  'access_token',
+  'expires_at',
+  'token_expires_at',
+  '_access_token_expires_at',
+])
+
+function getAccountExpiryText(value: unknown): string {
+  const expiry = typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : 0)
+  if (!expiry) return '无'
+  const ts = expiry > 1_000_000_000_000 ? expiry : expiry * 1000
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return '无'
+  return date.toLocaleString('zh-CN')
+}
+
+function getExtraAccountFields(record: Record<string, unknown>): Array<[string, unknown]> {
+  return Object.entries(record).filter(([k]) => !ACCOUNT_HANDLED_KEYS.has(k))
+}
+
+function serializeExtraField(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'object') return JSON.stringify(value, null, 2)
+  return String(value)
+}
+
+function parseExtraField(prev: unknown, text: string): unknown {
+  const trimmed = text.trim()
+  if (!trimmed) return ''
+  if (typeof prev === 'number') {
+    const n = Number(trimmed)
+    return Number.isFinite(n) ? n : prev
+  }
+  if (typeof prev === 'boolean') {
+    if (trimmed === 'true') return true
+    if (trimmed === 'false') return false
+    return prev
+  }
+  if (typeof prev === 'object' && prev !== null) {
+    try {
+      const parsed = JSON.parse(text)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : prev
+    } catch {
+      return prev
+    }
+  }
+  return text
+}
+
 function AccountsTab({
   provider,
   active,
@@ -458,25 +545,36 @@ function AccountsTab({
 }) {
   const [accounts, setAccounts] = useState<ProviderAccount[]>([])
   const [rawConfig, setRawConfig] = useState<Record<string, unknown> | null>(null)
+  const [proxies, setProxies] = useState<ProxyEntry[]>([])
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [isEditing, setIsEditing] = useState(false)
   const [editingUsername, setEditingUsername] = useState<string | null>(null)
   const [form, setForm] = useState<ProviderAccountPayload>({ username: '', switch: true, proxy: '' })
+  const [extraFields, setExtraFields] = useState<Record<string, unknown>>({})
+  const [testModal, setTestModal] = useState<{ username: string } | null>(null)
   const [usageModal, setUsageModal] = useState<{ username: string; usage: AccountDailyUsageResponse | null; loading: boolean; error: string | null } | null>(null)
+
+  const providerId = provider?.id ?? ''
+  const isCloudflare = providerId === 'cloudflare'
+  const isEdgeOne = providerId === 'edgeone-ai'
+  const isTabbit = providerId === 'tabbit'
+  const passwordLabel = isCloudflare ? 'API Key' : (isEdgeOne ? '密码 / API Key（可空）' : 'API Key / 密码')
 
   const loadAccounts = useCallback(async () => {
     if (!provider) return
     setLoading(true)
     setError(null)
     try {
-      const [data, cfg] = await Promise.all([
+      const [data, cfg, proxyList] = await Promise.all([
         getProviderAccounts(provider.id),
         getProviderRawConfig(provider.id).catch(() => null),
+        getProxies().catch(() => [] as ProxyEntry[]),
       ])
       setAccounts(data)
       setRawConfig(cfg)
+      setProxies(proxyList)
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载账号失败')
     } finally {
@@ -490,10 +588,13 @@ function AccountsTab({
     } else {
       setAccounts([])
       setRawConfig(null)
+      setProxies([])
       setError(null)
       setIsEditing(false)
       setEditingUsername(null)
       setForm({ username: '', switch: true, proxy: '' })
+      setExtraFields({})
+      setTestModal(null)
       setUsageModal(null)
     }
   }, [active, loadAccounts])
@@ -504,35 +605,65 @@ function AccountsTab({
 
   const getConfigAccount = (username: string) => configAccounts.find((item) => safeString(item.username) === username)
 
+  const resetForm = () => {
+    setForm({ username: '', switch: true, proxy: '' })
+    setExtraFields({})
+  }
+
   const startCreate = () => {
     setEditingUsername(null)
     setIsEditing(true)
-    setForm({ username: '', password: '', api_key: '', proxy: '', switch: true, priority: 0, weight: 0, rpm_limit: 0, tpm_limit: 0, concurrent_limit: 0 })
+    resetForm()
+    setForm({
+      username: '',
+      password: '',
+      api_key: '',
+      proxy: '',
+      switch: true,
+      priority: 0,
+      weight: 0,
+      rpm_limit: 0,
+      tpm_limit: 0,
+      concurrent_limit: 0,
+      price_remark: '',
+    })
   }
 
   const startEdit = (account: ProviderAccount) => {
-    const raw = getConfigAccount(account.username)
+    const raw = getConfigAccount(account.username) ?? {}
     setEditingUsername(account.username)
     setIsEditing(true)
     setForm({
       username: account.username,
-      password: safeString(raw?.password),
-      api_key: safeString(raw?.api_key || raw?.key),
-      key: safeString(raw?.key),
-      proxy: raw?.proxy === null ? null : safeString(raw?.proxy),
+      password: safeString(raw.password),
+      api_key: safeString(raw.api_key || raw.key),
+      key: safeString(raw.key),
+      proxy: raw.proxy === null ? null : safeString(raw.proxy),
       switch: account.switch,
       priority: account.priority,
       weight: account.weight,
       rpm_limit: account.rpm_limit,
       tpm_limit: account.tpm_limit,
       concurrent_limit: account.concurrent_limit,
+      price_remark: safeString(raw.price_remark),
+      account_id: safeString(raw.account_id ?? (isCloudflare ? raw.username : '')),
+      name: safeString(raw.name),
+      model_name: safeString(raw.model_name),
+      client_id: safeString(raw.client_id),
+      client_secret: safeString(raw.client_secret),
+      refresh_token: safeString(raw.refresh_token),
+      access_token: safeString(raw.access_token),
+      access_token_expires_at: typeof raw._access_token_expires_at === 'number'
+        ? raw._access_token_expires_at
+        : (typeof raw.expires_at === 'number' ? raw.expires_at : (typeof raw.token_expires_at === 'number' ? raw.token_expires_at : undefined)),
     })
+    setExtraFields(Object.fromEntries(getExtraAccountFields(raw)))
   }
 
   const backToList = () => {
     setIsEditing(false)
     setEditingUsername(null)
-    setForm({ username: '', switch: true, proxy: '' })
+    resetForm()
   }
 
   const saveAccount = async () => {
@@ -540,19 +671,71 @@ function AccountsTab({
     setSaving(true)
     setError(null)
     try {
+      const username = form.username.trim()
       const payload: ProviderAccountPayload = {
-        username: form.username.trim(),
-        password: form.password?.trim() || undefined,
-        api_key: form.api_key?.trim() || undefined,
-        key: form.key?.trim() || undefined,
-        proxy: form.proxy === '' ? null : form.proxy ?? null,
+        username,
         switch: form.switch !== false,
         priority: safeNumber(form.priority),
         weight: safeNumber(form.weight),
         rpm_limit: safeNumber(form.rpm_limit),
         tpm_limit: safeNumber(form.tpm_limit),
         concurrent_limit: safeNumber(form.concurrent_limit),
+        price_remark: safeString(form.price_remark).trim(),
       }
+      // 密码 / API Key（空值不发，避免覆盖既有值）
+      const pwd = form.password?.trim() ?? ''
+      if (pwd) payload.password = pwd
+      const apiKey = form.api_key?.trim() ?? ''
+      if (apiKey) payload.api_key = apiKey
+      const key = form.key?.trim() ?? ''
+      if (key) payload.key = key
+      // 代理
+      const proxyVal = form.proxy === null ? '' : safeString(form.proxy)
+      if (proxyVal) payload.proxy = proxyVal
+      else payload.proxy = null
+      // Cloudflare
+      if (isCloudflare) {
+        const accountId = safeString(form.account_id).trim()
+        if (!accountId) {
+          setError('Cloudflare 渠道必须填写 Account ID')
+          setSaving(false)
+          return
+        }
+        payload.account_id = accountId
+      }
+      // EdgeOne
+      if (isEdgeOne) {
+        const edgeoneName = safeString(form.name).trim()
+        const modelName = safeString(form.model_name).trim()
+        if (!edgeoneName) {
+          setError('EdgeOne 渠道必须填写二级域名 name')
+          setSaving(false)
+          return
+        }
+        if (!modelName) {
+          setError('EdgeOne 渠道必须填写模型名 model_name')
+          setSaving(false)
+          return
+        }
+        payload.name = edgeoneName
+        payload.model_name = modelName
+      }
+      // Tabbit
+      if (isTabbit) {
+        const setOpt = (k: 'client_id' | 'client_secret' | 'refresh_token' | 'access_token') => {
+          const v = safeString(form[k]).trim()
+          if (v) payload[k] = v
+        }
+        setOpt('client_id')
+        setOpt('client_secret')
+        setOpt('refresh_token')
+        setOpt('access_token')
+      }
+      // 额外字段回写
+      Object.entries(extraFields).forEach(([k, v]) => {
+        payload[k] = v
+      })
+
       if (editingUsername) {
         await updateProviderAccount(provider.id, editingUsername, payload)
       } else {
@@ -578,6 +761,14 @@ function AccountsTab({
     }
   }
 
+  const openTest = (username: string) => {
+    setTestModal({ username })
+  }
+
+  const proxyOptions = proxies.map((p) => (
+    <option key={p.id} value={p.id}>{p.name || p.url}</option>
+  ))
+
   return (
     <>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -591,19 +782,132 @@ function AccountsTab({
               <span style={{ fontSize: '15px', fontWeight: 700, color: 'var(--textH)' }}>{editingUsername ? `编辑账号 · ${editingUsername}` : '新增账号'}</span>
             </div>
 
-            <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div style={grid2Style}>
-                <div><label style={labelStyle}>用户名</label><input value={safeString(form.username)} onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))} style={inputStyle} disabled={!!editingUsername} /></div>
-                <div><label style={labelStyle}>代理</label><input value={form.proxy === null ? '' : safeString(form.proxy)} onChange={(e) => setForm((prev) => ({ ...prev, proxy: e.target.value }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>密码</label><input value={safeString(form.password)} onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>API Key</label><input value={safeString(form.api_key)} onChange={(e) => setForm((prev) => ({ ...prev, api_key: e.target.value }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>优先级</label><input value={safeString(form.priority)} onChange={(e) => setForm((prev) => ({ ...prev, priority: Number(e.target.value) }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>权重</label><input value={safeString(form.weight)} onChange={(e) => setForm((prev) => ({ ...prev, weight: Number(e.target.value) }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>RPM 限制</label><input value={safeString(form.rpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, rpm_limit: Number(e.target.value) }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>TPM 限制</label><input value={safeString(form.tpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, tpm_limit: Number(e.target.value) }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>并发限制</label><input value={safeString(form.concurrent_limit)} onChange={(e) => setForm((prev) => ({ ...prev, concurrent_limit: Number(e.target.value) }))} style={inputStyle} /></div>
-                <div><label style={labelStyle}>默认 provider RPM</label><input value={displayString((rawConfig?.rate_limit as Record<string, unknown> | undefined)?.rpm_per_account ?? (rawConfig?.rate_limit as Record<string, unknown> | undefined)?.requests_per_minute_per_account)} disabled style={{ ...inputStyle, opacity: 0.7 }} /></div>
+            <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {/* 基础信息 */}
+              <div>
+                <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>基础信息</div>
+                <div style={grid2Style}>
+                  <div><label style={labelStyle}>用户名 / Key 名称 *</label><input value={safeString(form.username)} onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))} style={inputStyle} disabled={!!editingUsername} placeholder="如 key-1" /></div>
+                  <div>
+                    <label style={labelStyle}>{passwordLabel}</label>
+                    <input value={safeString(form.password)} onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))} style={inputStyle} placeholder="sk-..." />
+                  </div>
+                  {isCloudflare && (
+                    <div>
+                      <label style={labelStyle}>Account ID *</label>
+                      <input value={safeString(form.account_id)} onChange={(e) => setForm((prev) => ({ ...prev, account_id: e.target.value }))} style={inputStyle} placeholder="Cloudflare Account ID" />
+                      <div style={{ fontSize: '12px', color: 'var(--text2)', marginTop: '4px' }}>用于拼接 Workers AI API 地址；API Key 仍填写到上面的密码字段。</div>
+                    </div>
+                  )}
+                  {isEdgeOne && (
+                    <>
+                      <div>
+                        <label style={labelStyle}>二级域名 name *</label>
+                        <input value={safeString(form.name)} onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))} style={inputStyle} placeholder="edgeone.dev 前的二级域名" />
+                      </div>
+                      <div>
+                        <label style={labelStyle}>模型名 model_name *</label>
+                        <input value={safeString(form.model_name)} onChange={(e) => setForm((prev) => ({ ...prev, model_name: e.target.value }))} style={inputStyle} placeholder="deepseek-v4-flash" />
+                      </div>
+                    </>
+                  )}
+                  <div style={{ gridColumn: isCloudflare || isEdgeOne ? '1 / -1' : undefined }}>
+                    <label style={labelStyle}>代理（可选）</label>
+                    <select
+                      value={form.proxy === null ? '' : safeString(form.proxy)}
+                      onChange={(e) => setForm((prev) => ({ ...prev, proxy: e.target.value || null }))}
+                      style={selectStyle}
+                    >
+                      <option value="">不使用代理</option>
+                      {proxyOptions}
+                    </select>
+                    <div style={{ fontSize: '12px', color: 'var(--text2)', marginTop: '4px' }}>仅可从代理池选择；如需新增代理请先到代理池维护。</div>
+                  </div>
+                </div>
               </div>
+
+              {/* 限流配置 */}
+              <div>
+                <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>限流配置</div>
+                <div style={grid2Style}>
+                  <div><label style={labelStyle}>优先级</label><input type="number" value={safeString(form.priority)} onChange={(e) => setForm((prev) => ({ ...prev, priority: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
+                  <div><label style={labelStyle}>权重</label><input type="number" value={safeString(form.weight)} onChange={(e) => setForm((prev) => ({ ...prev, weight: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
+                  <div><label style={labelStyle}>每账号并发</label><input type="number" value={safeString(form.concurrent_limit)} onChange={(e) => setForm((prev) => ({ ...prev, concurrent_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
+                  <div><label style={labelStyle}>RPM 覆盖</label><input type="number" value={safeString(form.rpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, rpm_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
+                  <div><label style={labelStyle}>TPM 覆盖</label><input type="number" value={safeString(form.tpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, tpm_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
+                  <div>
+                    <label style={labelStyle}>默认 provider RPM</label>
+                    <input
+                      value={displayString((rawConfig?.rate_limit as Record<string, unknown> | undefined)?.rpm_per_account ?? (rawConfig?.rate_limit as Record<string, unknown> | undefined)?.requests_per_minute_per_account)}
+                      disabled
+                      style={{ ...inputStyle, opacity: 0.7 }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 备注 */}
+              <div>
+                <label style={labelStyle}>备注 / 价格说明</label>
+                <input value={safeString(form.price_remark)} onChange={(e) => setForm((prev) => ({ ...prev, price_remark: e.target.value }))} style={inputStyle} placeholder="账号用途、价格、额度等备注" />
+              </div>
+
+              {/* Tabbit Token */}
+              {isTabbit && (
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>Tabbit Token</div>
+                  <div style={grid2Style}>
+                    <div><label style={labelStyle}>client_id</label><input value={safeString(form.client_id)} onChange={(e) => setForm((prev) => ({ ...prev, client_id: e.target.value }))} style={inputStyle} /></div>
+                    <div><label style={labelStyle}>client_secret</label><input value={safeString(form.client_secret)} onChange={(e) => setForm((prev) => ({ ...prev, client_secret: e.target.value }))} style={inputStyle} /></div>
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <label style={labelStyle}>refresh_token</label>
+                      <input value={safeString(form.refresh_token)} onChange={(e) => setForm((prev) => ({ ...prev, refresh_token: e.target.value }))} style={inputStyle} />
+                      <div style={{ fontSize: '12px', color: 'var(--text2)', marginTop: '4px' }}>refresh_token 会持久化并用于刷新 access_token。</div>
+                    </div>
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <label style={labelStyle}>access_token</label>
+                      <input value={safeString(form.access_token)} onChange={(e) => setForm((prev) => ({ ...prev, access_token: e.target.value }))} style={inputStyle} />
+                    </div>
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <label style={labelStyle}>Token 过期时间</label>
+                      <input value={getAccountExpiryText(form.access_token_expires_at ?? '')} readOnly style={{ ...inputStyle, opacity: 0.7 }} />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 额外字段（未识别字段动态展示） */}
+              {Object.keys(extraFields).length > 0 && (
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>额外字段</div>
+                  <div style={grid2Style}>
+                    {Object.entries(extraFields).map(([k, v]) => {
+                      const sv = serializeExtraField(v)
+                      const isLong = sv.length > 80 || sv.includes('\n')
+                      return (
+                        <div key={k} style={{ gridColumn: isLong ? '1 / -1' : undefined }}>
+                          <label style={labelStyle}>{k}</label>
+                          {isLong ? (
+                            <textarea
+                              value={sv}
+                              onChange={(e) => setExtraFields((prev) => ({ ...prev, [k]: parseExtraField(prev[k], e.target.value) }))}
+                              style={textareaStyle}
+                              rows={3}
+                            />
+                          ) : (
+                            <input
+                              value={sv}
+                              onChange={(e) => setExtraFields((prev) => ({ ...prev, [k]: parseExtraField(prev[k], e.target.value) }))}
+                              style={inputStyle}
+                            />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <input id="account-switch" type="checkbox" checked={form.switch !== false} onChange={(e) => setForm((prev) => ({ ...prev, switch: e.target.checked }))} />
                 <label htmlFor="account-switch" style={{ color: 'var(--text)', fontSize: '14px' }}>启用账号</label>
@@ -688,6 +992,7 @@ function AccountsTab({
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
                             <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
                               <button onClick={() => startEdit(a)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>编辑</button>
+                              <button onClick={() => openTest(a.username)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>测试</button>
                               <button onClick={() => void updateProviderAccountSwitch(provider!.id, a.username, !a.switch).then(loadAccounts).then(() => onRefresh?.())} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>{a.switch ? '禁用' : '启用'}</button>
                               <button onClick={() => void initProviderAccount(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>认证</button>
                               <button onClick={() => void clearProviderAccountCooldown(provider!.id, a.username).then(loadAccounts)} disabled={saving} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>解冻</button>
@@ -737,7 +1042,255 @@ function AccountsTab({
           </div>
         </div>
       </Modal>
+
+      {testModal && provider && (
+        <AccountTestModal providerId={provider.id} accounts={accounts} defaultUsername={testModal.username} onRefresh={onRefresh} onClose={() => setTestModal(null)} reloadAccounts={loadAccounts} />
+      )}
     </>
+  )
+}
+
+type AccountTestRow = {
+  model: string
+  upstream: string
+  display: string
+  state: 'idle' | 'running' | 'ok' | 'fail'
+  message: string
+  statusCode?: number
+  durationMs?: number
+}
+
+function AccountTestModal({
+  providerId,
+  accounts,
+  defaultUsername,
+  onRefresh,
+  onClose,
+  reloadAccounts,
+}: {
+  providerId: string
+  accounts: ProviderAccount[]
+  defaultUsername: string
+  onRefresh?: () => void
+  onClose: () => void
+  reloadAccounts: () => Promise<void>
+}) {
+  const enabledAccounts = accounts.filter((a) => a.switch !== false)
+  const accountList = enabledAccounts.length > 0 ? enabledAccounts : accounts
+  const initialUsername = accountList.some((a) => a.username === defaultUsername) ? defaultUsername : (accountList[0]?.username ?? '')
+  const [username, setUsername] = useState(initialUsername)
+  const [testType, setTestType] = useState<'chat' | 'stream' | 'health'>('chat')
+  const [rows, setRows] = useState<AccountTestRow[]>([])
+  const [running, setRunning] = useState(false)
+  const [loadModelsError, setLoadModelsError] = useState<string | null>(null)
+  const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoadModelsError(null)
+    setRows([])
+    setSelectedModels(new Set())
+    getProviderModels(providerId)
+      .then((models) => {
+        if (cancelled) return
+        const list = (models || []).map((m) => safeString(m.upstream_model_id || m.model_id)).filter(Boolean)
+        if (list.length === 0) {
+          setLoadModelsError('该渠道暂无可测试的模型（白名单为空）')
+        }
+        const next = list.map((model) => ({
+          model,
+          upstream: model,
+          display: model,
+          state: 'idle' as const,
+          message: '',
+        }))
+        setRows(next)
+        setSelectedModels(new Set(list))
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setLoadModelsError(err instanceof Error ? err.message : '加载模型失败')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [providerId])
+
+  const updateRow = (model: string, patch: Partial<AccountTestRow>) => {
+    setRows((prev) => prev.map((r) => (r.model === model ? { ...r, ...patch } : r)))
+  }
+
+  const runOne = async (model: string) => {
+    if (!username) {
+      window.alert('请先选择账号')
+      return
+    }
+    updateRow(model, { state: 'running', message: '正在测试...', statusCode: undefined, durationMs: undefined })
+    const start = performance.now()
+    try {
+      const resp = await testProviderAccounts(providerId, { username, model, test_type: testType })
+      const r = (resp.results || [])[0] || {}
+      const elapsed = typeof r.duration_ms === 'number' ? r.duration_ms : Math.round(performance.now() - start)
+      if (r.ok) {
+        updateRow(model, { state: 'ok', message: r.preview ? String(r.preview) : '可用', statusCode: r.status_code, durationMs: elapsed })
+      } else {
+        const errTxt = r.status_code ? `[${r.status_code}] ${r.error || ''}`.trim() : (r.error || '测试失败')
+        updateRow(model, { state: 'fail', message: errTxt, statusCode: r.status_code, durationMs: elapsed })
+      }
+    } catch (e) {
+      const elapsed = Math.round(performance.now() - start)
+      updateRow(model, { state: 'fail', message: e instanceof Error ? e.message : '测试失败', durationMs: elapsed })
+    }
+  }
+
+  const runMany = async (models: string[]) => {
+    if (running) return
+    if (!username) {
+      window.alert('请先选择账号')
+      return
+    }
+    if (models.length === 0) {
+      window.alert('请至少选择一个模型')
+      return
+    }
+    const controller = new AbortController()
+    abortRef.current = controller
+    setRunning(true)
+    for (const model of models) {
+      if (controller.signal.aborted) break
+      await runOne(model)
+    }
+    setRunning(false)
+    abortRef.current = null
+    try {
+      await reloadAccounts()
+      onRefresh?.()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const stopRunning = () => {
+    abortRef.current?.abort()
+  }
+
+  const toggleModel = (model: string, checked: boolean) => {
+    setSelectedModels((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(model)
+      else next.delete(model)
+      return next
+    })
+  }
+
+  const toggleSelectAll = (checked: boolean) => {
+    setSelectedModels(checked ? new Set(rows.map((r) => r.model)) : new Set())
+  }
+
+  const checkedList = rows.map((r) => r.model).filter((m) => selectedModels.has(m))
+
+  return (
+    <Modal open onClose={() => { stopRunning(); onClose() }} title={`账号模型测试 - ${providerId}`} maxWidth={920}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <label style={labelStyle}>测试账号</label>
+            <select value={username} onChange={(e) => setUsername(e.target.value)} style={selectStyle} disabled={accountList.length === 0}>
+              {accountList.length === 0 ? <option value="">该渠道暂无账号</option> : accountList.map((a) => (
+                <option key={a.username} value={a.username}>{a.username}{a.switch === false ? '（已禁用）' : ''}</option>
+              ))}
+            </select>
+          </div>
+          <div style={{ width: 160 }}>
+            <label style={labelStyle}>测试类型</label>
+            <select value={testType} onChange={(e) => setTestType(e.target.value as 'chat' | 'stream' | 'health')} style={selectStyle}>
+              <option value="chat">聊天</option>
+              <option value="stream">流式</option>
+              <option value="health">连通性</option>
+            </select>
+          </div>
+        </div>
+
+        {loadModelsError ? (
+          <div style={{ color: 'var(--red)', fontSize: '13px' }}>{loadModelsError}</div>
+        ) : null}
+
+        <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+            <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0, zIndex: 1 }}>
+              <tr>
+                <th style={{ padding: '8px 12px', textAlign: 'left', width: 40 }}>
+                  <input
+                    type="checkbox"
+                    checked={rows.length > 0 && selectedModels.size === rows.length}
+                    onChange={(e) => toggleSelectAll(e.target.checked)}
+                  />
+                </th>
+                <th style={{ padding: '8px 12px', textAlign: 'left' }}>模型</th>
+                <th style={{ padding: '8px 12px', textAlign: 'left' }}>测试结果</th>
+                <th style={{ padding: '8px 12px', textAlign: 'right', width: 80 }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.length === 0 ? (
+                <tr>
+                  <td colSpan={4} style={{ padding: '20px', textAlign: 'center', color: 'var(--text2)' }}>
+                    {loadModelsError ? '请先在「模型列表」中添加模型白名单' : '加载中...'}
+                  </td>
+                </tr>
+              ) : rows.map((r) => {
+                const isRunning = r.state === 'running'
+                const isOk = r.state === 'ok'
+                const isFail = r.state === 'fail'
+                const color = isRunning ? 'var(--text2)' : (isOk ? 'var(--green)' : isFail ? 'var(--red)' : 'var(--text2)')
+                const icon = isRunning ? '⏳' : isOk ? '✓' : isFail ? '✗' : '-'
+                const elapsed = r.durationMs != null ? ` · ${r.durationMs}ms` : ''
+                return (
+                  <tr key={r.model} style={{ borderTop: '1px solid var(--border)' }}>
+                    <td style={{ padding: '8px 12px' }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedModels.has(r.model)}
+                        onChange={(e) => toggleModel(r.model, e.target.checked)}
+                      />
+                    </td>
+                    <td style={{ padding: '8px 12px', color: 'var(--text)' }}>{r.display}</td>
+                    <td style={{ padding: '8px 12px', color, wordBreak: 'break-word', fontSize: '12px' }}>
+                      <span style={{ marginRight: 6 }}>{icon}</span>
+                      {r.message ? `${r.message}${elapsed}` : (isRunning ? '正在测试...' : '—')}
+                    </td>
+                    <td style={{ padding: '8px 12px', textAlign: 'right' }}>
+                      <button
+                        disabled={isRunning || !username}
+                        onClick={() => void runOne(r.model)}
+                        style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px', opacity: isRunning ? 0.6 : 1 }}
+                      >
+                        测试
+                      </button>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
+          <div style={{ fontSize: '12px', color: 'var(--text2)' }}>
+            已选 {checkedList.length}/{rows.length}
+          </div>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {running ? (
+              <button onClick={stopRunning} style={btnDanger}>终止测试</button>
+            ) : null}
+            <button onClick={() => void runMany(checkedList)} disabled={running || rows.length === 0 || !username} style={btnPrimary}>{running ? '测试中...' : '测试勾选'}</button>
+            <button onClick={() => void runMany(rows.map((r) => r.model))} disabled={running || rows.length === 0 || !username} style={btnGhost}>批量测试</button>
+            <button onClick={() => { stopRunning(); onClose() }} style={btnGhost}>关闭</button>
+          </div>
+        </div>
+      </div>
+    </Modal>
   )
 }
 
@@ -886,6 +1439,7 @@ export function UnifiedProviderModal({
         timeout: safeNumber(detail.timeout, 600),
         client_preset: detail.client_preset,
         minimal_model_params: detail.minimal_model_params,
+        billing_mode: detail.billing_mode || 'token',
         balance: detail.balance ?? {},
         rate_limit: detail.rate_limit ?? {},
         health_check: { enabled: hcEnabled, interval_minutes: hcInterval, test_model: hcTestModel || undefined },
@@ -936,10 +1490,13 @@ export function UnifiedProviderModal({
     setLoadingUpstreamModels(true)
     try {
       const data = await getProviderUpstreamModels(provider.id)
-      const list = Array.isArray(data.models) ? data.models.map(getModelDisplayName) : []
+      const rawList = Array.isArray(data.upstream_models) ? data.upstream_models : []
+      const list = rawList
+        .map((m) => safeString(m?.upstream_model_id || m?.model_id || ''))
+        .filter(Boolean)
       setUpstreamModels(list)
       if (list.length === 0) {
-        window.alert('上游返回了 0 个模型')
+        window.alert(rawList.length === 0 ? '上游返回了 0 个模型' : '未能解析上游模型列表')
       }
     } catch (err) {
       window.alert(err instanceof Error ? err.message : '拉取上游模型失败')
@@ -1044,6 +1601,13 @@ export function UnifiedProviderModal({
                       <label style={labelStyle}>账号权重</label>
                       <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
                     </div>
+                    <div>
+                      <label style={labelStyle}>计费方式</label>
+                      <select value={safeString(detail.billing_mode) || 'token'} onChange={(e) => setDetail((prev) => prev ? { ...prev, billing_mode: e.target.value } : prev)} style={selectStyle}>
+                        <option value="token">按 Token 计费</option>
+                        <option value="request">按请求计费</option>
+                      </select>
+                    </div>
                   </div>
                   {providerCategory !== 2 && (
                     <div style={{ ...grid2Style, marginTop: '12px' }}>
@@ -1056,7 +1620,7 @@ export function UnifiedProviderModal({
                         </select>
                       </div>
                       <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>最小模型适配</span>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>兼容模式</span>
                         <button onClick={() => setDetail((prev) => prev ? { ...prev, minimal_model_params: !prev.minimal_model_params } : prev)} style={{ ...btnPrimary, background: detail.minimal_model_params ? 'var(--green)' : 'var(--text2)', borderColor: detail.minimal_model_params ? 'var(--green)' : 'var(--text2)' }}>{detail.minimal_model_params ? '开' : '关'}</button>
                       </div>
                     </div>
@@ -1340,6 +1904,7 @@ const PROTOCOL_OPTIONS = [
   { value: 'openai', label: 'OpenAI' },
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'responses', label: 'Responses' },
+  { value: 'gemini', label: 'Gemini' },
 ]
 
 const CLIENT_PRESET_OPTIONS = [
@@ -1372,6 +1937,7 @@ const BUILTIN_TYPE_OPTIONS = [
   { value: 'gemini', label: 'Google Gemini', category: 2 },
   { value: 'tabbit', label: 'Tabbit AI', category: 2 },
   { value: 'mimocode-free', label: 'MiMoCode Free', category: 2 },
+  { value: 'qoder', label: 'Qoder AI', category: 2 },
 ]
 
 // 判断渠道类别：0=自定义，1=CustomProvider继承，2=BaseProvider继承
@@ -1392,6 +1958,7 @@ const BUILTIN_ICONS: Record<string, React.ReactNode> = {
   'qwen': <><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></>,
   'xiaomi': <><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></>,
   'gemini': <><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></>,
+  'qoder': <><path d="M12 2l3 6 6 1-4.5 4 1 6L12 16l-5.5 3 1-6L3 9l6-1z"/></>,
   '__default': <><rect x="2" y="2" width="20" height="20" rx="3"/><path d="M7 7h10M7 12h10M7 17h6"/></>,
 }
 const BUILTIN_COLORS: Record<string, string> = {
@@ -1405,6 +1972,7 @@ const BUILTIN_COLORS: Record<string, string> = {
   'qwen': '#ec4899',
   'xiaomi': '#f97316',
   'gemini': '#a78bfa',
+  'qoder': '#22c55e',
 }
 
 // 下拉菜单项组件
@@ -1577,6 +2145,7 @@ function CreateCustomProviderModal({
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [proxies, setProxies] = useState<ProxyEntry[]>([])
+  const [activeTab, setActiveTab] = useState<'basic' | 'config' | 'models' | 'accounts'>('basic')
 
   const defaultForm = {
     remark: '', protocol: 'openai', base_url: '',
@@ -1595,6 +2164,7 @@ function CreateCustomProviderModal({
       setSelectedModels(new Set())
       setLoadingPreview(false)
       setShowAdvanced(false)
+      setActiveTab('basic')
     } else if (presetData) {
       setForm({
         ...defaultForm,
@@ -1721,207 +2291,249 @@ function CreateCustomProviderModal({
 
   const modalTitle = category > 0 ? `新增渠道 · ${builtinLabel}` : '新增渠道'
 
+  const tabs: Array<{ key: 'basic' | 'config' | 'models' | 'accounts'; label: string }> = [
+    { key: 'basic', label: '基础配置' },
+    { key: 'config', label: '渠道配置' },
+    { key: 'models', label: '模型列表' },
+    { key: 'accounts', label: '账号管理' },
+  ]
+
   return (
-    <Modal open={open} title={modalTitle} onClose={onClose} maxWidth={900}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+    <Modal open={open} title={`${modalTitle} - ${tabs.find((t) => t.key === activeTab)?.label ?? ''}`} onClose={onClose} maxWidth={1180}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        {/* tab bar */}
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', borderBottom: '1px solid var(--border)', paddingBottom: '12px' }}>
+          {tabs.map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              style={{
+                ...btnGhost,
+                borderColor: activeTab === tab.key ? 'var(--blue)' : 'var(--border)',
+                color: activeTab === tab.key ? 'var(--blue)' : 'var(--text)',
+                background: activeTab === tab.key ? 'var(--tint)' : 'transparent',
+              }}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
 
         {/* 基础配置 */}
-        <SectionBlock title="基础配置">
-          <div>
-            <label style={labelStyle}>渠道名称 *</label>
-            <input value={form.remark} onChange={(e) => updateForm({ remark: e.target.value })} placeholder="给渠道起个名字" style={inputStyle} />
-          </div>
-        </SectionBlock>
+        {activeTab === 'basic' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <SectionBlock title="基础配置">
+              <div>
+                <label style={labelStyle}>渠道名称 *</label>
+                <input value={form.remark} onChange={(e) => updateForm({ remark: e.target.value })} placeholder="给渠道起个名字" style={inputStyle} />
+              </div>
+            </SectionBlock>
 
-        {/* 账号管理 */}
-        <SectionBlock title="账号管理" action={
-          <button onClick={() => setAccounts((prev) => [...prev, emptyAccount()])} style={btnGhost}>添加账号</button>
-        }>
-          {accounts.length === 0 ? (
-            <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>点击「添加账号」添加 API Key</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {accounts.map((acc, idx) => (
-                <div key={idx} style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text2)' }}>账号 {idx + 1}</span>
-                    <button onClick={() => setAccounts((prev) => prev.filter((_, i) => i !== idx))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px', color: 'var(--red)' }}>删除</button>
-                  </div>
+            <SectionBlock title="默认账号配置">
+              <div style={grid2Style}>
+                <div>
+                  <label style={labelStyle}>账号优先级</label>
+                  <input type="number" value={String(form.account_priority)} onChange={(e) => updateForm({ account_priority: Number(e.target.value) || 0 })} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={labelStyle}>账号权重</label>
+                  <input type="number" value={String(form.account_weight)} onChange={(e) => updateForm({ account_weight: Number(e.target.value) || 0 })} style={inputStyle} />
+                </div>
+              </div>
+            </SectionBlock>
+          </div>
+        )}
+
+        {/* 渠道配置 — 自定义渠道显示完整字段，内置渠道只显示可修改字段 */}
+        {activeTab === 'config' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            <SectionBlock title={category > 0 ? '渠道配置（协议类参数只读）' : '协议配置'}>
+              {category === 0 ? (
+                <>
                   <div style={grid2Style}>
                     <div>
-                      <label style={labelStyle}>API Key / 密码</label>
-                      <input
-                        value={acc.api_key}
-                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, api_key: e.target.value } : a))}
-                        placeholder="sk-..."
-                        type="password"
-                        style={inputStyle}
-                      />
+                      <label style={labelStyle}>上游地址 *</label>
+                      <input value={form.base_url} onChange={(e) => updateForm({ base_url: e.target.value })} placeholder="https://api.openai.com" style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>代理</label>
-                      <select
-                        value={acc.proxy}
-                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, proxy: e.target.value } : a))}
-                        style={selectStyle}
-                      >
-                        <option value="">不使用代理</option>
-                        {proxies.map((proxy) => (
-                          <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.id}</option>
+                      <label style={labelStyle}>协议</label>
+                      <select value={form.protocol} onChange={(e) => updateForm({ protocol: e.target.value })} style={selectStyle}>
+                        {PROTOCOL_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
                         ))}
                       </select>
                     </div>
                     <div>
-                      <label style={labelStyle}>优先级</label>
-                      <input
-                        type="number"
-                        value={String(acc.priority)}
-                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, priority: Number(e.target.value) || 0 } : a))}
-                        style={inputStyle}
-                      />
+                      <label style={labelStyle}>超时（秒）</label>
+                      <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
                     </div>
+                    {category !== 2 && (
+                      <div>
+                        <label style={labelStyle}>客户端伪装</label>
+                        <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
+                          {CLIENT_PRESET_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <div onClick={() => setShowAdvanced((v) => !v)} style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--blue)', marginTop: '4px', userSelect: 'none' }}>
+                    {showAdvanced ? '▾ 收起路径配置' : '▸ 路径配置'}
+                  </div>
+                  {showAdvanced && (
+                    <div style={grid2Style}>
+                      <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                      <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
+                      <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                      <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                    </div>
+                  )}
+                  <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
+                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
+                    <button onClick={() => updateForm({ upstream_stream: !form.upstream_stream })} style={toggleStyle(form.upstream_stream)}>{form.upstream_stream ? '开' : '关'}</button>
+                    {category !== 2 && (
+                      <>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)', marginLeft: '12px' }}>兼容模式</span>
+                        <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={grid2Style}>
                     <div>
-                      <label style={labelStyle}>权重</label>
-                      <input
-                        type="number"
-                        value={String(acc.weight)}
-                        onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, weight: Number(e.target.value) || 1 } : a))}
-                        style={inputStyle}
-                      />
+                      <label style={labelStyle}>超时（秒）</label>
+                      <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
                     </div>
+                    {category === 1 && (
+                      <div>
+                        <label style={labelStyle}>客户端伪装</label>
+                        <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
+                          {CLIENT_PRESET_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionBlock>
-
-        {/* 渠道配置 — 自定义渠道显示完整字段，内置渠道只显示可修改字段 */}
-        <SectionBlock title="渠道配置">
-          {category === 0 ? (
-            <>
-              <div style={grid2Style}>
-                <div>
-                  <label style={labelStyle}>上游地址 *</label>
-                  <input value={form.base_url} onChange={(e) => updateForm({ base_url: e.target.value })} placeholder="https://api.openai.com" style={inputStyle} />
-                </div>
-                <div>
-                  <label style={labelStyle}>协议</label>
-                  <select value={form.protocol} onChange={(e) => updateForm({ protocol: e.target.value })} style={selectStyle}>
-                    {PROTOCOL_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label style={labelStyle}>超时（秒）</label>
-                  <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
-                </div>
-                <div>
-                  <label style={labelStyle}>客户端伪装</label>
-                  <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
-                    {CLIENT_PRESET_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div onClick={() => setShowAdvanced((v) => !v)} style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--blue)', marginTop: '4px', userSelect: 'none' }}>
-                {showAdvanced ? '▾ 收起路径配置' : '▸ 路径配置'}
-              </div>
-              {showAdvanced && (
-                <div style={grid2Style}>
-                  <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
-                  <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
-                  <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
-                  <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
-                </div>
+                  {category === 1 && (
+                    <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
+                      <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>兼容模式</span>
+                      <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
+                    </div>
+                  )}
+                </>
               )}
-              <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
-                <button onClick={() => updateForm({ upstream_stream: !form.upstream_stream })} style={toggleStyle(form.upstream_stream)}>{form.upstream_stream ? '开' : '关'}</button>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)', marginLeft: '12px' }}>兼容模式</span>
-                <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div style={grid2Style}>
-                <div>
-                  <label style={labelStyle}>超时（秒）</label>
-                  <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
-                </div>
-                {category === 1 && (
-                  <div>
-                    <label style={labelStyle}>客户端伪装</label>
-                    <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
-                      {CLIENT_PRESET_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-              {category === 1 && (
-                <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
-                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>兼容模式</span>
-                  <button onClick={() => updateForm({ minimal_model_params: !form.minimal_model_params })} style={toggleStyle(form.minimal_model_params)}>{form.minimal_model_params ? '开' : '关'}</button>
-                </div>
-              )}
-            </>
-          )}
-        </SectionBlock>
-
-        {/* 默认账号配置 */}
-        <SectionBlock title="默认账号配置">
-          <div style={grid2Style}>
-            <div>
-              <label style={labelStyle}>账号优先级</label>
-              <input type="number" value={String(form.account_priority)} onChange={(e) => updateForm({ account_priority: Number(e.target.value) || 0 })} style={inputStyle} />
-            </div>
-            <div>
-              <label style={labelStyle}>账号权重</label>
-              <input type="number" value={String(form.account_weight)} onChange={(e) => updateForm({ account_weight: Number(e.target.value) || 0 })} style={inputStyle} />
-            </div>
+            </SectionBlock>
           </div>
-        </SectionBlock>
+        )}
 
         {/* 模型列表 */}
-        <SectionBlock title="模型列表" action={
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer' }}>
-              <input type="checkbox" checked={form.auto_update_models} onChange={(e) => updateForm({ auto_update_models: e.target.checked })} />
-              定时更新
-            </label>
-            <button onClick={() => void handleFetchModels()} disabled={loadingPreview || !form.base_url.trim()} style={btnGhost}>
-              {loadingPreview ? '拉取中...' : '拉取上游模型'}
-            </button>
-          </div>
-        }>
-          {previewModels.length > 0 ? (
-            <div style={{ ...panelStyle, maxHeight: '260px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <div style={{ display: 'flex', gap: '8px', marginBottom: '6px', fontSize: '12px', color: 'var(--text2)' }}>
-                <button onClick={() => setSelectedModels(new Set(previewModels))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全选</button>
-                <button onClick={() => setSelectedModels(new Set())} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全不选</button>
-                <span>已选 {selectedModels.size} / {previewModels.length}</span>
+        {activeTab === 'models' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <button onClick={() => { setSelectedModels(new Set(previewModels)); if (previewModels.length === 0) void handleFetchModels() }} disabled={loadingPreview || (category === 0 && !form.base_url.trim())} style={btnGhost}>
+                {loadingPreview ? '拉取中...' : '拉取上游模型'}
+              </button>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', marginLeft: 'auto' }}>
+                <input type="checkbox" checked={form.auto_update_models} onChange={(e) => updateForm({ auto_update_models: e.target.checked })} />
+                定时更新
+              </label>
+            </div>
+            {previewModels.length > 0 ? (
+              <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '420px', overflow: 'auto' }}>
+                <div style={{ display: 'flex', gap: '8px', padding: '6px 4px', borderBottom: '1px solid var(--border)', fontSize: '12px', color: 'var(--text2)', alignItems: 'center' }}>
+                  <button onClick={() => setSelectedModels(new Set(previewModels))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全选</button>
+                  <button onClick={() => setSelectedModels(new Set())} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px' }}>全不选</button>
+                  <span style={{ marginLeft: 'auto' }}>已选 {selectedModels.size} / {previewModels.length}</span>
+                </div>
+                {previewModels.map((model) => (
+                  <label key={model} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 8px', cursor: 'pointer', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--text)', background: selectedModels.has(model) ? 'var(--tint)' : 'transparent' }}>
+                    <input type="checkbox" checked={selectedModels.has(model)} onChange={() => toggleModel(model)} />
+                    <span style={{ fontFamily: 'var(--fontM)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model}</span>
+                  </label>
+                ))}
               </div>
-              {previewModels.map((model) => (
-                <label key={model} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 8px', cursor: 'pointer', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--text)', background: selectedModels.has(model) ? 'var(--tint)' : 'transparent' }}>
-                  <input type="checkbox" checked={selectedModels.has(model)} onChange={() => toggleModel(model)} />
-                  <span style={{ fontFamily: 'var(--fontM)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model}</span>
-                </label>
-              ))}
-            </div>
-          ) : (
-            <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>
-              {loadingPreview ? '正在拉取模型...' : '点击「拉取上游模型」获取可用模型列表'}
-            </div>
-          )}
-        </SectionBlock>
+            ) : (
+              <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>
+                {loadingPreview ? '正在拉取模型...' : '点击「拉取上游模型」获取可用模型列表'}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 账号管理 */}
+        {activeTab === 'accounts' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <SectionBlock title="账号管理" action={
+              <button onClick={() => setAccounts((prev) => [...prev, emptyAccount()])} style={btnGhost}>添加账号</button>
+            }>
+              {accounts.length === 0 ? (
+                <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px' }}>点击「添加账号」添加 API Key</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {accounts.map((acc, idx) => (
+                    <div key={idx} style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text2)' }}>账号 {idx + 1}</span>
+                        <button onClick={() => setAccounts((prev) => prev.filter((_, i) => i !== idx))} style={{ ...btnGhost, padding: '2px 8px', fontSize: '12px', color: 'var(--red)' }}>删除</button>
+                      </div>
+                      <div style={grid2Style}>
+                        <div>
+                          <label style={labelStyle}>API Key / 密码</label>
+                          <input
+                            value={acc.api_key}
+                            onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, api_key: e.target.value } : a))}
+                            placeholder="sk-..."
+                            type="password"
+                            style={inputStyle}
+                          />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>代理</label>
+                          <select
+                            value={acc.proxy}
+                            onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, proxy: e.target.value } : a))}
+                            style={selectStyle}
+                          >
+                            <option value="">不使用代理</option>
+                            {proxies.map((proxy) => (
+                              <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.id}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label style={labelStyle}>优先级</label>
+                          <input
+                            type="number"
+                            value={String(acc.priority)}
+                            onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, priority: Number(e.target.value) || 0 } : a))}
+                            style={inputStyle}
+                          />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>权重</label>
+                          <input
+                            type="number"
+                            value={String(acc.weight)}
+                            onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, weight: Number(e.target.value) || 1 } : a))}
+                            style={inputStyle}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </SectionBlock>
+          </div>
+        )}
 
         {error && <div style={{ padding: '10px 14px', background: 'rgba(251, 113, 133, 0.1)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--red)' }}>{error}</div>}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', borderTop: '1px solid var(--border)', paddingTop: '16px' }}>
           <button onClick={onClose} disabled={saving} style={btnGhost}>取消</button>
           <button onClick={() => void handleSave()} disabled={saving || !form.remark.trim()} style={btnPrimary}>{saving ? '创建中...' : '创建渠道'}</button>
         </div>
@@ -2299,7 +2911,8 @@ export function Channels() {
     if (filter === 'qwen') return protocol === 'qwen'
     if (filter === 'hhhl') return protocol === 'hhhl'
     if (filter === 'cloudflare') return protocol === 'cloudflare'
-    if (filter === 'other') return protocol.length > 0 && !['openai', 'qwen', 'hhhl', 'cloudflare'].includes(protocol)
+    if (filter === 'gemini') return protocol === 'gemini'
+    if (filter === 'other') return protocol.length > 0 && !['openai', 'qwen', 'hhhl', 'cloudflare', 'gemini'].includes(protocol)
     return true
   }
 
@@ -2553,6 +3166,7 @@ export function Channels() {
               <option value="qwen">Qwen</option>
               <option value="hhhl">HHHL</option>
               <option value="cloudflare">Cloudflare</option>
+              <option value="gemini">Gemini</option>
               <option value="other">其他协议</option>
             </select>
             {activeProviderQuery && (

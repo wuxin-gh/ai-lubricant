@@ -43,6 +43,7 @@ interface GroupDraft extends Record<string, unknown> {
   models: string[]
   provider_whitelist: string
   provider_blacklist: string
+  backup_model_group: string
 }
 
 type RouteModalState =
@@ -168,6 +169,7 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
       models: [''],
       provider_whitelist: '',
       provider_blacklist: '',
+      backup_model_group: '',
     }
   }
 
@@ -184,6 +186,7 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
     models: stringList(raw.models),
     provider_whitelist: stringList(raw.provider_whitelist).join(', '),
     provider_blacklist: stringList(raw.provider_blacklist).join(', '),
+    backup_model_group: textValue(raw.backup_model_group || raw.backup_group),
   }
 }
 
@@ -223,6 +226,7 @@ function groupPayload(draft: GroupDraft): Record<string, unknown> {
     models: draft.models.map((model) => model.trim()).filter(Boolean),
     provider_whitelist: commaList(draft.provider_whitelist),
     provider_blacklist: commaList(draft.provider_blacklist),
+    backup_model_group: draft.backup_model_group.trim(),
   }
 }
 
@@ -490,6 +494,7 @@ export function ModelRouting() {
   const providers = data?.providers ?? []
   const apiKeys = data?.api_keys ?? []
   const modelOptions = data?.models.map(modelName).filter(Boolean) ?? []
+  const groupOptions = groupEntries.map(({ name }) => name).filter(Boolean)
 
   const setRouteDraft = (updater: (draft: RouteDraft) => RouteDraft) => {
     setRouteModal((current) => (current ? { ...current, draft: updater(current.draft) } : current))
@@ -667,6 +672,7 @@ export function ModelRouting() {
           <TextLine label="模型列表" value={modelSummary} />
           <TextLine label="渠道过滤" value={providerFilterSummary(raw)} />
           <TextLine label="API Key 范围" value={apiKeySummary(raw)} />
+          <TextLine label="备用模型组" value={draft.backup_model_group || '无（主组全部不可用时直接报错）'} />
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
           <button type="button" onClick={() => openGroup(name, raw)} style={btnTiny}>详情</button>
@@ -780,6 +786,15 @@ export function ModelRouting() {
           <Field label="provider_blacklist">
             <input value={draft.provider_blacklist} onChange={(event) => setGroupDraft((current) => ({ ...current, provider_blacklist: event.target.value }))} placeholder="provider-c" style={inputStyle} />
           </Field>
+          <Field label="backup_model_group（备用主组）">
+            <input
+              list="group-backup-options"
+              value={draft.backup_model_group}
+              onChange={(event) => setGroupDraft((current) => ({ ...current, backup_model_group: event.target.value }))}
+              placeholder="可不填；主组全部不可用时回退到此模型组"
+              style={inputStyle}
+            />
+          </Field>
         </div>
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
@@ -799,6 +814,7 @@ export function ModelRouting() {
               </div>
             ))}
             <datalist id="group-model-options">{modelOptions.map((model) => <option key={model} value={model} />)}</datalist>
+            <datalist id="group-backup-options">{groupOptions.map((group) => <option key={group} value={group} />)}</datalist>
           </div>
         </div>
       </ModalShell>

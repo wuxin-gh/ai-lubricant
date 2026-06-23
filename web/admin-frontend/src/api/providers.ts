@@ -365,6 +365,34 @@ export async function clearProviderAccountCooldown(
 }
 
 /**
+ * 批量清除渠道下所有账号冻结（账号级 + 模型级冷却）
+ * POST /admin/providers/{id}/accounts/clear-all-cooldowns
+ */
+export async function clearAllProviderCooldowns(
+  id: string,
+): Promise<{ ok: boolean; cleared: number }> {
+  const response = await request.post<{ ok: boolean; cleared: number }>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/clear-all-cooldowns`,
+  );
+  return response.data;
+}
+
+/**
+ * 批量开启/关闭账号开关
+ * PUT /admin/providers/{id}/accounts/batch-switch
+ */
+export async function batchSetProviderAccountSwitch(
+  id: string,
+  payload: { switch: boolean; usernames?: string[] },
+): Promise<{ ok: boolean; changed: number }> {
+  const response = await request.put<{ ok: boolean; changed: number }>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/batch-switch`,
+    payload,
+  );
+  return response.data;
+}
+
+/**
  * 获取账号每日用量
  * GET /admin/accounts/{username}/daily-usage
  */

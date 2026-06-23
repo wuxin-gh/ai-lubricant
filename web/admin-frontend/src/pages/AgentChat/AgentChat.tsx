@@ -463,12 +463,14 @@ export function AgentChat() {
   const [schedulerOpen, setSchedulerOpen] = useState(false)
   const [isDraft, setIsDraft] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // Agent 切换
   const [agents, setAgents] = useState<AgentInstance[]>([])
   const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
+  // 当前选中的 Agent（用于创建对话时携带 model / system_prompt）
   const selectedAgent = agents.find(a => a.id === selectedAgentId) || null
 
   // 加载对话列表
@@ -483,11 +485,13 @@ export function AgentChat() {
 
   useEffect(() => { loadConversations() }, [])
 
+  // 加载 Agent 列表（仅启用的）
   const loadAgents = async () => {
     try {
       const list = await listAgents()
       const enabled = (Array.isArray(list) ? list : []).filter(a => a.enabled)
       setAgents(enabled)
+      // 默认选中第一个；已有的选择若已禁用则清空
       setSelectedAgentId(prev => {
         if (prev && enabled.some(a => a.id === prev)) return prev
         return enabled[0]?.id ?? null
@@ -497,6 +501,7 @@ export function AgentChat() {
       setSelectedAgentId(null)
     }
   }
+
   useEffect(() => { loadAgents() }, [])
 
   // 加载对话详情
@@ -558,6 +563,8 @@ export function AgentChat() {
     let convId = activeConvId
     if (!convId || isDraft) {
       try {
+        // 新对话时携带当前选中 Agent 的 model 与 system_prompt，
+        // 未选择 Agent 则保持空，由后端使用默认值。
         const conv = await createConversation({
           model: selectedAgent?.model,
           system_prompt: selectedAgent?.system_prompt,
@@ -704,7 +711,7 @@ export function AgentChat() {
               className="ac-agentSelect"
               value={selectedAgentId ?? ''}
               onChange={(e) => setSelectedAgentId(e.target.value ? Number(e.target.value) : null)}
-              disabled={agents.length === 0}
+              disabled={agents.length === 0 || loading}
               title={selectedAgent ? `${selectedAgent.display_name || selectedAgent.name} · ${selectedAgent.model}` : '暂无可用 Agent'}
             >
               {agents.length === 0 ? (
@@ -712,7 +719,7 @@ export function AgentChat() {
               ) : (
                 agents.map(a => (
                   <option key={a.id} value={a.id}>
-                    {(a.display_name || a.name)} · {a.model}
+                    {a.display_name || a.name} · {a.model}
                   </option>
                 ))
               )}
@@ -755,7 +762,7 @@ export function AgentChat() {
             <span className="ac-chatTitle">{activeConv?.title || (isDraft ? '新对话（草稿）' : '新建对话开始')}</span>
             {selectedAgent && !activeConv?.model && (
               <span className="ac-chatAgent" title={selectedAgent.system_prompt}>
-                {(selectedAgent.display_name || selectedAgent.name)} · {selectedAgent.model}
+                {(selectedAgent.display_name || selectedAgent.name)}
               </span>
             )}
             {activeConv?.model && <span className="ac-chatModel">{activeConv.model}</span>}
@@ -790,7 +797,10 @@ export function AgentChat() {
       </div>
 
       <SchedulerDialog open={schedulerOpen} onClose={() => setSchedulerOpen(false)} />
-      <AgentSettingsDialog open={settingsOpen} onClose={() => { setSettingsOpen(false); void loadAgents() }} />
+      <AgentSettingsDialog
+        open={settingsOpen}
+        onClose={() => { setSettingsOpen(false); void loadAgents() }}
+      />
     </AdminPage>
   )
 }
@@ -841,7 +851,9 @@ const agentChatStyles = `
   border-radius: var(--radius);
   transition: border-color 0.15s;
 }
-.ac-agentSelector:focus-within { border-color: var(--blue); }
+.ac-agentSelector:focus-within {
+  border-color: var(--blue);
+}
 .ac-agentSelectorLabel {
   font-size: 11px;
   font-weight: 700;
@@ -867,7 +879,10 @@ const agentChatStyles = `
   background-repeat: no-repeat;
 }
 .ac-agentSelect:disabled { opacity: 0.5; cursor: not-allowed; }
-.ac-agentSelect option { background: var(--surface); color: var(--text); }
+.ac-agentSelect option {
+  background: var(--surface);
+  color: var(--text);
+}
 .ac-chatAgent {
   font-size: 11px;
   padding: 2px 8px;
@@ -1304,6 +1319,17 @@ const agentChatStyles = `
   text-align: center;
   color: var(--text3, var(--text2));
   font-size: 14px;
+}
+/* Agent 设置弹层：复用调度弹层的遮罩规则 */
+.ac-dialogOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .ac-settingsDialog {
   width: min(1180px, 96vw);

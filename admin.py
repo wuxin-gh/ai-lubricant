@@ -1601,6 +1601,35 @@ async def _validate_model_groups(routes: list[dict], groups: dict):
         strategy_raw = group.get("selection_strategy")
         if strategy_raw is not None and strategy_raw not in config.SELECTION_STRATEGIES:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' selection_strategy 必须是 sequential / random_member / random_all")
+        backup_raw = group.get("backup_model_group")
+        if backup_raw is None:
+            backup_raw = group.get("backup_group")
+        backup_name = ""
+        if backup_raw is not None:
+            if not isinstance(backup_raw, str):
+                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' backup_model_group 必须是字符串")
+            backup_name = backup_raw.strip()
+            if backup_name:
+                if backup_name == normalized_group_name:
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' backup_model_group 不能指向自身")
+                if backup_name not in group_names:
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' backup_model_group '{backup_name}' 不存在")
+                # 防止备份链成环：沿备份链回溯，若发现目标已存在链中则拒绝
+                seen = {normalized_group_name}
+                cursor = backup_name
+                while cursor and cursor in group_names:
+                    if cursor in seen:
+                        raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' backup_model_group 链中存在环: {', '.join(list(seen) + [cursor])}")
+                    seen.add(cursor)
+                    nxt = groups.get(cursor)
+                    if not isinstance(nxt, dict):
+                        break
+                    nxt_raw = nxt.get("backup_model_group")
+                    if nxt_raw is None:
+                        nxt_raw = nxt.get("backup_group")
+                    cursor = str(nxt_raw or "").strip()
+            group["backup_model_group"] = backup_name
+            group.pop("backup_group", None)
         _sanitize_model_group_provider_filters(group, provider_names, group_name)
         _normalize_key_scope(group, api_keys)
 
@@ -1848,6 +1877,10 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
         whitelist = group.get("provider_whitelist") or []
         blacklist = group.get("provider_blacklist") or []
         existing_group = existing_groups.get(name.strip(), {})
+        backup_raw = group.get("backup_model_group")
+        if backup_raw is None:
+            backup_raw = group.get("backup_group")
+        backup_name = str(backup_raw or "").strip() if backup_raw is not None else (existing_group.get("backup_model_group") or existing_group.get("backup_group") or "")
         normalized_groups[name.strip()] = {
             "enabled": group.get("enabled", existing_group.get("enabled", True)),
             "remark": group.get("remark", existing_group.get("remark", "")),
@@ -1856,6 +1889,7 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "models": [m.strip() for m in group.get("models", []) if isinstance(m, str) and m.strip()],
             "provider_whitelist": whitelist,
             "provider_blacklist": blacklist,
+            "backup_model_group": backup_name,
             **scope,
         }
 
@@ -1941,6 +1975,7 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "health_check": cfg.get("health_check", {}),
         "client_preset": cfg.get("client_preset", "none"),
         "minimal_model_params": cfg.get("minimal_model_params", False),
+        "billing_mode": cfg.get("billing_mode", "token"),
         "balance": cfg.get("balance", {}),
         "models": _provider_models(name),
     }
@@ -3696,6 +3731,113 @@ async def clear_account_cooldown(name: str, username: str, token: str = Header(N
     return {"ok": True, "username": username}
 
 
+@router.post("/providers/{name}/accounts/clear-all-cooldowns")
+async def clear_all_cooldowns(name: str, token: str = Header(None, alias="Authorization")):
+    """批量清除渠道下所有账号的冻结状态（账号级 + 模型级冷却）。"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    cleared = pool.clear_all_cooldowns()
+    await _log_operation(token, "clear_all_cooldowns", "provider", name, {"provider": name, "cleared": cleared}, None)
+    return {"ok": True, "cleared": cleared}
+
+
+@router.put("/providers/{name}/accounts/batch-switch")
+async def batch_set_account_switch(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """批量开启/关闭账号开关（switch）。
+
+    body: {"switch": true|false, "usernames": ["a","b"]?}  # usernames 为空时作用于全部账号。
+    """
+    await _require_admin(token)
+    switch_flag = bool(data.get("switch"))
+    usernames = data.get("usernames") or []
+    if usernames and not isinstance(usernames, list):
+        raise HTTPException(status_code=400, detail="usernames 必须为数组")
+    target_set = {str(u) for u in usernames} if usernames else None
+
+    cfg = await _read_provider_config(name)
+    accounts = cfg.get("accounts", [])
+    changed: list[dict] = []
+    for acc in accounts:
+        uname = acc.get("username")
+        if not uname:
+            continue
+        if target_set is not None and uname not in target_set:
+            continue
+        if acc.get("switch") is not switch_flag:
+            changed.append({"username": uname, "switch": switch_flag})
+            acc["switch"] = switch_flag
+
+    if not changed:
+        return {"ok": True, "changed": 0}
+
+    await _write_provider_config(name, cfg)
+    rpm = _provider_rpm(cfg)
+    extra = _provider_extra(name, cfg)
+    for item in changed:
+        if item["switch"]:
+            raw = next((a for a in accounts if a.get("username") == item["username"]), None)
+            if raw:
+                _reload_account_into_pool(name, raw, rpm, extra)
+        else:
+            _remove_account_from_pool(name, item["username"])
+    await _log_operation(token, "batch_switch", "account", name, {"provider": name, "changed": changed}, None)
+    return {"ok": True, "changed": len(changed)}
+
+
+@router.post("/providers/{name}/accounts/clear-all-cooldowns")
+async def clear_all_cooldowns(name: str, token: str = Header(None, alias="Authorization")):
+    """批量清除渠道下所有账号的冻结状态（账号级 + 模型级冷却）。"""
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    cleared = pool.clear_all_cooldowns()
+    await _log_operation(token, "clear_all_cooldowns", "provider", name, {"provider": name, "cleared": cleared}, None)
+    return {"ok": True, "cleared": cleared}
+
+
+@router.put("/providers/{name}/accounts/batch-switch")
+async def batch_set_account_switch(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """批量开启/关闭账号开关（switch）。"""
+    await _require_admin(token)
+    switch_flag = bool(data.get("switch"))
+    usernames = data.get("usernames") or []
+    if usernames and not isinstance(usernames, list):
+        raise HTTPException(status_code=400, detail="usernames 必须为数组")
+    target_set = {str(u) for u in usernames} if usernames else None
+
+    cfg = await _read_provider_config(name)
+    accounts = cfg.get("accounts", [])
+    changed: list[dict] = []
+    for acc in accounts:
+        uname = acc.get("username")
+        if not uname:
+            continue
+        if target_set is not None and uname not in target_set:
+            continue
+        if acc.get("switch") is not switch_flag:
+            changed.append({"username": uname, "switch": switch_flag})
+            acc["switch"] = switch_flag
+
+    if not changed:
+        return {"ok": True, "changed": 0}
+
+    await _write_provider_config(name, cfg)
+    rpm = _provider_rpm(cfg)
+    extra = _provider_extra(name, cfg)
+    for item in changed:
+        if item["switch"]:
+            raw = next((a for a in accounts if a.get("username") == item["username"]), None)
+            if raw:
+                _reload_account_into_pool(name, raw, rpm, extra)
+        else:
+            _remove_account_from_pool(name, item["username"])
+    await _log_operation(token, "batch_switch", "account", name, {"provider": name, "changed": changed}, None)
+    return {"ok": True, "changed": len(changed)}
+
+
 # ==================== OAuth Device Flow ====================
 
 @router.post("/providers/{name}/oauth/start")
@@ -3859,6 +4001,7 @@ async def query_request_logs(
     api_key_name: str = "",
     model: str = "",
     success: Optional[bool] = None,
+    status: str = "",
     stream: Optional[bool] = None,
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
@@ -3873,6 +4016,7 @@ async def query_request_logs(
         "api_key_name": api_key_name,
         "model": model,
         "success": success,
+        "status": status,
         "stream": stream,
         "start_time": start_time,
         "end_time": end_time,

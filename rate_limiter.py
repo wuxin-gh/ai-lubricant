@@ -715,6 +715,20 @@ class ProviderPool:
                 break
         asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
 
+    def clear_all_cooldowns(self) -> int:
+        """批量清除本渠道下所有账号的冷却（内存 + Redis）。
+
+        返回 clearable 账号数（即使全部为 0 也会扫描 Redis）。
+        Redis 端使用 SCAN+DEL，避免阻塞 Redis。
+        """
+        cleared = 0
+        for client in self.clients:
+            client._cooldown_until = 0
+            client.cooldown_reason = ""
+            cleared += 1
+        asyncio.create_task(RedisLimitBackend.clear_all_provider_cooldowns(self.provider_name))
+        return cleared
+
     def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None, exception: bool = False) -> str:
         """根据 freeze_policy 规则评估是否冻结该账号。
 

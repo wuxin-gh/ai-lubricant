@@ -21,6 +21,7 @@ from message_utils import (
     _merge_tool_calls,
     classify_thinking_system,
     sanitize_anthropic_tool_ids_in_body,
+    normalize_anthropic_sse_event,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
 from providers.gemini_proto import (
@@ -264,6 +265,7 @@ class CustomProvider(BaseProvider):
         self._last_balance = None
         self._balance_checked_at = 0
         self._last_fetch_models_error: str = ""
+        self.response_compat_mode = bool(kwargs.get("response_compat_mode", False))
 
     def is_init(self) -> bool:
         return bool(self.api_key and self.base_url)
@@ -743,7 +745,10 @@ class CustomProvider(BaseProvider):
                     for k, v in upstream_usage.items():
                         if v is not None:
                             cumulative_usage[k] = v
-            yield event
+            if self.response_compat_mode:
+                yield normalize_anthropic_sse_event(event)
+            else:
+                yield event
 
         yield {
             "_passthrough_done": True,

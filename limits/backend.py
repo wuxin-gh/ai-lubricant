@@ -7,6 +7,8 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
+from loguru import logger
+
 
 class RedisLimitBackend:
     """Small Redis helper for sliding counters and expiring concurrency leases."""
@@ -219,6 +221,43 @@ class RedisLimitBackend:
             await redis.delete(f"limit:cooldown:{provider}:{username}")
         except Exception:
             pass
+
+    @classmethod
+    async def clear_all_provider_cooldowns(cls, provider: str) -> int:
+        """批量清除某个渠道的所有冷却键（账号级 + 模型级）。
+
+        Redis key 命名：
+        - 账号级：limit:cooldown:{provider}:{username}
+        - 模型级：limit:cooldown:{provider}:{username}:model:{model}
+
+        使用 SCAN + DEL 避免阻塞 Redis。
+        """
+        redis = cls.redis()
+        if redis is None:
+            return 0
+        deleted = 0
+        pattern = f"limit:cooldown:{provider}:*"
+        try:
+            keys: list[str] = []
+            async for key in redis.scan_iter(match=pattern, count=200):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                keys.append(str(key))
+            if keys:
+                try:
+                    await redis.delete(*keys)
+                    deleted = len(keys)
+                except Exception:
+                    # DELETE 可能因 key 已被 TTL 清除而部分失败，逐个再补一次
+                    for k in keys:
+                        try:
+                            await redis.delete(k)
+                            deleted += 1
+                        except Exception:
+                            pass
+        except Exception as exc:
+            logger.warning(f"[RedisLimitBackend] 批量清除 {provider} 冷却失败: {exc}")
+        return deleted
 
     @classmethod
     async def get_account_cooldown_remaining(cls, provider: str, username: str) -> int:

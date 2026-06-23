@@ -2099,11 +2099,12 @@ def _retryable_client_status(is_rate_limit: bool, upstream_status: int | None = 
     return 502
 
 
-async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
+async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
     """带 429 自动切换账号的 chat 请求
 
     ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
     传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
+    `model` 既可指向单一模型也可指向模型组（向后兼容，由 _chat_with_retry 编排）。
     """
     route = await config.Config.resolve_model_route(model, api_key, api_key_name)
     route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
@@ -2561,6 +2562,87 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
         detail = _retryable_client_error_detail("retry_exhausted", max_retries)
         raise HTTPException(status_code=429, detail=detail)
     raise HTTPException(status_code=429, detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"})
+
+
+async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
+    """主→备用组级联调度：当主模型组触达 NoAvailableAccountError（组内所有渠道账号都不可用）时，
+    自动切换到该模型组配置的 ``backup_group`` 继续处理。备份链可级联（备份组也可以再配备份组）。
+
+    单组内的账号级 429 重试由 ``_chat_with_retry_for_model`` 负责；本函数仅做组级别的回退编排，
+    对调用方保持与原 ``_chat_with_retry`` 完全相同的 async-generator 接口。
+    """
+    primary_gen = _chat_with_retry_for_model(model, messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method=chat_method, **kwargs)
+    fallback_from = model
+    last_exc: NoAvailableAccountError | None = None
+    try:
+        async for chunk in primary_gen:
+            yield chunk
+        return
+    except NoAvailableAccountError as exc:
+        last_exc = exc
+    finally:
+        try:
+            await primary_gen.aclose()
+        except Exception:
+            pass
+
+    # 主组组级耗尽：尝试备份链
+    chain = await config.Config.list_model_group_backup_chain(model)
+    backups = chain[1:] if chain else []  # chain[0] 即主组本身
+    for backup_model in backups:
+        logger.info(f"[备份组回退] 主组 '{fallback_from}' 全部不可用，切换到备份组 '{backup_model}'")
+        backup_gen = _chat_with_retry_for_model(backup_model, messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method=chat_method, **kwargs)
+        try:
+            async for chunk in backup_gen:
+                yield chunk
+            return  # 备份组成功完成
+        except NoAvailableAccountError as exc:
+            last_exc = exc
+            fallback_from = backup_model
+            continue  # 当前备份组也耗尽，尝试下一个
+        finally:
+            try:
+                await backup_gen.aclose()
+            except Exception:
+                pass
+
+    # 链全部耗尽，抛最后一次的不可用错误（上层会按 NoAvailableAccountError 处理）
+    if last_exc is not None:
+        raise last_exc
+    raise HTTPException(status_code=429, detail={"message": "所有模型组（含备份组）均不可用"})
+
+
+async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
+    """带 429 自动切换账号的 chat 请求
+
+    ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
+    传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
+    `model` 既可指向单一模型也可指向模型组（向后兼容，由 _chat_with_retry 编排）。
+    """
+    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
+    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
+    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    model_providers = ModelClientPool.get_model_providers(model)
+    if not model_providers and await config.Config.is_model_group(model):
+        for group_model in await config.Config.get_model_group_models(model):
+            model_providers = ModelClientPool.get_model_providers(group_model)
+            if model_providers:
+                break
+    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
+    total_attempts = max_retries + 1
+    tried_accounts = []
+    last_error = None
+    request_id = kwargs.get("request_id")
+    first_attempt_log_id = None
+    first_attempt_log_task = None
+    last_route_info = {}
+    request_headers = kwargs.pop("request_headers", None)
+    client_request_path = kwargs.pop("client_request_path", None)
+    client_type = kwargs.pop("client_type", "unknown")
+    client_request_body = kwargs.pop("client_request_body", None)
+    parent_log_id = kwargs.pop("parent_log_id", None)
+    first_attempt_log_id = parent_log_id
 
 
 @app.post("/v1/responses")

@@ -162,6 +162,7 @@ export interface ProviderBaseConfig {
   health_check: HealthCheckConfig;
   client_preset: string;
   minimal_model_params?: boolean;
+  billing_mode?: "token" | "request" | string;
   balance?: Record<string, unknown>;
   models: string[];
   hhhl_key_refresh?: Record<string, unknown>;
@@ -232,10 +233,41 @@ export interface ProviderAccountPayload extends Record<string, unknown> {
   rpm_limit?: number;
   tpm_limit?: number;
   concurrent_limit?: number;
+  /** 账号备注 / 价格说明 */
+  price_remark?: string;
+  /** Cloudflare Workers AI 渠道：Account ID */
+  account_id?: string;
+  /** EdgeOne AI：二级域名 name */
+  name?: string;
+  /** EdgeOne AI：本系统对外模型名 */
+  model_name?: string;
+  /** Tabbit：OAuth client_id */
+  client_id?: string;
+  /** Tabbit：OAuth client_secret */
+  client_secret?: string;
+  /** Tabbit：refresh_token，用于刷新 access_token */
+  refresh_token?: string;
+  /** Tabbit：access_token */
+  access_token?: string;
+  /** Tabbit：access_token 过期时间（Unix 秒） */
+  access_token_expires_at?: number;
+  /** 额外字段（任意未识别字段的兜底存储） */
+  extra?: Record<string, unknown>;
+}
+
+export interface ProviderUpstreamModelItem {
+  upstream_model_id?: string;
+  model_id?: string;
+  name?: string;
+  tracked?: boolean;
+  current_model_id?: string;
+  raw?: unknown;
 }
 
 export interface ProviderUpstreamModelsResponse extends OkResponse {
   provider?: string;
+  upstream_models?: ProviderUpstreamModelItem[];
+  /** @deprecated 已弃用：服务端不会返回该字段；保留以兼容旧调用方，请读取 upstream_models */
   models?: Array<string | ProviderModelEntry>;
   error?: string;
 }

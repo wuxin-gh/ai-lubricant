@@ -120,6 +120,7 @@ class _CapturingClient:
 @pytest.mark.asyncio
 async def test_chat_with_retry_strips_non_essential_when_minimal_enabled():
     """当 minimal_model_params=True 时，移除 tool_choice 和 stream_options，保留 temperature"""
+    capturing_client = _CapturingClient()
     mock_account_client = MagicMock()
     mock_account_client.release = AsyncMock()
     mock_account_client.last_route_info = {}

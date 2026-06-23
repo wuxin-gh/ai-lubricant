@@ -9,6 +9,18 @@ import type { ProviderSummary, RequestLog, RequestLogAttempt, RequestLogDetail, 
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 
+// 状态筛选枚举：value 对齐后端 request_logs.status 字段；'' 表示不筛
+const STATUS_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: '全部' },
+  { value: 'success', label: '成功' },
+  { value: 'failed', label: '失败' },
+  { value: 'error', label: '异常' },
+  { value: 'cancelled', label: '已取消' },
+  { value: 'requesting', label: '请求中' },
+  { value: 'security_blocked', label: '安全拦截' },
+  { value: 'empty_non_stream', label: '空响应' },
+]
+
 function toDateTimeLocal(ts: number): string {
   const d = new Date(ts * 1000)
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -1005,13 +1017,13 @@ export function RequestLogs() {
     end_time: number
     provider_name: string
     model: string
-    success: boolean | undefined
+    status: string
   }>(() => ({
     start_time: initialNow - 86400,
     end_time: initialNow,
     provider_name: '',
     model: '',
-    success: undefined,
+    status: '',
   }))
   const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [page, setPage] = useState(1)
@@ -1051,7 +1063,7 @@ export function RequestLogs() {
     }
     if (appliedFilters.provider_name) query.provider_name = appliedFilters.provider_name
     if (appliedFilters.model) query.model = appliedFilters.model
-    if (appliedFilters.success !== undefined) query.success = appliedFilters.success
+    if (appliedFilters.status) query.status = appliedFilters.status
     return query
   }, [appliedFilters])
 
@@ -1102,7 +1114,7 @@ export function RequestLogs() {
       end_time: end,
       provider_name: providerFilter,
       model: modelFilter,
-      success: statusFilter === '' ? undefined : statusFilter === 'true',
+      status: statusFilter,
     })
     setPage(1)
   }
@@ -1141,26 +1153,40 @@ export function RequestLogs() {
           <button onClick={() => applyQuickRange('24h')} style={quickButtonStyle}>24h</button>
           <button onClick={() => applyQuickRange('today')} style={quickButtonStyle}>今天</button>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '140px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
-          <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)} style={selectStyle}>
-            <option value="">全部</option>
-            {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.remark || '未命名渠道'}</option>)}
-          </select>
-        </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>模型</label>
-          <select value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} style={selectStyle}>
-            <option value="">全部</option>
-            {allModels.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
+          <input
+            list="rl-provider-options"
+            value={providerFilter}
+            placeholder="输入或选择渠道"
+            onChange={(event) => setProviderFilter(event.target.value)}
+            style={fieldStyle}
+          />
+          <datalist id="rl-provider-options">
+            {providers.map((provider) => (
+              <option key={provider.id} value={provider.id}>{provider.remark || '未命名渠道'}</option>
+            ))}
+          </datalist>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '96px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '180px' }}>
+          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>模型</label>
+          <input
+            list="rl-model-options"
+            value={modelFilter}
+            placeholder="输入或选择模型"
+            onChange={(event) => setModelFilter(event.target.value)}
+            style={fieldStyle}
+          />
+          <datalist id="rl-model-options">
+            {allModels.map((model) => <option key={model} value={model} />)}
+          </datalist>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '120px' }}>
           <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>状态</label>
           <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} style={selectStyle}>
-            <option value="">全部</option>
-            <option value="true">成功</option>
-            <option value="false">失败</option>
+            {STATUS_OPTIONS.map((option) => (
+              <option key={option.value || 'all'} value={option.value}>{option.label}</option>
+            ))}
           </select>
         </div>
         <button

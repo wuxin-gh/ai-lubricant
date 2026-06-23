@@ -12,6 +12,7 @@ export interface RequestLogQuery {
   api_key_name?: string;
   model?: string;
   success?: boolean;
+  status?: string;
   stream?: boolean;
   start_time?: number;
   end_time?: number;
@@ -29,8 +30,8 @@ export interface PaginatedRequestLogs {
 /**
  * 查询请求日志列表
  * GET /admin/request-logs
- * Query: provider_name, account_username, api_key_name, model, success, stream,
- *        start_time, end_time, limit, offset
+ * Query: provider_name, account_username, api_key_name, model, success, status,
+ *        stream, start_time, end_time, limit, offset
  */
 export async function getRequestLogs(
   params: RequestLogQuery = {},

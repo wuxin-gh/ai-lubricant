@@ -544,6 +544,45 @@ def make_anthropic_sse_event(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def normalize_anthropic_sse_event(event_str: str) -> str:
+    """把上游非标准的 SSE 事件文本规范化为 ``event: X\ndata: {...}\n\n``。
+
+    兼容上游返回中常见的两类异常：
+    1) 每行带前导空格（``" event: ..."`` / ``" data: ..."``）—— 严格 SSE 客户端会忽略这些行；
+    2) ``\\r\\n`` 与 ``\\n`` 混合换行，或尾部多余空白。
+
+    若 event/data 无法解析则原样返回，避免影响已可工作的通路。
+    """
+    if not isinstance(event_str, str) or not event_str:
+        return event_str
+    text = event_str.replace("\r\n", "\n").replace("\r", "\n")
+    event_type = ""
+    data_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(":"):
+            continue
+        if stripped.startswith("event:"):
+            event_type = stripped[len("event:"):].strip()
+        elif stripped.startswith("data:"):
+            data_lines.append(stripped[len("data:"):].strip())
+        else:
+            data_lines.append(stripped)
+    data_text = "\n".join(data_lines).strip()
+    if not event_type and not data_text:
+        return event_str
+    payload = parse_sse_data_value(data_text) if data_text else None
+    if payload == "[DONE]":
+        return "data: [DONE]\n\n"
+    if not isinstance(payload, dict):
+        return event_str
+    if not event_type:
+        event_type = str(payload.get("type") or "").strip()
+    if not event_type:
+        return event_str
+    return f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     """将 Anthropic Messages API 请求转换为 OpenAI 格式。
 

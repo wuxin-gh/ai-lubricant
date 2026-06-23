@@ -163,6 +163,35 @@ class Config:
         return raw
 
     @classmethod
+    async def get_model_group_backup(cls, model: str) -> str:
+        """返回主组配置的备份组名（已启用且非自身）。不存在时返回空串。"""
+        groups = await cls.get_enabled_model_groups()
+        if model not in groups:
+            return ""
+        backup = str(groups.get(model, {}).get("backup_group") or "").strip()
+        if not backup or backup == model:
+            return ""
+        if backup not in groups:
+            return ""
+        return backup
+
+    @classmethod
+    async def list_model_group_backup_chain(cls, model: str) -> list[str]:
+        """按主组 → 备份组 → 备份组的备份组… 展开成有序链。环由 visited 集合检测。"""
+        groups = await cls.get_enabled_model_groups()
+        chain: list[str] = []
+        seen: set[str] = set()
+        current = model
+        while current and current in groups and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            backup = str(groups.get(current, {}).get("backup_group") or "").strip()
+            if not backup or backup == current or backup in seen or backup not in groups:
+                break
+            current = backup
+        return chain
+
+    @classmethod
     async def model_group_hidden_in_admin(cls, model: str) -> bool:
         group = (await cls.get_enabled_model_groups()).get(model) or {}
         return bool(group.get("hidden_in_admin") or group.get("extra_cache"))

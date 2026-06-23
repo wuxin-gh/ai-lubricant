@@ -330,6 +330,7 @@ class PostgresClient:
                     api_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
                     api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
                     selection_strategy TEXT NOT NULL DEFAULT 'sequential',
+                    backup_group TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
@@ -337,6 +338,9 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_groups_enabled ON model_groups(enabled)")
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'sequential'"
+            )
+            await conn.execute(
+                "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS backup_group TEXT NOT NULL DEFAULT ''"
             )
 
             await conn.execute("""
@@ -1518,6 +1522,8 @@ class PostgresClient:
             add("model=${}", filters["model"])
         if filters.get("success") is not None:
             add("success=${}", filters["success"])
+        if filters.get("status"):
+            add("status=${}", filters["status"])
         if filters.get("stream") is not None:
             add("stream=${}", filters["stream"])
         if filters.get("start_time"):
@@ -1658,6 +1664,7 @@ class PostgresClient:
             "api_key_ids": cls._clean_key_ids(group.get("api_key_ids", [])),
             "api_key_names": cls._clean_string_list(group.get("api_key_names", [])),
             "selection_strategy": strategy,
+            "backup_model_group": str(group.get("backup_model_group") or group.get("backup_group") or "").strip(),
         }
 
     @classmethod
@@ -1685,7 +1692,8 @@ class PostgresClient:
         if strategy not in SELECTION_STRATEGIES:
             strategy = DEFAULT_SELECTION_STRATEGY
         d["selection_strategy"] = strategy
-        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy")}
+        d["backup_group"] = str(d.get("backup_group") or "").strip()
+        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy", "backup_group")}
 
     @classmethod
     async def _refresh_model_routing_cache(cls):
@@ -1757,13 +1765,13 @@ class PostgresClient:
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy FROM model_groups ORDER BY updated_at DESC, name")
+            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group FROM model_groups ORDER BY updated_at DESC, name")
         return {row["name"]: cls._model_group_row(row) for row in rows}
 
     @classmethod
     async def get_model_group(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group FROM model_groups WHERE name=$1", name)
         return cls._model_group_row(row)
 
     @classmethod
@@ -1774,8 +1782,8 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, updated_at)
-                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, now())
+                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, now())
                 ON CONFLICT(name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     remark=EXCLUDED.remark,
@@ -1788,8 +1796,9 @@ class PostgresClient:
                     api_key_ids=EXCLUDED.api_key_ids,
                     api_key_names=EXCLUDED.api_key_names,
                     selection_strategy=EXCLUDED.selection_strategy,
+                    backup_group=EXCLUDED.backup_group,
                     updated_at=now()
-                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy
+                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group
                 """,
                 normalized["name"],
                 normalized["enabled"],
@@ -1884,8 +1893,8 @@ class PostgresClient:
                         continue
                     await conn.execute(
                         """
-                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, updated_at)
-                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, now())
+                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, updated_at)
+                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, now())
                         ON CONFLICT(name) DO NOTHING
                         """,
                         group["name"],
@@ -1900,6 +1909,7 @@ class PostgresClient:
                         cls._dumps(group["api_key_ids"]),
                         cls._dumps(group["api_key_names"]),
                         group["selection_strategy"],
+                        group["backup_group"],
                     )
                     migrated_groups += 1
 
