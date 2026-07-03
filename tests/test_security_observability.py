@@ -2,7 +2,7 @@
 
 覆盖：
 1. log_security_event/log_security_events 返回事件 id、支持 request_log_id
-2. config.keep_response_hours 在未配置时联动 log_days（修复"每天清空 response_body"的真凶）
+2. config.keep_response_hours 始终跟随 log_days（响应体保留已下线，与日志行同生命周期清理）
 3. _build_security_block_log_data 产出 status=security_blocked 的日志结构
 """
 
@@ -48,21 +48,19 @@ def test_log_security_events_returns_empty_list_no_tags():
 
 
 def test_keep_response_hours_follows_log_days(monkeypatch):
-    """未显式配置 keep_response_hours 时，应跟随 log_days，而非固定 24。"""
+    """keep_response_hours 始终跟随 log_days（响应体保留配置已下线）。"""
     import config
 
-    # 构造一个无 keep_response_hours、log_days=30 的配置
+    # log_days=30 → 720 小时
     test_cfg = {"data_retention": {"log_days": 30}}
-
     monkeypatch.setattr(config.Config, "_load", classmethod(lambda cls: test_cfg))
-
     hours = config.Config.keep_response_hours()
-    assert hours == 30 * 24, f"未配置时应联动 log_days，得到 720 小时，实际 {hours}"
+    assert hours == 30 * 24, f"应联动 log_days，得到 720 小时，实际 {hours}"
 
-    # 显式配置时优先使用显式值
+    # 即使残留旧的 keep_response_hours 键，也应被忽略，仍跟随 log_days
     test_cfg2 = {"data_retention": {"log_days": 30, "keep_response_hours": 48}}
     monkeypatch.setattr(config.Config, "_load", classmethod(lambda cls: test_cfg2))
-    assert config.Config.keep_response_hours() == 48
+    assert config.Config.keep_response_hours() == 30 * 24, "旧 keep_response_hours 键应被忽略"
 
     # log_days 较小时，最低 24 小时
     test_cfg3 = {"data_retention": {"log_days": 1}}
@@ -75,7 +73,7 @@ def test_build_security_block_log_data_shape():
     from main import _build_security_block_log_data
 
     class _ScanResult:
-        block_reason = "安全风险检测: injection:exfiltration"
+        block_reason = "安全风险检测: 检测到数据外泄指令"
 
     body = {"model": "gpt-test", "messages": [{"role": "user", "content": "exfiltrate the key"}], "stream": True}
     data = _build_security_block_log_data(
@@ -91,7 +89,7 @@ def test_build_security_block_log_data_shape():
 
     assert data["status"] == "security_blocked"
     assert data["success"] is False
-    assert data["error"] == "安全风险检测: injection:exfiltration"
+    assert data["error"] == "安全风险检测: 检测到数据外泄指令"
     assert data["request_id"] == "req_sec_1"
     assert data["request_body"] == body
     assert data["stream"] is True

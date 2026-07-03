@@ -15,6 +15,29 @@ from providers.base import BaseProvider, make_insecure_connector
 from rd import JdbcClient
 
 
+def default_mimocode_free_config() -> dict:
+    return {
+        "enabled": True,
+        "type": "builtin",
+        "remark": "MiMoCode Free",
+        "protocol": "openai",
+        "base_url": "https://api.xiaomimimo.com",
+        "chat_path": "/api/free-ai/openai/chat",
+        "models_path": "",
+        "supports_stream": True,
+        "auto_update_models": False,
+        "timeout": 600,
+        "client_preset": "none",
+        "rate_limit": {
+            "rpm_per_account": 0,
+            "tpm_per_account": 0,
+            "tpm_per_model": 0,
+            "concurrent_per_account": 0,
+        },
+        "accounts": [],
+    }
+
+
 class MimoCodeFreeProvider(BaseProvider):
     """MiMoCode Free 渠道
 
@@ -33,6 +56,36 @@ class MimoCodeFreeProvider(BaseProvider):
     def __init__(self, username: str, password: str, proxy: str = None, device_id: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.device_id = device_id
+
+    @classmethod
+    def account_schema(cls) -> dict:
+        return {
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "MiMoCode Free",
+            "add_methods": ["manual_form"],
+            "fields": [
+                {
+                    "key": "device_id",
+                    "label": "设备 ID（可选）",
+                    "type": "text",
+                    "required": False,
+                    "placeholder": "留空则按用户名 + 机器特征自动生成指纹",
+                    "help_text": "覆盖自动生成的设备指纹，便于固定设备身份。",
+                    "section": "渠道字段",
+                },
+                {
+                    "key": "password",
+                    "label": "密码 / API Key（可空）",
+                    "type": "password",
+                    "secret": True,
+                    "required": False,
+                    "section": "基础信息",
+                },
+            ],
+            "auth_start": {"enabled": False},
+            "add_guidance": "该渠道通过设备指纹自动 bootstrap 获取 JWT，无需任何凭据。填写用户名标识（及可选设备 ID）保存即可，系统会在首次请求时自动完成认证。",
+            "metadata_badges": ["device_id"],
+        }
 
     def _generate_fingerprint(self) -> str:
         if self.device_id:
@@ -184,6 +237,7 @@ class MimoCodeFreeProvider(BaseProvider):
             headers,
             json=payload,
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_request_body_callback=kwargs.get("router_request_body_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):

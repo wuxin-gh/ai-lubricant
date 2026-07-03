@@ -1,6 +1,6 @@
 import os
 import sys
-from unittest.mock import Mock
+import types
 
 import pytest
 
@@ -12,34 +12,29 @@ from agent.browser import BrowserAdapter, BrowserUnavailableError, CDPBridgeBrow
 from agent.config import AgentConfig
 
 
-def test_connect_when_browser_disabled_raises_without_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    import_attempt = Mock(side_effect=AssertionError("import should not be attempted"))
-    monkeypatch.setattr("agent.browser.importlib.import_module", import_attempt)
-
+def test_connect_when_browser_disabled_raises_without_import() -> None:
     adapter = BrowserAdapter(AgentConfig(browser_enabled=False))
 
     with pytest.raises(BrowserUnavailableError, match="(?i)browser.*disabled"):
         adapter.connect()
 
-    import_attempt.assert_not_called()
 
+def test_connect_uses_vendored_cdp_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
 
-def test_connect_when_dependency_missing_raises_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
+    def fake_configure_driver(**kwargs):
+        calls.append(kwargs)
+        return {"driver": "ok"}
 
-    def fake_import(name: str):
-        calls.append(name)
-        raise ModuleNotFoundError("No module named 'cdp_bridge_mcp'")
-
-    monkeypatch.setattr("agent.browser.importlib.import_module", fake_import)
+    fake_server = types.ModuleType("mcp_builtin.cdp_bridge.server")
+    fake_server.configure_driver = fake_configure_driver
+    monkeypatch.setitem(sys.modules, "mcp_builtin.cdp_bridge.server", fake_server)
 
     adapter = BrowserAdapter(AgentConfig(browser_enabled=True, cdp_bridge_token="token"))
+    adapter.connect()
 
-    with pytest.raises(BrowserUnavailableError, match="cdp-bridge-mcp") as exc_info:
-        adapter.connect()
-
-    assert "unavailable" in str(exc_info.value).lower()
-    assert calls == ["cdp_bridge_mcp"]
+    assert calls == [{}]
+    assert adapter._client == {"driver": "ok"}
 
 
 @pytest.mark.parametrize(
@@ -59,7 +54,7 @@ def test_browser_operations_raise_clear_unavailable_error(
 ) -> None:
     adapter = BrowserAdapter(AgentConfig(browser_enabled=False))
 
-    with pytest.raises(BrowserUnavailableError, match="unavailable|disabled|configured"):
+    with pytest.raises(BrowserUnavailableError, match="unavailable|disabled|runtime"):
         getattr(adapter, method_name)(**kwargs)
 
 

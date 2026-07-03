@@ -1,11 +1,109 @@
-import { useEffect, useState, type CSSProperties } from 'react'
-import { AdminPage, SectionCard } from '../shared/AdminPage'
+import { useEffect, useState } from 'react'
+import { Alert, Card, Empty, Skeleton, Space, Table, Tag, Typography } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import { AdminPage } from '../shared/AdminPage'
 import { getProviders } from '../../api/providers'
 import type { ProviderSummary } from '../../types/admin'
 
 interface ModelInfo {
   name: string
   providers: string[]
+}
+
+interface ParamRow {
+  param: string
+  type: string
+  desc: string
+}
+
+interface EndpointRow {
+  method: 'GET' | 'POST'
+  path: string
+  desc: string
+}
+
+const ENDPOINTS: EndpointRow[] = [
+  { method: 'GET', path: '/v1/models', desc: '可用模型列表' },
+  { method: 'POST', path: '/v1/chat/completions', desc: 'OpenAI 兼容聊天接口' },
+  { method: 'POST', path: '/v1/messages', desc: 'Anthropic 兼容消息接口' },
+]
+
+const OPENAI_PARAMS: ParamRow[] = [
+  { param: 'model', type: 'string', desc: '模型ID，从 /v1/models 获取' },
+  { param: 'messages', type: 'array', desc: '消息数组，[{role, content}]' },
+  { param: 'stream', type: 'boolean', desc: '是否流式返回，默认 false' },
+  { param: 'temperature', type: 'number', desc: '采样温度，0-2，默认 0.7' },
+  { param: 'max_tokens', type: 'number', desc: '最大输出 token 数' },
+  { param: 'tools', type: 'array', desc: '工具定义数组' },
+]
+
+const ANTHROPIC_PARAMS: ParamRow[] = [
+  { param: 'model', type: 'string', desc: '模型ID' },
+  { param: 'messages', type: 'array', desc: '消息数组' },
+  { param: 'max_tokens', type: 'number', desc: '最大输出 token 数' },
+  { param: 'stream', type: 'boolean', desc: '是否流式返回' },
+  { param: 'system', type: 'string', desc: '系统提示词' },
+  { param: 'tools', type: 'array', desc: '工具定义数组' },
+]
+
+function CodeBlock({ children }: { children: string }) {
+  return (
+    <Typography.Paragraph
+      copyable={{ text: children }}
+      style={{ marginBottom: 16 }}
+    >
+      <pre
+        style={{
+          fontFamily: 'var(--fontM)',
+          background: 'var(--bg)',
+          padding: 12,
+          borderRadius: 'var(--radius)',
+          overflowX: 'auto',
+          border: '1px solid var(--border)',
+          fontSize: 13,
+          lineHeight: 1.6,
+          color: 'var(--text)',
+          margin: 0,
+          whiteSpace: 'pre',
+        }}
+      >
+        {children}
+      </pre>
+    </Typography.Paragraph>
+  )
+}
+
+function SubHeading({ children }: { children: React.ReactNode }) {
+  return (
+    <Typography.Title level={5} style={{ margin: '16px 0 8px' }}>
+      {children}
+    </Typography.Title>
+  )
+}
+
+function ParamTable({ rows }: { rows: ParamRow[] }) {
+  const columns: ColumnsType<ParamRow> = [
+    { title: '参数', dataIndex: 'param', width: 200, render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+    { title: '类型', dataIndex: 'type', width: 140, render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+    { title: '说明', dataIndex: 'desc' },
+  ]
+  return <Table<ParamRow> rowKey="param" columns={columns} dataSource={rows} pagination={false} size="small" />
+}
+
+function EndpointTable({ rows }: { rows: EndpointRow[] }) {
+  const columns: ColumnsType<EndpointRow> = [
+    {
+      title: '方法',
+      dataIndex: 'method',
+      width: 100,
+      render: (v: EndpointRow['method']) => (
+        <Tag color={v === 'GET' ? 'green' : 'blue'}>{v}</Tag>
+      ),
+    },
+    { title: '路径', dataIndex: 'path', width: 320, render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+    { title: '说明', dataIndex: 'desc' },
+  ]
+  return <Table<EndpointRow> rowKey="path" columns={columns} dataSource={rows} pagination={false} size="small" />
 }
 
 export function UsageGuide() {
@@ -20,15 +118,13 @@ export function UsageGuide() {
       .then((providers: ProviderSummary[]) => {
         if (cancelled) return
         const modelMap = new Map<string, string[]>()
-        for (const p of providers) {
-          for (const m of p.models ?? []) {
-            const existing = modelMap.get(m)
+        for (const provider of providers) {
+          for (const model of provider.models ?? []) {
+            const existing = modelMap.get(model)
             if (existing) {
-              if (!existing.includes(p.name)) {
-                existing.push(p.name)
-              }
+              if (!existing.includes(provider.name)) existing.push(provider.name)
             } else {
-              modelMap.set(m, [p.name])
+              modelMap.set(model, [provider.name])
             }
           }
         }
@@ -50,200 +146,37 @@ export function UsageGuide() {
     }
   }, [])
 
-  const subHeading: CSSProperties = {
-    fontSize: '15px',
-    fontWeight: 700,
-    color: 'var(--textH)',
-    margin: '0 0 10px 0',
-  }
-
-  const codeBlock: CSSProperties = {
-    fontFamily: 'var(--fontM)',
-    background: 'var(--bg)',
-    padding: '12px',
-    borderRadius: 'var(--radius)',
-    overflowX: 'auto',
-    border: '1px solid var(--border)',
-    fontSize: '13px',
-    lineHeight: '1.6',
-    color: 'var(--text)',
-    margin: '0 0 16px 0',
-    whiteSpace: 'pre',
-  }
-
-  const noteStyle: CSSProperties = {
-    fontSize: '13px',
-    color: 'var(--text2)',
-    padding: '8px 12px',
-    background: 'var(--surface2)',
-    borderRadius: 'var(--radius)',
-    border: '1px solid var(--border)',
-    margin: '0 0 16px 0',
-    lineHeight: '1.6',
-  }
-
-  const tableStyle: CSSProperties = {
-    width: '100%',
-    borderCollapse: 'collapse',
-    fontSize: '13px',
-    margin: '0 0 16px 0',
-  }
-
-  const thStyle: CSSProperties = {
-    textAlign: 'left',
-    padding: '8px 12px',
-    fontWeight: 700,
-    color: 'var(--textH)',
-    background: 'var(--surface2)',
-    borderBottom: '1px solid var(--border)',
-    fontSize: '12px',
-    textTransform: 'uppercase',
-    letterSpacing: '0.5px',
-  }
-
-  const tdStyle: CSSProperties = {
-    padding: '8px 12px',
-    color: 'var(--text)',
-    borderBottom: '1px solid var(--border)',
-  }
-
-  const monoTd: CSSProperties = {
-    padding: '8px 12px',
-    color: 'var(--text)',
-    borderBottom: '1px solid var(--border)',
-    fontFamily: 'var(--fontM)',
-    fontSize: '12px',
-  }
-
-  const inlineCode: CSSProperties = {
-    fontFamily: 'var(--fontM)',
-    fontSize: '12px',
-    background: 'var(--surface2)',
-    padding: '2px 6px',
-    borderRadius: '4px',
-    border: '1px solid var(--border)',
-  }
-
-  const modelTag: CSSProperties = {
-    display: 'inline-flex',
-    flexDirection: 'column',
-    padding: '6px 14px',
-    borderRadius: '999px',
-    background: 'var(--surface2)',
-    border: '1px solid var(--border)',
-    margin: '4px',
-  }
-
-  const modelTagName: CSSProperties = {
-    fontWeight: 600,
-    fontSize: '13px',
-    color: 'var(--textH)',
-  }
-
-  const modelTagProvider: CSSProperties = {
-    fontSize: '11px',
-    color: 'var(--text2)',
-    marginTop: '2px',
-  }
-
-  const endpointRows = [
-    { method: 'GET', path: '/v1/models', desc: '可用模型列表' },
-    { method: 'POST', path: '/v1/chat/completions', desc: 'OpenAI 兼容聊天接口' },
-    { method: 'POST', path: '/v1/messages', desc: 'Anthropic 兼容消息接口' },
-  ]
-
-  const openaiParams = [
-    { param: 'model', type: 'string', desc: '模型ID，从 /v1/models 获取' },
-    { param: 'messages', type: 'array', desc: '消息数组，[{role, content}]' },
-    { param: 'stream', type: 'boolean', desc: '是否流式返回，默认 false' },
-    { param: 'temperature', type: 'number', desc: '采样温度，0-2，默认 0.7' },
-    { param: 'max_tokens', type: 'number', desc: '最大输出 token 数' },
-    { param: 'tools', type: 'array', desc: '工具定义数组' },
-  ]
-
-  const anthropicParams = [
-    { param: 'model', type: 'string', desc: '模型ID' },
-    { param: 'messages', type: 'array', desc: '消息数组' },
-    { param: 'max_tokens', type: 'number', desc: '最大输出 token 数' },
-    { param: 'stream', type: 'boolean', desc: '是否流式返回' },
-    { param: 'system', type: 'string', desc: '系统提示词' },
-    { param: 'tools', type: 'array', desc: '工具定义数组' },
-  ]
-
   return (
-    <AdminPage
-      title="使用指南"
-      description="API 接口文档和调用示例，帮助客户端快速接入服务"
-    >
-      {/* ===== API 端点表格 ===== */}
-      <SectionCard title="API 端点" description="服务提供的 API 端点概览">
-        <div style={noteStyle}>
-          以下示例中的基础地址为 <code style={inlineCode}>http://localhost:8000</code>，请替换为您实际部署的服务地址。API Key 请在「API Keys」页面创建和管理。
-        </div>
-        <table style={tableStyle}>
-          <thead>
-            <tr>
-              <th style={thStyle}>方法</th>
-              <th style={thStyle}>路径</th>
-              <th style={thStyle}>说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            {endpointRows.map((row) => (
-              <tr key={row.path}>
-                <td style={tdStyle}>
-                  <span style={{
-                    fontWeight: 700,
-                    color: row.method === 'GET' ? 'var(--green)' : 'var(--blue)',
-                  }}>
-                    {row.method}
-                  </span>
-                </td>
-                <td style={monoTd}>{row.path}</td>
-                <td style={tdStyle}>{row.desc}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </SectionCard>
+    <AdminPage title="使用指南" description="API 接口文档和调用示例，帮助客户端快速接入服务">
+      <Card size="small" title="API 端点" styles={{ body: { paddingTop: 12 } }}>
+        <Alert
+          type="info"
+          showIcon
+          message="基础地址为 http://localhost:8000，请替换为您实际部署的服务地址。API Key 请在「API Keys」页面创建和管理。"
+          style={{ marginBottom: 12 }}
+        />
+        <EndpointTable rows={ENDPOINTS} />
+      </Card>
 
-      {/* ===== OpenAI Chat Completions ===== */}
-      <SectionCard title="OpenAI Chat Completions" description="OpenAI 兼容聊天接口使用说明">
-        <h3 style={subHeading}>鉴权方式</h3>
-        <pre style={codeBlock}>Authorization: Bearer YOUR_API_KEY</pre>
+      <Card size="small" title="OpenAI Chat Completions" styles={{ body: { paddingTop: 12 } }}>
+        <SubHeading>鉴权方式</SubHeading>
+        <CodeBlock>{`Authorization: Bearer YOUR_API_KEY`}</CodeBlock>
 
-        <h3 style={subHeading}>核心参数</h3>
-        <table style={tableStyle}>
-          <thead>
-            <tr>
-              <th style={thStyle}>参数</th>
-              <th style={thStyle}>类型</th>
-              <th style={thStyle}>说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            {openaiParams.map((p) => (
-              <tr key={p.param}>
-                <td style={monoTd}>{p.param}</td>
-                <td style={monoTd}>{p.type}</td>
-                <td style={tdStyle}>{p.desc}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SubHeading>核心参数</SubHeading>
+        <ParamTable rows={OPENAI_PARAMS} />
 
-        <h3 style={subHeading}>curl 示例</h3>
-        <pre style={codeBlock}>{`curl http://localhost:8000/v1/chat/completions \\
+        <SubHeading>curl 示例</SubHeading>
+        <CodeBlock>{`curl http://localhost:8000/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -d '{
     "model": "qwen-plus",
     "messages": [{"role": "user", "content": "你好"}],
     "stream": true
-  }'`}</pre>
+  }'`}</CodeBlock>
 
-        <h3 style={subHeading}>Python SDK 示例</h3>
-        <pre style={codeBlock}>{`from openai import OpenAI
+        <SubHeading>Python SDK 示例</SubHeading>
+        <CodeBlock>{`from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8000/v1",
@@ -257,73 +190,45 @@ response = client.chat.completions.create(
 )
 for chunk in response:
     if chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")`}</pre>
-      </SectionCard>
+        print(chunk.choices[0].delta.content, end="")`}</CodeBlock>
+      </Card>
 
-      {/* ===== Anthropic Messages ===== */}
-      <SectionCard title="Anthropic Messages" description="Anthropic 兼容消息接口使用说明">
-        <h3 style={subHeading}>鉴权方式</h3>
-        <pre style={codeBlock}>x-api-key: YOUR_API_KEY</pre>
+      <Card size="small" title="Anthropic Messages" styles={{ body: { paddingTop: 12 } }}>
+        <SubHeading>鉴权方式</SubHeading>
+        <CodeBlock>{`x-api-key: YOUR_API_KEY`}</CodeBlock>
 
-        <h3 style={subHeading}>核心参数</h3>
-        <table style={tableStyle}>
-          <thead>
-            <tr>
-              <th style={thStyle}>参数</th>
-              <th style={thStyle}>类型</th>
-              <th style={thStyle}>说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            {anthropicParams.map((p) => (
-              <tr key={p.param}>
-                <td style={monoTd}>{p.param}</td>
-                <td style={monoTd}>{p.type}</td>
-                <td style={tdStyle}>{p.desc}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SubHeading>核心参数</SubHeading>
+        <ParamTable rows={ANTHROPIC_PARAMS} />
 
-        <h3 style={subHeading}>curl 示例</h3>
-        <pre style={codeBlock}>{`curl http://localhost:8000/v1/messages \\
+        <SubHeading>curl 示例</SubHeading>
+        <CodeBlock>{`curl http://localhost:8000/v1/messages \\
   -H "Content-Type: application/json" \\
   -H "x-api-key: YOUR_API_KEY" \\
   -d '{
     "model": "qwen-plus",
     "max_tokens": 1024,
     "messages": [{"role": "user", "content": "你好"}]
-  }'`}</pre>
-      </SectionCard>
+  }'`}</CodeBlock>
+      </Card>
 
-      {/* ===== 可用模型列表 ===== */}
-      <SectionCard title="可用模型" description="当前服务支持的模型列表（动态获取）">
-        {loading && (
-          <div style={{ fontSize: '14px', color: 'var(--text2)' }}>
-            正在加载模型列表...
-          </div>
-        )}
-        {error && (
-          <div style={{ fontSize: '14px', color: 'var(--red)' }}>
-            加载失败：{error}
-          </div>
-        )}
-        {!loading && !error && models.length === 0 && (
-          <div style={{ fontSize: '14px', color: 'var(--text2)' }}>
-            暂无可用模型
-          </div>
-        )}
-        {!loading && !error && models.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', margin: '-4px' }}>
+      <Card size="small" title="可用模型" extra={<Typography.Text type="secondary">当前服务支持的模型列表（动态获取）</Typography.Text>}>
+        {loading ? (
+          <Skeleton active paragraph={{ rows: 2 }} />
+        ) : error ? (
+          <Alert type="error" showIcon message={`加载失败：${error}`} />
+        ) : models.length === 0 ? (
+          <Empty description="暂无可用模型" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        ) : (
+          <Space wrap size={[8, 8]}>
             {models.map((m) => (
-              <span key={m.name} style={modelTag}>
-                <span style={modelTagName}>{m.name}</span>
-                <span style={modelTagProvider}>{m.providers.join(', ')}</span>
-              </span>
+              <Tag key={m.name} style={{ padding: '4px 10px', margin: 0 }}>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
+                <div style={{ fontSize: 11, color: 'var(--text2)', marginTop: 2 }}>{m.providers.join(', ')}</div>
+              </Tag>
             ))}
-          </div>
+          </Space>
         )}
-      </SectionCard>
+      </Card>
     </AdminPage>
   )
 }

@@ -1,67 +1,74 @@
-import { useState, useRef, useEffect } from 'react'
-import type { ChangeEvent, FormEvent, MouseEvent } from 'react'
+import { useEffect, useState } from 'react'
+import {
+  Avatar,
+  Badge,
+  Button,
+  Dropdown,
+  Form,
+  Input,
+  Modal,
+  Space,
+  Typography,
+  message,
+} from 'antd'
+import type { MenuProps } from 'antd'
 import { useNavigate } from 'react-router-dom'
+import {
+  DownOutlined,
+  KeyOutlined,
+  LogoutOutlined,
+  SettingOutlined,
+  SmileOutlined,
+} from '@ant-design/icons'
 import { useThemeStore } from '../../store/themeStore'
 import { useAuthStore } from '../../store/authStore'
 import { changePassword, extractApiErrorMessage, logout } from '../../api/auth'
 import { MainConfig } from '../../pages/MainConfig/MainConfig'
 import { NotificationsDialog, fetchUnreadCount } from '../NotificationsDialog/NotificationsDialog'
-import styles from './UserMenu.module.css'
 
 const MIN_PASSWORD_LENGTH = 4
 
+const THEME_OPTIONS: Array<{ key: string; label: string; emoji: string; theme: string }> = [
+  { key: 'midnight', label: '深夜黑', emoji: '🌙', theme: 'midnight' },
+  { key: 'slate', label: '蓝灰深色', emoji: '🔷', theme: 'slate' },
+  { key: 'emerald', label: '墨绿控制台', emoji: '🟢', theme: 'emerald' },
+  { key: 'light', label: '明亮浅色', emoji: '☀️', theme: 'light' },
+]
+
 export function UserMenu() {
-  const [isOpen, setIsOpen] = useState(false)
   const [isChangePwdOpen, setIsChangePwdOpen] = useState(false)
   const [isConfigOpen, setIsConfigOpen] = useState(false)
   const [isNotifOpen, setIsNotifOpen] = useState(false)
   const [unreadCount, setUnreadCount] = useState(0)
-  const [oldPassword, setOldPassword] = useState('')
-  const [newPassword, setNewPassword] = useState('')
-  const [confirmPassword, setConfirmPassword] = useState('')
   const [changing, setChanging] = useState(false)
   const [changePwdError, setChangePwdError] = useState<string | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+
   const navigate = useNavigate()
   const setTheme = useThemeStore((state) => state.setTheme)
   const clearAuth = useAuthStore((state) => state.clearAuth)
 
-  const toggleMenu = (e: MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation()
-    setIsOpen((prev) => !prev)
+  const refreshUnread = () => {
+    void fetchUnreadCount().then(setUnreadCount)
   }
 
-  const closeMenu = () => {
-    setIsOpen(false)
-  }
-
-  const handleThemeChange = (theme: string) => {
-    setTheme(theme)
-    closeMenu()
-  }
+  useEffect(() => {
+    refreshUnread()
+  }, [])
 
   const handleLogout = async () => {
     try {
       await logout()
-      clearAuth()
-      navigate('/login')
     } catch (error) {
       console.error('退出登录失败:', error)
-      // 即使 API 失败也清除本地状态
+    } finally {
       clearAuth()
       navigate('/login')
-    } finally {
-      closeMenu()
     }
   }
 
   const openChangePassword = () => {
-    setOldPassword('')
-    setNewPassword('')
-    setConfirmPassword('')
     setChangePwdError(null)
     setIsChangePwdOpen(true)
-    closeMenu()
   }
 
   const closeChangePassword = () => {
@@ -69,30 +76,16 @@ export function UserMenu() {
     setIsChangePwdOpen(false)
   }
 
-  const handleChangePwd = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (changing) return
-    if (!oldPassword.trim() || !newPassword.trim() || !confirmPassword.trim()) {
-      setChangePwdError('请填写所有密码字段')
-      return
-    }
-    if (newPassword.length < MIN_PASSWORD_LENGTH) {
-      setChangePwdError(`新密码至少 ${MIN_PASSWORD_LENGTH} 位`)
-      return
-    }
-    if (newPassword !== confirmPassword) {
-      setChangePwdError('两次输入的新密码不一致')
-      return
-    }
-    if (newPassword === oldPassword) {
-      setChangePwdError('新密码不能与旧密码相同')
-      return
-    }
+  const handleChangePwd = async (values: {
+    oldPassword: string
+    newPassword: string
+    confirmPassword: string
+  }) => {
     setChanging(true)
     setChangePwdError(null)
     try {
-      await changePassword(oldPassword, newPassword)
-      window.alert('密码修改成功，下次登录请使用新密码。')
+      await changePassword(values.oldPassword, values.newPassword)
+      message.success('密码修改成功，下次登录请使用新密码。')
       setIsChangePwdOpen(false)
     } catch (err) {
       setChangePwdError(extractApiErrorMessage(err, '修改密码失败'))
@@ -101,250 +94,200 @@ export function UserMenu() {
     }
   }
 
-  const handleProjectDocs = () => {
-    // 占位：暂不实现项目文档跳转
-    console.log('项目文档功能待实现')
-    closeMenu()
-  }
-
-  const handleNotifications = () => {
-    setIsNotifOpen(true)
-    closeMenu()
-  }
-
   const handleNotifClose = () => {
     setIsNotifOpen(false)
-    // 关闭后刷新未读数
-    void fetchUnreadCount().then(setUnreadCount)
+    refreshUnread()
   }
 
-  const handleOpenConfig = () => {
-    setIsConfigOpen(true)
-    closeMenu()
-  }
-
-  // 点击外部关闭菜单
-  useEffect(() => {
-    const handleClickOutside = (event: Event) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setIsOpen(false)
-      }
-    }
-
-    if (isOpen) {
-      document.addEventListener('click', handleClickOutside)
-    }
-
-    return () => {
-      document.removeEventListener('click', handleClickOutside)
-    }
-  }, [isOpen])
-
-  // 获取未读通知数
-  useEffect(() => {
-    void fetchUnreadCount().then(setUnreadCount)
-  }, [])
+  const items: MenuProps['items'] = [
+    {
+      key: 'config',
+      label: '全局配置',
+      icon: <SettingOutlined />,
+      onClick: () => setIsConfigOpen(true),
+    },
+    {
+      key: 'notif',
+      label: (
+        <Space>
+          通知中心
+          {unreadCount > 0 ? <Badge count={unreadCount} size="small" /> : null}
+        </Space>
+      ),
+      icon: <SmileOutlined />,
+      onClick: () => setIsNotifOpen(true),
+    },
+    { type: 'divider' as const },
+    {
+      key: 'theme',
+      label: '切换主题',
+      icon: <SettingOutlined />,
+      children: THEME_OPTIONS.map((opt) => ({
+        key: `theme:${opt.key}`,
+        label: (
+          <Space>
+            <span>{opt.emoji}</span>
+            <span>{opt.label}</span>
+          </Space>
+        ),
+        onClick: () => setTheme(opt.theme),
+      })),
+    },
+    {
+      key: 'pwd',
+      label: '修改密码',
+      icon: <KeyOutlined />,
+      onClick: openChangePassword,
+    },
+    { type: 'divider' as const },
+    {
+      key: 'logout',
+      label: '退出登录',
+      icon: <LogoutOutlined />,
+      danger: true,
+      onClick: handleLogout,
+    },
+  ]
 
   return (
-    <div
-      ref={menuRef}
-      className={`${styles.userMenu} ${isOpen ? styles.open : ''}`}
-    >
-      <button
-        className={styles.userTrigger}
-        type="button"
-        onClick={toggleMenu}
-      >
-        <span className={styles.userAvatar}>A</span>
-        <span className={styles.userTriggerMain}>
-          <span className={styles.userTriggerTitle}>管理员</span>
-          <span className={styles.userTriggerSub}>文档、通知与账户</span>
-        </span>
-        <span className={styles.userTriggerCaret}>⌃</span>
-      </button>
-      <div className={styles.userPop}>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={handleOpenConfig}
+    <div style={{ padding: '12px' }}>
+      <Dropdown menu={{ items }} trigger={['click']} placement="bottomRight">
+        <Button
+          type="text"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            width: '100%',
+            height: 'auto',
+            padding: '8px 10px',
+            color: 'var(--text)',
+          }}
         >
-          <span className={styles.ico}>⚙️</span>全局配置
-        </button>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={handleProjectDocs}
-        >
-          <span className={styles.ico}>📚</span>项目文档
-        </button>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={handleNotifications}
-        >
-          <span className={styles.ico}>🔔</span>通知中心
-          {unreadCount > 0 && <span className={styles.notifBadge}>{unreadCount}</span>}
-        </button>
-        <div className={styles.userMenuSep}></div>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={() => handleThemeChange('midnight')}
-        >
-          <span className={styles.ico}>🌙</span>深夜黑
-        </button>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={() => handleThemeChange('slate')}
-        >
-          <span className={styles.ico}>🔷</span>蓝灰深色
-        </button>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={() => handleThemeChange('emerald')}
-        >
-          <span className={styles.ico}>🟢</span>墨绿控制台
-        </button>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={() => handleThemeChange('light')}
-        >
-          <span className={styles.ico}>☀️</span>明亮浅色
-        </button>
-        <div className={styles.userMenuSep}></div>
-        <button
-          className={styles.userMenuItem}
-          type="button"
-          onClick={openChangePassword}
-        >
-          <span className={styles.ico}>🔐</span>修改密码
-        </button>
-        <button
-          className={`${styles.userMenuItem} ${styles.danger}`}
-          type="button"
-          onClick={handleLogout}
-        >
-          <span className={styles.ico}>↩</span>退出登录
-        </button>
-      </div>
+          <Avatar style={{ background: 'var(--blue)', flexShrink: 0 }}>A</Avatar>
+          <span style={{ flex: 1, textAlign: 'left' }}>
+            <Typography.Text
+              strong
+              style={{ display: 'block', lineHeight: 1.2, fontSize: 13 }}
+            >
+              管理员
+            </Typography.Text>
+            <Typography.Text
+              type="secondary"
+              style={{ display: 'block', fontSize: 11, lineHeight: 1.2 }}
+            >
+              文档、通知与账户
+            </Typography.Text>
+          </span>
+          <DownOutlined style={{ fontSize: 10 }} />
+        </Button>
+      </Dropdown>
 
-      {isChangePwdOpen && (
-        <div
-          className={styles.pwdOverlay}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeChangePassword()
-          }}
+      <Modal
+        title="修改密码"
+        open={isChangePwdOpen}
+        onCancel={closeChangePassword}
+        footer={null}
+        destroyOnClose
+        maskClosable={!changing}
+        width={460}
+      >
+        <Form
+          layout="vertical"
+          onFinish={(values) =>
+            handleChangePwd(
+              values as {
+                oldPassword: string
+                newPassword: string
+                confirmPassword: string
+              },
+            )
+          }
+          initialValues={{ oldPassword: '', newPassword: '', confirmPassword: '' }}
+          disabled={changing}
+          style={{ marginTop: 12 }}
         >
-          <div
-            className={styles.pwdDialog}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
+          <Form.Item
+            label="旧密码"
+            name="oldPassword"
+            rules={[{ required: true, message: '请输入旧密码' }]}
           >
-            <div className={styles.pwdHeader}>
-              <h2 className={styles.pwdTitle}>修改密码</h2>
-              <button
-                type="button"
-                className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
-                onClick={closeChangePassword}
-                disabled={changing}
-              >
-                关闭
-              </button>
-            </div>
-            <form onSubmit={handleChangePwd} className={styles.pwdBody}>
-              <div className={styles.pwdField}>
-                <label className={styles.pwdLabel} htmlFor="user-old-password">旧密码</label>
-                <input
-                  id="user-old-password"
-                  className={styles.pwdInput}
-                  type="password"
-                  value={oldPassword}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setOldPassword(e.target.value)}
-                  disabled={changing}
-                  autoComplete="current-password"
-                  autoFocus
-                />
-              </div>
-              <div className={styles.pwdField}>
-                <label className={styles.pwdLabel} htmlFor="user-new-password">新密码（至少 {MIN_PASSWORD_LENGTH} 位）</label>
-                <input
-                  id="user-new-password"
-                  className={styles.pwdInput}
-                  type="password"
-                  value={newPassword}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewPassword(e.target.value)}
-                  disabled={changing}
-                  autoComplete="new-password"
-                />
-              </div>
-              <div className={styles.pwdField}>
-                <label className={styles.pwdLabel} htmlFor="user-confirm-password">确认新密码</label>
-                <input
-                  id="user-confirm-password"
-                  className={styles.pwdInput}
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setConfirmPassword(e.target.value)}
-                  disabled={changing}
-                  autoComplete="new-password"
-                />
-              </div>
-              {changePwdError && <div className={styles.pwdError}>{changePwdError}</div>}
-              <div className={styles.pwdActions}>
-                <button
-                  type="button"
-                  className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
-                  onClick={closeChangePassword}
-                  disabled={changing}
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className={`${styles.pwdBtn} ${styles.pwdBtnPrimary}`}
-                  disabled={changing}
-                  style={{ opacity: changing ? 0.65 : 1 }}
-                >
-                  {changing ? '提交中...' : '保存新密码'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-      {isConfigOpen && (
-        <div
-          className={styles.pwdOverlay}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setIsConfigOpen(false)
-          }}
-        >
-          <div
-            className={styles.configDialog}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
+            <Input.Password autoComplete="current-password" autoFocus />
+          </Form.Item>
+          <Form.Item
+            label={`新密码（至少 ${MIN_PASSWORD_LENGTH} 位）`}
+            name="newPassword"
+            rules={[
+              { required: true, message: '请输入新密码' },
+              { min: MIN_PASSWORD_LENGTH, message: `新密码至少 ${MIN_PASSWORD_LENGTH} 位` },
+              ({ getFieldValue }) => ({
+                validator(_, value) {
+                  if (!value || value !== getFieldValue('oldPassword')) {
+                    return Promise.resolve()
+                  }
+                  return Promise.reject(new Error('新密码不能与旧密码相同'))
+                },
+              }),
+            ]}
           >
-            <div className={styles.pwdHeader}>
-              <h2 className={styles.pwdTitle}>全局配置</h2>
-              <button
-                type="button"
-                className={`${styles.pwdBtn} ${styles.pwdBtnGhost}`}
-                onClick={() => setIsConfigOpen(false)}
-              >
-                关闭
-              </button>
+            <Input.Password autoComplete="new-password" />
+          </Form.Item>
+          <Form.Item
+            label="确认新密码"
+            name="confirmPassword"
+            dependencies={['newPassword']}
+            rules={[
+              { required: true, message: '请再次输入新密码' },
+              ({ getFieldValue }) => ({
+                validator(_, value) {
+                  if (!value || getFieldValue('newPassword') === value) {
+                    return Promise.resolve()
+                  }
+                  return Promise.reject(new Error('两次输入的新密码不一致'))
+                },
+              }),
+            ]}
+          >
+            <Input.Password autoComplete="new-password" />
+          </Form.Item>
+          {changePwdError ? (
+            <div
+              style={{
+                marginBottom: 12,
+                color: 'var(--red)',
+                background: 'rgba(251,113,133,0.10)',
+                border: '1px solid var(--red)',
+                borderRadius: 6,
+                padding: '6px 10px',
+                fontSize: 13,
+              }}
+            >
+              {changePwdError}
             </div>
-            <div className={styles.configBody}>
-              <MainConfig />
-            </div>
-          </div>
-        </div>
-      )}
+          ) : null}
+          <Form.Item style={{ marginBottom: 0, textAlign: 'right' }}>
+            <Space>
+              <Button onClick={closeChangePassword} disabled={changing}>
+                取消
+              </Button>
+              <Button type="primary" htmlType="submit" loading={changing}>
+                保存新密码
+              </Button>
+            </Space>
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title="全局配置"
+        open={isConfigOpen}
+        onCancel={() => setIsConfigOpen(false)}
+        footer={null}
+        destroyOnClose
+        width={720}
+      >
+        <MainConfig />
+      </Modal>
 
       <NotificationsDialog open={isNotifOpen} onClose={handleNotifClose} />
     </div>

@@ -1,0 +1,388 @@
+"""Database helpers for MCP Runtime plugins and versions.
+
+MCP Runtime keeps service metadata in the existing mcp_services table and stores
+custom/plugin revisions in mcp_plugin_versions. Versions are immutable; a
+service's active_version_id points at the revision currently published by the
+runtime.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+_VERSION_KEYS = ("created_at", "security_checked_at")
+_SERVICE_TIME_KEYS = ("created_at", "updated_at", "tools_cached_at", "runtime_last_ping")
+
+
+def _json_value(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except Exception:
+            return default
+    return value
+
+
+def service_row_to_dict(row) -> dict:
+    d = dict(row)
+    for key in _SERVICE_TIME_KEYS:
+        if d.get(key) is not None:
+            d[key] = d[key].isoformat()
+    for key, default in (("args", []), ("env_template", {}), ("tools_cache", None)):
+        if key in d:
+            d[key] = _json_value(d.get(key), default)
+    return d
+
+
+def version_row_to_dict(row) -> dict:
+    d = dict(row)
+    for key in _VERSION_KEYS:
+        if d.get(key) is not None:
+            d[key] = d[key].isoformat()
+    d["config_json"] = _json_value(d.get("config_json"), {})
+    d["security_report"] = _json_value(d.get("security_report"), {})
+    return d
+
+
+async def list_services(include_templates: bool = False) -> list[dict]:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    where = "" if include_templates else "WHERE template=FALSE"
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT * FROM mcp_services {where} ORDER BY builtin DESC, id ASC"
+        )
+    return [service_row_to_dict(row) for row in rows]
+
+
+async def get_service(service_id: int) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_services WHERE id=$1", service_id)
+    return service_row_to_dict(row) if row else None
+
+
+async def get_service_by_name(name: str) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_services WHERE name=$1", name)
+    return service_row_to_dict(row) if row else None
+
+
+async def set_service_enabled(service_id: int, enabled: bool) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE mcp_services SET enabled=$2, updated_at=now() WHERE id=$1 RETURNING *",
+            service_id,
+            enabled,
+        )
+    return service_row_to_dict(row) if row else None
+
+
+async def list_versions(service_id: int) -> list[dict]:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM mcp_plugin_versions WHERE service_id=$1 ORDER BY version DESC",
+            service_id,
+        )
+    return [version_row_to_dict(row) for row in rows]
+
+
+async def get_version(version_id: int) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_plugin_versions WHERE id=$1", version_id)
+    return version_row_to_dict(row) if row else None
+
+
+async def get_active_version(service_id: int) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT v.* FROM mcp_services s
+            JOIN mcp_plugin_versions v ON v.id = s.active_version_id
+            WHERE s.id=$1
+            """,
+            service_id,
+        )
+    return version_row_to_dict(row) if row else None
+
+
+async def create_version(
+    service_id: int,
+    *,
+    code: str = "",
+    config_json: dict | None = None,
+    author: str = "",
+    source: str = "manual",
+) -> dict:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            WITH next_version AS (
+                SELECT COALESCE(MAX(version), 0) + 1 AS version
+                FROM mcp_plugin_versions
+                WHERE service_id=$1
+            )
+            INSERT INTO mcp_plugin_versions(service_id, version, code, config_json, author, source)
+            SELECT $1, version, $2, $3::jsonb, $4, $5 FROM next_version
+            RETURNING *
+            """,
+            service_id,
+            code or "",
+            json.dumps(config_json or {}, ensure_ascii=False),
+            author or "",
+            source or "manual",
+        )
+    return version_row_to_dict(row)
+
+
+async def update_security_result(
+    version_id: int,
+    *,
+    status: str,
+    report: dict,
+    model: str = "",
+) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE mcp_plugin_versions
+            SET security_status=$2,
+                security_report=$3::jsonb,
+                security_model=$4,
+                security_checked_at=now()
+            WHERE id=$1
+            RETURNING *
+            """,
+            version_id,
+            status,
+            json.dumps(report or {}, ensure_ascii=False),
+            model or "",
+        )
+    return version_row_to_dict(row) if row else None
+
+
+async def activate_version(version_id: int, *, tools_cache: list[dict] | None = None) -> dict | None:
+    """Mark a checked version as active for its service.
+
+    Caller must already have loaded the plugin successfully. This function keeps
+    DB state consistent and marks previous versions as not loaded.
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            version_row = await conn.fetchrow(
+                "SELECT * FROM mcp_plugin_versions WHERE id=$1 FOR UPDATE",
+                version_id,
+            )
+            if not version_row:
+                return None
+            service_id = version_row["service_id"]
+            await conn.execute(
+                "UPDATE mcp_plugin_versions SET loaded=false WHERE service_id=$1",
+                service_id,
+            )
+            await conn.execute(
+                "UPDATE mcp_plugin_versions SET loaded=true WHERE id=$1",
+                version_id,
+            )
+            row = await conn.fetchrow(
+                """
+                UPDATE mcp_services
+                SET active_version_id=$2,
+                    runtime_status='loaded',
+                    runtime_last_error='',
+                    tools_cache=$3::jsonb,
+                    tools_cached_at=now(),
+                    updated_at=now()
+                WHERE id=$1
+                RETURNING *
+                """,
+                service_id,
+                version_id,
+                json.dumps(tools_cache or [], ensure_ascii=False),
+            )
+    return service_row_to_dict(row) if row else None
+
+
+async def mark_runtime_error(service_id: int, error: str) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE mcp_services
+            SET runtime_status='error', runtime_last_error=$2, updated_at=now()
+            WHERE id=$1
+            RETURNING *
+            """,
+            service_id,
+            error[:4000],
+        )
+    return service_row_to_dict(row) if row else None
+
+
+async def mark_runtime_status(
+    service_id: int,
+    status: str,
+    *,
+    tools_cache: list[dict] | None = None,
+    error: str = "",
+) -> dict | None:
+    """更新 runtime_status（stopped|loaded|error|restarting）并可选刷新工具缓存。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        if tools_cache is not None and status == "loaded":
+            row = await conn.fetchrow(
+                """
+                UPDATE mcp_services
+                SET runtime_status=$2, runtime_last_error=$3,
+                    tools_cache=$4::jsonb, tools_cached_at=now(), updated_at=now()
+                WHERE id=$1
+                RETURNING *
+                """,
+                service_id,
+                status,
+                error,
+                json.dumps(tools_cache or [], ensure_ascii=False),
+            )
+        else:
+            row = await conn.fetchrow(
+                """
+                UPDATE mcp_services
+                SET runtime_status=$2, runtime_last_error=$3, updated_at=now()
+                WHERE id=$1
+                RETURNING *
+                """,
+                service_id,
+                status,
+                error,
+            )
+    return service_row_to_dict(row) if row else None
+
+
+# ── 环境变量独立业务表 ──
+
+
+async def list_service_env_vars(service_id: int, *, mask_secret: bool = True) -> list[dict]:
+    """返回服务的环境变量；secret 值默认脱敏。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, key, value, secret, description, updated_at FROM mcp_service_env_vars WHERE service_id=$1 ORDER BY id",
+            service_id,
+        )
+    out: list[dict] = []
+    for r in rows:
+        item = {
+            "id": r["id"],
+            "key": r["key"],
+            "value": "" if (r["secret"] and mask_secret) else r["value"],
+            "secret": bool(r["secret"]),
+            "description": r["description"] or "",
+            "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            "masked": bool(r["secret"]) and mask_secret,
+        }
+        out.append(item)
+    return out
+
+
+async def get_service_env(service_id: int) -> dict[str, str]:
+    """返回服务环境变量的 key->value（含 secret 真实值），供 runtime 激活时注入。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {}
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key, value FROM mcp_service_env_vars WHERE service_id=$1",
+            service_id,
+        )
+    return {r["key"]: r["value"] for r in rows}
+
+
+async def replace_service_env_vars(service_id: int, items: list[dict]) -> list[dict]:
+    """全量替换服务的环境变量。items: [{key,value,secret,description}]。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM mcp_service_env_vars WHERE service_id=$1", service_id)
+            for item in items:
+                key = (item.get("key") or "").strip()
+                if not key:
+                    continue
+                await conn.execute(
+                    """
+                    INSERT INTO mcp_service_env_vars(service_id, key, value, secret, description)
+                    VALUES($1, $2, $3, $4, $5)
+                    """,
+                    service_id,
+                    key,
+                    item.get("value") or "",
+                    bool(item.get("secret")),
+                    item.get("description") or "",
+                )
+    return await list_service_env_vars(service_id, mask_secret=False)
+
+
+async def delete_service_env_var(service_id: int, key: str) -> bool:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM mcp_service_env_vars WHERE service_id=$1 AND key=$2",
+            service_id,
+            key,
+        )
+    return result.endswith("0") is False

@@ -1,5 +1,31 @@
 import { useState, useEffect, useCallback, type CSSProperties } from 'react'
-import { AdminPage, SectionCard, InfoList, StatCard, StatGrid } from '../shared/AdminPage'
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Select,
+  Space,
+  Tag,
+  Tooltip,
+  message,
+} from 'antd'
+import {
+  ArrowUpOutlined,
+  ArrowDownOutlined,
+  VerticalAlignTopOutlined,
+  DeleteOutlined,
+  CopyOutlined,
+  EditOutlined,
+  CheckCircleOutlined,
+  StopOutlined,
+  ExclamationCircleOutlined,
+} from '@ant-design/icons'
+import { AdminPage, SectionCard, StatCard, StatGrid } from '../shared/AdminPage'
 import {
   createModelGroup,
   createModelRoute,
@@ -11,9 +37,11 @@ import {
 } from '../../api/modelRouting'
 import type { ModelRoutingResponse, ModelRouteProvider } from '../../types/admin'
 
+// ==================== Draft 类型 ====================
+
 interface RouteEntryDraft extends Record<string, unknown> {
   provider: string
-  account: string
+  accounts: string[]
   weight: number
   priority: number
 }
@@ -25,8 +53,7 @@ interface RouteDraft extends Record<string, unknown> {
   enabled: boolean
   selection_strategy: string
   use_all_api_keys: boolean
-  api_key_ids: string
-  api_key_names: string
+  api_key_ids: number[]
   entries: RouteEntryDraft[]
 }
 
@@ -38,12 +65,12 @@ interface GroupDraft extends Record<string, unknown> {
   hidden_in_admin: boolean
   extra_cache: boolean
   use_all_api_keys: boolean
-  api_key_ids: string
-  api_key_names: string
+  api_key_ids: number[]
   models: string[]
-  provider_whitelist: string
-  provider_blacklist: string
+  provider_whitelist: string[]
+  provider_blacklist: string[]
   backup_model_group: string
+  response_model: string
 }
 
 type RouteModalState =
@@ -53,6 +80,8 @@ type RouteModalState =
 type GroupModalState =
   | { mode: 'create'; draft: GroupDraft }
   | { mode: 'edit'; originalName: string; draft: GroupDraft }
+
+// ==================== 常量 ====================
 
 const STRATEGY_OPTIONS = [
   ['sequential', '顺序'],
@@ -64,6 +93,17 @@ const STRATEGY_OPTIONS = [
 ] as const
 
 const STRATEGY_LABELS: Record<string, string> = Object.fromEntries(STRATEGY_OPTIONS) as Record<string, string>
+
+const STRATEGY_DESCRIPTIONS: Record<string, string> = {
+  sequential: '按优先级从高到低依次尝试，同一优先级内按权重比例分配',
+  random_member: '随机选一个渠道，每个渠道被选概率相等',
+  model_random: '按模型维度随机，同一模型下的渠道内部再做选择',
+  random_all: '所有渠道完全随机，不考虑模型分组',
+  intelligent: '根据渠道延迟、成功率等指标智能选择最优渠道',
+  fast_intelligent: '与智能选择类似，但优先选择响应最快的渠道',
+}
+
+// ==================== 工具函数 ====================
 
 function textValue(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -87,19 +127,6 @@ function numberList(value: unknown): number[] {
     : []
 }
 
-function commaList(value: string): string[] {
-  return value
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-}
-
-function commaNumbers(value: string): number[] {
-  return commaList(value)
-    .map((item) => Number(item))
-    .filter((item) => Number.isFinite(item))
-}
-
 function strategyOf(record: Record<string, unknown>): string {
   const strategy = textValue(record.selection_strategy || record.strategy)
   return strategy || 'sequential'
@@ -121,7 +148,7 @@ function rawEntries(route: Record<string, unknown>): RouteEntryDraft[] {
     .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object')
     .map((entry) => ({
       provider: textValue(entry.provider),
-      account: textValue(entry.account ?? entry.username),
+      accounts: stringList(entry.accounts ?? entry.account ?? entry.username),
       weight: numberValue(entry.weight, 1),
       priority: numberValue(entry.priority, 0),
     }))
@@ -135,9 +162,8 @@ function routeDraftFromRaw(raw?: Record<string, unknown>): RouteDraft {
       enabled: true,
       selection_strategy: 'sequential',
       use_all_api_keys: true,
-      api_key_ids: '',
-      api_key_names: '',
-      entries: [{ provider: '', account: '', weight: 1, priority: 0 }],
+      api_key_ids: [],
+      entries: [{ provider: '', accounts: [], weight: 1, priority: 0 }],
     }
   }
 
@@ -148,8 +174,7 @@ function routeDraftFromRaw(raw?: Record<string, unknown>): RouteDraft {
     enabled: boolValue(raw.enabled, true),
     selection_strategy: strategyOf(raw),
     use_all_api_keys: boolValue(raw.use_all_api_keys, true),
-    api_key_ids: numberList(raw.api_key_ids).join(', '),
-    api_key_names: stringList(raw.api_key_names).join(', '),
+    api_key_ids: numberList(raw.api_key_ids),
     entries: rawEntries(raw),
   }
 }
@@ -164,12 +189,12 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
       hidden_in_admin: false,
       extra_cache: false,
       use_all_api_keys: true,
-      api_key_ids: '',
-      api_key_names: '',
-      models: [''],
-      provider_whitelist: '',
-      provider_blacklist: '',
+      api_key_ids: [],
+      models: [],
+      provider_whitelist: [],
+      provider_blacklist: [],
       backup_model_group: '',
+      response_model: '',
     }
   }
 
@@ -181,12 +206,12 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
     hidden_in_admin: boolValue(raw.hidden_in_admin, false),
     extra_cache: boolValue(raw.extra_cache, false),
     use_all_api_keys: boolValue(raw.use_all_api_keys, true),
-    api_key_ids: numberList(raw.api_key_ids).join(', '),
-    api_key_names: stringList(raw.api_key_names).join(', '),
+    api_key_ids: numberList(raw.api_key_ids),
     models: stringList(raw.models),
-    provider_whitelist: stringList(raw.provider_whitelist).join(', '),
-    provider_blacklist: stringList(raw.provider_blacklist).join(', '),
+    provider_whitelist: stringList(raw.provider_whitelist),
+    provider_blacklist: stringList(raw.provider_blacklist),
     backup_model_group: textValue(raw.backup_model_group || raw.backup_group),
+    response_model: textValue(raw.response_model),
   }
 }
 
@@ -197,13 +222,12 @@ function routePayload(draft: RouteDraft): Record<string, unknown> {
     remark: draft.remark.trim(),
     selection_strategy: draft.selection_strategy,
     use_all_api_keys: draft.use_all_api_keys,
-    api_key_ids: commaNumbers(draft.api_key_ids),
-    api_key_names: commaList(draft.api_key_names),
+    api_key_ids: draft.api_key_ids,
     entries: draft.entries
       .filter((entry) => entry.provider.trim())
       .map((entry) => ({
         provider: entry.provider.trim(),
-        account: entry.account.trim(),
+        accounts: entry.accounts.map((a) => a.trim()).filter(Boolean),
         weight: entry.weight,
         priority: entry.priority,
       })),
@@ -221,12 +245,12 @@ function groupPayload(draft: GroupDraft): Record<string, unknown> {
     hidden_in_admin: draft.hidden_in_admin,
     extra_cache: draft.extra_cache,
     use_all_api_keys: draft.use_all_api_keys,
-    api_key_ids: commaNumbers(draft.api_key_ids),
-    api_key_names: commaList(draft.api_key_names),
+    api_key_ids: draft.api_key_ids,
     models: draft.models.map((model) => model.trim()).filter(Boolean),
-    provider_whitelist: commaList(draft.provider_whitelist),
-    provider_blacklist: commaList(draft.provider_blacklist),
-    backup_model_group: draft.backup_model_group.trim(),
+    provider_whitelist: draft.provider_whitelist.map((s) => s.trim()).filter(Boolean),
+    provider_blacklist: draft.provider_blacklist.map((s) => s.trim()).filter(Boolean),
+    backup_model_group: draft.backup_model_group.trim() || null,
+    response_model: draft.response_model.trim(),
   }
 }
 
@@ -237,12 +261,7 @@ function modelName(raw: Record<string, unknown>): string {
 function apiKeySummary(record: Record<string, unknown>): string {
   if (boolValue(record.use_all_api_keys, true)) return '所有 API Key'
   const ids = numberList(record.api_key_ids)
-  const names = stringList(record.api_key_names)
-  const chunks = [
-    ids.length ? `ID: ${ids.join(', ')}` : '',
-    names.length ? `名称: ${names.join(', ')}` : '',
-  ].filter(Boolean)
-  return chunks.length ? chunks.join(' / ') : '未选择 API Key'
+  return ids.length ? `ID: ${ids.join(', ')}` : '未选择 API Key'
 }
 
 function providerFilterSummary(record: Record<string, unknown>): string {
@@ -258,66 +277,15 @@ function routeProviderSummary(route: Record<string, unknown>): string {
   if (!entries.length) return '暂无渠道条目'
   return entries
     .slice(0, 3)
-    .map((entry) => `${entry.provider || '未选渠道'}${entry.account ? ` / ${entry.account}` : ''}`)
+    .map((entry) => `${entry.provider || '未选渠道'}${entry.accounts.length ? ` / ${entry.accounts.slice(0, 2).join(',')}${entry.accounts.length > 2 ? '…' : ''}` : ''}`)
     .join('；') + (entries.length > 3 ? ` 等 ${entries.length} 项` : '')
 }
 
 function statusBadge(enabled: boolean) {
-  return (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        padding: '3px 9px',
-        borderRadius: '999px',
-        fontSize: '12px',
-        fontWeight: 800,
-        color: enabled ? 'var(--green)' : 'var(--red)',
-        background: enabled ? 'rgba(34,197,94,0.12)' : 'rgba(251,113,133,0.12)',
-        border: `1px solid ${enabled ? 'var(--green)' : 'var(--red)'}`,
-      }}
-    >
-      {enabled ? '启用' : '禁用'}
-    </span>
-  )
+  return <Tag color={enabled ? 'green' : 'red'}>{enabled ? '启用' : '禁用'}</Tag>
 }
 
-const inputStyle: CSSProperties = {
-  width: '100%',
-  padding: '8px 10px',
-  fontSize: '13px',
-  fontWeight: 500,
-  color: 'var(--text)',
-  background: 'var(--bg2)',
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  outline: 'none',
-}
-
-const selectStyle: CSSProperties = { ...inputStyle, cursor: 'pointer' }
-
-const btnBase: CSSProperties = {
-  padding: '8px 14px',
-  fontSize: '13px',
-  fontWeight: 700,
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  cursor: 'pointer',
-  transition: 'all 0.12s',
-}
-
-const btnPrimary: CSSProperties = { ...btnBase, background: 'var(--blue)', color: 'var(--bg)', borderColor: 'var(--blue)' }
-const btnSecondary: CSSProperties = { ...btnBase, background: 'var(--bg3)', color: 'var(--text)' }
-const btnDanger: CSSProperties = { ...btnBase, background: 'transparent', color: 'var(--red)', borderColor: 'var(--red)' }
-const btnTiny: CSSProperties = { ...btnSecondary, padding: '5px 9px', fontSize: '12px' }
-
-const labelStyle: CSSProperties = {
-  display: 'block',
-  marginBottom: '5px',
-  fontSize: '12px',
-  fontWeight: 800,
-  color: 'var(--text2)',
-}
+// ==================== 样式 ====================
 
 const gridStyle: CSSProperties = {
   display: 'grid',
@@ -335,54 +303,30 @@ const cardStyle: CSSProperties = {
   boxShadow: 'var(--shadow)',
 }
 
-const modalBackdropStyle: CSSProperties = {
-  position: 'fixed',
-  inset: 0,
-  zIndex: 1000,
-  display: 'flex',
+const iconBtnStyle: CSSProperties = {
+  display: 'inline-flex',
   alignItems: 'center',
-  justifyContent: 'center',
-  padding: '24px',
-  background: 'rgba(0, 0, 0, 0.56)',
+  gap: '4px',
+  padding: '2px 8px',
+  border: 'none',
+  background: 'transparent',
+  color: 'var(--text2)',
+  cursor: 'pointer',
+  fontSize: '12px',
+  borderRadius: '4px',
+  transition: 'color 0.2s, background 0.2s',
 }
 
-const modalStyle: CSSProperties = {
-  width: 'min(980px, 96vw)',
-  maxHeight: '90vh',
-  overflow: 'auto',
-  background: 'var(--surface)',
-  border: '1px solid var(--border)',
-  borderRadius: 'calc(var(--radius) + 8px)',
-  boxShadow: '0 24px 80px rgba(0,0,0,0.35)',
-}
+// ==================== 通用小组件 ====================
 
-const toastStyle: CSSProperties = {
-  position: 'fixed',
-  bottom: '24px',
-  right: '24px',
-  padding: '12px 20px',
-  fontSize: '14px',
-  fontWeight: 700,
-  color: 'var(--bg)',
-  background: 'var(--green)',
-  borderRadius: 'var(--radius)',
-  boxShadow: 'var(--shadow)',
-  zIndex: 9999,
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label>
-      <span style={labelStyle}>{label}</span>
-      {children}
-    </label>
-  )
+function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return <Form.Item label={label} extra={hint} style={{ marginBottom: 0 }}>{children}</Form.Item>
 }
 
 function TextLine({ label, value }: { label: string; value: string }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-      <span style={{ fontSize: '11px', fontWeight: 800, color: 'var(--text2)', textTransform: 'uppercase' }}>
+      <span style={{ fontSize: '11px', fontWeight: 800, color: 'var(--text2)' }}>
         {label}
       </span>
       <span style={{ fontSize: '13px', color: 'var(--text)' }}>{value || '—'}</span>
@@ -392,23 +336,22 @@ function TextLine({ label, value }: { label: string; value: string }) {
 
 function StrategySelect({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
-    <select value={value} onChange={(event) => onChange(event.target.value)} style={selectStyle}>
-      {STRATEGY_OPTIONS.map(([strategy, label]) => (
-        <option key={strategy} value={strategy}>
-          {label}
-        </option>
-      ))}
-    </select>
+    <Space.Compact style={{ width: '100%' }}>
+      <Select
+        value={value}
+        onChange={onChange}
+        style={{ flex: 1 }}
+        options={STRATEGY_OPTIONS.map(([value, label]) => ({ value, label }))}
+      />
+      <Tooltip title={STRATEGY_DESCRIPTIONS[value] || '未知策略'} placement="topRight">
+        <Button icon={<ExclamationCircleOutlined />} style={{ borderLeft: 0 }} />
+      </Tooltip>
+    </Space.Compact>
   )
 }
 
 function CheckboxField({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
-  return (
-    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700 }}>
-      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-      {label}
-    </label>
-  )
+  return <Checkbox checked={checked} onChange={(event) => onChange(event.target.checked)}>{label}</Checkbox>
 }
 
 function ModalShell({ title, error, saving, onClose, onSave, children }: {
@@ -420,24 +363,23 @@ function ModalShell({ title, error, saving, onClose, onSave, children }: {
   children: React.ReactNode
 }) {
   return (
-    <div style={modalBackdropStyle} onMouseDown={onClose}>
-      <div style={modalStyle} onMouseDown={(event) => event.stopPropagation()}>
-        <div style={{ padding: '20px 22px', borderBottom: '1px solid var(--border)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center' }}>
-            <h2 style={{ margin: 0, color: 'var(--textH)', fontSize: '20px' }}>{title}</h2>
-            <button type="button" onClick={onClose} style={btnSecondary}>关闭</button>
-          </div>
-          {error && <div style={{ marginTop: '12px', color: 'var(--red)', fontSize: '13px', fontWeight: 700 }}>{error}</div>}
-        </div>
-        <div style={{ padding: '22px', display: 'flex', flexDirection: 'column', gap: '18px' }}>{children}</div>
-        <div style={{ padding: '16px 22px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-          <button type="button" onClick={onClose} disabled={saving} style={btnSecondary}>取消</button>
-          <button type="button" onClick={onSave} disabled={saving} style={{ ...btnPrimary, opacity: saving ? 0.65 : 1 }}>
-            {saving ? '保存中...' : '保存当前项'}
-          </button>
-        </div>
-      </div>
-    </div>
+    <Modal
+      open
+      title={title}
+      onCancel={onClose}
+      onOk={onSave}
+      confirmLoading={saving}
+      okText="保存当前项"
+      cancelText="取消"
+      width={980}
+      styles={{ body: { maxHeight: '72vh', overflow: 'auto' } }}
+      destroyOnHidden
+    >
+      <Space direction="vertical" size={18} style={{ width: '100%' }}>
+        {error ? <Alert type="error" showIcon message={error} /> : null}
+        {children}
+      </Space>
+    </Modal>
   )
 }
 
@@ -449,12 +391,13 @@ function moveItem<T>(items: T[], index: number, targetIndex: number): T[] {
   return next
 }
 
+// ==================== 主组件 ====================
+
 export function ModelRouting() {
   const [data, setData] = useState<ModelRoutingResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [fallback, setFallback] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
   const [routeModal, setRouteModal] = useState<RouteModalState | null>(null)
   const [groupModal, setGroupModal] = useState<GroupModalState | null>(null)
   const [saving, setSaving] = useState(false)
@@ -479,12 +422,6 @@ export function ModelRouting() {
     void loadData()
   }, [loadData])
 
-  useEffect(() => {
-    if (!toast) return
-    const timer = window.setTimeout(() => setToast(null), 3000)
-    return () => window.clearTimeout(timer)
-  }, [toast])
-
   const routes = data?.model_routes.routes ?? []
   const groups = data?.model_groups.groups ?? {}
   const groupEntries = Object.entries(groups).map(([name, raw]) => ({
@@ -495,6 +432,13 @@ export function ModelRouting() {
   const apiKeys = data?.api_keys ?? []
   const modelOptions = data?.models.map(modelName).filter(Boolean) ?? []
   const groupOptions = groupEntries.map(({ name }) => name).filter(Boolean)
+  const providerOptions = providers.map((p) => ({ value: p.name, label: p.remark || p.name }))
+
+  // 渠道名→账号列表 的映射，用于账号多选
+  const providerAccountsMap: Record<string, string[]> = {}
+  for (const p of providers) {
+    providerAccountsMap[p.name] = (p as ModelRouteProvider).accounts ?? []
+  }
 
   const setRouteDraft = (updater: (draft: RouteDraft) => RouteDraft) => {
     setRouteModal((current) => (current ? { ...current, draft: updater(current.draft) } : current))
@@ -518,8 +462,8 @@ export function ModelRouting() {
     else setGroupModal({ mode: 'create', draft })
   }
 
-  const afterMutation = async (message: string) => {
-    setToast(message)
+  const afterMutation = async (messageText: string) => {
+    message.success(messageText)
     await loadData()
   }
 
@@ -532,7 +476,7 @@ export function ModelRouting() {
     }
     const entries = Array.isArray(payload.entries) ? payload.entries : []
     if (!entries.length) {
-      setModalError('至少需要一个 Provider 条目')
+      setModalError('至少需要一个渠道条目')
       return
     }
     setSaving(true)
@@ -555,7 +499,7 @@ export function ModelRouting() {
     const name = textValue(payload.name)
     const models = Array.isArray(payload.models) ? payload.models : []
     if (!name) {
-      setModalError('模型组名称不能为空')
+      setModalError('自定义模型名称不能为空')
       return
     }
     if (!models.length) {
@@ -568,9 +512,9 @@ export function ModelRouting() {
       if (groupModal.mode === 'create') await createModelGroup(payload)
       else await updateModelGroup(groupModal.originalName, payload)
       setGroupModal(null)
-      await afterMutation('模型组已保存')
+      await afterMutation('自定义模型已保存')
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : '保存模型组失败')
+      setModalError(err instanceof Error ? err.message : '保存自定义模型失败')
     } finally {
       setSaving(false)
     }
@@ -593,7 +537,7 @@ export function ModelRouting() {
     setSaving(true)
     try {
       await updateModelGroup(name, groupPayload({ ...draft, enabled: !draft.enabled }))
-      await afterMutation(draft.enabled ? '模型组已禁用' : '模型组已启用')
+      await afterMutation(draft.enabled ? '自定义模型已禁用' : '自定义模型已启用')
     } finally {
       setSaving(false)
     }
@@ -601,32 +545,34 @@ export function ModelRouting() {
 
   const removeRoute = async (raw: Record<string, unknown>) => {
     const routeId = textValue(raw.id)
-    if (!routeId || !window.confirm('确认删除这条模型线路？')) return
+    if (!routeId || !window.confirm('确认删除这条专线？')) return
     await deleteModelRoute(routeId)
     await afterMutation('线路已删除')
   }
 
   const removeGroup = async (name: string) => {
-    if (!window.confirm(`确认删除模型组 ${name}？`)) return
+    if (!window.confirm(`确认删除自定义模型 ${name}？`)) return
     await deleteModelGroup(name)
-    await afterMutation('模型组已删除')
+    await afterMutation('自定义模型已删除')
   }
 
   const copyGroup = async (name: string, raw: Record<string, unknown>) => {
-    const newName = window.prompt('请输入新模型组名称', `${name}-copy`)
+    const newName = window.prompt('请输入新自定义模型名称', `${name}-copy`)
     const trimmed = newName?.trim() ?? ''
     if (!trimmed) {
-      window.alert('模型组名称不能为空')
+      window.alert('名称不能为空')
       return
     }
     if (Object.prototype.hasOwnProperty.call(groups, trimmed)) {
-      window.alert('模型组名称已存在')
+      window.alert('名称已存在')
       return
     }
     const draft = { ...groupDraftFromRaw(name, raw), name: trimmed }
     await createModelGroup(groupPayload(draft))
-    await afterMutation('模型组已复制')
+    await afterMutation('自定义模型已复制')
   }
+
+  // ==================== 卡片渲染 ====================
 
   const renderRouteCard = (raw: Record<string, unknown>, index: number) => {
     const draft = routeDraftFromRaw(raw)
@@ -642,14 +588,14 @@ export function ModelRouting() {
         </div>
         <div style={{ display: 'grid', gap: '12px', marginBottom: '16px' }}>
           <TextLine label="API Key 范围" value={apiKeySummary(raw)} />
-          <TextLine label="Provider / Account" value={routeProviderSummary(raw)} />
+          <TextLine label="渠道 / 账号" value={routeProviderSummary(raw)} />
           <TextLine label="选择策略" value={STRATEGY_LABELS[draft.selection_strategy] || draft.selection_strategy} />
         </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-          <button type="button" onClick={() => openRoute(raw)} style={btnTiny}>详情</button>
-          <button type="button" onClick={() => void toggleRoute(raw)} disabled={saving} style={btnTiny}>{draft.enabled ? '禁用' : '启用'}</button>
-          <button type="button" onClick={() => void removeRoute(raw)} style={btnDanger}>删除</button>
-        </div>
+        <Space wrap size={4}>
+          <button style={iconBtnStyle} onClick={() => openRoute(raw)}><EditOutlined /> 详情</button>
+          <button style={iconBtnStyle} onClick={() => void toggleRoute(raw)} disabled={saving}>{draft.enabled ? <><StopOutlined /> 禁用</> : <><CheckCircleOutlined /> 启用</>}</button>
+          <button style={{ ...iconBtnStyle, color: 'var(--red)' }} onClick={() => void removeRoute(raw)}><DeleteOutlined /> 删除</button>
+        </Space>
       </article>
     )
   }
@@ -663,7 +609,7 @@ export function ModelRouting() {
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', marginBottom: '16px' }}>
           <div>
             <h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '18px' }}>{title}</h3>
-            <div style={{ marginTop: '5px', fontSize: '12px', color: 'var(--text2)' }}>组名：{name}</div>
+            <div style={{ marginTop: '5px', fontSize: '12px', color: 'var(--text2)' }}>自定义模型 ID：{name}</div>
           </div>
           {statusBadge(draft.enabled)}
         </div>
@@ -672,226 +618,250 @@ export function ModelRouting() {
           <TextLine label="模型列表" value={modelSummary} />
           <TextLine label="渠道过滤" value={providerFilterSummary(raw)} />
           <TextLine label="API Key 范围" value={apiKeySummary(raw)} />
-          <TextLine label="备用模型组" value={draft.backup_model_group || '无（主组全部不可用时直接报错）'} />
+          <TextLine label="备用自定义模型" value={draft.backup_model_group || '无（主组全部不可用时直接报错）'} />
         </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-          <button type="button" onClick={() => openGroup(name, raw)} style={btnTiny}>详情</button>
-          <button type="button" onClick={() => void copyGroup(name, raw)} style={btnTiny}>复制</button>
-          <button type="button" onClick={() => void toggleGroup(name, raw)} disabled={saving} style={btnTiny}>{draft.enabled ? '禁用' : '启用'}</button>
-          <button type="button" onClick={() => void removeGroup(name)} style={btnDanger}>删除</button>
-        </div>
+        <Space wrap size={4}>
+          <button style={iconBtnStyle} onClick={() => openGroup(name, raw)}><EditOutlined /> 详情</button>
+          <button style={iconBtnStyle} onClick={() => void copyGroup(name, raw)}><CopyOutlined /> 复制</button>
+          <button style={iconBtnStyle} onClick={() => void toggleGroup(name, raw)} disabled={saving}>{draft.enabled ? <><StopOutlined /> 禁用</> : <><CheckCircleOutlined /> 启用</>}</button>
+          <button style={{ ...iconBtnStyle, color: 'var(--red)' }} onClick={() => void removeGroup(name)}><DeleteOutlined /> 删除</button>
+        </Space>
       </article>
     )
   }
+
+  // ==================== 专线详情弹框 ====================
 
   const renderRouteModal = () => {
     if (!routeModal) return null
     const draft = routeModal.draft
     return (
-      <ModalShell title={routeModal.mode === 'create' ? '新增线路' : '线路详情'} error={modalError} saving={saving} onClose={() => setRouteModal(null)} onSave={() => void saveRoute()}>
+      <ModalShell title={routeModal.mode === 'create' ? '新增专线' : '专线详情'} error={modalError} saving={saving} onClose={() => setRouteModal(null)} onSave={() => void saveRoute()}>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-          <Field label="model">
-            <input list="route-model-options" value={draft.model} onChange={(event) => setRouteDraft((current) => ({ ...current, model: event.target.value }))} style={inputStyle} />
-            <datalist id="route-model-options">{modelOptions.map((model) => <option key={model} value={model} />)}</datalist>
+          <Field label="模型">
+            <Select
+              showSearch
+              value={draft.model || undefined}
+              onChange={(value) => setRouteDraft((current) => ({ ...current, model: value }))}
+              placeholder="选择或输入模型 ID"
+              options={modelOptions.map((m) => ({ value: m, label: m }))}
+            />
           </Field>
-          <Field label="remark">
-            <input value={draft.remark} onChange={(event) => setRouteDraft((current) => ({ ...current, remark: event.target.value }))} style={inputStyle} />
+          <Field label="备注">
+            <Input value={draft.remark} onChange={(event) => setRouteDraft((current) => ({ ...current, remark: event.target.value }))} />
           </Field>
-          <Field label="selection_strategy">
+          <Field label="选择策略">
             <StrategySelect value={draft.selection_strategy} onChange={(value) => setRouteDraft((current) => ({ ...current, selection_strategy: value }))} />
           </Field>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '18px' }}>
-          <CheckboxField label="enabled" checked={draft.enabled} onChange={(checked) => setRouteDraft((current) => ({ ...current, enabled: checked }))} />
-          <CheckboxField label="use_all_api_keys" checked={draft.use_all_api_keys} onChange={(checked) => setRouteDraft((current) => ({ ...current, use_all_api_keys: checked }))} />
+          <CheckboxField label="启用" checked={draft.enabled} onChange={(checked) => setRouteDraft((current) => ({ ...current, enabled: checked }))} />
+          <CheckboxField label="使用所有 API Key" checked={draft.use_all_api_keys} onChange={(checked) => setRouteDraft((current) => ({ ...current, use_all_api_keys: checked }))} />
         </div>
         {!draft.use_all_api_keys && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-            <Field label="selected API key IDs">
-              <input value={draft.api_key_ids} onChange={(event) => setRouteDraft((current) => ({ ...current, api_key_ids: event.target.value }))} placeholder="1, 2, 3" style={inputStyle} />
-            </Field>
-            <Field label="selected API key names">
-              <input value={draft.api_key_names} onChange={(event) => setRouteDraft((current) => ({ ...current, api_key_names: event.target.value }))} placeholder="default, team-a" style={inputStyle} />
-            </Field>
-          </div>
-        )}
-        {apiKeys.length > 0 && (
-          <InfoList layout="horizontal" items={apiKeys.map((key) => ({ label: key.name || `Key #${key.id}`, value: key.label || (key.disabled ? '已禁用' : '可用'), tone: key.disabled ? 'red' : 'green' }))} />
+          <Field label="指定 API Key">
+            <Select
+              mode="multiple"
+              showSearch
+              value={draft.api_key_ids.map((id) => String(id))}
+              onChange={(values) => setRouteDraft((current) => ({ ...current, api_key_ids: values.map(Number).filter(Number.isFinite) }))}
+              placeholder="搜索选择 API Key"
+              optionFilterProp="label"
+              options={apiKeys.map((key) => ({ value: String(key.id), label: `${key.name || `Key #${key.id}`}${key.disabled ? '（已禁用）' : ''}` }))}
+              style={{ width: '100%' }}
+            />
+          </Field>
         )}
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-            <h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '15px' }}>entries</h3>
-            <button type="button" onClick={() => setRouteDraft((current) => ({ ...current, entries: [...current.entries, { provider: '', account: '', weight: 1, priority: 0 }] }))} style={btnTiny}>添加条目</button>
+            <h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '15px' }}>渠道条目</h3>
+            <Button size="small" onClick={() => setRouteDraft((current) => ({ ...current, entries: [...current.entries, { provider: '', accounts: [], weight: 1, priority: 0 }] }))}>添加条目</Button>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {draft.entries.map((entry, index) => (
-              <div key={index} style={{ display: 'grid', gridTemplateColumns: 'minmax(160px, 1.4fr) minmax(140px, 1fr) 90px 90px auto', gap: '8px', alignItems: 'center' }}>
-                <select value={entry.provider} onChange={(event) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, provider: event.target.value } : item) }))} style={selectStyle}>
-                  <option value="">选择渠道</option>
-                  {providers.map((provider) => <option key={provider.name} value={provider.name}>{provider.remark || provider.name}</option>)}
-                </select>
-                <input value={entry.account} onChange={(event) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, account: event.target.value } : item) }))} placeholder="account" style={inputStyle} />
-                <input type="number" value={entry.weight} onChange={(event) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, weight: Number(event.target.value) } : item) }))} style={inputStyle} />
-                <input type="number" value={entry.priority} onChange={(event) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, priority: Number(event.target.value) } : item) }))} style={inputStyle} />
-                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
-                  <button type="button" onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, index - 1) }))} style={btnTiny}>上移</button>
-                  <button type="button" onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, index + 1) }))} style={btnTiny}>下移</button>
-                  <button type="button" onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, 0) }))} style={btnTiny}>置顶</button>
-                  <button type="button" onClick={() => setRouteDraft((current) => ({ ...current, entries: current.entries.filter((_, itemIndex) => itemIndex !== index) }))} style={btnDanger}>删除</button>
-                </div>
+          <div style={{ maxHeight: '280px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: '6px', padding: '8px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {/* 表头 */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(120px, 1.2fr) minmax(120px, 1.5fr) 80px 80px 100px', gap: '8px', alignItems: 'center', padding: '0 4px', fontSize: '12px', color: 'var(--text2)', fontWeight: 600 }}>
+                <span>渠道</span>
+                <span>账号</span>
+                <span>权重</span>
+                <span>优先级</span>
+                <span>操作</span>
               </div>
-            ))}
+              {draft.entries.map((entry, index) => (
+                <div key={index} style={{ display: 'grid', gridTemplateColumns: 'minmax(120px, 1.2fr) minmax(120px, 1.5fr) 80px 80px 100px', gap: '8px', alignItems: 'center' }}>
+                  <Select
+                    value={entry.provider || undefined}
+                    placeholder="选择渠道"
+                    onChange={(value) => setRouteDraft((current) => ({
+                      ...current,
+                      entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, provider: value, accounts: [] } : item),
+                    }))}
+                    options={providerOptions}
+                  />
+                  <Select
+                    mode="multiple"
+                    showSearch
+                    value={entry.accounts}
+                    onChange={(values) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, accounts: values } : item) }))}
+                    placeholder={entry.provider ? '选择账号' : '先选渠道'}
+                    disabled={!entry.provider}
+                    options={(providerAccountsMap[entry.provider] ?? []).map((a) => ({ value: a, label: a }))}
+                    style={{ width: '100%' }}
+                    maxTagCount={2}
+                  />
+                  <InputNumber style={{ width: '100%' }} value={entry.weight} onChange={(value) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, weight: Number(value || 0) } : item) }))} />
+                  <InputNumber style={{ width: '100%' }} value={entry.priority} onChange={(value) => setRouteDraft((current) => ({ ...current, entries: current.entries.map((item, itemIndex) => itemIndex === index ? { ...item, priority: Number(value || 0) } : item) }))} />
+                  <Space size={2}>
+                    <Tooltip title="上移"><Button size="small" type="text" icon={<ArrowUpOutlined />} onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, index - 1) }))} /></Tooltip>
+                    <Tooltip title="下移"><Button size="small" type="text" icon={<ArrowDownOutlined />} onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, index + 1) }))} /></Tooltip>
+                    <Tooltip title="置顶"><Button size="small" type="text" icon={<VerticalAlignTopOutlined />} onClick={() => setRouteDraft((current) => ({ ...current, entries: moveItem(current.entries, index, 0) }))} /></Tooltip>
+                    <Tooltip title="删除"><Button size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => setRouteDraft((current) => ({ ...current, entries: current.entries.filter((_, itemIndex) => itemIndex !== index) }))} /></Tooltip>
+                  </Space>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </ModalShell>
     )
   }
+
+  // ==================== 自定义模型详情弹框 ====================
 
   const renderGroupModal = () => {
     if (!groupModal) return null
     const draft = groupModal.draft
     return (
-      <ModalShell title={groupModal.mode === 'create' ? '新增模型组' : '模型组详情'} error={modalError} saving={saving} onClose={() => setGroupModal(null)} onSave={() => void saveGroup()}>
+      <ModalShell title={groupModal.mode === 'create' ? '新增自定义模型' : '自定义模型详情'} error={modalError} saving={saving} onClose={() => setGroupModal(null)} onSave={() => void saveGroup()}>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-          <Field label="name">
-            <input value={draft.name} readOnly={groupModal.mode === 'edit'} onChange={(event) => setGroupDraft((current) => ({ ...current, name: event.target.value }))} style={{ ...inputStyle, opacity: groupModal.mode === 'edit' ? 0.72 : 1 }} />
+          <Field label="自定义模型 ID">
+            <Input value={draft.name} readOnly={groupModal.mode === 'edit'} onChange={(event) => setGroupDraft((current) => ({ ...current, name: event.target.value }))} />
           </Field>
-          <Field label="remark">
-            <input value={draft.remark} onChange={(event) => setGroupDraft((current) => ({ ...current, remark: event.target.value }))} style={inputStyle} />
+          <Field label="备注">
+            <Input value={draft.remark} onChange={(event) => setGroupDraft((current) => ({ ...current, remark: event.target.value }))} />
           </Field>
-          <Field label="selection_strategy">
+          <Field label="选择策略">
             <StrategySelect value={draft.selection_strategy} onChange={(value) => setGroupDraft((current) => ({ ...current, selection_strategy: value }))} />
           </Field>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '18px' }}>
-          <CheckboxField label="enabled" checked={draft.enabled} onChange={(checked) => setGroupDraft((current) => ({ ...current, enabled: checked }))} />
-          <CheckboxField label="hidden_in_admin" checked={draft.hidden_in_admin} onChange={(checked) => setGroupDraft((current) => ({ ...current, hidden_in_admin: checked }))} />
-          <CheckboxField label="extra_cache" checked={draft.extra_cache} onChange={(checked) => setGroupDraft((current) => ({ ...current, extra_cache: checked }))} />
-          <CheckboxField label="use_all_api_keys" checked={draft.use_all_api_keys} onChange={(checked) => setGroupDraft((current) => ({ ...current, use_all_api_keys: checked }))} />
+          <CheckboxField label="启用" checked={draft.enabled} onChange={(checked) => setGroupDraft((current) => ({ ...current, enabled: checked }))} />
+          <CheckboxField label="在管理端隐藏" checked={draft.hidden_in_admin} onChange={(checked) => setGroupDraft((current) => ({ ...current, hidden_in_admin: checked }))} />
+          <CheckboxField label="额外缓存" checked={draft.extra_cache} onChange={(checked) => setGroupDraft((current) => ({ ...current, extra_cache: checked }))} />
+          <CheckboxField label="使用所有 API Key" checked={draft.use_all_api_keys} onChange={(checked) => setGroupDraft((current) => ({ ...current, use_all_api_keys: checked }))} />
         </div>
         {!draft.use_all_api_keys && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-            <Field label="selected API key IDs">
-              <input value={draft.api_key_ids} onChange={(event) => setGroupDraft((current) => ({ ...current, api_key_ids: event.target.value }))} placeholder="1, 2, 3" style={inputStyle} />
-            </Field>
-            <Field label="selected API key names">
-              <input value={draft.api_key_names} onChange={(event) => setGroupDraft((current) => ({ ...current, api_key_names: event.target.value }))} placeholder="default, team-a" style={inputStyle} />
-            </Field>
-          </div>
-        )}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-          <Field label="provider_whitelist">
-            <input value={draft.provider_whitelist} onChange={(event) => setGroupDraft((current) => ({ ...current, provider_whitelist: event.target.value }))} placeholder="provider-a, provider-b" style={inputStyle} />
-          </Field>
-          <Field label="provider_blacklist">
-            <input value={draft.provider_blacklist} onChange={(event) => setGroupDraft((current) => ({ ...current, provider_blacklist: event.target.value }))} placeholder="provider-c" style={inputStyle} />
-          </Field>
-          <Field label="backup_model_group（备用主组）">
-            <input
-              list="group-backup-options"
-              value={draft.backup_model_group}
-              onChange={(event) => setGroupDraft((current) => ({ ...current, backup_model_group: event.target.value }))}
-              placeholder="可不填；主组全部不可用时回退到此模型组"
-              style={inputStyle}
+          <Field label="指定 API Key">
+            <Select
+              mode="multiple"
+              showSearch
+              value={draft.api_key_ids.map((id) => String(id))}
+              onChange={(values) => setGroupDraft((current) => ({ ...current, api_key_ids: values.map(Number).filter(Number.isFinite) }))}
+              placeholder="搜索选择 API Key"
+              optionFilterProp="label"
+              options={apiKeys.map((key) => ({ value: String(key.id), label: `${key.name || `Key #${key.id}`}${key.disabled ? '（已禁用）' : ''}` }))}
+              style={{ width: '100%' }}
             />
+          </Field>
+        )}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '14px' }}>
+          <Field label="渠道白名单">
+            <Select
+              mode="multiple"
+              value={draft.provider_whitelist}
+              onChange={(values) => setGroupDraft((current) => ({ ...current, provider_whitelist: values }))}
+              placeholder="不限制（留空）"
+              options={providerOptions}
+              style={{ width: '100%' }}
+            />
+          </Field>
+          <Field label="渠道黑名单">
+            <Select
+              mode="multiple"
+              value={draft.provider_blacklist}
+              onChange={(values) => setGroupDraft((current) => ({ ...current, provider_blacklist: values }))}
+              placeholder="不限制（留空）"
+              options={providerOptions}
+              style={{ width: '100%' }}
+            />
+          </Field>
+          <Field label="备用自定义模型">
+            <Select
+              showSearch
+              allowClear
+              value={draft.backup_model_group || undefined}
+              onChange={(value) => setGroupDraft((current) => ({ ...current, backup_model_group: value ?? '' }))}
+              placeholder="无（主组全部不可用时直接报错）"
+              options={groupOptions.map((name) => ({ value: name, label: name }))}
+              style={{ width: '100%' }}
+            />
+          </Field>
+          <Field label="返回模型名">
+            <Input value={draft.response_model} onChange={(event) => setGroupDraft((current) => ({ ...current, response_model: event.target.value }))} placeholder="留空 = 自定义模型名" />
           </Field>
         </div>
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-            <h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '15px' }}>models</h3>
-            <button type="button" onClick={() => setGroupDraft((current) => ({ ...current, models: [...current.models, ''] }))} style={btnTiny}>添加模型</button>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {draft.models.map((model, index) => (
-              <div key={index} style={{ display: 'grid', gridTemplateColumns: 'minmax(220px, 1fr) auto', gap: '8px', alignItems: 'center' }}>
-                <input list="group-model-options" value={model} onChange={(event) => setGroupDraft((current) => ({ ...current, models: current.models.map((item, itemIndex) => itemIndex === index ? event.target.value : item) }))} style={inputStyle} />
-                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
-                  <button type="button" onClick={() => setGroupDraft((current) => ({ ...current, models: moveItem(current.models, index, index - 1) }))} style={btnTiny}>上移</button>
-                  <button type="button" onClick={() => setGroupDraft((current) => ({ ...current, models: moveItem(current.models, index, index + 1) }))} style={btnTiny}>下移</button>
-                  <button type="button" onClick={() => setGroupDraft((current) => ({ ...current, models: moveItem(current.models, index, 0) }))} style={btnTiny}>置顶</button>
-                  <button type="button" onClick={() => setGroupDraft((current) => ({ ...current, models: current.models.filter((_, itemIndex) => itemIndex !== index) }))} style={btnDanger}>删除</button>
-                </div>
-              </div>
-            ))}
-            <datalist id="group-model-options">{modelOptions.map((model) => <option key={model} value={model} />)}</datalist>
-            <datalist id="group-backup-options">{groupOptions.map((group) => <option key={group} value={group} />)}</datalist>
-          </div>
+          <Field label="选择模型">
+            <Select
+              mode="multiple"
+              showSearch
+              value={draft.models}
+              onChange={(values) => setGroupDraft((current) => ({ ...current, models: values }))}
+              placeholder="从列表选择或输入模型 ID"
+              options={modelOptions.map((m) => ({ value: m, label: m }))}
+              style={{ width: '100%' }}
+            />
+          </Field>
         </div>
       </ModalShell>
     )
   }
 
+  // ==================== 页面渲染 ====================
+
   return (
     <>
       <AdminPage
-        title="模型路由"
-        description="以卡片管理每条线路和每个模型组；保存、启停、删除都只作用于当前项。"
+        title="自定义模型/模型线路"
+        description="以卡片管理自定义模型和专线；保存、启停、删除都只作用于当前项。"
         actions={
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <button type="button" onClick={() => openRoute()} disabled={fallback} style={{ ...btnPrimary, opacity: fallback ? 0.6 : 1 }}>新增线路</button>
-            <button type="button" onClick={() => openGroup()} disabled={fallback} style={{ ...btnPrimary, opacity: fallback ? 0.6 : 1 }}>新增模型组</button>
-            <button type="button" onClick={() => void loadData()} disabled={loading} style={btnSecondary}>{loading ? '刷新中...' : '刷新'}</button>
-          </div>
+          <Space wrap>
+            <Button type="primary" onClick={() => openRoute()} disabled={fallback}>新增专线</Button>
+            <Button type="primary" onClick={() => openGroup()} disabled={fallback}>新增自定义模型</Button>
+            <Button onClick={() => void loadData()} disabled={loading}>{loading ? '刷新中...' : '刷新'}</Button>
+          </Space>
         }
       >
         {fallback && (
-          <div style={{ padding: '12px 16px', background: 'var(--tint)', border: '1px solid var(--blue)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--blue)' }}>
-            模型路由接口暂不可用，当前展示渠道-模型映射数据（降级模式）
-          </div>
+          <Alert type="info" showIcon message="模型路由接口暂不可用，当前展示降级数据" />
         )}
 
-        <StatGrid columns={4}>
-          <StatCard label="路由规则数" value={routes.length} tone="blue" />
-          <StatCard label="模型组数" value={groupEntries.length} tone="default" />
-          <StatCard label="启用模型组" value={groupEntries.filter(({ group }) => boolValue(group.enabled, true)).length} tone="green" />
-          <StatCard label="可用渠道数" value={providers.length} tone="yellow" />
+        <StatGrid columns={3}>
+          <StatCard label="专线数" value={routes.length} tone="blue" />
+          <StatCard label="自定义模型数" value={groupEntries.length} tone="default" />
+          <StatCard label="启用的自定义模型" value={groupEntries.filter(({ group }) => boolValue(group.enabled, true)).length} tone="green" />
         </StatGrid>
 
         {loading && !data ? (
           <SectionCard title="加载中" description="正在获取模型路由数据...">
-            <div style={{ padding: '24px 0', color: 'var(--text2)' }}>正在加载模型路由数据...</div>
+            <Empty description="正在加载模型路由数据..." />
           </SectionCard>
         ) : error && !data ? (
           <SectionCard title="加载失败" description="无法获取模型路由数据">
-            <div style={{ padding: '24px 0', color: 'var(--red)' }}>
-              <div style={{ marginBottom: '12px' }}>{error}</div>
-              <button type="button" onClick={() => void loadData()} style={btnSecondary}>重试</button>
-            </div>
+            <Alert type="error" showIcon message={error} action={<Button onClick={() => void loadData()}>重试</Button>} />
           </SectionCard>
         ) : !data ? (
           <SectionCard title="暂无数据">
-            <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无模型路由数据</div>
+            <Empty description="暂无模型路由数据" />
           </SectionCard>
         ) : (
           <>
-            <SectionCard title="模型组" description="每个模型组独立编辑、复制、启停和删除" toolbar={<span style={{ fontSize: '12px', color: 'var(--text2)' }}>共 {groupEntries.length} 个组</span>}>
-              {groupEntries.length ? <div style={gridStyle}>{groupEntries.map(({ name, group }) => renderGroupCard(name, group))}</div> : <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无模型组，点击“新增模型组”创建。</div>}
+            <SectionCard title="自定义模型" description="每个自定义模型独立编辑、复制、启停和删除" toolbar={<span style={{ fontSize: '12px', color: 'var(--text2)' }}>共 {groupEntries.length} 个</span>}>
+              {groupEntries.length ? <div style={gridStyle}>{groupEntries.map(({ name, group }) => renderGroupCard(name, group))}</div> : <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无自定义模型，点击"新增自定义模型"创建。</div>}
             </SectionCard>
 
-            <SectionCard title="路由规则" description="模型到渠道的显式路由映射；每张卡片单独保存" toolbar={<span style={{ fontSize: '12px', color: 'var(--text2)' }}>共 {routes.length} 条规则</span>}>
-              {routes.length ? <div style={gridStyle}>{routes.map((route, index) => renderRouteCard(route, index))}</div> : <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无路由规则，点击“新增线路”创建。</div>}
-            </SectionCard>
-
-            <SectionCard title="渠道-模型映射" description="各渠道支持的模型列表" toolbar={<span style={{ fontSize: '12px', color: 'var(--text2)' }}>共 {providers.length} 个渠道</span>}>
-              {providers.length ? (
-                <div style={gridStyle}>
-                  {providers.map((provider: ModelRouteProvider) => (
-                    <article key={provider.name} style={cardStyle}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', marginBottom: '12px' }}>
-                        <div>
-                          <h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '16px' }}>{provider.remark || provider.name}</h3>
-                          <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--text2)' }}>{provider.name}</div>
-                        </div>
-                        {statusBadge(provider.enabled)}
-                      </div>
-                      <TextLine label="账号数" value={String(provider.accounts.length)} />
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '12px' }}>
-                        {provider.models.length ? provider.models.map((model) => <span key={model} style={{ padding: '2px 8px', fontSize: '12px', background: 'var(--surface2)', border: '1px solid var(--border)', borderRadius: '999px' }}>{model}</span>) : <span style={{ color: 'var(--text2)' }}>暂无模型</span>}
-                      </div>
-                    </article>
-                  ))}
-                </div>
-              ) : <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无渠道数据</div>}
+            <SectionCard title="专线" description="模型到渠道的显式路由映射；每张卡片单独保存" toolbar={<span style={{ fontSize: '12px', color: 'var(--text2)' }}>共 {routes.length} 条</span>}>
+              {routes.length ? <div style={gridStyle}>{routes.map((route, index) => renderRouteCard(route, index))}</div> : <div style={{ padding: '24px 0', color: 'var(--text2)' }}>暂无专线，点击"新增专线"创建。</div>}
             </SectionCard>
           </>
         )}
@@ -899,7 +869,6 @@ export function ModelRouting() {
 
       {renderRouteModal()}
       {renderGroupModal()}
-      {toast && <div style={toastStyle}>{toast}</div>}
     </>
   )
 }

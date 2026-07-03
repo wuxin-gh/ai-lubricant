@@ -7,6 +7,42 @@ class EdgeOneAIProvider(CustomProvider):
     PROVIDER_NAME = "edgeone-ai"
     SUPPORTS_MULTI_MESSAGES = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        schema = super().account_schema()
+        schema.update({
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "EdgeOne AI",
+            "add_guidance": "填写 EdgeOne 二级域名和实际模型名；该渠道通常不需要 API Key。",
+            "metadata_badges": ["name", "model_name"],
+        })
+        schema["fields"] = [
+            {
+                "key": "name",
+                "label": "二级域名 name",
+                "type": "text",
+                "required": True,
+                "placeholder": "edgeone.dev 前的二级域名",
+                "section": "渠道字段",
+            },
+            {
+                "key": "model_name",
+                "label": "模型名 model_name",
+                "type": "text",
+                "required": True,
+                "placeholder": "deepseek-v4-flash",
+                "section": "渠道字段",
+            },
+            {
+                "key": "password",
+                "label": "密码 / API Key（可空）",
+                "type": "password",
+                "secret": True,
+                "section": "基础信息",
+            },
+        ]
+        return schema
+
     def __init__(self, username: str, password: str = "", proxy: str = None, **kwargs):
         edgeone_name = (kwargs.get("name") or username or "").strip().strip(".")
         model_name = (kwargs.get("model_name") or "").strip()

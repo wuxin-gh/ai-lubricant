@@ -1,188 +1,296 @@
 import { useState } from 'react'
-import type { McpService, CreateMcpPayload, UpdateMcpPayload } from '../../api/mcp'
+import {
+  Alert,
+  Col,
+  Form,
+  Input,
+  Modal,
+  Row,
+  Select,
+  Switch,
+  message,
+} from 'antd'
+import type { CreateMcpPayload, McpService, UpdateMcpPayload } from '../../api/mcp'
 
 interface Props {
   service: McpService | null
   template?: McpService | null
+  open?: boolean
   onClose: () => void
   onSave: (payload: CreateMcpPayload | UpdateMcpPayload, isEdit: boolean) => Promise<void>
 }
 
-export function McpServiceDialog({ service, template, onClose, onSave }: Props) {
+const CATEGORY_OPTIONS = [
+  { value: 'browser', label: '浏览器' },
+  { value: 'search', label: '搜索' },
+  { value: 'file', label: '文件' },
+  { value: 'code', label: '代码' },
+  { value: 'media', label: '媒体' },
+  { value: 'custom', label: '自定义' },
+]
+
+const TRANSPORT_OPTIONS = [
+  { value: 'stdio', label: 'stdio' },
+  { value: 'streamable-http', label: 'streamable-http' },
+]
+
+export function McpServiceDialog({ service, template, open, onClose, onSave }: Props) {
   const draft = service || template || null
+  const isOpen = open ?? (!!service || !!template)
   const isEdit = !!service
   const isTemplateInstall = !service && !!template
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const [form] = Form.useForm()
+  const [errorText, setErrorText] = useState<string | null>(null)
 
-  const [name, setName] = useState(draft?.name || '')
-  const [displayName, setDisplayName] = useState(draft?.display_name || '')
-  const [description, setDescription] = useState(draft?.description || '')
-  const [category, setCategory] = useState(draft?.category || 'custom')
-  const [transport, setTransport] = useState(draft?.transport || 'stdio')
-  const [command, setCommand] = useState(draft?.command || '')
-  const [url, setUrl] = useState(draft?.url || '')
-  const [version, setVersion] = useState(draft?.version || '')
-  const [author, setAuthor] = useState(draft?.author || '')
-  const [docsUrl, setDocsUrl] = useState(draft?.docs_url || '')
-  const [installCommand, setInstallCommand] = useState(draft?.install_command || '')
-  const [envText, setEnvText] = useState(JSON.stringify(draft?.env_template || {}, null, 2))
-  const [enabled, setEnabled] = useState(service?.enabled ?? true)
+  const title = isEdit
+    ? '编辑 MCP 服务'
+    : isTemplateInstall
+      ? `从市场安装：${template?.display_name || template?.name}`
+      : '注册自定义 MCP 服务'
 
-  const handleSave = async () => {
-    if (!isEdit && !name.trim()) { setError('名称不能为空'); return }
-    if (transport === 'stdio' && !command.trim()) { setError('stdio 模式需要填写启动命令'); return }
-    if (transport === 'streamable-http' && !url.trim()) { setError('streamable-http 模式需要填写 URL'); return }
-
-    let envTemplate: Record<string, string> = {}
+  const handleOk = async () => {
+    setErrorText(null)
+    let values: Record<string, unknown>
     try {
-      envTemplate = envText.trim() ? JSON.parse(envText) : {}
+      values = await form.validateFields()
     } catch {
-      setError('环境变量模板必须是合法 JSON，例如 {"GITHUB_TOKEN":"xxx"}')
       return
     }
 
-    setSaving(true)
-    setError('')
-    try {
-      const payload: CreateMcpPayload | UpdateMcpPayload = {
-        display_name: displayName || name,
-        description, category, transport, version, author,
-        docs_url: docsUrl, install_command: installCommand,
-        env_template: envTemplate,
-        source: isTemplateInstall ? template?.source || 'catalog' : draft?.source || undefined,
-        template: false,
-        enabled,
-      }
-      if (transport === 'stdio') payload.command = command
-      if (transport === 'streamable-http') payload.url = url
-      if (!isEdit) payload.name = name.trim()
-      await onSave(payload, isEdit)
-      onClose()
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || e?.message || '保存失败')
+    const name = String(values.name || '').trim()
+    if (!isEdit && !name) {
+      setErrorText('名称不能为空')
+      return
     }
-    setSaving(false)
+    const transport = String(values.transport || 'stdio')
+    if (transport === 'stdio' && !String(values.command || '').trim()) {
+      setErrorText('stdio 模式需要填写启动命令')
+      return
+    }
+    if (transport === 'streamable-http' && !String(values.url || '').trim()) {
+      setErrorText('streamable-http 模式需要填写 URL')
+      return
+    }
+
+    const envTemplate: Record<string, string> = {}
+
+    setSaving(true)
+    try {
+      if (isEdit) {
+        const payload: UpdateMcpPayload = {
+          display_name: (values.display_name as string) || service?.display_name || service?.name || '',
+          description: (values.description as string) || '',
+          category: values.category as string,
+          transport,
+          version: (values.version as string) || '',
+          author: (values.author as string) || '',
+          docs_url: (values.docs_url as string) || '',
+          env_template: envTemplate,
+          source: draft?.source || undefined,
+          template: false,
+          enabled: !!values.enabled,
+        }
+        if (transport === 'stdio') payload.command = (values.command as string) || ''
+        if (transport === 'streamable-http') payload.url = (values.url as string) || ''
+        await onSave(payload, isEdit)
+      } else {
+        const payload: CreateMcpPayload = {
+          name,
+          display_name: (values.display_name as string) || name,
+          description: (values.description as string) || '',
+          category: values.category as string,
+          transport,
+          version: (values.version as string) || '',
+          author: (values.author as string) || '',
+          docs_url: (values.docs_url as string) || '',
+          env_template: envTemplate,
+          source: isTemplateInstall ? template?.source || 'catalog' : draft?.source || undefined,
+          template: false,
+          enabled: !!values.enabled,
+        }
+        if (transport === 'stdio') payload.command = (values.command as string) || ''
+        if (transport === 'streamable-http') payload.url = (values.url as string) || ''
+        await onSave(payload, isEdit)
+      }
+      message.success(isEdit ? '保存成功' : '安装成功')
+      onClose()
+    } catch (err: unknown) {
+      const anyErr = err as { response?: { data?: { detail?: string } }; message?: string }
+      setErrorText(anyErr?.response?.data?.detail || anyErr?.message || '保存失败')
+    } finally {
+      setSaving(false)
+    }
   }
 
-  const title = isEdit ? '编辑 MCP 服务' : isTemplateInstall ? `从市场安装：${template?.display_name || template?.name}` : '注册自定义 MCP 服务'
-
   return (
-    <div style={overlay} onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div style={dialog}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-          <h2 style={{ margin: 0, fontSize: 18, color: '#e2e8f0' }}>{title}</h2>
-          <button onClick={onClose} style={{ background: 'none', border: 'none', color: '#94a3b8', fontSize: 20, cursor: 'pointer' }}>x</button>
-        </div>
+    <Modal
+      title={title}
+      open={isOpen}
+      onCancel={onClose}
+      onOk={handleOk}
+      confirmLoading={saving}
+      okText={isEdit ? '保存' : isTemplateInstall ? '安装' : '注册'}
+      cancelText="取消"
+      maskClosable={!saving}
+      width={720}
+      destroyOnClose
+    >
+      {isTemplateInstall ? (
+        <Alert
+          type="info"
+          showIcon
+          message="市场模板只会预填命令、文档和环境变量占位。安装后会成为你的自定义 MCP 服务，不会覆盖系统内置项。"
+          style={{ marginBottom: 16 }}
+        />
+      ) : null}
 
-        {isTemplateInstall && <div style={hintBox}>市场模板只会预填命令、文档和环境变量占位。安装后会成为你的自定义 MCP 服务，不会覆盖系统内置项。</div>}
-        {error && <div style={{ color: '#ef4444', fontSize: 13, marginBottom: 12 }}>{error}</div>}
+      {errorText ? (
+        <Alert
+          type="error"
+          showIcon
+          message={errorText}
+          style={{ marginBottom: 16 }}
+        />
+      ) : null}
 
-        <div style={formGrid}>
-          {!isEdit && (
-            <Field label="名称 *">
-              <input value={name} onChange={e => setName(e.target.value)} style={input} placeholder="my-mcp" />
-            </Field>
-          )}
-          <Field label="显示名">
-            <input value={displayName} onChange={e => setDisplayName(e.target.value)} style={input} placeholder="我的 MCP" />
-          </Field>
-          <Field label="分类">
-            <select value={category} onChange={e => setCategory(e.target.value)} style={input}>
-              {['browser', 'search', 'file', 'code', 'media', 'custom'].map(c => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </Field>
-          <Field label="传输方式">
-            <select value={transport} onChange={e => setTransport(e.target.value)} style={input}>
-              <option value="stdio">stdio</option>
-              <option value="streamable-http">streamable-http</option>
-            </select>
-          </Field>
-          {transport === 'stdio' && (
-            <Field label="启动命令 *" fullWidth hint="如：uvx cdp-bridge@latest 或 npx -y @modelcontextprotocol/server-github">
-              <input value={command} onChange={e => setCommand(e.target.value)} style={input} />
-            </Field>
-          )}
-          {transport === 'streamable-http' && (
-            <Field label="服务 URL *" fullWidth>
-              <input value={url} onChange={e => setUrl(e.target.value)} style={input} placeholder="http://localhost:8000/mcp" />
-            </Field>
-          )}
-          <Field label="版本">
-            <input value={version} onChange={e => setVersion(e.target.value)} style={input} placeholder="1.0.0" />
-          </Field>
-          <Field label="作者">
-            <input value={author} onChange={e => setAuthor(e.target.value)} style={input} />
-          </Field>
-          <Field label="描述" fullWidth>
-            <textarea value={description} onChange={e => setDescription(e.target.value)} style={{ ...input, minHeight: 70, resize: 'vertical' } as any} />
-          </Field>
-          <Field label="环境变量/参数模板" fullWidth hint="JSON 对象。市场模板里的 <your-xxx> 需要改成真实值。">
-            <textarea value={envText} onChange={e => setEnvText(e.target.value)} style={{ ...input, minHeight: 92, resize: 'vertical', fontFamily: 'monospace' } as any} />
-          </Field>
-          <Field label="文档 URL" fullWidth>
-            <input value={docsUrl} onChange={e => setDocsUrl(e.target.value)} style={input} placeholder="https://..." />
-          </Field>
-          <Field label="安装命令" fullWidth hint="如：pip install xxx / uvx xxx@latest / npx -y xxx">
-            <input value={installCommand} onChange={e => setInstallCommand(e.target.value)} style={input} />
-          </Field>
-          <Field label="">
-            <label style={checkboxLabel}>
-              <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
-              安装后启用此服务
-            </label>
-          </Field>
-        </div>
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={{
+          name: draft?.name || '',
+          display_name: draft?.display_name || '',
+          description: draft?.description || '',
+          category: draft?.category || 'custom',
+          transport: draft?.transport || 'stdio',
+          command: draft?.command || '',
+          url: draft?.url || '',
+          version: draft?.version || '',
+          author: draft?.author || '',
+          docs_url: draft?.docs_url || '',
+          env_template: JSON.stringify(draft?.env_template || {}, null, 2),
+          enabled: service?.enabled ?? true,
+        }}
+        disabled={saving}
+        style={{ marginTop: 8 }}
+      >
+        {!isEdit ? (
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                label="名称"
+                name="name"
+                rules={[{ required: true, message: '请输入名称' }]}
+              >
+                <Input placeholder="my-mcp" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="显示名" name="display_name">
+                <Input placeholder="我的 MCP" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="分类" name="category">
+                <Select options={CATEGORY_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="传输方式" name="transport">
+                <Select options={TRANSPORT_OPTIONS} />
+              </Form.Item>
+            </Col>
+          </Row>
+        ) : (
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item label="显示名" name="display_name">
+                <Input placeholder={service?.name} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="分类" name="category">
+                <Select options={CATEGORY_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="传输方式" name="transport">
+                <Select options={TRANSPORT_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="版本" name="version">
+                <Input placeholder="1.0.0" />
+              </Form.Item>
+            </Col>
+          </Row>
+        )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 20, paddingTop: 16, borderTop: '1px solid #334155' }}>
-          <button onClick={onClose} style={{ ...btnBase, background: '#374151', color: '#e2e8f0' }}>取消</button>
-          <button onClick={handleSave} disabled={saving} style={{ ...btnBase, background: '#10b981', color: '#fff' }}>
-            {saving ? '保存中...' : isEdit ? '保存' : isTemplateInstall ? '安装' : '注册'}
-          </button>
-        </div>
-      </div>
-    </div>
+        <Form.Item shouldUpdate={(prev, next) => prev.transport !== next.transport} noStyle>
+          {({ getFieldValue }) => {
+            const transport = getFieldValue('transport') || 'stdio'
+            if (transport === 'stdio') {
+              return (
+                <Form.Item
+                  label="启动命令"
+                  name="command"
+                  extra={isEdit ? null : <span style={{ fontSize: 11, color: '#8c8c8c' }}>如：npx -y @modelcontextprotocol/server-github 或 python -m your_mcp_server</span>}
+                  rules={[{ required: isEdit ? false : true, message: 'stdio 模式需要填写启动命令' }]}
+                >
+                  <Input />
+                </Form.Item>
+              )
+            }
+            return (
+              <Form.Item
+                label="服务 URL"
+                name="url"
+                rules={[{ required: isEdit ? false : true, message: 'streamable-http 模式需要填写 URL' }]}
+              >
+                <Input placeholder="http://localhost:8000/mcp" />
+              </Form.Item>
+            )
+          }}
+        </Form.Item>
+
+        {!isEdit ? (
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item label="版本" name="version">
+                <Input placeholder="1.0.0" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item label="作者" name="author">
+                <Input />
+              </Form.Item>
+            </Col>
+          </Row>
+        ) : (
+          <Form.Item label="作者" name="author">
+            <Input />
+          </Form.Item>
+        )}
+
+        <Form.Item label="描述" name="description">
+          <Input.TextArea rows={3} />
+        </Form.Item>
+
+        <Alert
+          type="info"
+          showIcon
+          message="环境变量已拆分为独立配置。保存服务后，请在 MCP 卡片的「管理」里配置 key/value/secret。"
+          style={{ marginBottom: 16 }}
+        />
+
+        <Form.Item label="文档 URL" name="docs_url">
+          <Input placeholder="https://..." />
+        </Form.Item>
+
+        <Form.Item label="启用" name="enabled" valuePropName="checked">
+          <Switch />
+        </Form.Item>
+      </Form>
+    </Modal>
   )
-}
-
-function Field({ label, hint, fullWidth, children }: { label: string; hint?: string; fullWidth?: boolean; children: React.ReactNode }) {
-  return (
-    <div style={{ gridColumn: fullWidth ? '1 / -1' : undefined, marginBottom: 12 }}>
-      {label && <label style={{ display: 'block', fontSize: 13, color: '#94a3b8', marginBottom: 4 }}>{label}</label>}
-      {children}
-      {hint && <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>{hint}</div>}
-    </div>
-  )
-}
-
-const overlay: React.CSSProperties = {
-  position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)',
-  display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000,
-}
-
-const dialog: React.CSSProperties = {
-  background: '#0f172a', border: '1px solid #334155', borderRadius: 16,
-  padding: 28, width: 720, maxWidth: '90vw', maxHeight: '90vh', overflow: 'auto',
-}
-
-const hintBox: React.CSSProperties = {
-  background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.25)',
-  color: '#bfdbfe', borderRadius: 10, padding: '10px 12px', fontSize: 13, marginBottom: 14,
-}
-
-const formGrid: React.CSSProperties = {
-  display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 20px',
-}
-
-const input: React.CSSProperties = {
-  width: '100%', background: '#1e293b', border: '1px solid #334155', borderRadius: 6,
-  padding: '8px 12px', fontSize: 13, color: '#e2e8f0', outline: 'none', boxSizing: 'border-box',
-}
-
-const checkboxLabel: React.CSSProperties = {
-  display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#e2e8f0', cursor: 'pointer',
-}
-
-const btnBase: React.CSSProperties = {
-  border: 'none', borderRadius: 8, padding: '8px 20px', fontSize: 14, cursor: 'pointer', fontWeight: 500,
 }

@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactElement, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
+import {
+  Alert,
+  Button as AntButton,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Pagination,
+  Segmented,
+  Select,
+  Slider,
+  Tag as AntTag,
+} from 'antd'
 
 import {
   deleteModelMetadata,
@@ -90,6 +104,8 @@ interface GlobalConfigFormState {
   thinkingGlobalEnabled: boolean
   thinkingDefaultsText: string
   reasoningDefaultsText: string
+  simulatedReasoningEffort: string
+  simulatedAutoSearch: boolean
 }
 
 const PAGE_SIZES = [12, 24, 48, 96]
@@ -278,41 +294,41 @@ function buildMetadataBody(form: MetadataFormState): UpdateModelMetadataBody {
 }
 
 function Button({ children, onClick, disabled = false, tone = 'default', type = 'button' }: { children: ReactNode; onClick?: () => void; disabled?: boolean; tone?: 'default' | 'primary' | 'danger'; type?: 'button' | 'submit' }) {
-  const colors = {
-    default: { background: 'var(--bg3)', color: 'var(--text)', border: 'var(--border)' },
-    primary: { background: 'var(--blue)', color: '#fff', border: 'var(--blue)' },
-    danger: { background: 'rgba(251,113,133,.12)', color: 'var(--red)', border: 'rgba(251,113,133,.35)' },
-  }
-  const color = colors[tone]
   return (
-    <button type={type} onClick={onClick} disabled={disabled} style={{ padding: '7px 11px', fontSize: '12px', fontWeight: 700, borderRadius: 'var(--radius)', border: `1px solid ${color.border}`, background: color.background, color: color.color, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1, whiteSpace: 'nowrap' }}>
+    <AntButton
+      type={tone === 'primary' ? 'primary' : 'default'}
+      danger={tone === 'danger'}
+      disabled={disabled}
+      onClick={onClick}
+      htmlType={type}
+      size="small"
+    >
       {children}
-    </button>
+    </AntButton>
   )
 }
 
 function Chip({ children, active, onClick }: { children: ReactNode; active: boolean; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} style={{ padding: '6px 10px', borderRadius: '999px', border: `1px solid ${active ? 'var(--blue)' : 'var(--border)'}`, background: active ? 'var(--tint)' : 'var(--surface2)', color: active ? 'var(--blue)' : 'var(--text2)', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}>
+    <AntTag.CheckableTag checked={active} onChange={() => onClick()} style={{ border: '1px solid var(--border)', borderRadius: 999, padding: '4px 10px', marginInlineEnd: 0 }}>
       {children}
-    </button>
+    </AntTag.CheckableTag>
   )
 }
 
 function Tag({ children, tone = 'default', onClick, title }: { children: ReactNode; tone?: 'default' | 'blue' | 'green' | 'red' | 'yellow' | 'purple'; onClick?: () => void; title?: string }) {
-  const palette = {
-    default: { background: 'var(--surface2)', color: 'var(--text2)' },
-    blue: { background: 'rgba(96,165,250,.12)', color: 'var(--blue)' },
-    green: { background: 'rgba(52,211,153,.12)', color: 'var(--green)' },
-    red: { background: 'rgba(251,113,133,.12)', color: 'var(--red)' },
-    yellow: { background: 'rgba(251,191,36,.12)', color: 'var(--yellow)' },
-    purple: { background: 'rgba(167,139,250,.12)', color: '#a78bfa' },
-  }
-  const Component = onClick ? 'button' : 'span'
+  const colors = {
+    default: 'default',
+    blue: 'blue',
+    green: 'green',
+    red: 'red',
+    yellow: 'gold',
+    purple: 'purple',
+  } as const
   return (
-    <Component type={onClick ? 'button' : undefined} title={title} onClick={onClick} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 7px', borderRadius: '999px', border: 0, background: palette[tone].background, color: palette[tone].color, fontSize: '11px', fontWeight: 700, lineHeight: 1.6, cursor: onClick ? 'pointer' : 'default' }}>
+    <AntTag color={colors[tone]} title={title} onClick={onClick} style={{ cursor: onClick ? 'pointer' : 'default', marginInlineEnd: 0 }}>
       {children}
-    </Component>
+    </AntTag>
   )
 }
 
@@ -370,10 +386,10 @@ function OtherParams({ model }: { model: UnifiedModel }) {
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--text2)', fontWeight: 700 }}>{label}{children}</label>
+  return <Form.Item label={label} style={{ marginBottom: 0 }}>{children}</Form.Item>
 }
 
-const inputStyle = { width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: 'var(--radius)', border: '1px solid var(--border)', background: 'var(--bg2)', color: 'var(--text)', fontSize: '13px' } satisfies React.CSSProperties
+const inputStyle = { width: '100%' } satisfies React.CSSProperties
 const textareaMonoStyle = { ...inputStyle, fontFamily: 'var(--fontM)' } satisfies React.CSSProperties
 
 function isModelsDevCatalogItem(item: CatalogItem | ModelsDevCatalogItem): item is ModelsDevCatalogItem {
@@ -413,7 +429,7 @@ export function ModelMetadata() {
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogSearch, setCatalogSearch] = useState('')
   const [modelsDevProviderFilter, setModelsDevProviderFilter] = useState('')
-  const [globalConfig, setGlobalConfig] = useState<GlobalConfigFormState>({ loading: true, tokenizerRulesText: '[]', ownedByOptions: [], selectedOwnedBy: [], thinkingGlobalEnabled: false, thinkingDefaultsText: '{}', reasoningDefaultsText: '{}' })
+  const [globalConfig, setGlobalConfig] = useState<GlobalConfigFormState>({ loading: true, tokenizerRulesText: '[]', ownedByOptions: [], selectedOwnedBy: [], thinkingGlobalEnabled: false, thinkingDefaultsText: '{}', reasoningDefaultsText: '{}', simulatedReasoningEffort: '', simulatedAutoSearch: false })
 
   const providerLabelMap = useMemo(() => {
     const map = new Map<string, string>()
@@ -687,6 +703,8 @@ export function ModelMetadata() {
           thinkingGlobalEnabled: thinking.thinking_global_enabled,
           thinkingDefaultsText: JSON.stringify(thinking.thinking_defaults ?? {}, null, 2),
           reasoningDefaultsText: JSON.stringify(thinking.reasoning_defaults ?? {}, null, 2),
+          simulatedReasoningEffort: thinking.simulated_client_defaults?.reasoning_effort ?? '',
+          simulatedAutoSearch: thinking.simulated_client_defaults?.auto_search === true,
         })
       })
       .catch((err) => {
@@ -707,7 +725,14 @@ export function ModelMetadata() {
     setSaving(true)
     try {
       await updateTokenizerRulesConfig(rules as Array<Record<string, unknown>>)
-      await updateThinkingGlobalConfig({ reasoning_owned_by: globalConfig.selectedOwnedBy, thinking_global_enabled: globalConfig.thinkingGlobalEnabled })
+      await updateThinkingGlobalConfig({
+        reasoning_owned_by: globalConfig.selectedOwnedBy,
+        thinking_global_enabled: globalConfig.thinkingGlobalEnabled,
+        simulated_client_defaults: {
+          reasoning_effort: globalConfig.simulatedReasoningEffort.trim(),
+          auto_search: globalConfig.simulatedAutoSearch,
+        },
+      })
       setModal(null)
     } catch (err) {
       setFormError(err instanceof Error ? err.message : '保存全局配置失败')
@@ -884,6 +909,7 @@ export function ModelMetadata() {
         <SectionCard title="推理厂商" description="reasoning_owned_by 多选，仅来自模型元数据已有 owned_by 值。"><div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '8px' }}>{globalConfig.ownedByOptions.length ? globalConfig.ownedByOptions.map((ownedBy) => <label key={ownedBy} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)', cursor: 'pointer' }}><input type="checkbox" checked={globalConfig.selectedOwnedBy.includes(ownedBy)} onChange={() => toggleOwnedBy(ownedBy)} /><span style={{ fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--textH)' }}>{ownedBy}</span></label>) : <div style={{ color: 'var(--text2)', fontSize: '12px' }}>暂无 owned_by 元数据。</div>}</div></SectionCard>
         <SectionCard title="思考体系全局开关" description="thinking_global_enabled"><label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', width: 'max-content' }}><input type="checkbox" checked={globalConfig.thinkingGlobalEnabled} onChange={(event) => setGlobalConfig((current) => ({ ...current, thinkingGlobalEnabled: event.target.checked }))} />启用 thinking 参数体系</label></SectionCard>
         <SectionCard title="默认值展示区" description="只读"><div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}><Field label="thinking_defaults"><textarea readOnly style={{ ...textareaMonoStyle, minHeight: '150px' }} value={globalConfig.thinkingDefaultsText} /></Field><Field label="reasoning_defaults"><textarea readOnly style={{ ...textareaMonoStyle, minHeight: '150px' }} value={globalConfig.reasoningDefaultsText} /></Field></div></SectionCard>
+        <SectionCard title="模拟客户端默认配置" description="仅在模拟客户端（伪装客户端 preset）场景下补缺省字段；非模拟请求不注入默认思考等级与默认搜索。"><div style={{ display: 'flex', flexWrap: 'wrap', gap: '24px', alignItems: 'center' }}><Field label="默认思考等级（reasoning_effort）"><select style={{ padding: '6px 10px', borderRadius: 'var(--radius)', border: '1px solid var(--border)', background: 'var(--bg2)', color: 'var(--textH)' }} value={globalConfig.simulatedReasoningEffort} onChange={(event) => setGlobalConfig((current) => ({ ...current, simulatedReasoningEffort: event.target.value }))}><option value="">不设置（透传客户端原值）</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></Field><label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', color: 'var(--textH)', fontSize: '13px' }}><input type="checkbox" checked={globalConfig.simulatedAutoSearch} onChange={(event) => setGlobalConfig((current) => ({ ...current, simulatedAutoSearch: event.target.checked }))} />默认开启搜索（auto_search）</label></div></SectionCard>
         <SectionCard title="默认元数据" description="没有单独配置元数据的模型将使用默认值"><Button onClick={() => { setModal(null); openDefaultModal() }}>编辑默认元数据</Button></SectionCard>
       </>}
       {formError && <div style={{ color: 'var(--red)', fontSize: '13px' }}>{formError}</div>}
@@ -897,42 +923,42 @@ export function ModelMetadata() {
     const isDefaultModal = modal.kind === 'default'
     const title = modal.kind === 'config' ? `模型配置 - ${modal.model.model_id}` : isMetadataModal ? `${modal.mode === 'edit' ? '编辑' : '新增'}模型元数据${modal.model?.model_id ? ` - ${modal.model.model_id}` : ''}` : isDefaultModal ? '默认元数据' : modal.kind === 'import' ? `${modal.source === 'openrouter' ? '从 OpenRouter 导入' : '从 models.dev 导入'} - ${modal.model.model_id}` : '全局配置'
     return (
-      <div role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px', background: 'rgba(0,0,0,.55)' }} onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null) }}>
-        <div style={{ width: modal.kind === 'import' || modal.kind === 'global-config' || modal.kind === 'config' ? 'min(900px, 96vw)' : 'min(760px, 96vw)', maxHeight: '88vh', overflow: 'auto', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', boxShadow: 'var(--shadow)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', padding: '16px 18px', borderBottom: '1px solid var(--border)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 10 }}><h3 style={{ margin: 0, color: 'var(--textH)', fontSize: '16px' }}>{title}</h3><Button onClick={() => setModal(null)}>关闭</Button></div>
-          <div style={{ padding: '18px' }}>{modal.kind === 'config' ? renderConfigModal(modal.model) : modal.kind === 'import' ? renderImportModal(modal.source, modal.model) : modal.kind === 'global-config' ? renderGlobalConfigModal() : renderMetadataForm(isDefaultModal, isMetadataModal)}</div>
-        </div>
-      </div>
+      <Modal
+        open
+        title={title}
+        onCancel={() => setModal(null)}
+        footer={null}
+        width={modal.kind === 'import' || modal.kind === 'global-config' || modal.kind === 'config' ? 900 : 760}
+        styles={{ body: { maxHeight: '76vh', overflow: 'auto' } }}
+        destroyOnHidden
+      >
+        {modal.kind === 'config' ? renderConfigModal(modal.model) : modal.kind === 'import' ? renderImportModal(modal.source, modal.model) : modal.kind === 'global-config' ? renderGlobalConfigModal() : renderMetadataForm(isDefaultModal, isMetadataModal)}
+      </Modal>
     )
   }
 
   return (
     <AdminPage title="模型元数据" description="模型市场：统一展示运行时模型、元数据、渠道与能力信息" actions={<Button onClick={openGlobalConfigModal}>全局配置</Button>}>
-      {error && <SectionCard title="加载/操作错误"><div style={{ color: 'var(--red)' }}>{error}</div></SectionCard>}
+      {error && <Alert type="error" showIcon message="加载/操作错误" description={error} />}
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 320px) minmax(0, 1fr)', gap: '16px', alignItems: 'start' }}>
         <SectionCard title="筛选" description="按配置状态、渠道和输出 token 范围筛选">
           <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-            <Field label="搜索（model_id / name / provider / upstream）"><input style={inputStyle} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="qwen / openai / upstream" /></Field>
+            <Field label="搜索（model_id / name / provider / upstream）"><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="qwen / openai / upstream" allowClear /></Field>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '18px', borderTop: '1px solid var(--border)' }}><div style={{ color: 'var(--text2)', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>状态</div><div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>{STATUS_FILTERS.map((item) => <Chip key={item.key} active={status === item.key} onClick={() => setStatus(item.key)}>{item.label}</Chip>)}</div></div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '18px', borderTop: '1px solid var(--border)' }}><div style={{ color: 'var(--text2)', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>Provider</div><div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '260px', overflow: 'auto' }}>{providers.length === 0 ? <span style={{ color: 'var(--text2)', fontSize: '12px' }}>暂无渠道</span> : providers.map((provider) => <Chip key={provider} active={selectedProviders.includes(provider)} onClick={() => toggleProvider(provider)}>{providerLabel(provider)}</Chip>)}</div></div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', paddingTop: '18px', borderTop: '1px solid var(--border)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px', alignItems: 'center' }}><div style={{ color: 'var(--text2)', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>max_tokens 范围</div><span style={{ color: 'var(--text2)', fontSize: '11px', fontFamily: 'var(--fontM)' }}>{formatCount(parseTokenFilter(minTokens) ?? tokenBounds.min)} - {formatCount(parseTokenFilter(maxTokens) ?? tokenBounds.max)}</span></div>
-              <div style={{ position: 'relative', height: '34px', opacity: sliderDisabled ? 0.55 : 1 }}>
-                <div style={{ position: 'absolute', left: 0, right: 0, top: '13px', height: '6px', borderRadius: '3px', background: 'linear-gradient(to right, var(--border) 0%, var(--border) 100%)' }} />
-                <div style={{ position: 'absolute', left: `${((Math.min(sliderLow, sliderHigh) - sliderMin) / (sliderMax - sliderMin || 1)) * 100}%`, right: `${100 - ((Math.max(sliderLow, sliderHigh) - sliderMin) / (sliderMax - sliderMin || 1)) * 100}%`, top: '13px', height: '6px', borderRadius: '3px', background: 'linear-gradient(to right, var(--blue), var(--green))' }} />
-                <input type="range" min={sliderMin} max={sliderMax} step={sliderStep} disabled={sliderDisabled} value={Math.min(sliderLow, sliderHigh)} onChange={(event) => { const value = Number.parseInt(event.target.value, 10); setMinTokens(String(Math.min(value, sliderHigh))) }} style={{ position: 'absolute', inset: '6px 0 auto', width: '100%', accentColor: 'var(--blue)', background: 'transparent' }} />
-                <input type="range" min={sliderMin} max={sliderMax} step={sliderStep} disabled={sliderDisabled} value={Math.max(sliderLow, sliderHigh)} onChange={(event) => { const value = Number.parseInt(event.target.value, 10); setMaxTokens(String(Math.max(value, sliderLow))) }} style={{ position: 'absolute', inset: '18px 0 auto', width: '100%', accentColor: 'var(--green)', background: 'transparent' }} />
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}><Field label="最小输出 token"><input type="number" style={inputStyle} value={minTokens} onChange={(event) => setMinTokens(event.target.value)} placeholder={String(tokenBounds.min || '')} /></Field><Field label="最大输出 token"><input type="number" style={inputStyle} value={maxTokens} onChange={(event) => setMaxTokens(event.target.value)} placeholder={String(tokenBounds.max || '')} /></Field></div>
+              <Slider range min={sliderMin} max={sliderMax} step={sliderStep} disabled={sliderDisabled} value={[Math.min(sliderLow, sliderHigh), Math.max(sliderLow, sliderHigh)]} onChange={([low, high]) => { setMinTokens(String(low)); setMaxTokens(String(high)) }} />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}><Field label="最小输出 token"><InputNumber style={{ width: '100%' }} value={minTokens ? Number(minTokens) : null} onChange={(value) => setMinTokens(value == null ? '' : String(value))} placeholder={String(tokenBounds.min || '')} /></Field><Field label="最大输出 token"><InputNumber style={{ width: '100%' }} value={maxTokens ? Number(maxTokens) : null} onChange={(value) => setMaxTokens(value == null ? '' : String(value))} placeholder={String(tokenBounds.max || '')} /></Field></div>
             </div>
           </div>
         </SectionCard>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
-          <SectionCard title="模型列表" description={`显示 ${pageItems.length} / 筛选 ${filtered.length} / 全部 ${unified.length}`} toolbar={<div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}><div style={{ display: 'flex', gap: '6px', alignItems: 'center', color: 'var(--text2)', fontSize: '12px', fontWeight: 700 }}><span>模型 {stats.modelCount}</span><span>未配置 {stats.missing}</span><span>可用 {stats.available}</span><span>渠道 {stats.providerCount}</span></div><Button tone="primary" onClick={() => openMetadataModal('add')}>新增元数据</Button><Button onClick={() => void loadData()} disabled={loading}>{loading ? '刷新中...' : '刷新数据'}</Button><div style={{ display: 'flex', gap: '6px', alignItems: 'center', padding: '4px', border: '1px solid var(--border)', borderRadius: '999px', background: 'var(--bg2)' }}><Button tone={viewMode === 'card' ? 'primary' : 'default'} onClick={() => setViewMode('card')}>卡片</Button><Button tone={viewMode === 'table' ? 'primary' : 'default'} onClick={() => setViewMode('table')}>表格</Button></div><div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text2)', fontSize: '12px', fontWeight: 700 }}><span>每页</span><select style={{ ...inputStyle, width: '96px', padding: '7px 9px' }} value={pageSize} onChange={(event) => setPageSize(Number.parseInt(event.target.value, 10))}>{PAGE_SIZES.map((size) => <option key={size} value={size}>{size}/页</option>)}</select></div></div>}>
+          <SectionCard title="模型列表" description={`显示 ${pageItems.length} / 筛选 ${filtered.length} / 全部 ${unified.length}`} toolbar={<div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}><div style={{ display: 'flex', gap: '6px', alignItems: 'center', color: 'var(--text2)', fontSize: '12px', fontWeight: 700 }}><span>模型 {stats.modelCount}</span><span>未配置 {stats.missing}</span><span>可用 {stats.available}</span><span>渠道 {stats.providerCount}</span></div><Button tone="primary" onClick={() => openMetadataModal('add')}>新增元数据</Button><Button onClick={() => void loadData()} disabled={loading}>{loading ? '刷新中...' : '刷新数据'}</Button><Segmented size="small" value={viewMode} onChange={(value) => setViewMode(value as ViewMode)} options={[{ label: '卡片', value: 'card' }, { label: '表格', value: 'table' }]} /><div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text2)', fontSize: '12px', fontWeight: 700 }}><span>每页</span><Select size="small" style={{ width: 100 }} value={pageSize} onChange={setPageSize} options={PAGE_SIZES.map((size) => ({ value: size, label: `${size}/页` }))} /></div></div>}>
             <div style={{ maxHeight: 'calc(100vh - 280px)', minHeight: '320px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px', background: 'var(--bg2)' }}>
-            {loading && !data ? <div style={{ padding: '36px', textAlign: 'center', color: 'var(--text2)' }}>加载中...</div> : viewMode === 'card' ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: '12px' }}>{pageItems.length === 0 ? <div style={{ gridColumn: '1 / -1', padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>暂无匹配模型</div> : pageItems.map((model) => { const statusInfo = getStatusLabel(model); return <div key={model.model_id} style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '16px', border: `1px solid ${model._hasMeta ? 'var(--border)' : 'rgba(251,113,133,.35)'}`, borderRadius: 'var(--radiusL)', background: model._hasMeta ? 'var(--surface2)' : 'rgba(251,113,133,.05)' }}><div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', minWidth: 0 }}><div style={{ minWidth: 0 }}><div title={model.model_id} style={{ fontFamily: 'var(--fontM)', fontSize: '13px', color: model._hasMeta ? 'var(--textH)' : 'var(--red)', fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.model_id}</div><div style={{ marginTop: '3px', color: 'var(--text2)', fontSize: '12px' }}>{model.name || (model._hasMeta ? '—' : '未配置元数据')}</div></div><Tag tone={statusInfo.tone}>{statusInfo.label}</Tag></div>{providerTags(model)}{routeLines(model)}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 12px' }}><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>context</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_context_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>max_tokens</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>owned_by</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.owned_by || '—'}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>modalities</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.multimodal.join('/') || [...model.input_modalities, ...model.output_modalities].join('/') || '—'}</b></div></div><CapabilityTags model={model} /><OtherParams model={model} /><div style={{ marginTop: 'auto', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>{renderActions(model)}</div></div> })}</div> : <SimpleTable<UnifiedModel> rows={pageItems} emptyText="暂无匹配模型" columns={[{ key: 'model_id', label: '模型ID', width: '200px', render: (_value, row) => <span style={{ color: row._hasMeta ? 'var(--textH)' : 'var(--red)', fontFamily: 'var(--fontM)', fontWeight: 700 }}>{row.model_id}</span> }, { key: 'name', label: '名称', width: '150px', render: (_value, row) => <span style={{ color: row.name ? 'var(--text)' : 'var(--text2)' }}>{row.name || (row._hasMeta ? '—' : '未配置')}</span> }, { key: '_providers', label: 'Provider / Route', width: '240px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>{providerTags(row)}{routeLines(row)}</div> }, { key: 'max_context_tokens', label: 'Context', width: '110px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_context_tokens)}</span> }, { key: 'max_tokens', label: 'Output', width: '100px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_tokens)}</span> }, { key: 'multimodal', label: '模态/能力', width: '180px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}><span style={{ color: 'var(--text2)', fontSize: '11px' }}>{row.multimodal.join('/') || '—'}</span><CapabilityTags model={row} /></div> }, { key: '_available', label: '状态', width: '80px', render: (_value, row) => { const statusInfo = getStatusLabel(row); return <Tag tone={statusInfo.tone}>{statusInfo.label}</Tag> } }, { key: 'other_params', label: '其他参数', width: '220px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}><OtherParams model={row} /></div> }, { key: '_routes', label: '操作', width: '280px', render: (_value, row) => renderActions(row) }]} />}
+            {loading && !data ? <div style={{ padding: '36px' }}><Empty description="加载中..." /></div> : viewMode === 'card' ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: '12px' }}>{pageItems.length === 0 ? <div style={{ gridColumn: '1 / -1' }}><Empty description="暂无匹配模型" /></div> : pageItems.map((model) => { const statusInfo = getStatusLabel(model); return <div key={model.model_id} style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '16px', border: `1px solid ${model._hasMeta ? 'var(--border)' : 'rgba(251,113,133,.35)'}`, borderRadius: 'var(--radiusL)', background: model._hasMeta ? 'var(--surface2)' : 'rgba(251,113,133,.05)' }}><div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', minWidth: 0 }}><div style={{ minWidth: 0 }}><div title={model.model_id} style={{ fontFamily: 'var(--fontM)', fontSize: '13px', color: model._hasMeta ? 'var(--textH)' : 'var(--red)', fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.model_id}</div><div style={{ marginTop: '3px', color: 'var(--text2)', fontSize: '12px' }}>{model.name || (model._hasMeta ? '—' : '未配置元数据')}</div></div><Tag tone={statusInfo.tone}>{statusInfo.label}</Tag></div>{providerTags(model)}{routeLines(model)}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 12px' }}><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>context</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_context_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>max_tokens</span><b style={{ display: 'block', color: 'var(--textH)', fontFamily: 'var(--fontM)', fontSize: '13px' }}>{formatCount(model.max_tokens)}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>owned_by</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.owned_by || '—'}</b></div><div><span style={{ fontSize: '10px', color: 'var(--text2)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>modalities</span><b style={{ display: 'block', color: 'var(--textH)', fontSize: '13px' }}>{model.multimodal.join('/') || [...model.input_modalities, ...model.output_modalities].join('/') || '—'}</b></div></div><CapabilityTags model={model} /><OtherParams model={model} /><div style={{ marginTop: 'auto', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>{renderActions(model)}</div></div> })}</div> : <SimpleTable<UnifiedModel> rows={pageItems} emptyText="暂无匹配模型" columns={[{ key: 'model_id', label: '模型ID', width: '200px', render: (_value, row) => <span style={{ color: row._hasMeta ? 'var(--textH)' : 'var(--red)', fontFamily: 'var(--fontM)', fontWeight: 700 }}>{row.model_id}</span> }, { key: 'name', label: '名称', width: '150px', render: (_value, row) => <span style={{ color: row.name ? 'var(--text)' : 'var(--text2)' }}>{row.name || (row._hasMeta ? '—' : '未配置')}</span> }, { key: '_providers', label: 'Provider / Route', width: '240px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>{providerTags(row)}{routeLines(row)}</div> }, { key: 'max_context_tokens', label: 'Context', width: '110px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_context_tokens)}</span> }, { key: 'max_tokens', label: 'Output', width: '100px', render: (_value, row) => <span style={{ fontFamily: 'var(--fontM)', fontVariantNumeric: 'tabular-nums' }}>{formatCount(row.max_tokens)}</span> }, { key: 'multimodal', label: '模态/能力', width: '180px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}><span style={{ color: 'var(--text2)', fontSize: '11px' }}>{row.multimodal.join('/') || '—'}</span><CapabilityTags model={row} /></div> }, { key: '_available', label: '状态', width: '80px', render: (_value, row) => { const statusInfo = getStatusLabel(row); return <Tag tone={statusInfo.tone}>{statusInfo.label}</Tag> } }, { key: 'other_params', label: '其他参数', width: '220px', render: (_value, row) => <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}><OtherParams model={row} /></div> }, { key: '_routes', label: '操作', width: '280px', render: (_value, row) => renderActions(row) }]} />}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', marginTop: '16px', flexWrap: 'wrap', color: 'var(--text2)', fontSize: '12px' }}><Button disabled={currentPage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>上一页</Button><span>第 {currentPage} / {totalPages} 页，共 {filtered.length} 个</span><Button disabled={currentPage >= totalPages} onClick={() => setPage((value) => Math.min(totalPages, value + 1))}>下一页</Button></div>
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: 16 }}><Pagination size="small" current={currentPage} total={filtered.length} pageSize={pageSize} showSizeChanger={false} onChange={setPage} showTotal={(total) => `共 ${total} 个`} /></div>
           </SectionCard>
         </div>
       </div>

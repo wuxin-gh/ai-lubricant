@@ -352,17 +352,78 @@ def test_model_test_media_parameter_settings_are_collapsible_labels():
     assert 'form-hint' not in render_body[render_body.index('id="tmMediaOptions"'):render_body.index('class="tm-composer-actions"')]
 
 
+def test_provider_account_test_keeps_internal_model_for_logs_and_uses_upstream_for_call():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("async def test_provider_accounts"):source.index("@router.get(\"/accounts/{username}/daily-usage\")")]
+
+    assert "upstream_model_id = ModelClientPool.resolve_upstream_id(name, model)" in body
+    assert "model = ModelClientPool.resolve_upstream_id(name, model)" not in body
+    assert '"model": model' in body
+    assert '"actual_model": model' in body
+    assert 'c.provider.chat(upstream_model_id, test_messages' in body
+    assert '"upstream_returned_model": model' not in body
+
+
+
 def test_provider_accounts_reads_cooldown_reason_from_redis_info():
     source = Path(admin.__file__).read_text(encoding="utf-8")
     body = source[source.index("async def _provider_accounts_response"):source.index("def _provider_summary_response", source.index("async def _provider_accounts_response"))]
 
-    assert "get_account_cooldown_info" in body
+    assert "batch_get_account_cooldowns" in body
     assert "client.cooldown_reason" in body
     assert 'cooldown_info.get("reason")' in body
 
 
 
-def test_provider_base_response_exposes_upstream_stream_with_legacy_fallback():
+def test_provider_summary_uses_scanned_cooldown_keys_not_runtime_until():
+    summary = admin._provider_summary_response(
+        "p1",
+        {"enabled": True, "accounts": [{"username": "a"}, {"username": "b"}]},
+        cooldowns_all={
+            "accounts": {"p1": {"a": {"remaining": 0, "until": 0, "reason": "frozen"}}},
+            "models": {"p1": {"b": [{"model": "m1", "remaining": 0, "until": 0, "reason": "model"}]}},
+        },
+    )
+
+    assert summary["cooldown_account_count"] == 2
+
+
+def test_provider_summary_no_longer_depends_on_runtime_cooldown_until():
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("def _provider_summary_response"):source.index("@router.get(\"/providers\")")]
+
+    assert "_cooldown_until" not in body
+    assert "cooldowns_all" in body
+
+
+def test_provider_account_status_response_distinguishes_account_and_model_cooldowns():
+    response = admin._provider_account_status_response(
+        "p1",
+        {
+            "accounts": {"p1": {"a": {"remaining": 10, "until": 123, "reason": "account"}}},
+            "models": {
+                "p1": {
+                    "a": [{"model": "m1", "remaining": 20, "until": 456, "reason": "model"}],
+                    "b": [{"model": "m2", "remaining": 30, "until": 789, "reason": "model-only"}],
+                }
+            },
+        },
+    )
+
+    accounts = {item["username"]: item for item in response["accounts"]}
+    assert accounts["a"]["cooldown_scope"] == "mixed"
+    assert accounts["a"]["cooldown_reason"] == "account"
+    assert accounts["a"]["model_cooldowns"][0]["model"] == "m1"
+    assert accounts["b"]["cooldown_scope"] == "model"
+    assert accounts["b"]["cooldown_reason"] == ""
+
+
+def test_scan_all_cooldowns_uses_key_existence_not_ttl_filter():
+    source = (Path(admin.__file__).resolve().parent / "limits" / "backend.py").read_text(encoding="utf-8")
+    body = source[source.index("async def scan_all_cooldowns"):source.index("def calendar_window_id", source.index("async def scan_all_cooldowns"))]
+
+    assert "scan_iter(match=cls._key" in body
+    assert "remaining <= 0" not in body
     assert admin._provider_base_response("example", {"upstream_stream": False})["upstream_stream"] is False
     assert admin._provider_base_response("example", {"supports_stream": False})["upstream_stream"] is False
 

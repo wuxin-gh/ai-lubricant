@@ -1,14 +1,14 @@
-import type { ReactNode } from 'react';
-import { Link, useLocation } from 'react-router-dom';
-import styles from './Sidebar.module.css';
-import { UserMenu } from '../UserMenu/UserMenu';
+import { useMemo, type ReactNode } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Menu } from 'antd'
+import { UserMenu } from '../UserMenu/UserMenu'
 
 type NavItem = {
-  page: string;
-  label: string;
-  icon: ReactNode;
-  color?: string;
-};
+  page: string
+  label: string
+  icon: ReactNode
+  color?: string
+}
 
 const navItems: NavItem[] = [
   {
@@ -67,7 +67,7 @@ const navItems: NavItem[] = [
   },
   {
     page: 'model-routing',
-    label: '模型路由/分组',
+    label: '自定义模型/模型线路',
     color: '#ec4899',
     icon: (
       <>
@@ -148,37 +148,83 @@ const navItems: NavItem[] = [
       </>
     ),
   },
-];
+]
 
-function isActive(pathname: string, page: string) {
-  return pathname === `/${page}` || pathname.startsWith(`/${page}/`);
+function NavIcon({ icon, color }: { icon: ReactNode; color?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={color || 'currentColor'}
+      strokeWidth={2}
+      width={18}
+      height={18}
+      aria-hidden="true"
+    >
+      {icon}
+    </svg>
+  )
+}
+
+function activeKey(pathname: string): string | undefined {
+  const match = navItems.find(
+    (item) => pathname === `/${item.page}` || pathname.startsWith(`/${item.page}/`),
+  )
+  return match?.page
 }
 
 export default function Sidebar() {
-  const { pathname } = useLocation();
+  const { pathname } = useLocation()
+  const navigate = useNavigate()
+
+  const menuItems = useMemo(
+    () =>
+      navItems.map((item) => ({
+        key: item.page,
+        icon: <NavIcon icon={item.icon} color={item.color} />,
+        label: item.label,
+      })),
+    [],
+  )
+
+  const selected = activeKey(pathname)
 
   return (
-    <div className={styles.sidebar}>
-      <div className={styles.brand}>
-        <span className={styles.dot}></span>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          padding: '18px 20px',
+          fontSize: 15,
+          fontWeight: 700,
+          color: 'var(--textH)',
+        }}
+      >
+        <span
+          style={{
+            width: 9,
+            height: 9,
+            borderRadius: '50%',
+            background: 'var(--blue)',
+            boxShadow: '0 0 10px var(--blue)',
+          }}
+        />
         Model API Admin
       </div>
-      <nav className={styles.nav} id="sidebarNav">
-        {navItems.map((item) => (
-          <Link
-            key={item.page}
-            to={`/${item.page}`}
-            className={`${styles.navItem} ${isActive(pathname, item.page) ? styles.active : ''}`}
-            data-page={item.page}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke={item.color || 'currentColor'} strokeWidth="2" aria-hidden="true">
-              {item.icon}
-            </svg>
-            {item.label}
-          </Link>
-        ))}
-      </nav>
-      <div className={styles.footer}><UserMenu /></div>
+      <Menu
+        mode="inline"
+        theme="light"
+        selectedKeys={selected ? [selected] : []}
+        items={menuItems}
+        onClick={({ key }) => navigate(`/${key}`)}
+        style={{ flex: 1, background: 'transparent', borderInlineEnd: 'none' }}
+        inlineIndent={20}
+      />
+      <div style={{ borderTop: '1px solid var(--border)' }}>
+        <UserMenu />
+      </div>
     </div>
-  );
+  )
 }

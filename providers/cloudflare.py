@@ -12,6 +12,36 @@ class CloudflareProvider(CustomProvider):
     PROVIDER_NAME = "cloudflare"
     SUPPORTS_MULTI_MESSAGES = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        schema = super().account_schema()
+        schema.update({
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "Cloudflare Workers AI",
+            "add_guidance": "在 Cloudflare Dashboard 获取 Account ID，并创建包含 Workers AI 权限的 API Token。API Token 填写到 API Key / 密码。",
+            "metadata_badges": ["account_id"],
+        })
+        schema["fields"] = [
+            {
+                "key": "password",
+                "label": "API Key",
+                "type": "password",
+                "secret": True,
+                "placeholder": "Cloudflare API Token",
+                "section": "基础信息",
+            },
+            {
+                "key": "account_id",
+                "label": "Account ID",
+                "type": "text",
+                "required": True,
+                "placeholder": "Cloudflare Account ID",
+                "help_text": "用于拼接 Workers AI API 地址；API Key 仍填写到上面的密码字段。",
+                "section": "渠道字段",
+            },
+        ]
+        return schema
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         account_id = (kwargs.get("account_id") or username or "").strip()
         if account_id and not kwargs.get("base_url"):

@@ -1,0 +1,13 @@
+- generic [ref=e4]:
+  - generic [ref=e5]:
+    - generic [ref=e6]: ADMIN CONSOLE
+    - heading "Model API 管理后台" [level=1] [ref=e7]
+    - paragraph [ref=e8]: 输入管理密码以访问配置、渠道与运行状态控制台
+  - generic [ref=e9]:
+    - generic [ref=e10]:
+      - generic [ref=e11]: 管理密码
+      - generic [ref=e12]:
+        - generic: "#"
+        - textbox "管理密码" [active] [ref=e13]:
+          - /placeholder: 请输入管理密码
+    - button "进入后台" [ref=e14] [cursor=pointer]

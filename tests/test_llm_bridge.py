@@ -1,7 +1,8 @@
 import asyncio
+import json
 import os
 import sys
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -11,174 +12,133 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.llm_bridge import LLMBridge, LLMResponse
+from agent.llm_bridge import LLMBridge, LLMResponse, _LLMHttpError  # noqa: E402
 
 
 def _run(coro):
     return asyncio.run(coro)
 
 
-async def _single_response(response):
-    yield response
-
-
-async def _raiseing_chat(exc):
-    raise exc
-    yield  # pragma: no cover
-
-
-def _mock_bridge_dependencies(monkeypatch, *, response=None, chat_exception=None):
-    client = Mock()
-    if chat_exception is not None:
-        client.chat = Mock(return_value=_raiseing_chat(chat_exception))
-    else:
-        client.chat = Mock(return_value=_single_response(response))
-
-    account_client = Mock()
-    account_client.last_route_info = {
-        "public_model_id": "public-model",
-        "upstream_model_id": "upstream-model",
+def _llm_config(**overrides) -> dict:
+    cfg = {
+        "id": 1,
+        "name": "test-llm",
+        "base_url": "https://example.com/v1",
+        "chat_path": "/chat/completions",
+        "api_key": "sk-test",
+        "protocol": "openai",
+        "enabled": True,
     }
-    account_client.release = AsyncMock()
+    cfg.update(overrides)
+    return cfg
 
-    acquire = AsyncMock(return_value=(client, "mock-provider", account_client))
-    validate = AsyncMock(return_value=True)
-    api_key_name = AsyncMock(return_value="test-key-name")
-    resolve_route = AsyncMock(return_value={"provider": "mock-provider"})
-    apply_defaults = AsyncMock(side_effect=lambda model, kwargs: kwargs)
-    build_kwargs = Mock(side_effect=lambda body: {"tools": body.get("tools")})
-    resolve_upstream = Mock(return_value="resolved-upstream")
+
+def _make_response(status: int, body: dict | str | None = None):
+    """构造一个伪 aiohttp 响应对象。"""
+    resp = MagicMock()
+    resp.status = status
+    if isinstance(body, (dict, list)):
+        resp.json = AsyncMock(return_value=body)
+        resp.text = AsyncMock(return_value=json.dumps(body))
+    elif isinstance(body, str):
+        resp.json = AsyncMock(side_effect=ValueError("not json"))
+        resp.text = AsyncMock(return_value=body)
+    else:
+        resp.json = AsyncMock(return_value={})
+        resp.text = AsyncMock(return_value="")
+    return resp
+
+
+def _patch_aiohttp_post(monkeypatch, response):
+    """拦截 LLMBridge._make_session，返回受控的 session/post。"""
+    post_ctx = MagicMock()
+    post_ctx.__aenter__ = AsyncMock(return_value=response)
+    post_ctx.__aexit__ = AsyncMock(return_value=None)
+
+    session = MagicMock()
+    session.post = MagicMock(return_value=post_ctx)
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
 
     import agent.llm_bridge as llm_bridge
-
-    monkeypatch.setattr(llm_bridge, "validate_api_key", validate)
-    monkeypatch.setattr(llm_bridge, "_api_key_name", api_key_name)
-    monkeypatch.setattr(llm_bridge.config.Config, "resolve_model_route", resolve_route)
-    monkeypatch.setattr(llm_bridge.ModelClientPool, "acquire_client_with_provider", acquire)
-    monkeypatch.setattr(llm_bridge.ModelClientPool, "resolve_upstream_id", resolve_upstream)
-    monkeypatch.setattr(llm_bridge, "_build_openai_kwargs", build_kwargs)
-    monkeypatch.setattr(llm_bridge, "_apply_global_request_defaults", apply_defaults)
-
-    return {
-        "client": client,
-        "account_client": account_client,
-        "acquire": acquire,
-        "validate": validate,
-        "api_key_name": api_key_name,
-        "resolve_route": resolve_route,
-        "apply_defaults": apply_defaults,
-        "build_kwargs": build_kwargs,
-        "resolve_upstream": resolve_upstream,
-    }
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+    return session, post_ctx
 
 
-def test_fork_inherits_values_and_applies_overrides():
-    bridge = LLMBridge(api_key="key-a", model="model-a")
-
+def test_fork_inherits_config_and_overrides_model():
+    bridge = LLMBridge(_llm_config(), "model-a")
     inherited = bridge.fork()
-    overridden = bridge.fork(api_key="key-b", model="model-b")
-    partial = bridge.fork(model="model-c")
+    overridden = bridge.fork(model="model-b")
 
     assert inherited is not bridge
-    assert inherited.api_key == "key-a"
     assert inherited.model == "model-a"
-    assert overridden.api_key == "key-b"
+    assert inherited.base_url == "https://example.com/v1"
+    assert inherited.api_key == "sk-test"
     assert overridden.model == "model-b"
-    assert partial.api_key == "key-a"
-    assert partial.model == "model-c"
+    assert overridden.llm_config is bridge.llm_config
 
 
-def test_chat_returns_content_and_tool_calls_from_provider_response(monkeypatch):
-    messages = [{"role": "user", "content": "call a tool"}]
-    tools = [{"type": "function", "function": {"name": "lookup"}}]
-    tool_calls = [
-        {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"},
-        }
-    ]
-    provider_response = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "I'll use a tool.",
-                    "tool_calls": tool_calls,
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
+def test_endpoint_joins_base_url_and_path():
+    bridge = LLMBridge(_llm_config(base_url="https://x.com/v1/", chat_path="/chat/completions"), "m")
+    assert bridge._endpoint() == "https://x.com/v1/chat/completions"
+
+    bridge2 = LLMBridge(_llm_config(base_url="https://x.com/v1", chat_path="chat/completions"), "m")
+    assert bridge2._endpoint() == "https://x.com/v1/chat/completions"
+
+
+def test_chat_returns_content_and_tool_calls(monkeypatch):
+    tool_calls = [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
+    payload = {
+        "choices": [{"message": {"role": "assistant", "content": "hi", "tool_calls": tool_calls}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
     }
-    deps = _mock_bridge_dependencies(monkeypatch, response=provider_response)
+    # 让 _record_log 不依赖 DB
+    monkeypatch.setattr(
+        "agent.llm_bridge.PostgresClient",
+        MagicMock(pool=None),
+        raising=False,
+    )
+    _patch_aiohttp_post(monkeypatch, _make_response(200, payload))
 
-    result = _run(LLMBridge(api_key="sk-test", model="public-model").chat(messages, tools=tools))
+    bridge = LLMBridge(_llm_config(), "public-model")
+    result = _run(bridge.chat([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "lookup"}}]))
 
     assert isinstance(result, LLMResponse)
-    assert result.content == "I'll use a tool."
+    assert result.content == "hi"
     assert result.tool_calls == tool_calls
-    assert result.usage == provider_response["usage"]
-    assert result.raw == provider_response
-    deps["validate"].assert_awaited_once_with("sk-test")
-    deps["api_key_name"].assert_awaited_once_with("sk-test")
-    deps["resolve_route"].assert_awaited_once_with("public-model", "sk-test", "test-key-name")
-    deps["acquire"].assert_awaited_once_with(
-        "public-model",
-        messages=messages,
-        route={"provider": "mock-provider"},
-        api_key="sk-test",
-        operation="chat",
+    assert result.usage == payload["usage"]
+    assert result.raw == payload
+
+
+def test_chat_propagates_upstream_error(monkeypatch):
+    err_body = {"error": {"message": "Token locked due to a potential leak"}}
+    monkeypatch.setattr(
+        "agent.llm_bridge.PostgresClient",
+        MagicMock(pool=None),
+        raising=False,
     )
-    deps["build_kwargs"].assert_called_once_with(
-        {"model": "public-model", "messages": messages, "stream": False, "tools": tools}
+    _patch_aiohttp_post(monkeypatch, _make_response(403, err_body))
+
+    bridge = LLMBridge(_llm_config(), "m")
+    with pytest.raises(_LLMHttpError) as exc_info:
+        _run(bridge.chat([{"role": "user", "content": "x"}]))
+
+    assert exc_info.value.status_code == 403
+    assert "Token locked" in exc_info.value.message
+
+
+def test_chat_handles_tool_calls_with_empty_content(monkeypatch):
+    tool_calls = [{"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{}"}}]
+    payload = {"choices": [{"message": {"content": None, "tool_calls": tool_calls}}], "usage": None}
+    monkeypatch.setattr(
+        "agent.llm_bridge.PostgresClient",
+        MagicMock(pool=None),
+        raising=False,
     )
-    deps["apply_defaults"].assert_awaited_once_with("public-model", {"tools": tools})
-    deps["client"].chat.assert_called_once_with(
-        "upstream-model",
-        messages,
-        stream=False,
-        public_model_id="public-model",
-        tools=tools,
-    )
-    deps["account_client"].release.assert_awaited_once()
+    _patch_aiohttp_post(monkeypatch, _make_response(200, payload))
 
-
-def test_chat_releases_account_client_when_provider_raises(monkeypatch):
-    boom = RuntimeError("provider failed")
-    deps = _mock_bridge_dependencies(monkeypatch, chat_exception=boom)
-
-    with pytest.raises(RuntimeError, match="provider failed"):
-        _run(LLMBridge(api_key="sk-test", model="public-model").chat([{"role": "user", "content": "hi"}]))
-
-    deps["account_client"].release.assert_awaited_once()
-
-
-def test_chat_handles_finish_reason_tool_calls_with_empty_content(monkeypatch):
-    tool_calls = [
-        {
-            "id": "call_2",
-            "type": "function",
-            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
-        }
-    ]
-    provider_response = {
-        "choices": [
-            {
-                "message": {"role": "assistant", "content": None, "tool_calls": tool_calls},
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": None,
-    }
-    _mock_bridge_dependencies(monkeypatch, response=provider_response)
-
-    result = _run(LLMBridge(api_key="sk-test", model="public-model").chat([{"role": "user", "content": "weather"}]))
-
+    result = _run(LLMBridge(_llm_config(), "m").chat([{"role": "user", "content": "x"}]))
     assert result.content == ""
     assert result.tool_calls == tool_calls
     assert result.usage is None
-    assert result.raw == provider_response

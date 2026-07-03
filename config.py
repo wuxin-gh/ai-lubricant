@@ -7,9 +7,6 @@ from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
 
 
-MINIMAL_MODEL_PARAMS_STRIP_FIELDS = frozenset({"tool_choice", "auto_search", "auto_thinking", "stream_options", "metadata"})
-
-
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
@@ -153,6 +150,16 @@ class Config:
     async def get_model_group_remark(cls, model: str) -> str:
         group = (await cls.get_enabled_model_groups()).get(model) or {}
         return str(group.get("remark") or group.get("display_name") or "").strip()
+
+    @classmethod
+    async def get_model_group_response_model(cls, model: str) -> str:
+        """返回自定义模型配置的「返回模型名」。
+
+        空串表示按自定义模型名（客户端请求名）返回；非空表示用该值覆盖响应 model 字段。
+        仅自定义模型（model group）有此配置；直连专线返回空串。
+        """
+        group = (await cls.get_enabled_model_groups()).get(model) or {}
+        return str(group.get("response_model") or "").strip()
 
     @classmethod
     async def get_model_group_strategy(cls, model: str) -> str:
@@ -312,6 +319,33 @@ class Config:
             "research_mode": "normal",
         }
 
+    # ==================== 模拟客户端默认配置 ====================
+    # 仅在"模拟客户端"（client preset 伪装）场景下补缺省字段：
+    # 非模拟请求不注入默认思考等级 / 默认搜索。
+    @classmethod
+    def get_simulated_client_defaults(cls) -> dict:
+        cfg = cls._load().get("simulated_client") or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        return {
+            "reasoning_effort": cfg.get("reasoning_effort") or cfg.get("thinking_level") or "",
+            "auto_search": bool(cfg.get("auto_search", False)),
+        }
+
+    @classmethod
+    def set_simulated_client_defaults(cls, value: dict | None) -> None:
+        config = cls._load()
+        current = dict(config.get("simulated_client") or {})
+        if isinstance(value, dict):
+            if "reasoning_effort" in value:
+                current["reasoning_effort"] = str(value.get("reasoning_effort") or "").strip()
+            if "thinking_level" in value:
+                current["thinking_level"] = str(value.get("thinking_level") or "").strip()
+            if "auto_search" in value:
+                current["auto_search"] = bool(value.get("auto_search"))
+        config["simulated_client"] = current
+        CONFIG_STORE.write_main(config)
+
     @classmethod
     def get_thinking_global_enabled(cls) -> bool:
         return cls._load().get("reasoning", {}).get("thinking_global_enabled", True)
@@ -421,12 +455,6 @@ class Config:
         return max(0, seconds)
 
     @classmethod
-    async def get_provider_minimal_model_params(cls, provider: str) -> bool:
-        """Returns True if provider has minimal_model_params=True, else False."""
-        provider_config = (await cls.get_providers()).get(provider) or {}
-        return provider_config.get("minimal_model_params") is True
-
-    @classmethod
     async def is_provider_enabled(cls, provider: str) -> bool:
         provider_config = (await cls.get_providers()).get(provider)
         return provider_config.get("enabled", True) if provider_config else False
@@ -496,14 +524,11 @@ class Config:
     # ==================== Data Retention ====================
     @classmethod
     def keep_response_hours(cls) -> int:
-        """响应体保留小时数。
+        """响应体保留小时数，跟随请求日志保留天数。
 
-        未显式配置时跟随请求日志保留天数，避免默认 24 小时把 response_body 清空，
-        造成用户误以为 request_logs 每天被删除。
+        响应体与日志行同生命周期清理，不再单独配置保留时长，
+        避免用户误以为 request_logs 每天被清空。
         """
-        val = cls._load().get("data_retention", {}).get("keep_response_hours")
-        if val is not None:
-            return max(1, int(val))
         return max(24, cls.get_log_retention_days() * 24)
 
     @classmethod

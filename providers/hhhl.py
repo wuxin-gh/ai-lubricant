@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 from providers.base import EmptyNonStreamResponseError, IncompleteStreamError
+from usage_utils import merge_usage
 from providers.custom import CustomProvider
 
 
@@ -415,6 +416,7 @@ class HhhlProvider(CustomProvider):
                 "POST", self._chat_url(), self._headers(), json=data,
                 on_headers=_on_headers,
                 response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if self.is_sse_comment_only(event):
@@ -434,7 +436,7 @@ class HhhlProvider(CustomProvider):
                     yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
                 usage = self.parse_sse_usage(event)
                 if usage:
-                    pending_usage = usage
+                    pending_usage = merge_usage(pending_usage, usage)
         except HTTPException as e:
             if self._is_invalid_key_response(e.status_code, str(e.detail)):
                 await self._handle_invalid_key("hhhl invalid api key")

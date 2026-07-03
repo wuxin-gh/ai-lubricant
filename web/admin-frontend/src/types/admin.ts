@@ -64,7 +64,6 @@ export interface MainConfig {
   };
   data_retention?: {
     log_days?: number;
-    keep_response_hours?: number;
   };
   postgres?: {
     host?: string;
@@ -103,6 +102,10 @@ export interface ThinkingGlobalConfig {
   thinking_global_enabled: boolean;
   thinking_defaults: Record<string, unknown>;
   reasoning_defaults: Record<string, unknown>;
+  simulated_client_defaults?: {
+    reasoning_effort?: string;
+    auto_search?: boolean;
+  };
 }
 
 // ==================== 渠道（Provider） ====================
@@ -112,6 +115,7 @@ export interface BuiltinProviderInfo {
   remark: string;
   description: string;
   created: boolean;
+  doc_url?: string;
 }
 
 export interface ProviderSummary extends Record<string, unknown> {
@@ -161,7 +165,6 @@ export interface ProviderBaseConfig {
   timeout: number;
   health_check: HealthCheckConfig;
   client_preset: string;
-  minimal_model_params?: boolean;
   billing_mode?: "token" | "request" | string;
   balance?: Record<string, unknown>;
   models: string[];
@@ -193,11 +196,11 @@ export interface ProviderModelsSaveResponse extends OkResponse {
 }
 
 export interface ProviderLimitFreezeRule {
-  condition: "status_code" | "headers" | "exception";
+  condition: "status_code" | "headers" | "exception" | "error_type";
   key: string;
   operator: "==" | "!=" | "<=" | ">=" | "<" | ">" | "exists" | "";
   value: string;
-  freeze_mode: "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration";
+  freeze_mode: "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration" | "account_model_fixed" | "account_model_weekly" | "account_model_monthly";
   freeze_seconds: number;
 }
 
@@ -251,8 +254,80 @@ export interface ProviderAccountPayload extends Record<string, unknown> {
   access_token?: string;
   /** Tabbit：access_token 过期时间（Unix 秒） */
   access_token_expires_at?: number;
+  add_method?: string;
+  metadata?: Record<string, unknown>;
   /** 额外字段（任意未识别字段的兜底存储） */
   extra?: Record<string, unknown>;
+}
+
+export type AccountSchemaFieldType = "text" | "password" | "number" | "textarea" | "select" | "checkbox" | "datetime";
+
+export interface AccountSchemaField extends Record<string, unknown> {
+  key: string;
+  label: string;
+  type?: AccountSchemaFieldType;
+  required?: boolean;
+  readonly?: boolean;
+  secret?: boolean;
+  placeholder?: string;
+  help_text?: string;
+  section?: string;
+  span?: number;
+  default?: unknown;
+  default_value?: unknown;
+  options?: Array<{ label: string; value: string | number | boolean }>;
+}
+
+export interface ProviderAccountSchema extends Record<string, unknown> {
+  provider_name: string;
+  display_name?: string;
+  add_methods: string[];
+  fields: AccountSchemaField[];
+  auth_start?: {
+    enabled?: boolean;
+    label?: string;
+    description?: string;
+    mode?: "popup" | "device_code" | string;
+  };
+  add_guidance?: string;
+  metadata_badges?: string[];
+}
+
+export interface ProviderAccountAuthStartResponse extends OkResponse {
+  state?: string;
+  redirect_uri?: string;
+  auth_url?: string;
+  verification_uri?: string;
+  login_url?: string;
+  user_code?: string;
+  expires_in?: number;
+  interval?: number;
+  mode?: string;
+  poll_status?: boolean;
+  poll_interval?: number;
+  message?: string;
+}
+
+export type ProviderAccountAuthStatus =
+  | "idle"
+  | "pending"
+  | "authorized"
+  | "completed"
+  | "error"
+  | "expired"
+  | "cancelled";
+
+export interface ProviderAccountAuthStatusResponse {
+  status: ProviderAccountAuthStatus;
+  state?: string;
+  user_code?: string;
+  verification_uri?: string;
+  expires_in?: number;
+  elapsed?: number;
+  username?: string;
+  account?: Record<string, unknown>;
+  message?: string;
+  error?: string;
 }
 
 export interface ProviderUpstreamModelItem {
@@ -282,6 +357,31 @@ export interface ProviderAccountsTestResponse extends OkResponse {
   results?: Array<Record<string, unknown>>;
 }
 
+export interface DetectModelResult {
+  username: string
+  ok: boolean
+  detected: boolean
+  declared_limit?: number | null
+  probe_tokens?: number
+  actual_limit?: number
+  matched_models?: string[]
+  error_message?: string
+  duration_ms: number
+  /** 超大探测未拿到上限时的降级连通性验证结果 */
+  fallback?: {
+    size: string
+    target_tokens: number
+    ok: boolean
+    duration_ms: number
+    error_message?: string
+    sample?: string
+  }
+}
+
+export interface DetectModelResponse extends OkResponse {
+  results: DetectModelResult[]
+}
+
 export interface RateLimitConfig {
   rpm_per_account?: number;
   tpm_per_account?: number;
@@ -304,22 +404,32 @@ export interface ModelCooldown {
   reason: string;
 }
 
-/** 账号各模型 TPM 用量 */
-export interface ModelTpmUsage {
-  model: string;
-  used: number;
-  limit: number;
-}
-
-/** 账号额度维度快照 */
-export interface QuotaDimension {
-  name: string;
-  limit: number;
+/** 账号级冻结状态（来自 /accounts/status） */
+export interface AccountCooldownStatus {
   remaining: number;
-  used: number;
+  until: number;
+  reason: string;
 }
 
-export interface ProviderAccount extends Record<string, unknown> {
+/** 账号冻结状态项 */
+export interface ProviderAccountStatus {
+  username: string;
+  cooldown: boolean;
+  cooldown_scope: "none" | "account" | "model" | "mixed";
+  cooldown_reason: string;
+  cooldown_remaining: number;
+  cooldown_until: number;
+  account_cooldown: AccountCooldownStatus | null;
+  model_cooldowns: ModelCooldown[];
+}
+
+export interface ProviderAccountStatusResponse {
+  ok: boolean;
+  provider: string;
+  accounts: ProviderAccountStatus[];
+}
+
+export interface ProviderAccount extends ProviderAccountPayload {
   username: string;
   switch: boolean;
   auth: boolean | null;
@@ -343,17 +453,10 @@ export interface ProviderAccount extends Record<string, unknown> {
   cooldown_until: number;
   cooldown_scope: "none" | "account" | "model" | "mixed";
   model_cooldowns: ModelCooldown[];
-  daily_requests_remaining: number | null;
-  daily_requests_limit: number | null;
-  model_daily_remaining: Record<string, number>;
-  model_tpm_usage: ModelTpmUsage[];
-  quota_source: string | null;
-  quota_updated_at: number;
-  quota_redis_available: boolean | null;
-  _dimensions: QuotaDimension[];
   has_access_token?: boolean;
   token_expires_at?: number;
   has_cookies?: boolean;
+  proxy_url?: string;
 }
 
 // ==================== API Keys /admin/config/api-keys ====================
@@ -420,6 +523,7 @@ export interface RequestLog {
   duration_ms: number | null;
   first_token_ms: number | null;
   client_type: string | null;
+  session_id: string | null;
   upstream_status: string | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
@@ -471,6 +575,7 @@ export interface RequestLogAttempt {
   duration_ms: number | null;
   first_token_ms: number | null;
   client_type: string | null;
+  session_id: string | null;
   upstream_status: string | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
@@ -778,4 +883,36 @@ export interface SecurityStats {
   by_tag: Record<string, number>;
   recent: SecurityEvent[];
   hours: number;
+}
+
+export interface SensitiveRule {
+  id: string;
+  label: string;
+  pattern: string;
+  ignorecase: boolean;
+  severity: 'high' | 'warn' | 'info';
+  detect_enabled: boolean;
+  mask_enabled: boolean;
+  fake: string;
+  group: number | null;
+  enabled: boolean;
+  builtin: boolean;
+}
+
+export interface RuleTestFragment {
+  match: string;
+  start: number;
+  end: number;
+}
+
+export interface RuleTestMatch {
+  rule_id: string;
+  label: string;
+  severity: string;
+  fragments: RuleTestFragment[];
+}
+
+export interface RuleTestResponse {
+  ok?: boolean;
+  matches: RuleTestMatch[];
 }

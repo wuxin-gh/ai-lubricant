@@ -51,6 +51,7 @@ def test_prepare_client_request_body_applies_matching_api_key_thinking(monkeypat
         "sk-test",
         {"user-agent": "claude-code"},
         "/v1/messages",
+        "anthropic",
     ))
 
     assert client_type == "claude-code"
@@ -70,6 +71,7 @@ def test_prepare_client_request_body_skips_disabled_api_key_thinking(monkeypatch
         "sk-test",
         {"user-agent": "claude-code"},
         "/v1/messages",
+        "anthropic",
     ))
 
     assert prepared is body
@@ -94,6 +96,7 @@ def test_prepare_client_request_body_skips_unmatched_api_key_thinking(monkeypatc
         "sk-test",
         {"user-agent": "claude-code"},
         "/v1/messages",
+        "anthropic",
     ))
 
 def test_api_key_thinking_selected_scope_requires_matching_client(monkeypatch):
@@ -115,6 +118,7 @@ def test_api_key_thinking_selected_scope_requires_matching_client(monkeypatch):
         "sk-test",
         {"user-agent": "claude-code"},
         "/v1/messages",
+        "anthropic",
     ))
 
     assert client_type == "claude-code"
@@ -141,6 +145,7 @@ def test_api_key_thinking_all_scope_ignores_client_type(monkeypatch):
         "sk-test",
         {"user-agent": "claude-code"},
         "/v1/messages",
+        "anthropic",
     ))
 
     assert client_type == "claude-code"

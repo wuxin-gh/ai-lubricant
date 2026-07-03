@@ -21,32 +21,6 @@ class XiaomiProvider(BaseProvider):
     PROVIDER_NAME = "xiaomi"
     NEEDS_STREAM_TOOL_FALLBACK = True
 
-    # 各模型默认 max_completion_tokens（当 API 未返回 generation.maxTokens 时使用）
-    MODEL_MAX_TOKENS = {
-        "mimo-v2-flash": 65536,
-        "mimo-v2.5-pro": 131072,
-        "mimo-v2-pro": 131072,
-        "mimo-v2.5": 32768,
-        "mimo-v2-omni": 32768,
-    }
-    DEFAULT_MAX_TOKENS = 32768  # 不在列表里的模型默认值
-    TTS_MAX_TOKENS = 8192  # tts 类模型默认值
-
-    def _get_max_tokens(self, model_id: str) -> int:
-        """根据模型获取默认 max_completion_tokens"""
-        model_id = self._upstream_model_id(model_id)
-        # 精确匹配
-        if model_id in self.MODEL_MAX_TOKENS:
-            return self.MODEL_MAX_TOKENS[model_id]
-        # 前缀匹配（处理 model_id 可能带后缀的情况）
-        for prefix, tokens in self.MODEL_MAX_TOKENS.items():
-            if model_id.startswith(prefix):
-                return tokens
-        # 包含 -tts 的模型使用 8K
-        if "-tts" in model_id:
-            return self.TTS_MAX_TOKENS
-        return self.DEFAULT_MAX_TOKENS
-
     @staticmethod
     def _upstream_model_id(model_id: str) -> str:
         return model_id[:-4] if model_id.endswith("-web") else model_id
@@ -56,18 +30,15 @@ class XiaomiProvider(BaseProvider):
         return model_id.endswith("-web") or kwargs.get('auto_search') is True
 
     def _build_model_config(self, model_id: str, kwargs: dict) -> dict:
+        # 小米上游仅支持 enableThinking / webSearchStatus / model 三个字段，
+        # 其余参数（max_tokens/temperature/top_p/stop 等）一律不下发，否则会被拒绝。
         upstream_model_id = self._upstream_model_id(model_id)
         public_model_id = kwargs.get("public_model_id") or model_id
-        config = {
+        return {
             "enableThinking": kwargs.get('thinking_enabled', False),
             "webSearchStatus": "enabled" if self._web_search_enabled(public_model_id, kwargs) else "disabled",
             "model": upstream_model_id,
         }
-        if kwargs.get('temperature') is not None:
-            config["temperature"] = kwargs['temperature']
-        if kwargs.get('top_p') is not None:
-            config["topP"] = kwargs['top_p']
-        return config
 
     @staticmethod
     def _raise_sse_error(event_data: dict, conversation_id: str):
@@ -209,6 +180,9 @@ class XiaomiProvider(BaseProvider):
                 resp = json.loads(await response.text())
                 models = []
                 for m in resp['data']['modelConfigListNg']:
+                    intro = m.get("intro") if isinstance(m.get("intro"), dict) else {}
+                    if intro.get("zh") == "":
+                        continue
                     model_id = m["model"]
                     web_model_id = f"{model_id}-web"
                     models.append({
@@ -255,10 +229,7 @@ class XiaomiProvider(BaseProvider):
         logger.info(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, model={model_id}, "
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}, "
                     f"query_len={len(combined_content)}")
-        max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
         model_config = self._build_model_config(model_id, kwargs)
-        model_config["max_completion_tokens"] = max_tokens
-        self.apply_common_payload_params(model_config, kwargs, {"stop": "stop_sequences", "top_p": "topP"})
         data = {
             "msgId": request_msg_id,
             "conversationId": conversation_id,
@@ -276,6 +247,7 @@ class XiaomiProvider(BaseProvider):
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_request_body_callback=kwargs.get("router_request_body_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback")
         ):
@@ -359,10 +331,7 @@ class XiaomiProvider(BaseProvider):
         logger.info(f"[Xiaomi._do_non_stream_chat] conv_id={conversation_id}, model={model_id}, "
                     f"tools_count={len(tools) if tools else 0}, msgs_count={len(messages)}")
 
-        max_tokens = kwargs.get('max_tokens') or self._get_max_tokens(model_id)
         model_config = self._build_model_config(model_id, kwargs)
-        model_config["max_completion_tokens"] = max_tokens
-        self.apply_common_payload_params(model_config, kwargs, {"stop": "stop_sequences", "top_p": "topP"})
         data = {
             "msgId": uuid.uuid4().hex,
             "conversationId": conversation_id,
@@ -383,6 +352,7 @@ class XiaomiProvider(BaseProvider):
         async for message in self.send_sse_request(
             "POST", url, headers, params=params, data=json.dumps(data, ensure_ascii=False),
             response_headers_callback=kwargs.get("response_headers_callback"),
+            router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_request_body_callback=kwargs.get("router_request_body_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback")
         ):

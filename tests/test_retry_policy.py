@@ -696,9 +696,9 @@ def test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary():
     source = open("main.py", encoding="utf-8").read()
     body = source[source.index("async def _chat_with_retry"):source.index("@app.post(\"/v1/responses\")", source.index("async def _chat_with_retry"))]
 
-    assert 'if attempt_stream_summary is not None and attempt_usage_body is None:' in body
+    assert 'finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)' in body
     assert 'summary_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)' not in body
-    assert 'usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False)' in body
+    assert 'usage=_usage(\n                    finalize_usage_body,' in body
 
 
 def test_channel_attempt_log_endpoint_uses_client_request_path():

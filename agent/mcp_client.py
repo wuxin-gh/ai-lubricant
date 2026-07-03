@@ -99,6 +99,9 @@ class MCPManager:
 
     async def test_config(self, config: MCPServerConfig) -> dict[str, Any]:
         """Validate that the MCP service config is usable enough to attempt launch/connect."""
+        if config.name == "cdp-bridge" or config.builtin:
+            return {"ok": True, "message": "Built-in MCP service is loaded by mcp_runtime"}
+
         if config.transport == "stdio":
             if not config.command:
                 return {"ok": False, "error": "stdio transport requires command"}

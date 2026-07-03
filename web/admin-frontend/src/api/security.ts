@@ -4,6 +4,8 @@ import type {
   SecurityEventsResponse,
   SecurityStats,
   Notification,
+  SensitiveRule,
+  RuleTestResponse,
 } from "../types/admin";
 
 // ==================== 安全配置 API ====================
@@ -19,6 +21,34 @@ export async function updateSecurityConfig(
   data: Partial<SecurityConfig>,
 ): Promise<{ ok: boolean; security: SecurityConfig }> {
   const response = await request.put("/admin/security/config", data);
+  return response.data;
+}
+
+// ==================== 敏感数据规则 API ====================
+
+/** 获取敏感数据规则 */
+export async function getSecurityRules(): Promise<{ rules: SensitiveRule[] }> {
+  const response = await request.get<{ rules: SensitiveRule[] }>("/admin/security/rules");
+  return response.data;
+}
+
+/** 全量更新敏感数据规则 */
+export async function updateSecurityRules(
+  rules: SensitiveRule[],
+): Promise<{ ok: boolean; rules: SensitiveRule[] }> {
+  const response = await request.put("/admin/security/rules", { rules });
+  return response.data;
+}
+
+/** 测试敏感数据规则 */
+export async function testSecurityRules(
+  text: string,
+  rule?: Partial<SensitiveRule>,
+): Promise<RuleTestResponse> {
+  const response = await request.post<RuleTestResponse>("/admin/security/rules/test", {
+    text,
+    rule,
+  });
   return response.data;
 }
 

@@ -21,7 +21,8 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import IncompleteStreamError
+from providers.base import IncompleteStreamError, format_aiohttp_error
+from usage_utils import merge_usage
 from providers.custom import CustomProvider
 
 # ──────────────────────────── 常量 ────────────────────────────
@@ -46,6 +47,33 @@ def _github_client_id(domain: str) -> str:
     if domain == DEFAULT_GITHUB_DOMAIN:
         return GITHUB_CLIENT_ID
     return GITHUB_CLIENT_ID  # GHES 暂时也用同一个
+
+
+def _normalize_github_domain(raw: str) -> str:
+    """归一化 GitHub 域名（对齐 cc-switch normalize_github_domain）。
+
+    - 剥离 https:// / http:// 协议前缀
+    - 剥离尾斜杠、path、query、fragment
+    - 小写化
+    - 输入为空或非法时回退到 github.com
+    避免用户在管理端填 `https://github.com/` 等导致拼出畸形 URL。
+    """
+    if not raw:
+        return DEFAULT_GITHUB_DOMAIN
+    s = raw.strip()
+    for prefix in ("https://", "http://"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    # 取 host 部分（到第一个 / ? #）
+    for sep in ("/", "?", "#"):
+        idx = s.find(sep)
+        if idx != -1:
+            s = s[:idx]
+    if "@" in s:  # 拒绝 userinfo
+        return DEFAULT_GITHUB_DOMAIN
+    s = s.lower()
+    return s or DEFAULT_GITHUB_DOMAIN
 
 
 def _github_api_base(domain: str) -> str:
@@ -135,6 +163,21 @@ class CopilotProvider(CustomProvider):
     PROVIDER_NAME = "copilot"
     SUPPORTS_MULTI_MESSAGES = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        return {
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "GitHub Copilot",
+            "add_methods": ["manual_form", "device_code"],
+            "fields": [
+                {"key": "github_domain", "label": "GitHub 域名", "type": "text", "placeholder": DEFAULT_GITHUB_DOMAIN, "help_text": "GitHub Enterprise 可填写自定义域名。", "section": "GitHub Copilot"},
+                {"key": "github_token", "label": "GitHub OAuth Token", "type": "password", "secret": True, "help_text": "可手动填写，也可使用设备码授权自动获取。", "section": "GitHub Copilot"},
+            ],
+            "auth_start": {"enabled": True, "label": "设备码授权", "mode": "device_code", "description": "打开 GitHub 设备码页面并输入 user_code 完成授权。"},
+            "add_guidance": "推荐使用设备码授权；也可以手动填写已有 GitHub OAuth Token。",
+            "metadata_badges": ["github_domain", "account_id"],
+        }
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         kwargs.setdefault("protocol", "openai")
         kwargs.setdefault("base_url", DEFAULT_COPILOT_API_BASE)
@@ -148,131 +191,139 @@ class CopilotProvider(CustomProvider):
         self.copilot_token_expires_at = 0
         self.dynamic_api_base = ""  # 从 endpoints.api 获取
 
-        # OAuth device flow 进行中的状态（类级别共享）
-        if not hasattr(CopilotProvider, "_pending_device_auth"):
-            CopilotProvider._pending_device_auth: dict = {}
-        if not hasattr(CopilotProvider, "_device_auth_lock"):
-            CopilotProvider._device_auth_lock = asyncio.Lock()
-
-    def is_init(self) -> bool:
-        return bool(self.github_token)
-
     # ────────────── OAuth Device Flow ──────────────
 
-    async def start_device_flow(self) -> dict:
-        """启动 OAuth device flow，返回 {device_code, user_code, verification_uri, expires_in}。"""
-        async with self._device_auth_lock:
-            if self._pending_device_auth.get("status") == "pending":
-                # 已有进行中的流程
-                return self._pending_device_auth
+    async def begin_device_flow(self) -> dict:
+        """启动 OAuth device flow，无副作用（不写实例状态、不 create_task）。"""
+        domain = _normalize_github_domain(self.github_domain)
+        self.github_domain = domain
+        client_id = _github_client_id(domain)
+        url = f"https://{domain}/login/device/code"
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": COPILOT_USER_AGENT,
+        }
+        data = {"client_id": client_id, "scope": "read:user"}
+        logger.info(f"[copilot] begin_device_flow POST {url} domain={domain} proxy={self.proxy!r}")
 
-            domain = self.github_domain
-            client_id = _github_client_id(domain)
-            url = f"https://{domain}/login/device/code"
-            headers = {
-                "Accept": "application/json",
-                "User-Agent": COPILOT_USER_AGENT,
-            }
-            data = {"client_id": client_id, "scope": "read:user"}
-
+        try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()
-                        raise HTTPException(status_code=502, detail=f"GitHub device code 请求失败: HTTP {resp.status} {text[:200]}")
+                        logger.error(
+                            f"[copilot] begin_device_flow 上游非 200: "
+                            f"status={resp.status} url={url} domain={domain} "
+                            f"proxy={self.proxy!r} body={text[:500]}"
+                        )
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"GitHub device code 请求失败: HTTP {resp.status} {text[:200]}",
+                        )
                     result = await resp.json()
+        except HTTPException:
+            raise
+        except aiohttp.ClientError as e:
+            logger.error(f"[copilot] begin_device_flow 网络异常: {type(e).__name__}: {e} url={url} proxy={self.proxy!r}")
+            raise HTTPException(status_code=502, detail=f"GitHub device code 网络异常: {type(e).__name__}: {e}")
+        except asyncio.TimeoutError:
+            logger.error(f"[copilot] begin_device_flow 超时 url={url} proxy={self.proxy!r}")
+            raise HTTPException(status_code=504, detail="GitHub device code 请求超时")
+        except Exception as e:
+            logger.error(f"[copilot] begin_device_flow 异常: {type(e).__name__}: {e} url={url} proxy={self.proxy!r}")
+            raise HTTPException(status_code=502, detail=f"GitHub device code 异常: {type(e).__name__}: {e}")
 
-            device_code = result.get("device_code", "")
-            user_code = result.get("user_code", "")
-            verification_uri = result.get("verification_uri", f"https://{domain}/login/device")
-            expires_in = result.get("expires_in", 900)
-            interval = max(result.get("interval", 5), 1) + 2
+        device_code = result.get("device_code", "")
+        user_code = result.get("user_code", "")
+        verification_uri = result.get("verification_uri", f"https://{domain}/login/device")
+        expires_in = result.get("expires_in", 900)
+        interval = max(result.get("interval", 5), 1) + 2
 
-            self._pending_device_auth = {
-                "status": "pending",
+        logger.info(f"[copilot] begin_device_flow ok user_code={user_code} domain={domain}")
+
+        return {
+            "task_type": "device_code",
+            "auth_url": verification_uri,
+            "user_code": user_code,
+            "verification_uri": verification_uri,
+            "expires_in": expires_in,
+            "interval": interval,
+            "poll_params": {
                 "device_code": device_code,
                 "user_code": user_code,
-                "verification_uri": verification_uri,
-                "expires_in": expires_in,
-                "interval": interval,
-                "started_at": time.time(),
                 "domain": domain,
                 "client_id": client_id,
-            }
+                "interval": interval,
+            },
+        }
 
-            # 后台轮询
-            asyncio.create_task(self._poll_device_flow(device_code, user_code, domain, client_id, interval, expires_in))
+    async def poll_device_flow(self, poll_params: dict) -> dict:
+        """单步轮询 GitHub device flow。"""
+        device_code = poll_params.get("device_code", "")
+        domain = _normalize_github_domain(poll_params.get("domain", self.github_domain))
+        client_id = poll_params.get("client_id", _github_client_id(domain))
 
-            return {
-                "device_code": device_code,
-                "user_code": user_code,
-                "verification_uri": verification_uri,
-                "expires_in": expires_in,
-            }
-
-    async def _poll_device_flow(self, device_code: str, user_code: str, domain: str, client_id: str, interval: int, expires_in: int):
-        """后台轮询 device flow，获取 GitHub OAuth token 后自动换取 Copilot token。"""
         url = f"https://{domain}/login/oauth/access_token"
         headers = {
             "Accept": "application/json",
             "User-Agent": COPILOT_USER_AGENT,
         }
-        deadline = time.time() + expires_in
 
         try:
-            while time.time() < deadline:
-                await asyncio.sleep(interval)
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        url,
-                        headers=headers,
-                        data={
-                            "client_id": client_id,
-                            "device_code": device_code,
-                            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                        },
-                        proxy=self.proxy,
-                    ) as resp:
-                        result = await resp.json()
-
-                error = result.get("error", "")
-                if error in ("authorization_pending", "slow_down"):
-                    continue
-                if error in ("expired_token", "access_denied"):
-                    self._pending_device_auth["status"] = "error"
-                    self._pending_device_auth["error"] = error
-                    logger.warning(f"[copilot] device flow failed: {error}")
-                    return
-
-                # 成功获取 GitHub token
-                github_token = result.get("access_token", "")
-                if not github_token:
-                    self._pending_device_auth["status"] = "error"
-                    self._pending_device_auth["error"] = "no access_token in response"
-                    return
-
-                # 获取用户信息
-                user_info = await self._fetch_github_user(github_token, domain)
-                # 换取 Copilot token
-                await self._exchange_copilot_token(github_token, domain)
-                # 获取动态 API endpoint
-                await self._fetch_dynamic_endpoint(github_token, domain)
-
-                self.github_token = github_token
-                self._pending_device_auth["status"] = "authorized"
-                self._pending_device_auth["github_token"] = github_token
-                self._pending_device_auth["user_info"] = user_info
-
-                logger.info(f"[copilot] device flow authorized: user={user_info.get('login', '?')}")
-                return
-
-            # 超时
-            self._pending_device_auth["status"] = "expired"
-            logger.warning("[copilot] device flow expired (timeout)")
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url,
+                    headers=headers,
+                    data={
+                        "client_id": client_id,
+                        "device_code": device_code,
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    },
+                    proxy=self.proxy,
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        logger.warning(f"[copilot] poll device flow 非 200（按 pending 处理）: HTTP {resp.status} url={url} body={text[:300]}")
+                        return {"status": "pending"}
+                    result = await resp.json()
         except Exception as e:
-            self._pending_device_auth["status"] = "error"
-            self._pending_device_auth["error"] = str(e)
-            logger.error(f"[copilot] device flow polling error: {e}")
+            logger.warning(f"[copilot] poll device flow error: {type(e).__name__}: {e}")
+            return {"status": "pending"}
+
+        error = result.get("error", "")
+        if error in ("authorization_pending", "slow_down"):
+            return {"status": "pending"}
+        if error in ("expired_token", "access_denied"):
+            logger.warning(f"[copilot] poll device flow failed: {error} desc={result.get('error_description', '')}")
+            return {"status": "error", "error": error}
+
+        github_token = result.get("access_token", "")
+        if not github_token:
+            logger.warning(f"[copilot] poll device flow 响应无 access_token，keys={list(result.keys())}")
+            return {"status": "error", "error": "no access_token in response"}
+        logger.info(f"[copilot] poll device flow 拿到 GitHub OAuth token，开始换取用户信息/Copilot token domain={domain}")
+
+        # 获取用户信息
+        user_info = await self._fetch_github_user(github_token, domain)
+        # 换取 Copilot token
+        await self._exchange_copilot_token(github_token, domain)
+        # 获取动态 API endpoint
+        await self._fetch_dynamic_endpoint(github_token, domain)
+
+        self.github_token = github_token
+        login = (user_info or {}).get("login") or "copilot-user"
+        account_data = {
+            "github_token": github_token,
+            "user_info": user_info,
+            "github_domain": domain,
+            "account_id": login,
+            "user_email": (user_info or {}).get("email") or "",
+            "copilot_token": self.copilot_token,
+            "copilot_token_expires_at": self.copilot_token_expires_at,
+            "dynamic_api_base": self.dynamic_api_base,
+        }
+        logger.info(f"[copilot] poll device flow authorized: user={login}")
+        return {"status": "authorized", "account_data": account_data}
 
     async def _fetch_github_user(self, github_token: str, domain: str) -> dict:
         """获取 GitHub 用户信息。"""
@@ -314,13 +365,17 @@ class CopilotProvider(CustomProvider):
                         self.copilot_token_expires_at = int(data.get("expires_at", 0))
                         logger.info(f"[copilot] copilot token acquired, expires_at={self.copilot_token_expires_at}")
                     elif resp.status == 401:
+                        self._last_fetch_models_error = f"GitHub token 无效，无法换取 Copilot token (GET {url} → HTTP 401)"
                         logger.error("[copilot] GitHub token invalid for copilot token exchange")
                     elif resp.status == 403:
+                        self._last_fetch_models_error = f"无 Copilot 订阅 (GET {url} → HTTP 403)"
                         logger.error("[copilot] no Copilot subscription")
                     else:
                         text = await resp.text()
+                        self._last_fetch_models_error = f"GET {url} → HTTP {resp.status} {text[:200]}"
                         logger.error(f"[copilot] copilot token exchange failed: HTTP {resp.status} {text[:200]}")
         except Exception as e:
+            self._last_fetch_models_error = f"Copilot token exchange 失败: {format_aiohttp_error(e, url)}"
             logger.error(f"[copilot] copilot token exchange error: {e}")
 
     async def _fetch_dynamic_endpoint(self, github_token: str, domain: str):
@@ -344,8 +399,10 @@ class CopilotProvider(CustomProvider):
                             self.dynamic_api_base = api_endpoint.rstrip("/")
                             logger.info(f"[copilot] dynamic API endpoint: {self.dynamic_api_base}")
                     else:
+                        self._last_fetch_models_error = f"获取动态 API endpoint 失败: GET {url} → HTTP {resp.status}"
                         logger.warning(f"[copilot] fetch copilot_internal/user failed: HTTP {resp.status}")
         except Exception as e:
+            self._last_fetch_models_error = f"获取动态 API endpoint 失败: {format_aiohttp_error(e, url)}"
             logger.warning(f"[copilot] fetch dynamic endpoint error: {e}")
 
     # ────────────── Token 刷新 ──────────────
@@ -376,6 +433,22 @@ class CopilotProvider(CustomProvider):
             logger.error(f"[copilot] init_auth failed: {e}")
             return False
 
+    async def refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
+        if account.get("github_token"):
+            self.github_token = account["github_token"]
+        elif account.get("password"):
+            self.github_token = account["password"]
+        if account.get("github_domain"):
+            self.github_domain = account["github_domain"]
+        await self._ensure_copilot_token()
+        return {
+            "password": self.github_token,
+            "github_token": self.github_token,
+            "github_domain": self.github_domain,
+            "copilot_token_expires_at": self.copilot_token_expires_at,
+            "dynamic_api_base": self.dynamic_api_base,
+        }
+
     async def check_auth(self) -> bool:
         if not self.github_token:
             return False
@@ -388,7 +461,14 @@ class CopilotProvider(CustomProvider):
     # ────────────── 模型列表 ──────────────
 
     async def fetch_upstream_model_list(self) -> list[dict]:
-        await self._ensure_copilot_token()
+        try:
+            await self._ensure_copilot_token()
+        except HTTPException as e:
+            self._last_fetch_models_error = f"Copilot token 刷新失败: {e.detail}"
+            raise
+        except Exception as e:
+            self._last_fetch_models_error = f"Copilot token 刷新失败: {format_aiohttp_error(e)}"
+            raise
         api_base = self._get_api_base()
         url = f"{api_base}/models"
         headers = self._copilot_api_headers()
@@ -398,11 +478,15 @@ class CopilotProvider(CustomProvider):
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()
-                        logger.warning(f"[copilot] fetch models failed: HTTP {resp.status} {text[:200]}")
+                        err = f"GET {url} → HTTP {resp.status} {text[:200]}"
+                        self._last_fetch_models_error = err
+                        logger.warning(f"[copilot] fetch models failed: {err} proxy={self.proxy!r}")
                         return []
                     data = await resp.json()
         except Exception as e:
-            logger.warning(f"[copilot] fetch models error: {e}")
+            err = format_aiohttp_error(e, url)
+            self._last_fetch_models_error = err
+            logger.warning(f"[copilot] fetch models error: {err} proxy={self.proxy!r}")
             return []
 
         raw_models = data.get("data") if isinstance(data, dict) else data
@@ -421,6 +505,11 @@ class CopilotProvider(CustomProvider):
                 "owned_by": item.get("vendor", "copilot"),
                 "created": int(time.time()),
             })
+        if not models:
+            self._last_fetch_models_error = f"GET {url} 未返回可识别模型列表"
+            logger.warning(f"[copilot] fetch models empty: {self._last_fetch_models_error}")
+        else:
+            self._last_fetch_models_error = ""
         return models
 
     # ────────────── 请求头 ──────────────
@@ -517,6 +606,7 @@ class CopilotProvider(CustomProvider):
                 "POST", self._chat_url(), self._headers(kwargs=kwargs), json=data,
                 on_headers=_on_headers,
                 response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if self.is_sse_comment_only(event):
@@ -531,7 +621,7 @@ class CopilotProvider(CustomProvider):
                     yield {"content": content, "thinking": thinking, "tool_calls": tool_calls}
                 usage = self.parse_sse_usage(event)
                 if usage:
-                    pending_usage = usage
+                    pending_usage = merge_usage(pending_usage, usage)
         except HTTPException:
             raise
 

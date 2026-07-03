@@ -19,11 +19,11 @@ from message_utils import (
     responses_usage_to_openai_usage,
     iter_sse_payloads,
     _merge_tool_calls,
-    classify_thinking_system,
     sanitize_anthropic_tool_ids_in_body,
     normalize_anthropic_sse_event,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
+from usage_utils import merge_usage
 from providers.gemini_proto import (
     gemini_stream_url,
     gemini_nonstream_url,
@@ -34,60 +34,6 @@ from providers.gemini_proto import (
     normalize_gemini_models,
 )
 from config import Config
-
-
-THINKING_PARAM_KEYS = (
-    "thinking_enabled",
-    "thinking_mode",
-    "auto_thinking",
-    "thinking_format",
-    "auto_search",
-)
-REASONING_PARAM_KEYS = ("reasoning_effort", "research_mode")
-
-
-def apply_thinking_system_params(
-    kwargs: dict,
-    *,
-    system: str,
-    is_thinking: bool,
-    global_enabled: bool,
-    thinking_defaults: dict,
-    reasoning_defaults: dict,
-) -> dict:
-    """Resolve pure thinking/reasoning payload params for one model.
-
-    Return contract: a new dict containing only keys from the active system (or only
-    disable keys when ``is_thinking`` is False). Callers should merge the returned
-    dict into the outgoing upstream payload after copying client kwargs.
-
-    Priority: is_thinking > global switch > client-provided params.
-    Client-provided explicit values are keys present in ``kwargs`` with non-None
-    values; they override defaults. ``global_enabled=False`` disables default
-    filling but does not remove explicit client values for the active system.
-    """
-    if is_thinking is False:
-        if system == "reasoning":
-            return {}
-        return {
-            "thinking_enabled": False,
-            "thinking_mode": "Fast",
-            "auto_thinking": False,
-        }
-
-    if system == "reasoning":
-        return _resolve_system_params(kwargs, REASONING_PARAM_KEYS, reasoning_defaults, global_enabled)
-    return _resolve_system_params(kwargs, THINKING_PARAM_KEYS, thinking_defaults, global_enabled)
-
-
-def _resolve_system_params(kwargs: dict, keys: tuple[str, ...], defaults: dict, global_enabled: bool) -> dict:
-    resolved = {}
-    for key in keys:
-        if key in kwargs and kwargs[key] is not None:
-            resolved[key] = kwargs[key]
-        elif global_enabled and defaults.get(key) is not None:
-            resolved[key] = defaults[key]
-    return resolved
 
 
 class CustomProvider(BaseProvider):
@@ -154,7 +100,6 @@ class CustomProvider(BaseProvider):
             "text": {"verbosity": "low"},
             "store": False,
             "include": ["reasoning.encrypted_content"],
-            "reasoning": {"effort": "medium"},
             "tool_choice": "auto",
             "parallel_tool_calls": True,
         },
@@ -164,36 +109,63 @@ class CustomProvider(BaseProvider):
         "gemini": {},
     }
 
+    # preset → 伪装客户端真实使用的目标协议。
+    # 当渠道显式配置 client_preset 且与渠道自身 protocol 不一致时，
+    # 上游 payload 按 preset 的目标协议构造（否则会把伪装客户端的协议字段发错，
+    # 例如 protocol=openai + client_preset=codex-cli 应发 Responses 形态的 input/instructions）。
+    PRESET_TARGET_PROTOCOL: dict[str, str] = {
+        "codex-cli": "responses",
+        "claude-code": "anthropic",
+        "opencode": "openai",
+        "cursor": "openai",
+        "cline": "openai",
+        "roo-code": "openai",
+        "gemini-cli": "gemini",
+    }
+
+    # Codex CLI 默认 instructions（与 Codex Desktop 客户端发出的系统提示一致）。
+    CODEX_DEFAULT_INSTRUCTIONS = (
+        "You are Codex, a coding agent based on GPT-5. "
+        "You and the user share one workspace, "
+        "and your job is to collaborate with them until their goal is genuinely handled."
+    )
+
     CLIENT_BODY_DEFAULTS: dict[str, dict[str, dict]] = {
         "codex-cli": {
             "responses": {
-                "instructions": "",
+                "instructions": CODEX_DEFAULT_INSTRUCTIONS,
                 "text": {"verbosity": "low"},
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
                 "reasoning": {"effort": "medium"},
                 "tool_choice": "auto",
-                "client_metadata": {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"},
-                "prompt_cache_key": "019ea213-658d-78a1-97bb-cf61a69729d8",
+                "tools": [],
+                "client_metadata": {
+                    "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7",
+                },
+                "prompt_cache_key": "019f1b0c-5d36-74d2-a70c-2b3d93c267bd",
                 "parallel_tool_calls": True,
             },
         },
         "claude-code": {
             "anthropic": {
                 "metadata": {"user_id": '{"device_id":"9983ac5288c1eb28d96c89e358bd42c8fb10d7cd2c7a9b136a53871a1c204be3","account_uuid":"","session_id":"9f4c3161-6498-4770-96c1-e13d9f9f1198"}'},
-                "thinking": {"type": "disabled"},
-                "max_tokens": 64,
+                "thinking": {"type": "adaptive"},
+                "max_tokens": 64000,
                 "stop_sequences": ["</block>"],
+                "context_management": {"edits": []},
             },
         },
         "opencode": {
             "chat": {
                 "max_tokens": 32000,
                 "stream_options": {"include_usage": True},
+                "tool_choice": "auto",
             },
             "openai": {
                 "max_tokens": 32000,
                 "stream_options": {"include_usage": True},
+                "tool_choice": "auto",
             },
         },
     }
@@ -202,8 +174,7 @@ class CustomProvider(BaseProvider):
         "temperature", "max_tokens", "tools", "tool_choice", "top_p", "top_k", "stop",
         "metadata", "service_tier", "container", "context_management", "mcp_servers",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
-        "thinking_enabled", "thinking_mode", "auto_thinking", "thinking_format",
-        "thinking_budget", "auto_search", "reasoning_effort", "research_mode", "parallel_tool_calls", "store", "include",
+        "reasoning_effort", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "user", "stream_options",
         "prompt_cache_key", "client_metadata",
     )
@@ -224,12 +195,34 @@ class CustomProvider(BaseProvider):
 
     RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS = (
         "max_tokens", "tools", "tool_choice", "temperature", "top_p",
-        "parallel_tool_calls", "user",
+        "parallel_tool_calls", "user", "store", "include", "reasoning",
+        "prompt_cache_key", "client_metadata", "text",
     )
 
     RESPONSES_FROM_OPENAI_PAYLOAD_KEYS = (
         "max_tokens", "tools", "tool_choice", "temperature", "top_p",
-        "parallel_tool_calls", "store", "user",
+        "parallel_tool_calls", "store", "user", "include", "reasoning",
+        "prompt_cache_key", "client_metadata", "text",
+    )
+
+    # 协议级 payload 参数表（用于跨协议转换 / 直通判断）
+    ANTHROPIC_PAYLOAD_PARAMS = (
+        "max_tokens", "system", "thinking", "temperature", "top_p",
+        "tools", "tool_choice", "stop_sequences", "metadata",
+    )
+
+    RESPONSES_PAYLOAD_PARAMS = (
+        "input", "model", "stream", "instructions", "reasoning", "previous_response_id",
+        "temperature", "max_output_tokens", "tools", "tool_choice",
+        "parallel_tool_calls", "store", "user", "metadata",
+        "truncation", "include", "prompt_cache_key",
+        "text", "client_metadata",
+    )
+
+    GEMINI_PAYLOAD_PARAMS = (
+        "model", "messages", "stream", "temperature", "top_p", "top_k",
+        "max_output_tokens", "tools", "tool_choice", "stop_sequences",
+        "safety_settings", "generation_config",
     )
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
@@ -266,6 +259,14 @@ class CustomProvider(BaseProvider):
         self._balance_checked_at = 0
         self._last_fetch_models_error: str = ""
         self.response_compat_mode = bool(kwargs.get("response_compat_mode", False))
+        # 渠道支持的协议列表（默认等于自身 protocol）。客户端协议若在列表中则直通 payload，
+        # 否则按映射表做字段转换
+        supported = kwargs.get("supported_protocols") or [self.protocol]
+        self.supported_protocols = [
+            str(p).lower() for p in supported if isinstance(p, str) and str(p).strip()
+        ]
+        if not self.supported_protocols:
+            self.supported_protocols = [self.protocol] if self.protocol else ["openai"]
 
     def is_init(self) -> bool:
         return bool(self.api_key and self.base_url)
@@ -437,7 +438,8 @@ class CustomProvider(BaseProvider):
         return models
 
     async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> AsyncGenerator[dict, None]:
-        if not self.upstream_stream:
+        upstream_stream = self._upstream_stream_enabled()
+        if not upstream_stream:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
             message = (result.get("choices") or [{}])[0].get("message", {})
             yield {
@@ -463,7 +465,7 @@ class CustomProvider(BaseProvider):
                 yield chunk
             return
 
-        data = self._build_protocol_payload("openai", model_id, messages, True, **kwargs)
+        data = self._build_protocol_payload("openai", model_id, messages, upstream_stream, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         completed = False
@@ -518,7 +520,7 @@ class CustomProvider(BaseProvider):
                 raise IncompleteStreamError("upstream returned restricted-client message with zero usage")
             usage = self.parse_sse_usage(event)
             if usage:
-                pending_usage = usage
+                pending_usage = merge_usage(pending_usage, usage)
             done = any(payload == "[DONE]" for payload in iter_sse_payloads(event))
             if done:
                 completed = True
@@ -572,7 +574,8 @@ class CustomProvider(BaseProvider):
         return response
 
     async def _do_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
-        if self.upstream_stream:
+        upstream_stream = self._upstream_stream_enabled()
+        if upstream_stream:
             return await self._collect_stream_chat_result(model_id, messages, **kwargs)
         if self.protocol == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
@@ -582,7 +585,7 @@ class CustomProvider(BaseProvider):
         if self.protocol == "gemini":
             return await self._gemini_non_stream_chat(model_id, messages, **kwargs)
 
-        data = self._build_protocol_payload("openai", model_id, messages, False, **kwargs)
+        data = self._build_protocol_payload("openai", model_id, messages, upstream_stream, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
         request_headers = self._headers("openai", kwargs=kwargs)
@@ -1295,11 +1298,74 @@ class CustomProvider(BaseProvider):
         defaults = self.PROTOCOL_DEFAULTS.get(endpoint) or {}
         return self._deep_missing_merge(payload, defaults)
 
+    # 思考等级 / 搜索相关的默认字段：仅在显式模拟客户端时注入。
+    # 非模拟（未显式配置 client_preset，回退到协议默认 preset）不注入默认思考等级 / 搜索。
+    _SIMULATED_THINKING_KEYS = ("reasoning", "reasoning_effort", "thinking", "auto_search", "auto_thinking")
+
+    @staticmethod
+    def _simulated_client_body_defaults(defaults: dict) -> dict:
+        """在模拟客户端默认值上叠加系统配置的思考等级 / 搜索开关。
+
+        仅在显式配置了 client_preset（模拟）时由调用方触发：
+        伪装 preset 自带的 reasoning/thinking 默认值保留，其思考等级被系统配置覆盖；
+        auto_search 由系统配置决定。
+        """
+        defaults = deepcopy(defaults) if isinstance(defaults, dict) else {}
+        simulated = Config.get_simulated_client_defaults()
+        reasoning_effort = str(simulated.get("reasoning_effort") or "").strip().lower()
+        if reasoning_effort:
+            reasoning = defaults.get("reasoning") if isinstance(defaults.get("reasoning"), dict) else {}
+            defaults["reasoning"] = {**reasoning, "effort": reasoning_effort}
+        if simulated.get("auto_search") is True:
+            defaults["auto_search"] = True
+        return defaults
+
+    def _is_explicit_simulated_preset(self) -> bool:
+        """是否显式配置了 client_preset（模拟客户端）。
+
+        未配置或为 "none" 时，_effective_client_preset 会回退到协议默认 preset，
+        此种回退场景不算模拟，不注入任何默认思考等级 / 搜索。
+        """
+        return bool(self.client_preset) and self.client_preset != "none"
+
+    def _simulated_target_protocol(self, endpoint: str | None = None) -> str | None:
+        """伪装客户端实际使用的目标协议。
+
+        显式配置了 client_preset 时，返回该 preset 真实模拟的客户端协议
+        （codex-cli→responses, claude-code→anthropic, opencode→openai …）。
+        未显式配置（none / 协议默认回退）时返回 None，沿用渠道自身 protocol。
+
+        endpoint 传入用于解析协议默认回退后的 preset（如 anthropic→claude-code）。
+        """
+        if not self._is_explicit_simulated_preset():
+            return None
+        preset_name = self._effective_client_preset(endpoint)
+        return self.PRESET_TARGET_PROTOCOL.get(preset_name)
+
+    def _resolve_build_endpoint(self, endpoint: str | None = None) -> str:
+        """决定上游 payload 构造使用的协议 endpoint。
+
+        伪装客户端时按 preset 目标协议构造（如 protocol=openai + client_preset=codex-cli
+        实际发 Responses 形态），避免把伪装客户端的协议字段发错。
+        """
+        endpoint = (endpoint or self.protocol or "openai").lower()
+        target = self._simulated_target_protocol(endpoint)
+        if target and target != endpoint:
+            return target
+        return endpoint
+
     def _apply_client_body_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
         preset_name = self._effective_client_preset(endpoint)
         if client_type == preset_name:
             return payload
-        defaults = (self.CLIENT_BODY_DEFAULTS.get(preset_name) or {}).get(endpoint) or {}
+        # 伪装客户端的 body defaults 按 preset 目标协议取，而非渠道自身 protocol。
+        target_protocol = self._simulated_target_protocol(endpoint) or endpoint
+        defaults = (self.CLIENT_BODY_DEFAULTS.get(preset_name) or {}).get(target_protocol) or {}
+        if not self._is_explicit_simulated_preset():
+            # 非模拟：剥离思考 / 搜索默认，仅保留伪装 preset 的其余字段（marker、max_tokens 等）。
+            defaults = {k: v for k, v in defaults.items() if k not in self._SIMULATED_THINKING_KEYS}
+        else:
+            defaults = self._simulated_client_body_defaults(defaults)
         return self._deep_missing_merge(payload, defaults)
 
     def _apply_protocol_and_client_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
@@ -1307,6 +1373,10 @@ class CustomProvider(BaseProvider):
         return self._apply_client_body_defaults(payload, endpoint, client_type)
 
     def _apply_client_preset_body(self, payload: dict, endpoint: str, client_type: str | None = None, apply_defaults: bool = True) -> dict:
+        """应用客户端 preset：headers + system message 标记注入。
+
+        body defaults 由 _apply_protocol_defaults 和 _apply_client_body_defaults 单独处理（apply_defaults=True 时）。
+        """
         preset_name = self._effective_client_preset(endpoint)
         marker = self._client_marker(preset_name)
         if not isinstance(payload, dict):
@@ -1362,61 +1432,28 @@ class CustomProvider(BaseProvider):
         headers[existing_key] = ",".join(parts)
         return headers
 
+    def _upstream_stream_enabled(self) -> bool:
+        return self.upstream_stream is not False
+
     def _build_protocol_payload(self, endpoint: str, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
-        endpoint = (endpoint or self.protocol or "openai").lower()
+        # raw body / explicit conversion paths already chose the target endpoint.
+        # Otherwise, explicit client spoofing may require a different outbound protocol
+        # (e.g. protocol=openai + client_preset=codex-cli -> Responses payload).
+        if not (kwargs.get("_raw_responses_body") or kwargs.get("_raw_anthropic_body") or kwargs.get("_from_responses") or kwargs.get("_from_anthropic") or kwargs.get("_from_openai")):
+            endpoint = self._resolve_build_endpoint(endpoint)
+        else:
+            endpoint = (endpoint or self.protocol or "openai").lower()
         if endpoint in ("openai", "chat"):
             return self._build_openai_payload(model_id, messages, stream, **kwargs)
         if endpoint == "anthropic":
-            payload = self._build_openai_payload(model_id, messages, stream, **{**kwargs, "_skip_client_preset_body": True})
-            data = self._openai_request_to_anthropic({**payload, "_skip_client_preset_body": True})
-            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"))
+            return self._build_anthropic_payload(model_id, messages, stream, **kwargs)
         if endpoint == "responses":
             return self._build_responses_payload(model_id, messages, stream, **kwargs)
+        if endpoint == "gemini":
+            return self._build_gemini_payload(model_id, messages, **kwargs)
         raise ValueError(f"unsupported protocol endpoint: {endpoint}")
 
     def _build_openai_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
-        # Task 5+6: Apply thinking system classification before building payload
-        model_info = kwargs.get("model_info") or {}
-        if not model_info:
-            from rate_limiter import ModelClientPool
-            model_info = ModelClientPool.get_model_info(model_id) or {}
-
-        owned_by = model_info.get("owned_by", "custom")
-        is_thinking = model_info.get("is_thinking", True)
-        system = classify_thinking_system(owned_by, Config.get_reasoning_owned_by())
-
-        # Apply system classification: merge active-system params into kwargs
-        classified_params = apply_thinking_system_params(
-            kwargs,
-            system=system,
-            is_thinking=is_thinking,
-            global_enabled=Config.get_thinking_global_enabled(),
-            thinking_defaults=Config.get_thinking_defaults(),
-            reasoning_defaults=Config.get_reasoning_defaults(),
-        )
-        kwargs.update(classified_params)
-
-        # Task 4: Remove cross-system params to prevent blind forwarding
-        if system == "thinking":
-            for key in REASONING_PARAM_KEYS:
-                kwargs.pop(key, None)
-        else:  # reasoning
-            for key in THINKING_PARAM_KEYS:
-                kwargs.pop(key, None)
-
-        # Codex client simulation: explicitly fill all system params
-        if self.client_preset == "codex-cli":
-            if system == "reasoning":
-                defaults = Config.get_reasoning_defaults()
-                for key in REASONING_PARAM_KEYS:
-                    if key not in kwargs or kwargs[key] is None:
-                        kwargs[key] = defaults.get(key)
-            else:  # thinking
-                defaults = Config.get_thinking_defaults()
-                for key in THINKING_PARAM_KEYS:
-                    if key not in kwargs or kwargs[key] is None:
-                        kwargs[key] = defaults.get(key)
-
         payload = {
             "model": self._upstream_model_id(model_id),
             "messages": messages,
@@ -1429,6 +1466,9 @@ class CustomProvider(BaseProvider):
         else:
             payload_keys = self.OPENAI_PAYLOAD_KEYS
         self._copy_present(kwargs, payload, payload_keys)
+        # tools 是默认必须传递的字段：上游 OpenAI 协议即使无工具调用也要求显式携带 tools（空数组）。
+        if payload.get("tools") is None and not (kwargs.get("_from_anthropic") or kwargs.get("_from_responses")):
+            payload["tools"] = []
         if kwargs.get("_skip_client_preset_body"):
             return payload
         if kwargs.get("_from_anthropic") or kwargs.get("_from_responses"):
@@ -1485,9 +1525,13 @@ class CustomProvider(BaseProvider):
             data["tools"] = [self._openai_tool_to_anthropic(t) for t in payload["tools"] if t.get("type") == "function"]
         if payload.get("tool_choice") is not None:
             data["tool_choice"] = self._openai_tool_choice_to_anthropic(payload["tool_choice"])
-        if payload.get("thinking_enabled"):
-            thinking = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
-            data["thinking"] = thinking
+        # 跨协议 thinking 映射：OpenAI reasoning_effort → Anthropic thinking
+        if payload.get("thinking") is None:
+            effort = payload.get("reasoning_effort")
+            if effort in ("minimal", "none"):
+                data["thinking"] = {"type": "disabled"}
+            elif effort in ("low", "medium", "high"):
+                data["thinking"] = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
         if payload.get("_skip_client_preset_body"):
             return data
         return self._apply_client_preset_body(data, "anthropic", payload.get("client_type"))
@@ -1686,7 +1730,7 @@ class CustomProvider(BaseProvider):
         if self.chat_path:
             return self._url(self.chat_path)
         if self.protocol == "anthropic":
-            return self._url(",,messages")
+            return self._url("/v1/messages")
         if self.protocol == "responses":
             return self._url("/v1/responses")
         return self._url("/v1/chat/completions")

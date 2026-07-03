@@ -37,8 +37,11 @@ def scan_request_sync(req: ScanRequest) -> ScanResult:
     blocked = block_on_high and any(t.severity == "high" for t in tags)
     block_reason = ""
     if blocked:
+        from security.event_log import TAG_TITLE_MAP
+
         high_tags = [t for t in tags if t.severity == "high"]
-        block_reason = f"安全风险检测: {', '.join(t.tag for t in high_tags)}"
+        reasons = [TAG_TITLE_MAP.get(t.tag, f"安全事件: {t.tag}") for t in high_tags]
+        block_reason = "安全风险检测: " + "、".join(reasons)
 
     return ScanResult(tags=tags, blocked=blocked, block_reason=block_reason)
 

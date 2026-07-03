@@ -95,11 +95,11 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
         "stream_options",
     ):
         assert key not in payload
-    # Responses/Codex defaults should be present after conversion
+    # 客户端自带值保留；缺省仅补齐缺失字段
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
-    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["prompt_cache_key"] == "cache-key"
+    assert payload["client_metadata"] == {"client": "codex", "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
     assert payload["parallel_tool_calls"] is True
 
 
@@ -128,11 +128,11 @@ def test_openai_to_responses_payload_drops_openai_stream_options():
     assert payload["stream"] is True
     # stream_options is source-protocol-only, must be dropped
     assert "stream_options" not in payload
-    # Responses/Codex defaults should be present after conversion
+    # 客户端自带值保留；缺省仅补齐缺失字段
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
-    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["prompt_cache_key"] == "cache-key"
+    assert payload["client_metadata"] == {"client": "codex", "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
     assert payload["parallel_tool_calls"] is True
 
 

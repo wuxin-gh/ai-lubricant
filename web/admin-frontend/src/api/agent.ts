@@ -1,7 +1,15 @@
-import request from "./client";
-import { getToken } from "./client";
+import { agentRequest, getToken, getAgentBaseURL } from "./client";
 
 // ==================== Agent 实例类型 ====================
+
+export interface AgentLlmRoleMapping {
+  llm_model_id: number | null;
+  model_name?: string | null;
+  llm_config_id?: number | null;
+  config_name?: string | null;
+  model_enabled?: boolean | null;
+  config_enabled?: boolean | null;
+}
 
 export interface AgentInstance {
   id: number;
@@ -23,6 +31,10 @@ export interface AgentInstance {
   guardian_enabled: boolean;
   guardian_interval: number;
   autonomous_enabled: boolean;
+  llm_config_id: number | null;
+  main_llm_model_id?: number | null;
+  subagent_llm_model_id?: number | null;
+  llm_role_mappings?: Record<string, AgentLlmRoleMapping>;
   created_at: string;
   updated_at: string;
   stats?: {
@@ -53,6 +65,9 @@ export interface CreateAgentPayload {
   guardian_enabled?: boolean;
   guardian_interval?: number;
   autonomous_enabled?: boolean;
+  llm_config_id?: number | null;
+  main_llm_model_id?: number | null;
+  subagent_llm_model_id?: number | null;
 }
 
 export type UpdateAgentPayload = Partial<Omit<CreateAgentPayload, "name">>;
@@ -60,31 +75,31 @@ export type UpdateAgentPayload = Partial<Omit<CreateAgentPayload, "name">>;
 // ==================== Agent 实例 API ====================
 
 export async function listAgents(): Promise<AgentInstance[]> {
-  const { data } = await request.get("/agent/agents");
+  const { data } = await agentRequest.get("/agent/agents");
   return data;
 }
 
 export async function getAgent(agentId: number): Promise<AgentInstance> {
-  const { data } = await request.get(`/agent/agents/${agentId}`);
+  const { data } = await agentRequest.get(`/agent/agents/${agentId}`);
   return data;
 }
 
 export async function createAgent(payload: CreateAgentPayload): Promise<AgentInstance> {
-  const { data } = await request.post("/agent/agents", payload);
+  const { data } = await agentRequest.post("/agent/agents", payload);
   return data;
 }
 
 export async function updateAgent(agentId: number, payload: UpdateAgentPayload): Promise<AgentInstance> {
-  const { data } = await request.patch(`/agent/agents/${agentId}`, payload);
+  const { data } = await agentRequest.patch(`/agent/agents/${agentId}`, payload);
   return data;
 }
 
 export async function deleteAgent(agentId: number): Promise<void> {
-  await request.delete(`/agent/agents/${agentId}`);
+  await agentRequest.delete(`/agent/agents/${agentId}`);
 }
 
 export async function toggleAgent(agentId: number): Promise<{ id: number; enabled: boolean }> {
-  const { data } = await request.post(`/agent/agents/${agentId}/toggle`);
+  const { data } = await agentRequest.post(`/agent/agents/${agentId}/toggle`);
   return data;
 }
 
@@ -95,6 +110,7 @@ export interface AgentConversation {
   title: string;
   system_prompt: string;
   model: string;
+  llm_model_id?: number | null;
   status: string;
   created_at: string;
   updated_at: string;
@@ -129,7 +145,7 @@ export interface ScheduledTask {
 // ==================== 对话 API ====================
 
 export async function listConversations(limit = 50): Promise<AgentConversation[]> {
-  const { data } = await request.get("/agent/conversations", { params: { limit } });
+  const { data } = await agentRequest.get("/agent/conversations", { params: { limit } });
   return data;
 }
 
@@ -137,8 +153,10 @@ export async function createConversation(payload: {
   title?: string;
   system_prompt?: string;
   model?: string;
+  llm_model_id?: number | null;
+  agent_id?: number;
 }): Promise<AgentConversation> {
-  const { data } = await request.post("/agent/conversations", payload);
+  const { data } = await agentRequest.post("/agent/conversations", payload);
   return data;
 }
 
@@ -146,24 +164,24 @@ export async function getConversation(convId: string): Promise<{
   conversation: AgentConversation;
   messages: AgentMessage[];
 }> {
-  const { data } = await request.get(`/agent/conversations/${convId}`);
+  const { data } = await agentRequest.get(`/agent/conversations/${convId}`);
   return data;
 }
 
 export async function deleteConversation(convId: string): Promise<void> {
-  await request.delete(`/agent/conversations/${convId}`);
+  await agentRequest.delete(`/agent/conversations/${convId}`);
 }
 
 export async function updateConversation(
   convId: string,
-  payload: { title?: string; system_prompt?: string; model?: string },
+  payload: { title?: string; system_prompt?: string; model?: string; llm_model_id?: number | null },
 ): Promise<AgentConversation> {
-  const { data } = await request.patch(`/agent/conversations/${convId}`, payload);
+  const { data } = await agentRequest.patch(`/agent/conversations/${convId}`, payload);
   return data;
 }
 
 export async function abortConversation(convId: string): Promise<void> {
-  await request.post(`/agent/conversations/${convId}/abort`);
+  await agentRequest.post(`/agent/conversations/${convId}/abort`);
 }
 
 /**
@@ -180,7 +198,7 @@ export function sendMessageStream(
   const headers: HeadersInit = { "Content-Type": "application/json" };
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const response = fetch(`/agent/conversations/${convId}/messages`, {
+  const response = fetch(`${getAgentBaseURL()}/agent/conversations/${convId}/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify({ content, max_turns: maxTurns }),
@@ -193,7 +211,7 @@ export function sendMessageStream(
 // ==================== 定时任务 API ====================
 
 export async function listScheduledTasks(): Promise<ScheduledTask[]> {
-  const { data } = await request.get("/agent/scheduled-tasks");
+  const { data } = await agentRequest.get("/agent/scheduled-tasks");
   return data;
 }
 
@@ -204,7 +222,7 @@ export async function createScheduledTask(payload: {
   skill_id?: number;
   enabled?: boolean;
 }): Promise<{ id: number }> {
-  const { data } = await request.post("/agent/scheduled-tasks", payload);
+  const { data } = await agentRequest.post("/agent/scheduled-tasks", payload);
   return data;
 }
 
@@ -212,19 +230,19 @@ export async function updateScheduledTask(
   jobId: number,
   payload: { name?: string; cron_expression?: string; task_prompt?: string; enabled?: boolean },
 ): Promise<ScheduledTask> {
-  const { data } = await request.patch(`/agent/scheduled-tasks/${jobId}`, payload);
+  const { data } = await agentRequest.patch(`/agent/scheduled-tasks/${jobId}`, payload);
   return data;
 }
 
 export async function deleteScheduledTask(jobId: number): Promise<void> {
-  await request.delete(`/agent/scheduled-tasks/${jobId}`);
+  await agentRequest.delete(`/agent/scheduled-tasks/${jobId}`);
 }
 
 export async function runScheduledTask(jobId: number): Promise<void> {
-  await request.post(`/agent/scheduled-tasks/${jobId}/run`);
+  await agentRequest.post(`/agent/scheduled-tasks/${jobId}/run`);
 }
 
 export async function toggleScheduledTask(jobId: number): Promise<{ id: number; enabled: boolean }> {
-  const { data } = await request.post(`/agent/scheduled-tasks/${jobId}/toggle`);
+  const { data } = await agentRequest.post(`/agent/scheduled-tasks/${jobId}/toggle`);
   return data;
 }

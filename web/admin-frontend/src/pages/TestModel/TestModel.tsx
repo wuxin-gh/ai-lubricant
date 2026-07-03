@@ -1,4 +1,25 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Input,
+  InputNumber,
+  Segmented,
+  Select,
+  Slider,
+  Space,
+  Switch,
+  Typography,
+} from 'antd'
+import {
+  ClearOutlined,
+  PauseCircleOutlined,
+  PictureOutlined,
+  SendOutlined,
+  SoundOutlined,
+  VideoCameraOutlined,
+  MessageOutlined,
+} from '@ant-design/icons'
 import { AdminPage } from '../shared/AdminPage'
 import { getProviders } from '../../api/providers'
 import { getApiKeys } from '../../api/apiKeys'
@@ -54,11 +75,11 @@ interface ChatCompletionResponse {
 
 // ── 常量 ──────────────────────────────────────────────────────────────────
 
-const MODE_OPTIONS: { value: TestMode; label: string; icon: string }[] = [
-  { value: 'chat', label: '对话', icon: '💬' },
-  { value: 'image', label: '图片', icon: '🖼️' },
-  { value: 'video', label: '视频', icon: '🎬' },
-  { value: 'tts', label: '语音', icon: '🔊' },
+const MODE_OPTIONS: { value: TestMode; label: string; icon: ReactNode }[] = [
+  { value: 'chat', label: '对话', icon: <MessageOutlined /> },
+  { value: 'image', label: '图片', icon: <PictureOutlined /> },
+  { value: 'video', label: '视频', icon: <VideoCameraOutlined /> },
+  { value: 'tts', label: '语音', icon: <SoundOutlined /> },
 ]
 
 const IMAGE_SIZES = ['1024x1024', '1024x1536', '1536x1024', '1792x1024', '1024x1792', '512x512', '256x256']
@@ -247,15 +268,31 @@ export function TestModel() {
     if (modelMetadata.size > 0) {
       models = allModels.filter((m) => {
         const modalities = modelMetadata.get(m)
-        if (!modalities) return mode === 'chat' // 无 metadata 的模型默认只支持 chat
+        if (!modalities) return mode === 'chat'
         return modalities.includes(requiredModality)
       })
     }
-    // chat 模式不过滤（所有模型都支持）
     const query = modelSearch.trim().toLowerCase()
     if (query) models = models.filter((item) => item.toLowerCase().includes(query))
     return models
   }, [allModels, modelMetadata, mode, modelSearch])
+
+  const modelOptions = useMemo(
+    () => filteredModels.map((m) => ({ label: m, value: m })),
+    [filteredModels],
+  )
+
+  const apiKeyOptions = useMemo(
+    () => [
+      { label: '不指定', value: '' },
+      ...apiKeys.map((k) => ({
+        label: `${k.name || `Key #${k.id}`} · ${maskApiKey(k.key)}${k.disabled ? '（停用）' : ''}`,
+        value: k.key,
+        disabled: k.disabled,
+      })),
+    ],
+    [apiKeys],
+  )
 
   // 加载模型和 API Keys
   useEffect(() => {
@@ -269,7 +306,6 @@ export function TestModel() {
         const uniqueModels = Array.from(new Set(allModelNames)).sort((a, b) => a.localeCompare(b))
         setAllModels(uniqueModels)
 
-        // 构建 model -> output_modalities 映射
         const metaMap = new Map<string, string[]>()
         for (const entry of metadata.models ?? []) {
           const id = entry.model_id || entry.id || entry.name
@@ -297,7 +333,6 @@ export function TestModel() {
     return () => { cancelled = true }
   }, [])
 
-  // 模式切换时自动选择合适的模型
   useEffect(() => {
     if (filteredModels.length > 0 && !filteredModels.includes(model)) {
       setModel(filteredModels[0])
@@ -312,8 +347,6 @@ export function TestModel() {
     return () => { abortRef.current?.abort() }
   }, [])
 
-  // ── 消息更新 ──────────────────────────────────────────────────────────
-
   const updateMessage = (id: string, updater: (m: ChatMessage) => ChatMessage) => {
     setMessages((cur) => cur.map((m) => (m.id === id ? updater(m) : m)))
   }
@@ -327,8 +360,6 @@ export function TestModel() {
     req.push({ role: 'user', content: userText })
     return req
   }
-
-  // ── SSE 流式读取 ──────────────────────────────────────────────────────
 
   const handleSseLine = (line: string, assistantId: string): boolean => {
     const trimmed = line.trim()
@@ -368,8 +399,6 @@ export function TestModel() {
     }
     if (buffer.trim()) handleSseLine(buffer, assistantId)
   }
-
-  // ── 发送请求 ──────────────────────────────────────────────────────────
 
   const getAuthHeaders = (): HeadersInit => {
     const token = getToken()
@@ -558,15 +587,6 @@ export function TestModel() {
     setMessages([])
   }
 
-  const handleInput = (value: string) => {
-    setInput(value)
-    requestAnimationFrame(() => {
-      if (!inputRef.current) return
-      inputRef.current.style.height = '48px'
-      inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 200)}px`
-    })
-  }
-
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       event.preventDefault()
@@ -574,7 +594,6 @@ export function TestModel() {
     }
   }
 
-  // 输入框占位符
   const inputPlaceholder: Record<TestMode, string> = {
     chat: '输入测试消息… Ctrl/Cmd + Enter 发送，Enter 换行',
     image: '描述你想生成的图片…',
@@ -582,7 +601,6 @@ export function TestModel() {
     tts: '输入要转为语音的文本…',
   }
 
-  // 当前输入提示标签
   const inputLabel: Record<TestMode, string> = {
     chat: '消息',
     image: 'Prompt',
@@ -604,92 +622,86 @@ export function TestModel() {
             <h2>测试设置</h2>
           </div>
 
-          {loadError && <div className="tm-loadError">{loadError}</div>}
+          {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 8 }} />}
 
           {/* 模式切换 */}
-          <div className="tm-modeRow">
-            {MODE_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                className={`tm-modeBtn ${mode === opt.value ? 'tm-modeBtnActive' : ''}`}
-                onClick={() => setMode(opt.value)}
-                type="button"
-              >
-                <span>{opt.icon}</span>
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            block
+            value={mode}
+            onChange={(v) => setMode(v as TestMode)}
+            options={MODE_OPTIONS.map((o) => ({ label: <Space size={2}><span style={{ display: 'inline-flex' }}>{o.icon}</span>{o.label}</Space>, value: o.value }))}
+          />
 
           {/* 模型搜索 */}
-          <label className="tm-field">
-            <span>模型搜索</span>
-            <input
-              className="tm-control"
+          <div className="tm-field">
+            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型搜索</Typography.Text>
+            <Input
               value={modelSearch}
               onChange={(e) => setModelSearch(e.target.value)}
               placeholder="输入模型名过滤..."
+              allowClear
             />
-            <small className="tm-fieldHint">
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
               {listLoading ? '加载中…' : `${MODE_OPTIONS.find((o) => o.value === mode)?.label}模式可用 ${filteredModels.length} 个模型`}
-            </small>
-          </label>
+            </Typography.Text>
+          </div>
 
           {/* 模型选择 */}
-          <label className="tm-field">
-            <span>模型</span>
-            <select
-              className="tm-control"
-              value={model}
+          <div className="tm-field">
+            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型</Typography.Text>
+            <Select
+              showSearch
+              value={model || undefined}
+              options={modelOptions}
+              loading={listLoading}
               disabled={listLoading || filteredModels.length === 0}
-              onChange={(e) => setModel(e.target.value)}
-            >
-              {listLoading && <option value="">加载中...</option>}
-              {!listLoading && filteredModels.length === 0 && <option value="">暂无可用模型</option>}
-              {filteredModels.map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
-          </label>
+              placeholder={listLoading ? '加载中...' : filteredModels.length === 0 ? '暂无可用模型' : '选择模型'}
+              onChange={(v: string) => setModel(v)}
+              style={{ width: '100%' }}
+            />
+          </div>
 
           {/* API Key */}
-          <label className="tm-field">
-            <span>API Key</span>
-            <select className="tm-control" value={apiKey} onChange={(e) => setApiKey(e.target.value)}>
-              <option value="">不指定</option>
-              {apiKeys.map((k) => (
-                <option key={k.id} value={k.key} disabled={k.disabled}>
-                  {k.name || `Key #${k.id}`} · {maskApiKey(k.key)}{k.disabled ? '（停用）' : ''}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="tm-field">
+            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>API Key</Typography.Text>
+            <Select
+              value={apiKey}
+              options={apiKeyOptions}
+              onChange={(v: string) => setApiKey(v)}
+              style={{ width: '100%' }}
+            />
+          </div>
 
           {/* Chat 参数 */}
           {mode === 'chat' && (
             <>
               <div className="tm-fieldGrid">
-                <label className="tm-field">
-                  <span>Temperature</span>
-                  <input className="tm-control" type="number" min={0} max={2} step={0.1} value={temperature}
-                    onChange={(e) => setTemperature(Number(e.target.value))} />
-                </label>
-                <label className="tm-field">
-                  <span>Max Tokens</span>
-                  <input className="tm-control" type="number" min={1} step={1} value={maxTokens}
-                    onChange={(e) => setMaxTokens(Number(e.target.value))} />
-                </label>
+                <div className="tm-field">
+                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Temperature</Typography.Text>
+                  <InputNumber min={0} max={2} step={0.1} value={temperature} onChange={(v) => setTemperature(Number(v ?? 0))} style={{ width: '100%' }} />
+                </div>
+                <div className="tm-field">
+                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Max Tokens</Typography.Text>
+                  <InputNumber min={1} step={1} value={maxTokens} onChange={(v) => setMaxTokens(Number(v ?? 1))} style={{ width: '100%' }} />
+                </div>
               </div>
-              <label className="tm-toggle">
-                <input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />
+              <div className="tm-toggle">
+                <Switch checked={stream} onChange={setStream} />
                 <span className="tm-toggleText">
                   <span className="tm-toggleLabel">流式输出</span>
                   <small className="tm-fieldHint">SSE 实时返回 vs 一次性 JSON</small>
                 </span>
-              </label>
+              </div>
               <details className="tm-systemBox">
                 <summary>系统提示词（可选）</summary>
-                <textarea className="tm-systemTextarea" value={systemPrompt}
+                <Input.TextArea
+                  className="tm-systemTextarea"
+                  value={systemPrompt}
                   onChange={(e) => setSystemPrompt(e.target.value)}
-                  placeholder="例如：你是一个严谨、简洁的助手。" rows={4} />
+                  placeholder="例如：你是一个严谨、简洁的助手。"
+                  rows={4}
+                  autoSize={{ minRows: 4 }}
+                />
               </details>
             </>
           )}
@@ -697,34 +709,28 @@ export function TestModel() {
           {/* Image 参数 */}
           {mode === 'image' && (
             <div className="tm-fieldGrid">
-              <label className="tm-field">
-                <span>尺寸</span>
-                <select className="tm-control" value={imageSize} onChange={(e) => setImageSize(e.target.value)}>
-                  {IMAGE_SIZES.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </label>
-              <label className="tm-field">
-                <span>数量</span>
-                <input className="tm-control" type="number" min={1} max={10} value={imageN}
-                  onChange={(e) => setImageN(Number(e.target.value))} />
-              </label>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
+                <Select value={imageSize} onChange={setImageSize} options={IMAGE_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
+              </div>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>数量</Typography.Text>
+                <InputNumber min={1} max={10} value={imageN} onChange={(v) => setImageN(Number(v ?? 1))} style={{ width: '100%' }} />
+              </div>
             </div>
           )}
 
           {/* Video 参数 */}
           {mode === 'video' && (
             <div className="tm-fieldGrid">
-              <label className="tm-field">
-                <span>尺寸</span>
-                <select className="tm-control" value={videoSize} onChange={(e) => setVideoSize(e.target.value)}>
-                  {VIDEO_SIZES.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </label>
-              <label className="tm-field">
-                <span>时长（秒）</span>
-                <input className="tm-control" type="number" min={1} max={60} value={videoSeconds}
-                  onChange={(e) => setVideoSeconds(Number(e.target.value))} />
-              </label>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
+                <Select value={videoSize} onChange={setVideoSize} options={VIDEO_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
+              </div>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>时长（秒）</Typography.Text>
+                <InputNumber min={1} max={60} value={videoSeconds} onChange={(v) => setVideoSeconds(Number(v ?? 1))} style={{ width: '100%' }} />
+              </div>
             </div>
           )}
 
@@ -732,36 +738,31 @@ export function TestModel() {
           {mode === 'tts' && (
             <>
               <div className="tm-fieldGrid">
-                <label className="tm-field">
-                  <span>声音</span>
-                  <select className="tm-control" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)}>
-                    {TTS_VOICES.map((v) => <option key={v} value={v}>{v}</option>)}
-                  </select>
-                </label>
-                <label className="tm-field">
-                  <span>格式</span>
-                  <select className="tm-control" value={ttsFormat} onChange={(e) => setTtsFormat(e.target.value)}>
-                    {TTS_FORMATS.map((f) => <option key={f} value={f}>{f}</option>)}
-                  </select>
-                </label>
+                <div className="tm-field">
+                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>声音</Typography.Text>
+                  <Select value={ttsVoice} onChange={setTtsVoice} options={TTS_VOICES.map((v) => ({ label: v, value: v }))} style={{ width: '100%' }} />
+                </div>
+                <div className="tm-field">
+                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>格式</Typography.Text>
+                  <Select value={ttsFormat} onChange={setTtsFormat} options={TTS_FORMATS.map((f) => ({ label: f, value: f }))} style={{ width: '100%' }} />
+                </div>
               </div>
-              <label className="tm-field">
-                <span>语速: {ttsSpeed.toFixed(1)}x</span>
-                <input className="tm-control" type="range" min={0.25} max={4.0} step={0.25} value={ttsSpeed}
-                  onChange={(e) => setTtsSpeed(Number(e.target.value))} />
-              </label>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>语速: {ttsSpeed.toFixed(1)}x</Typography.Text>
+                <Slider min={0.25} max={4.0} step={0.25} value={ttsSpeed} onChange={(v) => setTtsSpeed(Number(v))} />
+              </div>
             </>
           )}
 
-          <button className="tm-secondaryButton" type="button" onClick={clearConversation}>
+          <Button icon={<ClearOutlined />} block onClick={clearConversation}>
             清空对话
-          </button>
+          </Button>
         </aside>
 
         <section className="tm-chatPanel">
           <div className="tm-chatHeader">
             <div className="tm-chatHeaderMain">
-              <span className="tm-kicker">{MODE_OPTIONS.find((o) => o.value === mode)?.icon} {MODE_OPTIONS.find((o) => o.value === mode)?.label}模式</span>
+              <span className="tm-kicker">{MODE_OPTIONS.find((o) => o.value === mode)?.label}模式</span>
               <h2>{model || '请选择模型'}</h2>
             </div>
             <div className="tm-chatStats">
@@ -813,7 +814,7 @@ export function TestModel() {
                 ref={inputRef}
                 className="tm-inputTextarea"
                 value={input}
-                onChange={(e) => handleInput(e.target.value)}
+                onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={loading ? '正在等待响应…' : inputPlaceholder[mode]}
                 disabled={loading}
@@ -821,16 +822,18 @@ export function TestModel() {
               />
             </div>
             {loading ? (
-              <button className="tm-dangerButton" type="button" onClick={abortStreaming}>停止</button>
+              <Button danger type="primary" icon={<PauseCircleOutlined />} onClick={abortStreaming}>
+                停止
+              </Button>
             ) : (
-              <button
-                className="tm-primaryButton"
-                type="button"
+              <Button
+                type="primary"
+                icon={<SendOutlined />}
                 disabled={!input.trim() || !model}
                 onClick={() => void sendMessage()}
               >
                 {mode === 'chat' ? '发送' : '生成'}
-              </button>
+              </Button>
             )}
           </div>
         </section>
@@ -844,7 +847,7 @@ export function TestModel() {
 const testModelStyles = `
 .tm-shell {
   display: flex;
-  min-height: calc(100vh - 180px);
+  height: calc(100vh - 180px);
   overflow: hidden;
   background: var(--bg2);
   border: 1px solid var(--border);
@@ -898,41 +901,6 @@ const testModelStyles = `
   font-size: 13px;
 }
 
-/* ── 模式切换 ── */
-
-.tm-modeRow {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-}
-
-.tm-modeBtn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 8px 4px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text2);
-  background: var(--surface2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  cursor: pointer;
-  transition: all 0.12s;
-}
-
-.tm-modeBtn:hover {
-  color: var(--textH);
-  background: var(--hover);
-}
-
-.tm-modeBtnActive {
-  color: var(--blue);
-  background: color-mix(in srgb, var(--blue) 10%, var(--surface2));
-  border-color: color-mix(in srgb, var(--blue) 40%, var(--border));
-}
-
 /* ── 通用字段 ── */
 
 .tm-field {
@@ -959,30 +927,12 @@ const testModelStyles = `
   gap: 12px;
 }
 
-.tm-control,
-.tm-systemTextarea,
-.tm-inputTextarea {
-  width: 100%;
-  box-sizing: border-box;
-  color: var(--text);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  outline: none;
-  font: inherit;
-  transition: border-color 0.14s, box-shadow 0.14s;
-}
-
-.tm-control {
-  height: 40px;
-  padding: 8px 10px;
-}
-
-.tm-control:focus,
-.tm-systemTextarea:focus,
-.tm-inputTextarea:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--tint);
+.tm-systemTextarea {
+  min-height: 100px;
+  padding: 11px 12px;
+  resize: vertical;
+  border-width: 1px 0 0;
+  border-radius: 0;
 }
 
 .tm-toggle {
@@ -1025,67 +975,12 @@ const testModelStyles = `
   font-weight: 750;
 }
 
-.tm-systemTextarea {
-  min-height: 100px;
-  padding: 11px 12px;
-  resize: vertical;
-  border-width: 1px 0 0;
-  border-radius: 0;
-}
-
-/* ── 按钮 ── */
-
-.tm-secondaryButton,
-.tm-primaryButton,
-.tm-dangerButton {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 10px 14px;
-  font-weight: 800;
-  cursor: pointer;
-  transition: transform 0.12s, filter 0.12s, background 0.12s;
-}
-
-.tm-secondaryButton {
-  margin-top: auto;
-  color: var(--text);
-  background: var(--surface2);
-}
-
-.tm-primaryButton {
-  min-width: 100px;
-  color: var(--bg);
-  background: var(--blue);
-  border-color: var(--blue);
-  box-shadow: 0 10px 20px color-mix(in srgb, var(--blue) 28%, transparent);
-}
-
-.tm-dangerButton {
-  min-width: 80px;
-  color: var(--bg);
-  background: var(--red);
-  border-color: var(--red);
-}
-
-.tm-secondaryButton:hover,
-.tm-primaryButton:hover,
-.tm-dangerButton:hover {
-  transform: translateY(-1px);
-  filter: brightness(1.05);
-}
-
-.tm-primaryButton:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-  transform: none;
-  box-shadow: none;
-}
-
 /* ── 聊天面板 ── */
 
 .tm-chatPanel {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background:
@@ -1416,7 +1311,19 @@ const testModelStyles = `
   padding: 12px 14px;
   resize: none;
   line-height: 1.55;
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--text);
   background: color-mix(in srgb, var(--bg) 90%, white 10%);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  outline: none;
+  font: inherit;
+}
+
+.tm-inputTextarea:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--tint);
 }
 
 /* ── 代码块 ── */

@@ -94,13 +94,13 @@ def test_generation_config_mapping():
         "thinking_enabled": True,
         "thinking_budget": 2048,
     })
+    # thinking_enabled/thinking_budget are non-standard params, no longer mapped to thinkingConfig
     assert cfg == {
         "temperature": 0.7,
         "topP": 0.9,
         "topK": 40,
         "maxOutputTokens": 1024,
         "stopSequences": ["END"],
-        "thinkingConfig": {"thinkingBudget": 2048},
     }
 
 

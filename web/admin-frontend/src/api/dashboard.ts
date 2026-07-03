@@ -23,6 +23,8 @@ export interface DashboardStatsParams {
   section?: "all" | "summary" | "by_provider" | "by_model" | "series";
   provider?: string;
   model?: string;
+  api_key?: string;
+  account?: string;
 }
 
 // ==================== 仪表盘 API ====================
@@ -75,6 +77,8 @@ export async function getDashboardStats(
       section: params.section ?? "all",
       provider: params.provider || undefined,
       model: params.model || undefined,
+      api_key: params.api_key || undefined,
+      account: params.account || undefined,
     },
   });
   return response.data;

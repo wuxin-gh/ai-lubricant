@@ -18,15 +18,16 @@ from loguru import logger
 import config
 import model_metadata
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider, AtomcodeProvider, CodeBuddyProvider, CodeBuddyProvider, CodeBuddyProvider
 from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
-from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, map_reasoning_effort_to_qwen, normalize_legacy_thinking_mode, derive_auto_thinking_from_mode, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
+from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
 from db import PostgresClient
-from usage_utils import normalize_usage, usage_value
+from usage_utils import normalize_usage, usage_value, estimate_usage, set_tokenizer_rules_getter, estimate_request_part_tokens
 from relay_admin import RelayTaskScheduler
+from shared_init import init_shared_services
 from agent.config import AgentConfig
 from agent.runner import AgentTaskRunner
 
@@ -121,12 +122,8 @@ async def lifespan(_app: FastAPI):
 
     logger.debug(f"Starting lifespan")
 
-    await PostgresClient.init()
-    logger.debug(f"postgres db init success")
-    if hasattr(config.CONFIG_STORE, "init"):
-        await config.CONFIG_STORE.init()
-    await JdbcClient.ping()
-    logger.debug(f"redis db init success")
+    await init_shared_services()
+
     await model_metadata.init_cache()
 
     # 注册内置提供商
@@ -145,14 +142,41 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
     ModelClientPool.register_provider("copilot", CopilotProvider)
     ModelClientPool.register_provider("codex", CodexProvider)
+    ModelClientPool.register_provider("atomcode", AtomcodeProvider)
     ModelClientPool.register_provider("qoder", QoderProvider)
+    ModelClientPool.register_provider("codebuddy", CodeBuddyProvider)
 
     provider_configs = await config.Config.get_providers()
 
-    # 注册自定义渠道（排除已内置的）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "qoder"}
+    # 注册自定义渠道 / 基于内置模板创建的派生渠道（排除已内置的固定名称）
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "atomcode", "qoder", "codebuddy"}
+    BUILTIN_PROVIDER_CLASSES = {
+        "qwen": QwenProvider,
+        "xiaomi": XiaomiProvider,
+        "eaichat": EaiChatProvider,
+        "jiekou": JiekouProvider,
+        "zenmux": ZenmuxProvider,
+        "puter": PuterProvider,
+        "gemini": GeminiProvider,
+        "tabbit": TabbitProvider,
+        "kimi-ai": KimiAiProvider,
+        "hhhl": HhhlProvider,
+        "cloudflare": CloudflareProvider,
+        "edgeone-ai": EdgeOneAIProvider,
+        "mimocode-free": MimoCodeFreeProvider,
+        "copilot": CopilotProvider,
+        "codex": CodexProvider,
+        "atomcode": AtomcodeProvider,
+        "qoder": QoderProvider,
+        "codebuddy": CodeBuddyProvider,
+    }
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
+            continue
+        builtin_type = provider_config.get("builtin_type") or ""
+        builtin_class = BUILTIN_PROVIDER_CLASSES.get(builtin_type)
+        if builtin_class:
+            ModelClientPool.register_provider(provider_name, builtin_class)
             continue
         if provider_config.get("type") == "custom" or provider_config.get("custom_channel"):
             ModelClientPool.register_provider(provider_name, CustomProvider)
@@ -179,9 +203,23 @@ async def lifespan(_app: FastAPI):
         agent_cfg = AgentConfig()
     AgentTaskRunner.start(config=agent_cfg)
 
+    # 启动 device_code 授权中央扫描器
+    from admin import start_auth_scanner, stop_auth_scanner, start_atomcode_daily_refresh, stop_atomcode_daily_refresh
+    await start_auth_scanner()
+    # 启动 atomcode 每日 10:00 token 定时刷新
+    await start_atomcode_daily_refresh()
+
+    # 启动 MCP Runtime 监督器（独立进程，crash 自动重启；进程组隔离，主服务退出不连坐）
+    # 默认关闭，设置 MCP_RUNTIME_AUTOSTART=1 开启
+    from mcp_runtime.supervisor import start_mcp_runtime_supervisor, stop_mcp_runtime_supervisor
+    await start_mcp_runtime_supervisor()
+
     yield
 
     # 清理
+    await stop_mcp_runtime_supervisor()
+    await stop_auth_scanner()
+    await stop_atomcode_daily_refresh()
     await AgentTaskRunner.stop()
     await RelayTaskScheduler.stop()
     ModelClientPool.stop()
@@ -476,7 +514,7 @@ def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict,
     else:
         parts = _chat_context_parts(body)
 
-    part_tokens = {name: _estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
+    part_tokens = {name: estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
     input_tokens = sum(part_tokens.values())
     output_tokens = _requested_output_tokens(body, model_info)
     total_tokens = input_tokens + output_tokens
@@ -538,7 +576,7 @@ async def _validate_chat_request(body: dict, api_key: str | None = None):
         if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
         if not await ModelClientPool.get_model_group_available_members(model):
-            raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
+            raise HTTPException(status_code=429, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
     else:
         if not ModelClientPool.get_model_routes(model):
             raise HTTPException(status_code=404, detail=f"模型 '{model}' 不存在")
@@ -600,20 +638,41 @@ def _extract_response_model(payload) -> str:
     return ""
 
 
-def _response_with_public_model(payload, public_model: str):
+def _response_with_public_model(payload, public_model: str, rewrite_nested: bool = False):
     if not isinstance(payload, dict) or not public_model:
         return payload
-    result = dict(payload)
-    if isinstance(result.get("model"), str):
-        result["model"] = public_model
+    result = payload
+
+    def _copy():
+        nonlocal result
+        if result is payload:
+            result = dict(payload)
+        return result
+
+    # 顶层 model：OpenAI chat SSE / OpenAI 非流式响应
+    if isinstance(payload.get("model"), str):
+        _copy()["model"] = public_model
+    if rewrite_nested:
+        # 嵌套 response.model：Responses 协议 SSE 事件（response.created 等）
+        response = payload.get("response")
+        if isinstance(response, dict) and isinstance(response.get("model"), str):
+            _copy()["response"] = {**response, "model": public_model}
+        # 嵌套 message.model：Anthropic 协议 message_start 事件
+        message = payload.get("message")
+        if isinstance(message, dict) and isinstance(message.get("model"), str):
+            _copy()["message"] = {**message, "model": public_model}
+        # 直通/转换包裹 body.model：chat_anthropic / chat_responses 非流式返回
+        body = payload.get("body")
+        if isinstance(body, dict) and isinstance(body.get("model"), str):
+            _copy()["body"] = {**body, "model": public_model}
     return result
 
 
-def _stream_chunk_with_public_model(chunk, public_model: str):
+def _stream_chunk_with_public_model(chunk, public_model: str, rewrite_nested: bool = False):
     if not public_model:
         return chunk
     if isinstance(chunk, dict):
-        return _response_with_public_model(chunk, public_model)
+        return _response_with_public_model(chunk, public_model, rewrite_nested)
     if not isinstance(chunk, str):
         return chunk
     parts = []
@@ -633,7 +692,7 @@ def _stream_chunk_with_public_model(chunk, public_model: str):
         except json.JSONDecodeError:
             parts.append(line)
             continue
-        updated = _response_with_public_model(payload, public_model)
+        updated = _response_with_public_model(payload, public_model, rewrite_nested)
         if updated is payload:
             parts.append(line)
             continue
@@ -730,6 +789,7 @@ def _build_security_block_log_data(*, request_id, api_key, api_key_name, endpoin
         "stream": bool(body.get("stream")),
         "error": scan_result.block_reason,
         "client_type": client_type,
+        "session_id": _extract_client_session_context(request_headers).get("session_id"),
         "request_body": body,
         "request_headers": request_headers,
     }
@@ -782,12 +842,7 @@ def _extract_client_session_context(headers) -> dict:
     )
     context = {}
     if claude_session or codex_session or opencode_session:
-        context["client_session_id"] = claude_session or codex_session or opencode_session
-        context["client_session_source"] = (
-            "x-claude-code-session-id" if claude_session
-            else "session-id" if codex_session
-            else "x-session-affinity"
-        )
+        context["session_id"] = claude_session or codex_session or opencode_session
     if client_request_id:
         context["client_request_id"] = client_request_id
     return context
@@ -842,6 +897,7 @@ def _build_channel_attempt_log(
         "upstream_returned_model": route_info.get("upstream_returned_model") or "",
         "endpoint": client_request_path or "",
         "client_type": client_type,
+        "session_id": route_info.get("session_id"),
         "success": success,
         "status": status,
         "stream": stream,
@@ -1090,54 +1146,56 @@ def _thinking_config_mode(thinking: dict) -> str:
     return "thinking" if thinking.get("enabled") is True else ""
 
 
-def _apply_thinking_mode(body: dict, mode: str, max_thinking_tokens: int) -> dict:
+def _inject_thinking_for_protocol(body: dict, mode: str, max_thinking_tokens: int, protocol: str) -> dict:
+    """按协议注入 thinking/reasoning 标准参数（不注入任何非标准参数）"""
     body = dict(body)
-    if mode == "none":
-        body["thinking"] = {"type": "disabled"}
-        body["thinking_mode"] = "Fast"
-        body["thinking_enabled"] = False
-        body["auto_thinking"] = False
-    elif mode == "auto":
-        body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
-        body["thinking_mode"] = "Auto"
-        body["thinking_enabled"] = True
-        body["auto_thinking"] = True
-        body["thinking_budget"] = max_thinking_tokens
-    elif mode == "thinking":
-        body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
-        body["thinking_mode"] = "Thinking"
-        body["thinking_enabled"] = True
-        body["auto_thinking"] = False
-        body["thinking_budget"] = max_thinking_tokens
+    if protocol == "openai":
+        if mode == "none":
+            body["reasoning_effort"] = "none"
+        elif mode == "auto":
+            body["reasoning_effort"] = "medium"
+        elif mode == "thinking":
+            body["reasoning_effort"] = "high"
+    elif protocol == "anthropic":
+        if mode == "none":
+            body["thinking"] = {"type": "disabled"}
+        else:
+            body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
+    elif protocol == "responses":
+        if mode == "none":
+            body["reasoning"] = {"effort": "none"}
+        elif mode == "auto":
+            body["reasoning"] = {"effort": "medium", "max_tokens": max_thinking_tokens}
+        elif mode == "thinking":
+            body["reasoning"] = {"effort": "high", "max_tokens": max_thinking_tokens}
     return body
 
 
-def _apply_responses_thinking_mode(body: dict, mode: str, max_thinking_tokens: int) -> dict:
-    body = dict(body)
-    if mode == "none":
-        body["reasoning"] = {"effort": "minimal"}
-    elif mode == "auto":
-        body["reasoning"] = {"effort": "medium", "max_tokens": max_thinking_tokens}
-    elif mode == "thinking":
-        body["reasoning"] = {"effort": "high", "max_tokens": max_thinking_tokens}
-    return body
-
-
-def _apply_api_key_thinking(body: dict, thinking: dict, client_type: str) -> dict:
+def _apply_api_key_thinking(body: dict, thinking: dict, client_type: str, protocol: str) -> dict:
     if not thinking or thinking.get("enabled") is not True or not _thinking_config_supports_client(thinking, client_type):
         return body
-    if body.get("reasoning_effort") is not None or body.get("thinking") is not None or body.get("thinking_mode") is not None or body.get("thinking_enabled") is not None:
+    # 客户端已显式带该协议标准 thinking 参数 → 不覆盖
+    if protocol == "openai" and body.get("reasoning_effort") is not None:
+        return body
+    if protocol == "anthropic" and body.get("thinking") is not None:
+        return body
+    if protocol == "responses" and body.get("reasoning") is not None:
         return body
     mode = _thinking_config_mode(thinking)
     if not mode:
         return body
-    max_thinking_tokens = int(thinking.get("max_thinking_tokens") or thinking.get("thinking_max_tokens") or thinking.get("budget_tokens") or 1024)
-    return _apply_thinking_mode(body, mode, max_thinking_tokens)
+    max_thinking_tokens = int(
+        thinking.get("max_thinking_tokens")
+        or thinking.get("thinking_max_tokens")
+        or thinking.get("budget_tokens")
+        or 1024
+    )
+    return _inject_thinking_for_protocol(body, mode, max_thinking_tokens, protocol)
 
 
-async def _prepare_client_request_body(body: dict, api_key: str | None, headers: dict | None, endpoint: str) -> tuple[dict, str]:
+async def _prepare_client_request_body(body: dict, api_key: str | None, headers: dict | None, endpoint: str, protocol: str = "openai") -> tuple[dict, str]:
     client_type = _detect_client_type(body, headers, endpoint)
-    body = _apply_api_key_thinking(body, await _api_key_thinking_config(api_key), client_type)
+    body = _apply_api_key_thinking(body, await _api_key_thinking_config(api_key), client_type, protocol)
     return body, client_type
 
 
@@ -1313,141 +1371,7 @@ def _append_limited_router_response(route_info: dict, body) -> None:
 
 
 
-_BUILTIN_TOKENIZER_RULES = [
-    {
-        "name": "OpenAI-like",
-        "enabled": True,
-        "pattern": r"^(gpt|o[134]|chatgpt)-",
-        "type": "tiktoken",
-        "encoding": "cl100k_base",
-    },
-]
-_DEFAULT_TOKENIZER_RULE = {"type": "chars", "chars_per_token": 2}
-
-
-def _tokenizer_rules() -> list[dict]:
-    custom_rules = config.Config.get_tokenizer_rules()
-    rules = custom_rules if isinstance(custom_rules, list) else []
-    return [*rules, *_BUILTIN_TOKENIZER_RULES]
-
-
-def _resolve_tokenizer_rule(model: str) -> dict:
-    model = model or ""
-    for rule in _tokenizer_rules():
-        if not isinstance(rule, dict) or rule.get("enabled") is False:
-            continue
-        pattern = str(rule.get("pattern") or "")
-        if not pattern:
-            continue
-        try:
-            if re.search(pattern, model):
-                return rule
-        except re.error as e:
-            logger.warning(f"tokenizer 规则正则无效: name={rule.get('name')}, pattern={pattern}, error={e}")
-            continue
-    return dict(_DEFAULT_TOKENIZER_RULE)
-
-
-def _estimate_chars_tokens(text: str, rule: dict) -> int:
-    try:
-        chars_per_token = float(rule.get("chars_per_token") or 2)
-    except (TypeError, ValueError):
-        chars_per_token = 2
-    if chars_per_token <= 0:
-        chars_per_token = 2
-    return max(1, int((len(text) + chars_per_token - 1) // chars_per_token))
-
-
-def _estimate_tiktoken_tokens(text: str, rule: dict) -> int | None:
-    try:
-        import tiktoken
-    except ImportError:
-        return None
-    encoding_name = str(rule.get("encoding") or "cl100k_base")
-    try:
-        encoding = tiktoken.get_encoding(encoding_name)
-    except Exception as e:
-        logger.warning(f"tiktoken encoding 不可用: encoding={encoding_name}, error={e}")
-        return None
-    return len(encoding.encode(text))
-
-
-def _request_part_to_text(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _estimate_request_part_tokens(model: str, value) -> int:
-    text = _request_part_to_text(value)
-    if not text:
-        return 0
-    rule = _resolve_tokenizer_rule(model)
-    if rule.get("type") == "tiktoken":
-        tokens = _estimate_tiktoken_tokens(text, rule)
-        if tokens is not None:
-            return max(1, tokens)
-    return _estimate_chars_tokens(text, rule)
-
-
-def _estimate_tokens_from_text(text: str) -> int:
-    return _estimate_request_part_tokens("", text)
-
-
-def _content_to_text(content) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                parts.append(str(item.get("text") or item.get("content") or item.get("input") or ""))
-        return "\n".join(parts)
-    return json.dumps(content, ensure_ascii=False)
-
-
-def _estimate_usage(request_body: dict | None, response_body: dict | None) -> dict:
-    prompt_text = ""
-    if isinstance(request_body, dict):
-        prompt_text += _content_to_text(request_body.get("system"))
-        for message in request_body.get("messages") or []:
-            if isinstance(message, dict):
-                prompt_text += "\n" + _content_to_text(message.get("content"))
-                if message.get("tool_calls"):
-                    prompt_text += "\n" + json.dumps(message.get("tool_calls"), ensure_ascii=False)
-        if request_body.get("tools"):
-            prompt_text += "\n" + json.dumps(request_body.get("tools"), ensure_ascii=False)
-
-    completion_text = ""
-    if isinstance(response_body, dict):
-        choices = response_body.get("choices") or []
-        if choices:
-            message = (choices[0] or {}).get("message") or {}
-            completion_text += _content_to_text(message.get("content"))
-            completion_text += _content_to_text(message.get("reasoning_content"))
-            if message.get("tool_calls"):
-                completion_text += "\n" + json.dumps(message.get("tool_calls"), ensure_ascii=False)
-        for block in response_body.get("content") or []:
-            if isinstance(block, dict):
-                completion_text += _content_to_text(block.get("text") or block.get("content") or block.get("input"))
-        for event in response_body.get("events") or []:
-            for data in _stream_payloads(event):
-                delta = data.get("delta") or {}
-                completion_text += _content_to_text(delta.get("text") or delta.get("partial_json"))
-                if data.get("content_block"):
-                    completion_text += _content_to_text(data.get("content_block"))
-                if data.get("message"):
-                    completion_text += _content_to_text((data.get("message") or {}).get("content"))
-
-    prompt = _estimate_tokens_from_text(prompt_text)
-    completion = _estimate_tokens_from_text(completion_text)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
+set_tokenizer_rules_getter(config.Config.get_tokenizer_rules)
 
 
 def _normalize_usage(usage: dict | None) -> dict:
@@ -1462,7 +1386,7 @@ def _usage(result: dict, request_body: dict | None = None, estimate: bool = True
     usage = result.get("usage") or {}
     normalized = normalize_usage(usage)
     if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0 and estimate and request_body is not None:
-        return _estimate_usage(request_body, result)
+        return estimate_usage(request_body, result)
     return normalized
 
 
@@ -1508,13 +1432,82 @@ def _validate_upstream_usage_payload(payload, stream: bool = False) -> None:
         if usage is None or not _usage_has_zero_completion(usage):
             continue
         if _response_has_content(data):
-            # 渠道返回了内容但 usage 报告零 completion tokens；
-            # 剥离不准确的 usage，让下游基于内容估算
             for key in ("usage",):
                 if key in data:
                     del data[key]
             continue
         _raise_zero_completion_usage(stream)
+
+
+def _chunk_has_stream_content(chunk) -> bool:
+    """协议无关的内容检测：判断原始 chunk 是否包含实际生成内容。
+
+    覆盖 OpenAI / Gemini（经 base.py 转为 OpenAI 格式）、
+    Anthropic（content_block_delta / content_block_start）、
+    Responses API（response.output_text.delta / response.output_item.added）等格式。
+    """
+    if isinstance(chunk, dict):
+        return False
+    if not isinstance(chunk, str):
+        return False
+    has_event_line = False
+    for line in chunk.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("event:"):
+            has_event_line = True
+            continue
+        if not stripped.startswith("data:"):
+            continue
+        data = stripped[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except (json.JSONDecodeError, ValueError):
+            if any(marker in data for marker in (
+                "content_block_delta", "content_block_start",
+                "response.output_text.delta", "response.output_item.added",
+                "finish_reason",
+            )):
+                return True
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for choice in obj.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("finish_reason"):
+                return True
+            delta = choice.get("delta") or {}
+            if isinstance(delta, dict):
+                if delta.get("content") or delta.get("tool_calls") or delta.get("reasoning_content"):
+                    return True
+        obj_type = obj.get("type", "")
+        if not isinstance(obj_type, str):
+            obj_type = ""
+        if "content_block_delta" in obj_type:
+            delta = obj.get("delta") or {}
+            if isinstance(delta, dict) and (delta.get("text") or delta.get("partial_json") is not None):
+                return True
+        if "content_block_start" in obj_type:
+            cb = obj.get("content_block") or {}
+            if isinstance(cb, dict) and cb.get("type") in ("tool_use", "text"):
+                return True
+        if obj_type in ("response.output_text.delta", "response.output_item.added"):
+            return True
+        if "delta" in obj and has_event_line:
+            return True
+    return False
+
+
+def _validate_stream_completion(accumulated_usage: dict | None, had_content: bool) -> None:
+    """流结束后统一校验：只有缺乏真实内容才视为不完整流。
+
+    Anthropic/Responses 协议转换会产生 output_tokens=0 的中间 usage 事件；
+    已有真实输出时不能因此判失败，usage 缺失/为 0 由后续统计估算兜底。
+    """
+    if not had_content:
+        raise IncompleteStreamError(UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage")
 
 
 def _zero_usage() -> dict:
@@ -1536,7 +1529,7 @@ def _merge_usage_dict(current: dict | None, incoming: dict | None) -> dict:
     for key, value in incoming.items():
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _merge_usage_dict(merged.get(key), value)
-        elif value is not None:
+        elif value is not None and value != 0:
             merged[key] = value
     return merged
 
@@ -1570,6 +1563,19 @@ def _usage_from_stream_chunk(chunk) -> dict | None:
     return usage or None
 
 
+def _accumulate_stream_usage(accumulated: dict, chunk) -> bool:
+    """从 chunk 中提取 usage 并合并到 accumulated（跳过零值）。返回是否有更新。"""
+    updated = False
+    for data in _stream_payloads(chunk):
+        usage = _extract_usage_payload(data)
+        if usage is not None:
+            merged = _merge_usage_dict(accumulated, usage)
+            accumulated.clear()
+            accumulated.update(merged)
+            updated = True
+    return updated
+
+
 def _new_stream_summary() -> dict:
     return {"content": "", "reasoning_content": "", "tool_calls": [], "finish_reason": None, "usage": {}}
 
@@ -1588,7 +1594,7 @@ def _append_stream_log_body(log_body: dict, chunk) -> None:
 def _append_stream_summary(summary: dict, chunk) -> None:
     for data in _stream_payloads(chunk):
         if data.get("usage"):
-            summary["usage"] = data["usage"]
+            summary["usage"] = _merge_usage_dict(summary.get("usage"), data["usage"])
         for choice in data.get("choices", []) or []:
             delta = choice.get("delta") or {}
             if choice.get("finish_reason"):
@@ -1667,103 +1673,163 @@ async def list_models():
     return await ModelClientPool.get_models_response()
 
 
-def _build_openai_kwargs(body: dict) -> dict:
-    """从请求体构建统一的 OpenAI kwargs"""
-    message_feature_config = {}
-    for message in reversed(body.get("messages") or []):
-        feature_config = message.get("feature_config") if isinstance(message, dict) else None
-        if isinstance(feature_config, dict):
-            message_feature_config = feature_config
-            break
+def _convert_thinking_for_protocol(
+    source_params: dict,
+    source_protocol: str,
+    target_protocol: str,
+) -> dict:
+    """跨协议 thinking 参数转换。
 
-    reasoning_effort = body.get("reasoning_effort")
-    thinking_config = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
-    thinking_budget = body.get("thinking_budget", message_feature_config.get("thinking_budget"))
+    提取源协议的 thinking 语义，映射到目标协议标准字段。
+    仅返回目标协议有对应字段的格式。
+    """
+    effort = None
+    budget = 1024
+    enabled = True
 
-    if reasoning_effort is not None and str(reasoning_effort).strip() != "":
-        mapped = map_reasoning_effort_to_qwen(reasoning_effort)
-        thinking_enabled = mapped["thinking_enabled"]
-        thinking_mode = mapped["thinking_mode"]
-        auto_thinking = mapped["auto_thinking"]
-    elif thinking_config:
-        thinking_enabled = thinking_config.get("type") == "enabled"
-        thinking_mode = "Thinking" if thinking_enabled else "Fast"
-        auto_thinking = False
-        thinking_budget = thinking_config.get("budget_tokens", thinking_budget)
-    else:
-        legacy_mode = body.get("thinking_mode", message_feature_config.get("thinking_mode"))
-        explicit_thinking_enabled = body.get("thinking_enabled", message_feature_config.get("thinking_enabled"))
-        explicit_auto_thinking = body.get("auto_thinking", message_feature_config.get("auto_thinking"))
-        if legacy_mode is not None:
-            thinking_mode = normalize_legacy_thinking_mode(legacy_mode)
-        elif explicit_auto_thinking is True:
-            thinking_mode = "Auto"
-        elif explicit_thinking_enabled is True:
-            thinking_mode = "Thinking"
+    if source_protocol == "openai":
+        effort = source_params.get("reasoning_effort")
+        if effort:
+            enabled = effort not in ("minimal", "none")
         else:
-            thinking_mode = "Fast"
-        thinking_enabled = explicit_thinking_enabled if explicit_thinking_enabled is not None else thinking_mode != "Fast"
-        auto_thinking = explicit_auto_thinking if explicit_auto_thinking is not None else derive_auto_thinking_from_mode(thinking_mode)
+            # 用户用 thinking 对象传递（OpenAI 不标准但用户可能传）
+            thinking_obj = source_params.get("thinking")
+            if isinstance(thinking_obj, dict):
+                enabled = thinking_obj.get("type") == "enabled"
+                budget = thinking_obj.get("budget_tokens", 1024)
+                effort = "high" if enabled else "none"
+    elif source_protocol == "anthropic":
+        thinking_obj = source_params.get("thinking")
+        if isinstance(thinking_obj, dict):
+            enabled = thinking_obj.get("type") == "enabled"
+            budget = thinking_obj.get("budget_tokens", 1024)
+            effort = "high" if enabled else "none"
+    elif source_protocol == "responses":
+        reasoning_obj = source_params.get("reasoning")
+        if isinstance(reasoning_obj, dict):
+            effort = reasoning_obj.get("effort", "medium")
+            budget = reasoning_obj.get("max_tokens", 1024)
+            enabled = effort not in ("minimal", "none") if effort else True
 
-    kwargs = {
-        "temperature": body.get("temperature"),
-        "max_tokens": body.get("max_tokens"),
-        "tools": body.get("tools"),
-        "thinking_enabled": thinking_enabled,
-        "auto_thinking": auto_thinking,
-        "thinking_mode": thinking_mode,
-        "thinking_format": body.get("thinking_format", message_feature_config.get("thinking_format", "summary")),
-        "auto_search": body.get("auto_search", message_feature_config.get("auto_search", False)),
-        "research_mode": body.get("research_mode", message_feature_config.get("research_mode", "normal")),
-    }
-    if kwargs["temperature"] is None:
-        kwargs.pop("temperature")
-    if thinking_budget is not None:
-        kwargs["thinking_budget"] = thinking_budget
+    if effort is None:
+        return {}
 
-    if body.get("stop_sequences") is not None and body.get("stop") is None:
-        kwargs["stop"] = body.get("stop_sequences")
+    result = {}
+    if target_protocol == "openai":
+        result["reasoning_effort"] = "none" if not enabled or effort in ("minimal", "none") else effort
+    elif target_protocol == "anthropic":
+        if not enabled or effort in ("minimal", "none"):
+            result["thinking"] = {"type": "disabled"}
+        else:
+            result["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    elif target_protocol == "responses":
+        if not enabled or effort in ("minimal", "none"):
+            result["reasoning"] = {"effort": "none"}
+        else:
+            result["reasoning"] = {"effort": effort, "max_tokens": budget}
+    # Gemini: 丢弃
+    return result
 
-    # 透传可选采样和客户端控制参数（供兼容渠道使用）
-    for key in (
-        'tool_choice', 'top_p', 'top_k', 'stop', 'metadata', 'service_tier', 'container',
-        'context_management', 'mcp_servers', 'frequency_penalty', 'presence_penalty',
-        'repetition_penalty', 'min_p', 'top_a', 'parallel_tool_calls', 'store', 'include',
-        'truncation', 'previous_response_id', 'reasoning', 'user', 'stream_options',
-        'prompt_cache_key', 'client_metadata'
-    ):
+
+def _build_protocol_kwargs(body: dict, target_protocol: str, source_protocol: str = "openai") -> dict:
+    """按目标协议构建 kwargs。
+
+    Args:
+        body: 请求体（OpenAI / Anthropic / Responses 格式之一）
+        target_protocol: 目标协议 (openai/anthropic/responses)
+        source_protocol: body 的实际协议格式（默认 openai）
+
+    Returns:
+        适配目标协议的 kwargs dict，不包含任何非标准参数。
+    """
+    kwargs = {}
+
+    # 通用参数（所有协议共有）。注意：stream 由调用方单独传入，不放 kwargs 以免与位置参数冲突
+    common_params = (
+        "temperature", "top_p", "top_k",
+    )
+    for key in common_params:
         val = body.get(key)
         if val is not None:
             kwargs[key] = val
 
-    # 记录客户端显式传入的 thinking/reasoning 参数（含 message_feature_config）
-    _client_explicit: set = set()
-    for _key in (
-        "reasoning_effort", "thinking", "thinking_mode", "thinking_enabled",
-        "auto_thinking", "thinking_format", "auto_search", "research_mode", "thinking_budget",
-    ):
-        if _key in body:
-            _client_explicit.add(_key)
-    for _key in message_feature_config:
-        _client_explicit.add(_key)
+    # 按源协议提取字段
+    if source_protocol == "openai":
+        # OpenAI body
+        for key in (
+            "max_tokens", "tools", "tool_choice",
+            "reasoning_effort", "reasoning",
+            "parallel_tool_calls", "store", "include",
+            "truncation", "previous_response_id", "user", "stream_options",
+            "metadata", "service_tier", "container", "context_management", "mcp_servers",
+            "prompt_cache_key", "client_metadata",
+            "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
+        ):
+            val = body.get(key)
+            if val is not None:
+                kwargs[key] = val
+        if body.get("stop") is not None:
+            kwargs["stop"] = body["stop"]
+        if body.get("stop_sequences") is not None and "stop" not in kwargs:
+            kwargs["stop"] = body["stop_sequences"]
+    elif source_protocol == "anthropic":
+        # Anthropic body
+        for key in ("max_tokens", "tools", "tool_choice", "metadata", "system"):
+            val = body.get(key)
+            if val is not None:
+                kwargs[key] = val
+        if body.get("stop_sequences") is not None:
+            kwargs["stop"] = body["stop_sequences"]
+        elif body.get("stop") is not None:
+            kwargs["stop"] = body["stop"]
+        if body.get("thinking") is not None:
+            kwargs["thinking"] = body["thinking"]
+        for key in ("container", "context_management", "mcp_servers"):
+            val = body.get(key)
+            if val is not None:
+                kwargs[key] = val
+    elif source_protocol == "responses":
+        # Responses body
+        for key in (
+            "reasoning", "input", "instructions", "previous_response_id",
+            "tools", "tool_choice", "parallel_tool_calls", "store", "include",
+            "truncation", "user", "metadata", "prompt_cache_key", "client_metadata",
+        ):
+            val = body.get(key)
+            if val is not None:
+                kwargs[key] = val
+        if body.get("max_output_tokens") is not None:
+            kwargs["max_tokens"] = body["max_output_tokens"]
+        elif body.get("max_tokens") is not None:
+            kwargs["max_tokens"] = body["max_tokens"]
 
-    _thinking_global_enabled = config.Config.get_thinking_global_enabled()
+    # thinking 参数转换：源协议 → 目标协议
+    thinking_converted = _convert_thinking_for_protocol(body, source_protocol, target_protocol)
+    kwargs.update(thinking_converted)
 
-    # 全局开关关闭时：对客户端未显式传入的参数强制关闭 thinking/reasoning
-    if not _thinking_global_enabled:
-        if "thinking_enabled" not in _client_explicit:
-            kwargs["thinking_enabled"] = False
-        if "reasoning_effort" not in _client_explicit:
-            kwargs["reasoning_effort"] = None
+    # stream_options 默认（仅 OpenAI 协议需要）
+    if target_protocol == "openai" and body.get("stream") is True and "stream_options" not in kwargs:
+        kwargs["stream_options"] = {"include_usage": True}
 
-    # 对客户端未显式传入的参数应用配置默认值
-    _thinking_defaults = config.Config.get_thinking_defaults()
-    _reasoning_defaults = config.Config.get_reasoning_defaults()
-    for _key, _default_val in {**_thinking_defaults, **_reasoning_defaults}.items():
-        if _key not in _client_explicit:
-            kwargs.setdefault(_key, _default_val)
+    return kwargs
 
-    kwargs["_thinking_global_enabled"] = _thinking_global_enabled
+
+def _post_process_anthropic_kwargs(kwargs: dict, body: dict) -> dict:
+    """对 anthropic_to_openai_messages 返回的 kwargs 做后处理。
+
+    - 将 Qwen 风格 thinking 参数转为 OpenAI 标准 reasoning_effort
+    - 删除非标准 thinking 参数
+    """
+    if kwargs.get("thinking_enabled") is True or kwargs.get("thinking_mode"):
+        thinking_mode = kwargs.get("thinking_mode", "Fast")
+        if kwargs.get("thinking_enabled") is True:
+            kwargs["reasoning_effort"] = "medium" if thinking_mode == "Auto" else "high"
+        elif kwargs.get("thinking_enabled") is False:
+            kwargs["reasoning_effort"] = "none"
+        for key in ("thinking_enabled", "thinking_mode", "auto_thinking", "thinking_budget", "thinking_format", "auto_search", "research_mode"):
+            kwargs.pop(key, None)
+    if body.get("stream") is True and "stream_options" not in kwargs and body.get("stream_options") is None:
+        kwargs["stream_options"] = {"include_usage": True}
     return kwargs
 
 
@@ -1813,7 +1879,7 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
             if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
             if not await ModelClientPool.get_model_group_available_members(model):
-                raise HTTPException(status_code=400, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
+                raise HTTPException(status_code=429, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
         else:
             if not await config.Config.resolve_model_route(model, api_key, api_key_name):
                 await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model")
@@ -1838,7 +1904,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path, "openai")
 
     # 安全扫描：凭据泄露、提示注入、输入校验
     # 被安全拦截时同时写入 request_log 与 security_events，使前端请求记录 + 通知中心能查询命中详情
@@ -1870,7 +1936,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     await _acquire_api_key_limit(request, api_key)
 
     stream = _request_stream_enabled(body)
-    kwargs = _build_openai_kwargs(body)
+    kwargs = _build_protocol_kwargs(body, "openai", "openai")
     await _apply_global_request_defaults(model, kwargs)
 
     request_id = _new_request_id()
@@ -1933,6 +1999,31 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
                     usage_for_stats = _usage(usage_body, body)
                     await _record_api_key_usage(api_key, usage_for_stats)
+                    if api_key:
+                        update_token_stats(
+                            api_key,
+                            usage_for_stats.get("prompt_tokens", 0),
+                            usage_for_stats.get("completion_tokens", 0),
+                            usage_for_stats.get("cached_tokens", 0),
+                            usage_for_stats.get("cache_creation_tokens", 0),
+                            usage_for_stats.get("total_tokens", 0)
+                        )
+                        routed_model = _last_route_field(last_route_info, "routed_model", model)
+                        await ModelClientPool.record_token_usage(
+                            routed_model,
+                            _last_route_field(last_route_info, "provider"),
+                            _last_route_field(last_route_info, "account"),
+                            usage_for_stats.get("total_tokens", 0)
+                        )
+                        _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
+                                        usage_for_stats.get("prompt_tokens", 0),
+                                        usage_for_stats.get("completion_tokens", 0),
+                                        usage_for_stats.get("cached_tokens", 0),
+                                        usage_for_stats.get("cache_creation_tokens", 0),
+                                        usage_for_stats.get("total_tokens", 0))
+                else:
+                    if api_key:
+                        _add_recent_log(api_key, model, "/v1/chat/completions", status, duration_ms=_duration_ms(start_time), error=error)
                 await _release_api_key_limit(request)
 
         return StreamingResponse(
@@ -2092,11 +2183,7 @@ def _retryable_client_error_detail(kind: str, retries: int, upstream_status: int
 
 
 def _retryable_client_status(is_rate_limit: bool, upstream_status: int | None = None) -> int:
-    if is_rate_limit:
-        return 429
-    if upstream_status and 500 <= upstream_status <= 599:
-        return upstream_status
-    return 502
+    return 429
 
 
 async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
@@ -2127,6 +2214,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     request_headers = kwargs.pop("request_headers", None)
     client_request_path = kwargs.pop("client_request_path", None)
     client_type = kwargs.pop("client_type", "unknown")
+    session_id = kwargs.pop("session_id", None) or kwargs.pop("client_session_id", None)
     client_request_body = kwargs.pop("client_request_body", None)
     parent_log_id = kwargs.pop("parent_log_id", None)
     first_attempt_log_id = parent_log_id
@@ -2145,7 +2233,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             first_attempt_log_task = None
         attempt_parent_log_id = first_attempt_log_id
         try:
-            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key)
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key, session_id=session_id)
             username = getattr(client, 'username', None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
             route_info.setdefault("provider", provider_name)
@@ -2153,6 +2241,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
             route_info["client_type"] = client_type
+            route_info["session_id"] = session_id
             route_info["retry"] = retry_count
             attempt_start = time.time()
             ttft_recorded = False
@@ -2197,28 +2286,25 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     attempt_kwargs["_raw_anthropic_body"] = raw_anthropic
             route_thinking_mode = (route_info.get("thinking_mode") or "").strip()
             if route_thinking_mode:
-                max_thinking_tokens = int(route_info.get("max_thinking_tokens") or route_info.get("thinking_max_tokens") or 0) or int(attempt_kwargs.get("thinking_budget") or 1024)
-                mapped_body = _apply_thinking_mode({}, route_thinking_mode, max_thinking_tokens)
+                max_thinking_tokens = int(
+                    route_info.get("max_thinking_tokens")
+                    or route_info.get("thinking_max_tokens")
+                    or 0
+                ) or int(attempt_kwargs.get("thinking_budget") or 1024)
+                protocol = route_info.get("protocol") or getattr(client, "protocol", None) or "openai"
+                attempt_kwargs = _inject_thinking_for_protocol(
+                    attempt_kwargs, route_thinking_mode, max_thinking_tokens, protocol
+                )
                 raw_responses = attempt_kwargs.get("_raw_responses_body")
                 raw_anthropic = attempt_kwargs.get("_raw_anthropic_body")
                 if isinstance(raw_responses, dict):
-                    attempt_kwargs["_raw_responses_body"] = _apply_responses_thinking_mode(raw_responses, route_thinking_mode, max_thinking_tokens)
+                    attempt_kwargs["_raw_responses_body"] = _inject_thinking_for_protocol(
+                        raw_responses, route_thinking_mode, max_thinking_tokens, "responses"
+                    )
                 if isinstance(raw_anthropic, dict):
-                    attempt_kwargs["_raw_anthropic_body"] = _apply_thinking_mode(raw_anthropic, route_thinking_mode, max_thinking_tokens)
-                for key in ("thinking", "thinking_mode", "thinking_enabled", "auto_thinking", "thinking_budget"):
-                    if key in mapped_body:
-                        attempt_kwargs[key] = mapped_body[key]
-            _minimal = await config.Config.get_provider_minimal_model_params(provider_name)
-            if _minimal:
-                for _sf in config.MINIMAL_MODEL_PARAMS_STRIP_FIELDS:
-                    attempt_kwargs.pop(_sf, None)
-                for _raw_key in ("_raw_responses_body", "_raw_anthropic_body"):
-                    _raw_body = attempt_kwargs.get(_raw_key)
-                    if isinstance(_raw_body, dict):
-                        _raw_body = dict(_raw_body)
-                        for _sf in config.MINIMAL_MODEL_PARAMS_STRIP_FIELDS:
-                            _raw_body.pop(_sf, None)
-                        attempt_kwargs[_raw_key] = _raw_body
+                    attempt_kwargs["_raw_anthropic_body"] = _inject_thinking_for_protocol(
+                        raw_anthropic, route_thinking_mode, max_thinking_tokens, "anthropic"
+                    )
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
@@ -2231,6 +2317,15 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
             route_info["public_model_id"] = public_model_id
             route_info["upstream_model_id"] = upstream_model_id
+            # 客户端可见的返回模型名：自定义模型可配置 response_model 覆盖，留空则用自定义模型名（请求名）。
+            # 仅影响回给客户端的 model 字段，不改变 provider 侧逻辑 / 计费 / 上游解析所用的 public_model_id。
+            # 自定义模型才改写嵌套 model（Anthropic message.model / Responses response.model / 直通 body.model），
+            # 直连模型保持同协议原始直通不变。
+            is_group_request = await config.Config.is_model_group(model)
+            client_response_model = public_model_id
+            if is_group_request:
+                client_response_model = await config.Config.get_model_group_response_model(model) or model
+            route_info["response_model"] = client_response_model
             pending_log = _build_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -2254,20 +2349,20 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             if first_attempt_log_id is None and first_attempt_log_task is None:
                 first_attempt_log_task = route_info["log_id_task"]
             attempt_kwargs["public_model_id"] = public_model_id
-            last_usage_payload = None
+            accumulated_usage = {}
+            stream_had_content = False
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 raw_chunk = chunk
                 if stream:
-                    for data in _stream_payloads(raw_chunk):
-                        usage = _extract_usage_payload(data)
-                        if usage is not None:
-                            last_usage_payload = raw_chunk
+                    _accumulate_stream_usage(accumulated_usage, raw_chunk)
+                    if not stream_had_content and _chunk_has_stream_content(raw_chunk):
+                        stream_had_content = True
                 else:
                     _validate_upstream_usage_payload(raw_chunk, stream=False)
                 upstream_model = _extract_response_model(raw_chunk)
                 if upstream_model:
                     route_info["upstream_returned_model"] = upstream_model
-                chunk = _stream_chunk_with_public_model(raw_chunk, public_model_id)
+                chunk = _stream_chunk_with_public_model(raw_chunk, client_response_model, rewrite_nested=is_group_request)
                 if isinstance(chunk, dict):
                     if not any(key in chunk for key in ("_passthrough_done", "_last_route_info")):
                         attempt_response_body = chunk
@@ -2283,15 +2378,17 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 if attempt_client_response_body is not None and isinstance(chunk, str):
                     _append_stream_log_body(attempt_client_response_body, chunk)
                 yield chunk
-            if stream and last_usage_payload is not None:
-                _validate_upstream_usage_payload(last_usage_payload, stream=True)
+            if stream and accumulated_usage:
+                _validate_stream_completion(accumulated_usage, stream_had_content)
             if upstream_headers:
                 route_info["response_headers"] = dict(upstream_headers)
             if attempt_stream_summary is not None and attempt_usage_body is None:
                 attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)
             route_info["status"] = "success"
+            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             last_route_info = dict(route_info)
             attempt_logged = True
+            finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
             await _finalize_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -2309,7 +2406,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 status="ok",
                 response_body=attempt_client_response_body or attempt_response_body or {},
                 error="",
-                usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False) if attempt_usage_body else None,
+                usage=_usage(
+                    finalize_usage_body,
+                    {"messages": messages, "tools": attempt_kwargs.get("tools")},
+                ) if finalize_usage_body else None,
             )
             yield {"_last_route_info": last_route_info}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
@@ -2329,6 +2429,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
                 ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 route_info["error_code"] = e.code
@@ -2357,7 +2458,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
-                        pool.mark_account_exception(username, reason=error_text)
+                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             setattr(e, "_last_route_info", last_route_info)
             yield {"_last_route_info": last_route_info}
             continue
@@ -2371,6 +2472,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
                 ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "empty_non_stream"
                 route_info["error"] = error_text
                 route_info["error_code"] = e.code
@@ -2399,7 +2501,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
-                        pool.mark_account_exception(username, reason=error_text)
+                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             continue
         except HTTPException as e:
             last_error = e
@@ -2410,6 +2512,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
                 ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
@@ -2477,6 +2580,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("retry", retry_count)
                 error_text = str(e)
                 ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 if route_info:
@@ -2504,20 +2608,20 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
-                        pool.mark_account_exception(username, reason=error_text)
+                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
                 logger.warning(f"[重试调度._chat_with_retry] 账号 {username} 遇到异常，切换账号重试 (attempt={retry_count + 1}/{total_attempts}): {error_text}")
                 logger.warning(f"[重试调度._chat_with_retry] 异常堆栈:\n{traceback.format_exc()}")
             continue
         finally:
             if account_client is not None:
-                if stream and not attempt_logged and provider_name:
+                if not attempt_logged and provider_name:
                     route_info.setdefault("provider", provider_name)
                     route_info.setdefault("account", username)
                     route_info.setdefault("requested_model", model)
                     route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                     route_info.setdefault("retry", retry_count)
                     route_info["status"] = "cancelled"
-                    route_info["error"] = "stream cancelled before upstream completed"
+                    route_info["error"] = "request cancelled before upstream completed"
                     if route_info:
                         last_route_info = dict(route_info)
                     cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
@@ -2549,7 +2653,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     if last_error is not None:
         if isinstance(last_error, (EmptyNonStreamResponseError, IncompleteStreamError)):
             detail = _retryable_client_error_detail(last_error.code, max_retries)
-            raise HTTPException(status_code=502, detail=detail)
+            raise HTTPException(status_code=429, detail=detail)
         if isinstance(last_error, HTTPException):
             if _is_non_retryable_upstream_error(last_error):
                 raise _attach_last_route(last_error, last_route_info)
@@ -2558,7 +2662,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             is_rate_limit = last_error.status_code in rate_codes
             kind = "rate_limit" if is_rate_limit else "upstream_exception"
             detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
-            raise HTTPException(status_code=_retryable_client_status(is_rate_limit, last_error.status_code), detail=detail)
+            raise HTTPException(status_code=429, detail=detail)
         detail = _retryable_client_error_detail("retry_exhausted", max_retries)
         raise HTTPException(status_code=429, detail=detail)
     raise HTTPException(status_code=429, detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"})
@@ -2612,39 +2716,6 @@ async def _chat_with_retry(model, messages, stream, api_key: str | None = None, 
     raise HTTPException(status_code=429, detail={"message": "所有模型组（含备份组）均不可用"})
 
 
-async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
-    """带 429 自动切换账号的 chat 请求
-
-    ``chat_method`` 默认 ``"chat"``（OpenAI SSE 输出）；当端点需要 anthropic 原生输出时
-    传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
-    `model` 既可指向单一模型也可指向模型组（向后兼容，由 _chat_with_retry 编排）。
-    """
-    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
-    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
-    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
-    model_providers = ModelClientPool.get_model_providers(model)
-    if not model_providers and await config.Config.is_model_group(model):
-        for group_model in await config.Config.get_model_group_models(model):
-            model_providers = ModelClientPool.get_model_providers(group_model)
-            if model_providers:
-                break
-    retry_provider = route_provider or (model_providers[0] if model_providers else model)
-    max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
-    total_attempts = max_retries + 1
-    tried_accounts = []
-    last_error = None
-    request_id = kwargs.get("request_id")
-    first_attempt_log_id = None
-    first_attempt_log_task = None
-    last_route_info = {}
-    request_headers = kwargs.pop("request_headers", None)
-    client_request_path = kwargs.pop("client_request_path", None)
-    client_type = kwargs.pop("client_type", "unknown")
-    client_request_body = kwargs.pop("client_request_body", None)
-    parent_log_id = kwargs.pop("parent_log_id", None)
-    first_attempt_log_id = parent_log_id
-
-
 @app.post("/v1/responses")
 @app.post("/responses")
 async def responses_api(request: Request, authorization: Optional[str] = Header(None)):
@@ -2653,7 +2724,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path, "responses")
 
     # 安全扫描
     if config.Config.security_enabled():
@@ -2686,6 +2757,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     if body.get("reasoning") is not None:
         full_kwargs["_thinking_explicit"] = True
     full_kwargs["_raw_responses_body"] = body
+    full_kwargs["_client_protocol"] = "responses"
 
     stream = _request_stream_enabled(body)
     request_id = _new_request_id()
@@ -2709,6 +2781,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         "upstream_returned_model": "",
         "endpoint": request.url.path,
         "client_type": client_type,
+        "session_id": full_kwargs.get("session_id"),
         "success": False,
         "status": "requesting",
         "stream": stream,
@@ -2763,6 +2836,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         error = ""
         captured_usage: dict | None = None
         captured_response_id: str | None = None
+        response_log_body = _new_stream_log_body()
 
         async def responses_stream_with_logging():
             nonlocal status, error, last_route_info, captured_usage, captured_response_id
@@ -2779,6 +2853,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                                 captured_response_id = chunk["response_id"]
                             continue
                         continue
+                    _append_stream_log_body(response_log_body, chunk)
                     yield chunk
             except asyncio.CancelledError:
                 status = "cancelled"
@@ -2790,9 +2865,42 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                 error = str(e)
                 raise
             finally:
-                usage_for_stats = _usage({"usage": captured_usage or {}}, body) if captured_usage else _zero_usage()
-                if status == "ok" and captured_usage:
+                captured_normalized = normalize_usage(captured_usage or {})
+                usage_holder = {"usage": captured_usage or {}}
+                if captured_normalized["completion_tokens"] <= 0:
+                    usage_holder = response_log_body
+                usage_for_stats = _usage(usage_holder, body)
+                if status == "ok":
                     await _record_api_key_usage(api_key, usage_for_stats)
+                    if api_key:
+                        update_token_stats(
+                            api_key,
+                            usage_for_stats.get("prompt_tokens", 0),
+                            usage_for_stats.get("completion_tokens", 0),
+                            usage_for_stats.get("cached_tokens", 0),
+                            usage_for_stats.get("cache_creation_tokens", 0),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                        routed_model = _last_route_field(last_route_info, "routed_model", model)
+                        await ModelClientPool.record_token_usage(
+                            routed_model,
+                            _last_route_field(last_route_info, "provider"),
+                            _last_route_field(last_route_info, "account"),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                        _add_recent_log(
+                            api_key,
+                            model,
+                            "/v1/responses",
+                            "ok",
+                            usage_for_stats.get("prompt_tokens", 0),
+                            usage_for_stats.get("completion_tokens", 0),
+                            usage_for_stats.get("cached_tokens", 0),
+                            usage_for_stats.get("cache_creation_tokens", 0),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                elif api_key:
+                    _add_recent_log(api_key, model, "/v1/responses", status, duration_ms=_duration_ms(start_time), error=error)
                 if parent_log_id:
                     await _update_request_log(parent_log_id, {
                         "success": status == "ok",
@@ -2899,7 +3007,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     request_headers = _sanitize_headers(request.headers)
 
     body = await request.json()
-    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path, "anthropic")
 
     # 安全扫描
     if config.Config.security_enabled():
@@ -2941,13 +3049,15 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     # 转换 Anthropic 格式 → OpenAI 格式
     openai_messages, kwargs = anthropic_to_openai_messages(body)
 
-    # 用 _build_openai_kwargs 补全 anthropic_to_openai_messages 缺失的参数
-    full_kwargs = _build_openai_kwargs(body)
-    full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools、thinking 等已正确转换）
+    # 用 _build_protocol_kwargs 补全 anthropic_to_openai_messages 缺失的参数
+    full_kwargs = _build_protocol_kwargs(body, "openai", "anthropic")
+    full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools 等已正确转换）
+    _post_process_anthropic_kwargs(full_kwargs, body)  # 把残留的 Qwen thinking 风格字段转为 reasoning_effort
     await _apply_global_request_defaults(model, full_kwargs)
 
     # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
     full_kwargs["_raw_anthropic_body"] = body
+    full_kwargs["_client_protocol"] = "anthropic"
 
     stream = _request_stream_enabled(body)
 
@@ -2957,7 +3067,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     logger.info(f"[API.anthropic_messages] <<转换后请求>> model={model}, stream={stream}, "
                 f"actual_msg_count={actual_msg_count} (客户端={client_msg_count}), "
                 f"actual_tools_count={actual_tools_count}, "
-                f"thinking_enabled={full_kwargs.get('thinking_enabled')}, thinking_mode={full_kwargs.get('thinking_mode')}, max_tokens={full_kwargs.get('max_tokens')}")
+                f"reasoning_effort={full_kwargs.get('reasoning_effort')}, thinking={full_kwargs.get('thinking')}, max_tokens={full_kwargs.get('max_tokens')}")
 
     request_id = _new_request_id()
     full_kwargs["request_id"] = request_id
@@ -2985,6 +3095,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         error = ""
         captured_usage: dict | None = None
         captured_message_id: str | None = None
+        anthropic_log_body = _new_stream_log_body()
 
         async def anthropic_stream_with_error():
             nonlocal status, error, last_route_info, captured_usage, captured_message_id
@@ -3004,6 +3115,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                         # 其他 dict（如 TTFT 信号空字典）忽略
                         continue
                     chunk_count += 1
+                    _append_stream_log_body(anthropic_log_body, chunk)
                     yield chunk
                 logger.info(f"[anthropic_stream] passthrough completed, total_chunks={chunk_count}, usage={captured_usage}, message_id={captured_message_id}")
             except asyncio.CancelledError:
@@ -3023,9 +3135,42 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 })
                 yield error_event
             finally:
-                if status == "ok" and captured_usage:
-                    usage_for_stats = _usage({"usage": captured_usage}, body)
+                captured_normalized = normalize_usage(captured_usage or {})
+                usage_holder = {"usage": captured_usage or {}}
+                if captured_normalized["completion_tokens"] <= 0:
+                    usage_holder = anthropic_log_body
+                usage_for_stats = _usage(usage_holder, body)
+                if status == "ok":
                     await _record_api_key_usage(api_key, usage_for_stats)
+                    if api_key:
+                        update_token_stats(
+                            api_key,
+                            usage_for_stats.get("prompt_tokens", 0),
+                            usage_for_stats.get("completion_tokens", 0),
+                            usage_for_stats.get("cached_tokens", 0),
+                            usage_for_stats.get("cache_creation_tokens", 0),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                        routed_model = _last_route_field(last_route_info, "routed_model", model)
+                        await ModelClientPool.record_token_usage(
+                            routed_model,
+                            _last_route_field(last_route_info, "provider"),
+                            _last_route_field(last_route_info, "account"),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                        _add_recent_log(
+                            api_key,
+                            model,
+                            "/v1/messages",
+                            "ok",
+                            usage_for_stats.get("prompt_tokens", 0),
+                            usage_for_stats.get("completion_tokens", 0),
+                            usage_for_stats.get("cached_tokens", 0),
+                            usage_for_stats.get("cache_creation_tokens", 0),
+                            usage_for_stats.get("total_tokens", 0),
+                        )
+                elif api_key:
+                    _add_recent_log(api_key, model, "/v1/messages", status, duration_ms=_duration_ms(start_time), error=error)
                 await _release_api_key_limit(request)
 
         return StreamingResponse(
@@ -3257,6 +3402,7 @@ async def _media_generation_with_retry(
     first_attempt_log_id = None
     first_attempt_log_task = None
     media_kwargs = _media_generation_kwargs(body, kind)
+    session_id = _extract_client_session_context(request_headers).get("session_id")
 
     for retry_count in range(total_attempts):
         provider_name = None
@@ -3279,6 +3425,7 @@ async def _media_generation_with_retry(
                 route,
                 api_key,
                 operation=operation,
+                session_id=session_id,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3343,6 +3490,7 @@ async def _media_generation_with_retry(
             if not isinstance(result, dict):
                 result = {"created": int(time.time()), "data": [{"url": result}]}
             route_info["status"] = "success"
+            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -3375,6 +3523,7 @@ async def _media_generation_with_retry(
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
                 ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3415,6 +3564,7 @@ async def _media_generation_with_retry(
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3436,7 +3586,7 @@ async def _media_generation_with_retry(
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool:
-                    pool.mark_account_exception(username, reason=error_text)
+                    pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             continue
         finally:
             if account_client is not None:
@@ -3490,6 +3640,7 @@ async def _tts_generation_with_retry(
     first_attempt_log_id = None
     first_attempt_log_task = None
     tts_kwargs = _tts_generation_kwargs(body)
+    session_id = _extract_client_session_context(request_headers).get("session_id")
 
     for retry_count in range(total_attempts):
         provider_name = None
@@ -3512,6 +3663,7 @@ async def _tts_generation_with_retry(
                 route,
                 api_key,
                 operation=operation,
+                session_id=session_id,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3576,6 +3728,7 @@ async def _tts_generation_with_retry(
             if not isinstance(result, (dict, bytes, bytearray)):
                 result = {"created": int(time.time()), "data": [{"url": result}]}
             route_info["status"] = "success"
+            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -3608,6 +3761,7 @@ async def _tts_generation_with_retry(
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
                 ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3648,6 +3802,7 @@ async def _tts_generation_with_retry(
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3669,7 +3824,7 @@ async def _tts_generation_with_retry(
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool:
-                    pool.mark_account_exception(username, reason=error_text)
+                    pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             continue
         finally:
             if account_client is not None:
@@ -3794,6 +3949,10 @@ from agent.api import router as agent_router
 
 app.include_router(agent_router)
 
+from agent.llm_config_api import router as agent_llm_config_router
+
+app.include_router(agent_llm_config_router)
+
 from mcp.api import router as mcp_router
 
 app.include_router(mcp_router)
@@ -3806,7 +3965,7 @@ _ADMIN_DIST_DIR = BASE_DIR / "web" / "admin-frontend" / "dist"
 _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
-_API_PREFIXES = ("/admin", "/agent", "/v1", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
+_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
 
 if _ADMIN_DIST_DIR.exists():
     app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")

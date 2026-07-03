@@ -16,5 +16,7 @@ from providers.hhhl import HhhlProvider
 from providers.mimocode_free import MimoCodeFreeProvider
 from providers.copilot import CopilotProvider
 from providers.codex import CodexProvider
+from providers.atomcode import AtomcodeProvider
+from providers.codebuddy import CodeBuddyProvider
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "QoderProvider", "TabbitProvider", "CustomProvider", "KimiAiProvider", "EdgeOneAIProvider", "HhhlProvider", "MimoCodeFreeProvider", "CopilotProvider", "CodexProvider"]
+__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "ZenmuxProvider", "PuterProvider", "GeminiProvider", "QoderProvider", "TabbitProvider", "CustomProvider", "KimiAiProvider", "EdgeOneAIProvider", "HhhlProvider", "MimoCodeFreeProvider", "CopilotProvider", "CodexProvider", "AtomcodeProvider", "CodeBuddyProvider"]

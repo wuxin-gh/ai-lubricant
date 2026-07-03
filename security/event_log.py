@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING
 
@@ -11,8 +12,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("security.event_log")
 
 
-# 通知标题映射
-_TAG_TITLE_MAP: dict[str, str] = {
+# 通知标题映射（pipeline 与本模块共用，避免两份映射漂移）
+TAG_TITLE_MAP: dict[str, str] = {
     "secret:anthropic-key": "检测到 Anthropic Key 泄露",
     "secret:openai-key": "检测到 OpenAI Key 泄露",
     "secret:aws-akid": "检测到 AWS Key 泄露",
@@ -28,6 +29,8 @@ _TAG_TITLE_MAP: dict[str, str] = {
     "injection:hidden-chars": "检测到隐藏字符",
     "input:empty-messages": "请求消息为空",
     "input:invalid-role": "请求包含无效 Role",
+    "input:message-too-large": "请求消息过大",
+    "input:too-many-messages": "请求消息数量过多",
 }
 
 
@@ -49,8 +52,11 @@ async def _maybe_create_notification(
         if not PostgresClient.pool:
             return
 
-        title = _TAG_TITLE_MAP.get(tag, f"安全事件: {tag}")
+        title = TAG_TITLE_MAP.get(tag, f"安全事件: {tag}")
         message_parts = []
+        # 命中规则维度：title 已含规则名，但 message 也要带，便于通知列表里直接看到原因
+        if tag:
+            message_parts.append(f"规则: {title}")
         if api_key:
             message_parts.append(f"API Key: {api_key[:8]}...")
         if model:
@@ -59,7 +65,10 @@ async def _maybe_create_notification(
             message_parts.append(f"请求ID: {request_id}")
         if detail:
             for k, v in detail.items():
-                if k not in ("prefix",):
+                # prefix/match_preview 含敏感前缀，脱敏后保留类型信息；其余明细原样带出
+                if k in ("prefix", "match_preview"):
+                    message_parts.append(f"{k}: ***")
+                else:
                     message_parts.append(f"{k}: {v}")
         message = " | ".join(message_parts) if message_parts else ""
 
@@ -115,7 +124,8 @@ async def log_security_event(
                 event_type,
                 severity,
                 tag,
-                detail or {},
+                # asyncpg 的 jsonb 列默认未注册 dict 编解码器，必须传 JSON 字符串
+                json.dumps(detail or {}, ensure_ascii=False),
                 api_key,
                 model,
                 source_ip,

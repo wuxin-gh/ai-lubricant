@@ -128,6 +128,7 @@ class PostgresClient:
                     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                     client_type TEXT,
+                    session_id TEXT,
                     request_body JSONB,
                     router_request_body JSONB,
                     router_response_body JSONB,
@@ -153,6 +154,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS client_type TEXT")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS session_id TEXT")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS retry_path")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_parent_log_id ON request_logs(parent_log_id)")
@@ -331,6 +333,7 @@ class PostgresClient:
                     api_key_names JSONB NOT NULL DEFAULT '[]'::jsonb,
                     selection_strategy TEXT NOT NULL DEFAULT 'sequential',
                     backup_group TEXT NOT NULL DEFAULT '',
+                    response_model TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
@@ -341,6 +344,9 @@ class PostgresClient:
             )
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS backup_group TEXT NOT NULL DEFAULT ''"
+            )
+            await conn.execute(
+                "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS response_model TEXT NOT NULL DEFAULT ''"
             )
 
             await conn.execute("""
@@ -639,12 +645,15 @@ class PostgresClient:
                     title TEXT NOT NULL DEFAULT '新对话',
                     system_prompt TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
+                    llm_model_id INT,
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at TIMESTAMPTZ DEFAULT now(),
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_updated ON agent_conversations(updated_at DESC)")
+            await conn.execute("ALTER TABLE agent_conversations ADD COLUMN IF NOT EXISTS llm_model_id INT")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_llm_model ON agent_conversations(llm_model_id)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_messages (
                     id BIGSERIAL PRIMARY KEY,
@@ -728,6 +737,56 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_category ON mcp_services(category)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_template ON mcp_services(template)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_source ON mcp_services(source)")
+            # MCP Runtime: 版本化 + 安全审查 + 运行时状态字段（热加载、回滚依赖这些列）
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS kind VARCHAR(20) DEFAULT 'stdio'")  # custom | sse | stdio
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS expose VARCHAR(20) DEFAULT 'sse'")  # sse | none
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS active_version_id BIGINT")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_status VARCHAR(20) DEFAULT 'stopped'")  # stopped|loaded|error|restarting
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_last_error TEXT DEFAULT ''")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_restarts INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_last_ping TIMESTAMPTZ")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_kind ON mcp_services(kind)")
+
+            # ── mcp_plugin_versions 表：每次代码/配置变更 = 一个不可变版本 ──
+            # custom 类存 Python 源码；sse/stdio 类把连接配置存到 config_json。
+            # security_status 是热加载闸门：只有 passed 才允许 activate。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_plugin_versions (
+                    id BIGSERIAL PRIMARY KEY,
+                    service_id INTEGER NOT NULL REFERENCES mcp_services(id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    code TEXT NOT NULL DEFAULT '',
+                    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    author VARCHAR(100) DEFAULT '',
+                    source VARCHAR(20) DEFAULT 'manual',   -- agent | main | manual
+                    security_status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending|passed|failed|error
+                    security_report JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    security_model VARCHAR(100) DEFAULT '',
+                    security_checked_at TIMESTAMPTZ,
+                    loaded BOOLEAN NOT NULL DEFAULT false,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(service_id, version)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_plugin_versions_service ON mcp_plugin_versions(service_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_plugin_versions_security ON mcp_plugin_versions(security_status)")
+
+            # ── mcp_service_env_vars 表：把环境变量从 env_template JSON 拆成独立业务配置 ──
+            # key/value/secret/描述，secret 值在列表接口里脱敏；runtime 激活时从本表读取注入。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_service_env_vars (
+                    id SERIAL PRIMARY KEY,
+                    service_id INTEGER NOT NULL REFERENCES mcp_services(id) ON DELETE CASCADE,
+                    key VARCHAR(100) NOT NULL,
+                    value TEXT NOT NULL DEFAULT '',
+                    secret BOOLEAN NOT NULL DEFAULT FALSE,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(service_id, key)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_service_env_vars_service ON mcp_service_env_vars(service_id)")
 
             # ── agent_goal_states 表 ──
             await conn.execute("""
@@ -765,6 +824,91 @@ class PostgresClient:
                 "CREATE INDEX IF NOT EXISTS idx_subagent_msg_lookup "
                 "ON agent_subagent_messages(parent_task_id, subagent_task_id, direction, consumed)"
             )
+
+            # ── agent_llm_configs 表（agent 服务专用 LLM 配置，独立于主系统渠道） ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_llm_configs (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL UNIQUE,
+                    base_url VARCHAR(500) NOT NULL,
+                    chat_path VARCHAR(200) DEFAULT '/chat/completions',
+                    api_key VARCHAR(500) NOT NULL,
+                    models JSONB DEFAULT '[]',
+                    protocol VARCHAR(20) DEFAULT 'openai',
+                    enabled BOOLEAN DEFAULT TRUE,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_configs_enabled ON agent_llm_configs(enabled)")
+
+            # ── agent_llm_models 表（LLM 配置下的模型库存） ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_llm_models (
+                    id SERIAL PRIMARY KEY,
+                    llm_config_id INT NOT NULL REFERENCES agent_llm_configs(id) ON DELETE CASCADE,
+                    model_name VARCHAR(200) NOT NULL,
+                    display_name VARCHAR(200),
+                    description TEXT DEFAULT '',
+                    enabled BOOLEAN DEFAULT TRUE,
+                    sort_order INT DEFAULT 0,
+                    metadata JSONB DEFAULT '{}',
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now(),
+                    UNIQUE(llm_config_id, model_name)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_models_config ON agent_llm_models(llm_config_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_models_enabled ON agent_llm_models(enabled)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_models_lookup ON agent_llm_models(llm_config_id, model_name)")
+
+            # agents 表关联 LLM 配置（可空：空表示用默认 LLM 配置）
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_config_id INT REFERENCES agent_llm_configs(id) ON DELETE SET NULL")
+
+            # ── agent_llm_role_mappings 表（Agent 场景/角色 -> LLM 模型库存） ──
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_llm_role_mappings (
+                    id SERIAL PRIMARY KEY,
+                    agent_id INT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    role VARCHAR(50) NOT NULL,
+                    llm_model_id INT REFERENCES agent_llm_models(id) ON DELETE SET NULL,
+                    created_at TIMESTAMPTZ DEFAULT now(),
+                    updated_at TIMESTAMPTZ DEFAULT now(),
+                    UNIQUE(agent_id, role),
+                    CHECK (role IN ('main_agent', 'subagent'))
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_role_mappings_agent ON agent_llm_role_mappings(agent_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_llm_role_mappings_model ON agent_llm_role_mappings(llm_model_id)")
+
+            # 从旧 agent_llm_configs.models JSONB 列回填模型库存（幂等）
+            await conn.execute("""
+                INSERT INTO agent_llm_models(llm_config_id, model_name, display_name, sort_order)
+                SELECT c.id, model_name, model_name, ordinality::int - 1
+                FROM agent_llm_configs c
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(c.models) = 'array' THEN c.models ELSE '[]'::jsonb END
+                ) WITH ORDINALITY AS m(model_name, ordinality)
+                WHERE model_name <> ''
+                ON CONFLICT (llm_config_id, model_name) DO NOTHING
+            """)
+
+            # 从旧 agents.llm_config_id + agents.model 回填 main_agent 映射（幂等）
+            await conn.execute("""
+                INSERT INTO agent_llm_models(llm_config_id, model_name, display_name)
+                SELECT a.llm_config_id, a.model, a.model
+                FROM agents a
+                WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
+                ON CONFLICT (llm_config_id, model_name) DO NOTHING
+            """)
+            await conn.execute("""
+                INSERT INTO agent_llm_role_mappings(agent_id, role, llm_model_id)
+                SELECT a.id, 'main_agent', m.id
+                FROM agents a
+                JOIN agent_llm_models m ON m.llm_config_id = a.llm_config_id AND m.model_name = a.model
+                WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
+                ON CONFLICT (agent_id, role) DO NOTHING
+            """)
 
             # ── 现有表增加 agent_id 列（幂等迁移） ──
             # 使用 DO $$ 块确保只在列不存在时才添加
@@ -853,26 +997,36 @@ class PostgresClient:
             for idx_name, idx_def in agent_id_indexes:
                 await conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {idx_def}")
 
-            # ── 插入内置 MCP 服务（cdp-bridge，开箱可用） ──
+            # ── 插入系统内置 MCP 服务（vendored in-tree，不可删除） ──
+            # cdp-bridge 源码已内置在 mcp_builtin/cdp_bridge，由 mcp_runtime 直接加载，
+            # 不再依赖 uvx 联网拉取，因此 command/install_command 留空，kind='builtin'。
             await conn.execute("""
-                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url)
-                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'stdio', 'uvx cdp-bridge@latest', true, false, 'official', '0.1.19', 'Unagi-cq', 'uvx cdp-bridge@latest', 'https://github.com/unagi-cq/cdp-bridge')
-                ON CONFLICT(name) DO NOTHING
+                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url, kind)
+                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'sse', '', true, false, 'system', '0.1.19', 'Unagi-cq', '', 'https://github.com/unagi-cq/cdp-bridge', 'builtin')
+                ON CONFLICT(name) DO UPDATE SET
+                    builtin=TRUE,
+                    template=FALSE,
+                    source='system',
+                    kind='builtin',
+                    command='',
+                    install_command='',
+                    updated_at=now()
+                WHERE mcp_services.builtin=TRUE
             """)
 
             # ── 插入 MCP 市场精选目录（template=true，仅作为安装模板，需用户主动安装） ──
             catalog = [
                 # name, display_name, description, category, transport, command/url, env_template, source, version, author, install_command, docs_url
-                ('fetch', 'Fetch', 'Web content fetching and conversion for efficient LLM usage. Supports HTML/Markdown/Text extraction with length limits.', 'search', 'stdio', 'uvx mcp-server-fetch', {}, 'smithery', '2024.12.16', 'mcp-get', 'uvx mcp-server-fetch', 'https://github.com/modelcontextprotocol/servers/tree/main/src/fetch'),
+                ('fetch', 'Fetch', 'Web content fetching and conversion for efficient LLM usage. Supports HTML/Markdown/Text extraction with length limits.', 'search', 'stdio', 'uvx mcp-server-fetch', '{}', 'smithery', '2024.12.16', 'mcp-get', 'uvx mcp-server-fetch', 'https://github.com/modelcontextprotocol/servers/tree/main/src/fetch'),
                 ('filesystem', 'Filesystem', 'Read/write/search local files within allowed directories. Configurable root paths.', 'file', 'stdio', 'npx -y @modelcontextprotocol/server-filesystem', '{"allowed_directories": "/tmp"}', 'official', '0.6.3', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-filesystem', 'https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem'),
                 ('github', 'GitHub', 'GitHub API integration: repos, issues, PRs, workflows, code search. Requires a personal access token.', 'code', 'stdio', 'npx -y @modelcontextprotocol/server-github', '{"GITHUB_PERSONAL_ACCESS_TOKEN": "<your-pat>"}', 'official', '0.6.2', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-github', 'https://github.com/modelcontextprotocol/servers/tree/main/src/github'),
-                ('git', 'Git', 'Read/search Git repositories locally: status, diff, log, branch, commit, show.', 'code', 'stdio', 'uvx mcp-server-git', {}, 'smithery', '2024.12.18', 'mcp-get', 'uvx mcp-server-git', 'https://github.com/modelcontextprotocol/servers/tree/main/src/git'),
+                ('git', 'Git', 'Read/search Git repositories locally: status, diff, log, branch, commit, show.', 'code', 'stdio', 'uvx mcp-server-git', '{}', 'smithery', '2024.12.18', 'mcp-get', 'uvx mcp-server-git', 'https://github.com/modelcontextprotocol/servers/tree/main/src/git'),
                 ('brave-search', 'Brave Search', 'Web search via Brave Search API. Returns clean results with snippets. Requires BRAVE_API_KEY.', 'search', 'stdio', 'npx -y @modelcontextprotocol/server-brave-search', '{"BRAVE_API_KEY": "<your-brave-api-key>"}', 'official', '0.6.2', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-brave-search', 'https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search'),
-                ('playwright', 'Playwright', 'Browser automation via Playwright: navigate, click, fill forms, screenshots, accessibility tree. Headless.', 'browser', 'stdio', 'npx -y @microsoft/mcp-playwright', {}, 'mcp.so', '0.0.1', 'microsoft', 'npx -y @microsoft/mcp-playwright', 'https://github.com/microsoft/playwright-mcp'),
+                ('playwright', 'Playwright', 'Browser automation via Playwright: navigate, click, fill forms, screenshots, accessibility tree. Headless.', 'browser', 'stdio', 'npx -y @microsoft/mcp-playwright', '{}', 'mcp.so', '0.0.1', 'microsoft', 'npx -y @microsoft/mcp-playwright', 'https://github.com/microsoft/playwright-mcp'),
                 ('sqlite', 'SQLite', 'Query and modify SQLite databases. Read schema, run SELECT/INSERT/UPDATE with prepared statements.', 'file', 'stdio', 'uvx mcp-server-sqlite', '{"db_path": "./data.db"}', 'official', '0.6.2', 'modelcontextprotocol', 'uvx mcp-server-sqlite', 'https://github.com/modelcontextprotocol/servers/tree/main/src/sqlite'),
-                ('memory', 'Memory', 'Knowledge graph-based persistent memory: entities, relations, observations. Useful for long-term recall.', 'code', 'stdio', 'npx -y @modelcontextprotocol/server-memory', {}, 'official', '0.6.3', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-memory', 'https://github.com/modelcontextprotocol/servers/tree/main/src/memory'),
-                ('puppeteer', 'Puppeteer', 'Browser automation via Puppeteer: navigate, click, type, screenshots, console logs.', 'browser', 'stdio', 'npx -y @modelcontextprotocol/server-puppeteer', {}, 'official', '0.6.1', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-puppeteer', 'https://github.com/modelcontextprotocol/servers/tree/main/src/puppeteer'),
-                ('time', 'Time', 'Get current time, convert timezones, parse datetime strings using IANA names.', 'custom', 'stdio', 'uvx mcp-server-time', {}, 'smithery', '2024.11.4', 'modelcontextprotocol', 'uvx mcp-server-time', 'https://github.com/modelcontextprotocol/servers/tree/main/src/time'),
+                ('memory', 'Memory', 'Knowledge graph-based persistent memory: entities, relations, observations. Useful for long-term recall.', 'code', 'stdio', 'npx -y @modelcontextprotocol/server-memory', '{}', 'official', '0.6.3', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-memory', 'https://github.com/modelcontextprotocol/servers/tree/main/src/memory'),
+                ('puppeteer', 'Puppeteer', 'Browser automation via Puppeteer: navigate, click, type, screenshots, console logs.', 'browser', 'stdio', 'npx -y @modelcontextprotocol/server-puppeteer', '{}', 'official', '0.6.1', 'modelcontextprotocol', 'npx -y @modelcontextprotocol/server-puppeteer', 'https://github.com/modelcontextprotocol/servers/tree/main/src/puppeteer'),
+                ('time', 'Time', 'Get current time, convert timezones, parse datetime strings using IANA names.', 'custom', 'stdio', 'uvx mcp-server-time', '{}', 'smithery', '2024.11.4', 'modelcontextprotocol', 'uvx mcp-server-time', 'https://github.com/modelcontextprotocol/servers/tree/main/src/time'),
             ]
             for row in catalog:
                 name, display_name, description, category, transport, command, env_template, source, version, author, install_command, docs_url = row
@@ -961,7 +1115,39 @@ class PostgresClient:
 
     @classmethod
     def _dumps(cls, data: Any) -> str:
-        return json.dumps(data, ensure_ascii=False)
+        """把日志字段序列化为 PostgreSQL jsonb 可接受的 JSON 文本。"""
+        try:
+            cleaned = cls._strip_nul(data)
+            result = json.dumps(
+                cleaned,
+                ensure_ascii=False,
+                allow_nan=False,
+                default=lambda v: cls._clean_text(str(v)),
+            )
+            json.loads(result)
+            return result
+        except (TypeError, ValueError, OverflowError):
+            return json.dumps(cls._clean_text(str(data)), ensure_ascii=False, allow_nan=False)
+
+    @classmethod
+    def _strip_nul(cls, value: Any) -> Any:
+        """递归剥离 PostgreSQL jsonb/text 无法表示的 NUL 字符。"""
+        if isinstance(value, str):
+            return value.replace("\x00", "")
+        if isinstance(value, dict):
+            return {cls._strip_nul(k): cls._strip_nul(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cls._strip_nul(v) for v in value]
+        if isinstance(value, tuple):
+            return [cls._strip_nul(v) for v in value]
+        return value
+
+    @classmethod
+    def _clean_text(cls, value: Any) -> Any:
+        """剥离 NUL 字符，避免 PostgreSQL text 列写入失败。仅处理 str。"""
+        if isinstance(value, str):
+            return value.replace("\x00", "")
+        return value
 
     @classmethod
     async def get_config(cls, key: str) -> dict | None:
@@ -1144,6 +1330,34 @@ class PostgresClient:
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
         })
         return cls._merge_provider(base, accounts)
+
+    @classmethod
+    async def get_provider_base_config(cls, name: str) -> dict | None:
+        """只读渠道基础配置，不查 provider_accounts，供基础配置接口使用。"""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT enabled, rate_limit, config, billing_mode, error_rate_threshold, updated_at
+                FROM provider_configs WHERE name=$1
+                """,
+                name,
+            )
+            if row is None:
+                legacy = await conn.fetchval("SELECT data FROM app_config WHERE key=$1", f"provider:{name}")
+                if legacy is None:
+                    return None
+                data = json.loads(legacy) if isinstance(legacy, str) else dict(legacy)
+                await cls._set_provider_config_conn(conn, name, data, delete_legacy=True)
+                return cls._provider_base(data)
+        base = json.loads(row["config"]) if isinstance(row["config"], str) else dict(row["config"])
+        base.update({
+            "enabled": row["enabled"],
+            "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
+            "billing_mode": row["billing_mode"] or "token",
+            "error_rate_threshold": float(row["error_rate_threshold"] or 0.3),
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        })
+        return base
 
     @classmethod
     async def set_provider_config(cls, name: str, data: dict):
@@ -1455,12 +1669,12 @@ class PostgresClient:
                 """
                 INSERT INTO request_logs(
                     request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, account_username,
-                    model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
+                    model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type, session_id,
                     prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
                     request_body, router_request_body, router_response_body, response_body,
                     request_headers, router_request_headers, upstream_status, response_headers, error
                 ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30,$31::jsonb,$32
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb,$31,$32::jsonb,$33
                 )
                 RETURNING id
                 """,
@@ -1470,7 +1684,7 @@ class PostgresClient:
                 data.get("api_key"), data.get("api_key_name"),
                 data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
                 bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
-                data.get("first_token_ms"), data.get("client_type"),
+                data.get("first_token_ms"), data.get("client_type"), data.get("session_id") or data.get("client_session_id"),
                 int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
                 int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
                 int(data.get("reasoning_tokens") or 0),
@@ -1480,9 +1694,9 @@ class PostgresClient:
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
                 cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
-                cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else data.get("upstream_status"),
+                cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else cls._clean_text(data.get("upstream_status")),
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
-                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else data.get("error"),
+                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
             )
             return row["id"] if row else None
 
@@ -1534,9 +1748,9 @@ class PostgresClient:
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
                 cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
-                data.get("upstream_status"),
+                cls._clean_text(data.get("upstream_status")),
                 data.get("client_type"),
-                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else data.get("error"),
+                cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
             )
 
     @classmethod
@@ -1561,6 +1775,10 @@ class PostgresClient:
             add("status=${}", filters["status"])
         if filters.get("stream") is not None:
             add("stream=${}", filters["stream"])
+        if filters.get("client_type"):
+            add("client_type ILIKE ${}", f"%{filters['client_type']}%")
+        if filters.get("session_id"):
+            add("session_id ILIKE ${}", f"%{filters['session_id']}%")
         if filters.get("start_time"):
             add("created_at >= to_timestamp(${})", filters["start_time"])
         if filters.get("end_time"):
@@ -1575,7 +1793,7 @@ class PostgresClient:
                 f"""
                 SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, model AS requested_model, coalesce(actual_model, model) AS actual_model, upstream_returned_model,
-                       endpoint, success, status, stream, duration_ms, first_token_ms, client_type,
+                       endpoint, success, status, stream, duration_ms, first_token_ms, client_type, session_id,
                        upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        error IS NOT NULL AND error <> '' AS has_error,
@@ -1700,6 +1918,7 @@ class PostgresClient:
             "api_key_names": cls._clean_string_list(group.get("api_key_names", [])),
             "selection_strategy": strategy,
             "backup_model_group": str(group.get("backup_model_group") or group.get("backup_group") or "").strip(),
+            "response_model": str(group.get("response_model") or "").strip(),
         }
 
     @classmethod
@@ -1728,7 +1947,8 @@ class PostgresClient:
             strategy = DEFAULT_SELECTION_STRATEGY
         d["selection_strategy"] = strategy
         d["backup_group"] = str(d.get("backup_group") or "").strip()
-        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy", "backup_group")}
+        d["response_model"] = str(d.get("response_model") or "").strip()
+        return {k: d[k] for k in ("name", "enabled", "remark", "hidden_in_admin", "extra_cache", "models", "provider_whitelist", "provider_blacklist", "use_all_api_keys", "api_key_ids", "api_key_names", "selection_strategy", "backup_group", "response_model")}
 
     @classmethod
     async def _refresh_model_routing_cache(cls):
@@ -1800,13 +2020,13 @@ class PostgresClient:
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group FROM model_groups ORDER BY updated_at DESC, name")
+            rows = await conn.fetch("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, response_model FROM model_groups ORDER BY updated_at DESC, name")
         return {row["name"]: cls._model_group_row(row) for row in rows}
 
     @classmethod
     async def get_model_group(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow("SELECT name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, response_model FROM model_groups WHERE name=$1", name)
         return cls._model_group_row(row)
 
     @classmethod
@@ -1817,8 +2037,8 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, updated_at)
-                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, now())
+                INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, response_model, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, $14, now())
                 ON CONFLICT(name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     remark=EXCLUDED.remark,
@@ -1832,8 +2052,9 @@ class PostgresClient:
                     api_key_names=EXCLUDED.api_key_names,
                     selection_strategy=EXCLUDED.selection_strategy,
                     backup_group=EXCLUDED.backup_group,
+                    response_model=EXCLUDED.response_model,
                     updated_at=now()
-                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group
+                RETURNING name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, response_model
                 """,
                 normalized["name"],
                 normalized["enabled"],
@@ -1847,6 +2068,8 @@ class PostgresClient:
                 cls._dumps(normalized["api_key_ids"]),
                 cls._dumps(normalized["api_key_names"]),
                 normalized["selection_strategy"],
+                normalized["backup_model_group"],
+                normalized["response_model"],
             )
             if normalized["name"] != name:
                 await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
@@ -1928,8 +2151,8 @@ class PostgresClient:
                         continue
                     await conn.execute(
                         """
-                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, updated_at)
-                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, now())
+                        INSERT INTO model_groups(name, enabled, remark, hidden_in_admin, extra_cache, models, provider_whitelist, provider_blacklist, use_all_api_keys, api_key_ids, api_key_names, selection_strategy, backup_group, response_model, updated_at)
+                        VALUES($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11::jsonb, $12, $13, $14, now())
                         ON CONFLICT(name) DO NOTHING
                         """,
                         group["name"],
@@ -1945,6 +2168,7 @@ class PostgresClient:
                         cls._dumps(group["api_key_names"]),
                         group["selection_strategy"],
                         group["backup_group"],
+                        group["response_model"],
                     )
                     migrated_groups += 1
 
@@ -1971,7 +2195,7 @@ class PostgresClient:
                 """
                 SELECT id, request_id, extract(epoch from created_at)::float AS time,
                        provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
-                       duration_ms, first_token_ms, client_type, upstream_status,
+                       duration_ms, first_token_ms, client_type, session_id, upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        request_body, router_request_body, router_response_body, response_body, router_request_headers, response_headers,
                        error IS NOT NULL AND error <> '' AS has_error,
@@ -3393,6 +3617,42 @@ class PostgresClient:
     MODEL_METADATA_DEFAULT_KEY = "model_metadata_default"
 
     @classmethod
+    async def find_models_by_context_length(cls, limit: int, tolerance: float = 0.02) -> list[str]:
+        """查找 data->>'max_context_tokens' 接近 limit（±容差）的 model_id 列表。"""
+        if not cls.pool or limit <= 0:
+            return []
+        min_len = int(limit * (1 - tolerance))
+        max_len = int(limit * (1 + tolerance))
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT model_id FROM model_metadata
+                WHERE (data->>'max_context_tokens')::int BETWEEN $1 AND $2
+                ORDER BY model_id
+                """,
+                min_len, max_len,
+            )
+        return [r["model_id"] for r in rows]
+
+    @classmethod
+    async def get_model_max_context_tokens(cls, model_id: str) -> int | None:
+        """查询模型声称的 max_context_tokens；没有记录或字段为空时返回 None。"""
+        if not cls.pool or not model_id:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT data->>'max_context_tokens' AS v FROM model_metadata WHERE model_id=$1",
+                model_id,
+            )
+        if not row or not row["v"]:
+            return None
+        try:
+            v = int(row["v"])
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
     async def get_model_metadata_default(cls) -> dict:
         if not cls.pool:
             return {}
@@ -3730,14 +3990,284 @@ class PostgresClient:
     # ── Agent 对话 CRUD ──────────────────────────────────────────────
 
     @classmethod
-    async def create_conversation(cls, title: str = '新对话', system_prompt: str = '', model: str = '') -> dict:
+    async def create_conversation(cls, title: str = '新对话', system_prompt: str = '', model: str = '', agent_id: int | None = None, llm_model_id: int | None = None) -> dict:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                """INSERT INTO agent_conversations(title, system_prompt, model)
-                   VALUES($1, $2, $3) RETURNING *""",
-                title, system_prompt, model,
+                """INSERT INTO agent_conversations(title, system_prompt, model, agent_id, llm_model_id)
+                   VALUES($1, $2, $3, $4, $5) RETURNING *""",
+                title, system_prompt, model, agent_id, llm_model_id,
             )
         return dict(row) if row else {}
+
+    @classmethod
+    async def get_agent(cls, agent_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
+        return dict(row) if row else None
+
+    @classmethod
+    async def list_agent_llm_configs(cls) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM agent_llm_configs ORDER BY id ASC")
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def get_agent_llm_config(cls, config_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM agent_llm_configs WHERE id=$1", config_id)
+        return dict(row) if row else None
+
+    @classmethod
+    async def get_default_agent_llm_config(cls) -> dict | None:
+        """取第一个 enabled 的 LLM 配置作为默认。"""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM agent_llm_configs WHERE enabled=TRUE ORDER BY id ASC LIMIT 1"
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def create_agent_llm_config(cls, **fields) -> dict:
+        cols = [
+            "name", "base_url", "chat_path", "api_key", "models",
+            "protocol", "enabled",
+        ]
+        vals = {k: v for k, v in fields.items() if k in cols}
+        # 字段缺省补齐
+        vals.setdefault("chat_path", "/chat/completions")
+        vals.setdefault("protocol", "openai")
+        vals.setdefault("enabled", True)
+        cols_present = list(vals.keys())
+        placeholders = []
+        values = []
+        for i, col in enumerate(cols_present, start=1):
+            placeholders.append(f"${i}::jsonb" if col == "models" else f"${i}")
+            values.append(cls._dumps(vals[col]) if col == "models" else vals[col])
+        placeholders_sql = ", ".join(placeholders)
+        col_list = ", ".join(cols_present)
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"INSERT INTO agent_llm_configs({col_list}) VALUES({placeholders_sql}) RETURNING *",
+                *values,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def update_agent_llm_config(cls, config_id: int, **fields) -> dict | None:
+        allowed = {"name", "base_url", "chat_path", "api_key", "models", "protocol", "enabled"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return await cls.get_agent_llm_config(config_id)
+        updates["updated_at"] = "now()"
+        # now() 不走参数占位
+        set_parts = []
+        values = []
+        for k, v in updates.items():
+            if v == "now()":
+                set_parts.append(f"{k}=now()")
+            else:
+                placeholder = f"${len(values)+2}::jsonb" if k == "models" else f"${len(values)+2}"
+                set_parts.append(f"{k}={placeholder}")
+                values.append(cls._dumps(v) if k == "models" else v)
+        set_clause = ", ".join(set_parts)
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE agent_llm_configs SET {set_clause} WHERE id=$1 RETURNING *",
+                config_id, *values,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def delete_agent_llm_config(cls, config_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "DELETE FROM agent_llm_configs WHERE id=$1 RETURNING id", config_id
+            )
+        return row is not None
+
+    @classmethod
+    async def list_agent_llm_models(cls, config_id: int | None = None, enabled_only: bool = False) -> list[dict]:
+        where = []
+        values: list = []
+        if config_id is not None:
+            values.append(config_id)
+            where.append(f"m.llm_config_id=${len(values)}")
+        if enabled_only:
+            where.append("m.enabled=TRUE")
+            where.append("c.enabled=TRUE")
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT m.*,
+                       c.name AS config_name, c.base_url, c.chat_path, c.protocol, c.enabled AS config_enabled
+                FROM agent_llm_models m
+                JOIN agent_llm_configs c ON c.id = m.llm_config_id
+                {where_sql}
+                ORDER BY c.id ASC, m.sort_order ASC, m.id ASC
+                """,
+                *values,
+            )
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def get_agent_llm_model(cls, model_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM agent_llm_models WHERE id=$1", model_id)
+        return dict(row) if row else None
+
+    @classmethod
+    async def get_agent_llm_model_with_config(cls, model_id: int) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT m.id AS llm_model_id, m.llm_config_id, m.model_name,
+                       m.display_name, m.description, m.enabled AS model_enabled,
+                       m.sort_order, m.metadata,
+                       c.id, c.name, c.base_url, c.chat_path, c.api_key,
+                       c.models, c.protocol, c.enabled AS config_enabled,
+                       c.created_at AS config_created_at, c.updated_at AS config_updated_at
+                FROM agent_llm_models m
+                JOIN agent_llm_configs c ON c.id = m.llm_config_id
+                WHERE m.id=$1
+                """,
+                model_id,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def find_agent_llm_model(cls, llm_config_id: int, model_name: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM agent_llm_models WHERE llm_config_id=$1 AND model_name=$2",
+                llm_config_id, model_name,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def create_agent_llm_model(cls, **fields) -> dict:
+        cols = [
+            "llm_config_id", "model_name", "display_name", "description",
+            "enabled", "sort_order", "metadata",
+        ]
+        vals = {k: v for k, v in fields.items() if k in cols}
+        vals.setdefault("display_name", vals.get("model_name"))
+        vals.setdefault("description", "")
+        vals.setdefault("enabled", True)
+        vals.setdefault("sort_order", 0)
+        vals.setdefault("metadata", {})
+        cols_present = list(vals.keys())
+        placeholders = []
+        values = []
+        for i, col in enumerate(cols_present, start=1):
+            placeholders.append(f"${i}::jsonb" if col == "metadata" else f"${i}")
+            values.append(cls._dumps(vals[col]) if col == "metadata" else vals[col])
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"INSERT INTO agent_llm_models({', '.join(cols_present)}) "
+                f"VALUES({', '.join(placeholders)}) RETURNING *",
+                *values,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def update_agent_llm_model(cls, model_id: int, **fields) -> dict | None:
+        allowed = {"model_name", "display_name", "description", "enabled", "sort_order", "metadata"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return await cls.get_agent_llm_model(model_id)
+        updates["updated_at"] = "now()"
+        set_parts = []
+        values = []
+        for k, v in updates.items():
+            if v == "now()":
+                set_parts.append(f"{k}=now()")
+            else:
+                placeholder = f"${len(values)+2}::jsonb" if k == "metadata" else f"${len(values)+2}"
+                set_parts.append(f"{k}={placeholder}")
+                values.append(cls._dumps(v) if k == "metadata" else v)
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE agent_llm_models SET {', '.join(set_parts)} WHERE id=$1 RETURNING *",
+                model_id, *values,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def delete_agent_llm_model(cls, model_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow("DELETE FROM agent_llm_models WHERE id=$1 RETURNING id", model_id)
+        return row is not None
+
+    @classmethod
+    async def list_agent_llm_role_mappings(cls, agent_id: int) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT r.*, m.model_name, m.llm_config_id, c.name AS config_name,
+                       m.enabled AS model_enabled, c.enabled AS config_enabled
+                FROM agent_llm_role_mappings r
+                LEFT JOIN agent_llm_models m ON m.id = r.llm_model_id
+                LEFT JOIN agent_llm_configs c ON c.id = m.llm_config_id
+                WHERE r.agent_id=$1
+                ORDER BY r.role ASC
+                """,
+                agent_id,
+            )
+        return [dict(r) for r in rows]
+
+    @classmethod
+    async def get_agent_llm_role_mapping(cls, agent_id: int, role: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM agent_llm_role_mappings WHERE agent_id=$1 AND role=$2",
+                agent_id, role,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def upsert_agent_llm_role_mapping(cls, agent_id: int, role: str, llm_model_id: int | None) -> dict:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO agent_llm_role_mappings(agent_id, role, llm_model_id)
+                VALUES($1, $2, $3)
+                ON CONFLICT(agent_id, role) DO UPDATE SET
+                    llm_model_id=EXCLUDED.llm_model_id,
+                    updated_at=now()
+                RETURNING *
+                """,
+                agent_id, role, llm_model_id,
+            )
+        return dict(row) if row else {}
+
+    @classmethod
+    async def delete_agent_llm_role_mapping(cls, agent_id: int, role: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "DELETE FROM agent_llm_role_mappings WHERE agent_id=$1 AND role=$2 RETURNING id",
+                agent_id, role,
+            )
+        return row is not None
+
+    @classmethod
+    async def resolve_agent_llm_role(cls, agent_id: int, role: str) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT r.id AS role_mapping_id, r.agent_id, r.role,
+                       m.id AS llm_model_id, m.model_name, m.display_name,
+                       m.enabled AS model_enabled,
+                       c.id AS llm_config_id, c.name, c.base_url, c.chat_path,
+                       c.api_key, c.models, c.protocol, c.enabled AS config_enabled
+                FROM agent_llm_role_mappings r
+                JOIN agent_llm_models m ON m.id = r.llm_model_id
+                JOIN agent_llm_configs c ON c.id = m.llm_config_id
+                WHERE r.agent_id=$1 AND r.role=$2 AND m.enabled=TRUE AND c.enabled=TRUE
+                """,
+                agent_id, role,
+            )
+        return dict(row) if row else None
 
     @classmethod
     async def list_conversations(cls, limit: int = 50) -> list[dict]:
@@ -3762,7 +4292,7 @@ class PostgresClient:
 
     @classmethod
     async def update_conversation(cls, conv_id: str, **fields) -> dict:
-        allowed = {'title', 'system_prompt', 'model', 'status'}
+        allowed = {'title', 'system_prompt', 'model', 'status', 'llm_model_id'}
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
             return await cls.get_conversation(conv_id) or {}

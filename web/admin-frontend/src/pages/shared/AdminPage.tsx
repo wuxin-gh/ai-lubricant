@@ -1,8 +1,21 @@
-import type { ReactNode } from 'react'
-import styles from './AdminPage.module.css'
+import type { CSSProperties, ReactNode } from 'react'
+import {
+  Card,
+  Col,
+  Descriptions,
+  Empty,
+  Row,
+  Space,
+  Statistic,
+  Table,
+  Typography,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+
+const { Title, Paragraph } = Typography
 
 // ============================================================================
-// AdminPage - 管理后台页面壳
+// AdminPage - 管理后台页面壳（AntD 重构版，保持原有 props API 完全兼容）
 // ============================================================================
 
 interface AdminPageProps {
@@ -14,177 +27,287 @@ interface AdminPageProps {
 
 export function AdminPage({ title, description, actions, children }: AdminPageProps) {
   return (
-    <div className={styles.adminPage}>
-      <div className={styles.pageHeader}>
-        <div className={styles.pageHeaderMain}>
-          <h1 className={styles.pageTitle}>{title}</h1>
-          {description && <p className={styles.pageDesc}>{description}</p>}
+    <div style={{ padding: '20px 24px 32px', overflow: 'auto', height: '100%' }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          marginBottom: 18,
+          gap: 16,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Title level={3} style={{ margin: 0 }}>
+            {title}
+          </Title>
+          {description ? (
+            <Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 13 }}>
+              {description}
+            </Paragraph>
+          ) : null}
         </div>
-        {actions && <div className={styles.pageActions}>{actions}</div>}
+        {actions ? <Space wrap>{actions}</Space> : null}
       </div>
-      <div className={styles.pageBody}>{children}</div>
+      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        {children}
+      </Space>
     </div>
   )
 }
 
 // ============================================================================
-// SectionCard - 功能区块卡片
+// SectionCard - 区块卡片
+// 兼容旧 props: title, description, toolbar(=extra), extra, children
 // ============================================================================
 
 interface SectionCardProps {
-  title: string
-  description?: string
+  title?: ReactNode
+  description?: ReactNode
   toolbar?: ReactNode
+  extra?: ReactNode
   children: ReactNode
+  bodyStyle?: CSSProperties
+  style?: CSSProperties
 }
 
-export function SectionCard({ title, description, toolbar, children }: SectionCardProps) {
-  return (
-    <div className={styles.sectionCard}>
-      <div className={styles.sectionHeader}>
-        <div className={styles.sectionHeaderMain}>
-          <h2 className={styles.sectionTitle}>{title}</h2>
-          {description && <p className={styles.sectionDesc}>{description}</p>}
-        </div>
-        {toolbar && <div className={styles.sectionToolbar}>{toolbar}</div>}
+export function SectionCard({
+  title,
+  description,
+  toolbar,
+  extra,
+  children,
+  bodyStyle,
+  style,
+}: SectionCardProps) {
+  const header =
+    title || description ? (
+      <div>
+        {title ? <div style={{ fontSize: 15, fontWeight: 600 }}>{title}</div> : null}
+        {description ? (
+          <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 2, fontWeight: 400 }}>
+            {description}
+          </div>
+        ) : null}
       </div>
-      <div className={styles.sectionBody}>{children}</div>
-    </div>
+    ) : null
+
+  return (
+    <Card
+      size="small"
+      title={header}
+      extra={extra ?? toolbar}
+      style={style}
+      styles={{ body: { padding: 16, ...bodyStyle } }}
+    >
+      {children}
+    </Card>
   )
 }
 
 // ============================================================================
-// StatGrid & StatCard - 统计数据展示
+// StatGrid - 统计指标网格
 // ============================================================================
 
 interface StatGridProps {
+  columns?: number
   children: ReactNode
-  columns?: 2 | 3 | 4
 }
 
-export function StatGrid({ children, columns = 4 }: StatGridProps) {
+export function StatGrid({ columns = 4, children }: StatGridProps) {
+  const span = Math.max(1, Math.floor(24 / columns))
+  const items = Array.isArray(children) ? children : [children]
   return (
-    <div className={styles.statGrid} data-columns={columns}>
-      {children}
-    </div>
+    <Row gutter={[12, 12]}>
+      {items.map((item, idx) => (
+        <Col key={idx} xs={24} sm={12} md={span} lg={span}>
+          {item}
+        </Col>
+      ))}
+    </Row>
   )
+}
+
+// ============================================================================
+// StatCard - 单个统计指标卡（兼容旧 trend/icon props）
+// ============================================================================
+
+interface StatCardTrend {
+  value: string
+  direction: 'up' | 'down' | 'neutral'
 }
 
 interface StatCardProps {
-  label: string
-  value: string | number
-  tone?: 'default' | 'blue' | 'green' | 'red' | 'yellow'
-  trend?: {
-    value: string
-    direction: 'up' | 'down' | 'neutral'
-  }
+  label: ReactNode
+  value: ReactNode
+  subText?: ReactNode
+  tone?: 'default' | 'blue' | 'green' | 'yellow' | 'red'
+  trend?: StatCardTrend
   icon?: ReactNode
 }
 
-export function StatCard({ label, value, tone = 'default', trend, icon }: StatCardProps) {
+const TONE_COLORS: Record<NonNullable<StatCardProps['tone']>, string> = {
+  default: 'var(--text)',
+  blue: 'var(--blue)',
+  green: 'var(--green)',
+  yellow: 'var(--yellow)',
+  red: 'var(--red)',
+}
+
+export function StatCard({
+  label,
+  value,
+  subText,
+  tone = 'default',
+  trend,
+  icon,
+}: StatCardProps) {
+  const color = TONE_COLORS[tone]
+  const isPrimitive = typeof value === 'string' || typeof value === 'number'
   return (
-    <div className={styles.statCard} data-tone={tone}>
-      <div className={styles.statCardHeader}>
-        <span className={styles.statLabel}>{label}</span>
-        {icon && <span className={styles.statIcon}>{icon}</span>}
+    <Card size="small" styles={{ body: { padding: 14 } }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div style={{ fontSize: 13, color: 'var(--text2)', marginBottom: 4 }}>{label}</div>
+        {icon ? <span style={{ color: 'var(--text2)' }}>{icon}</span> : null}
       </div>
-      <div className={styles.statValue}>{value}</div>
-      {trend && (
-        <div className={styles.statTrend} data-direction={trend.direction}>
-          <span className={styles.statTrendIndicator}>
-            {trend.direction === 'up' ? '↑' : trend.direction === 'down' ? '↓' : '→'}
-          </span>
-          <span className={styles.statTrendValue}>{trend.value}</span>
-        </div>
+      {isPrimitive ? (
+        <Statistic
+          value={value as string | number}
+          valueStyle={{ color, fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}
+        />
+      ) : (
+        <div style={{ color, fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>{value}</div>
       )}
-    </div>
+      {trend ? (
+        <div
+          style={{
+            marginTop: 6,
+            fontSize: 12,
+            color:
+              trend.direction === 'up'
+                ? 'var(--green)'
+                : trend.direction === 'down'
+                  ? 'var(--red)'
+                  : 'var(--text2)',
+          }}
+        >
+          {trend.direction === 'up' ? '↑' : trend.direction === 'down' ? '↓' : '→'} {trend.value}
+        </div>
+      ) : null}
+      {subText ? (
+        <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 6 }}>{subText}</div>
+      ) : null}
+    </Card>
   )
 }
 
+export const SummaryCard = StatCard
+
 // ============================================================================
-// InfoList - 键值对列表
+// InfoList - 信息描述列表
+// 兼容旧 props: items[].tone, layout
 // ============================================================================
 
-interface InfoItem {
-  label: string
+type InfoTone = 'default' | 'blue' | 'green' | 'yellow' | 'red' | 'muted'
+
+export interface InfoListItem {
+  label: ReactNode
   value: ReactNode
-  tone?: 'default' | 'blue' | 'green' | 'red' | 'yellow' | 'muted'
+  tone?: InfoTone
 }
 
 interface InfoListProps {
-  items: InfoItem[]
-  layout?: 'vertical' | 'horizontal'
+  items: InfoListItem[]
+  columns?: number
+  layout?: 'horizontal' | 'vertical'
 }
 
-export function InfoList({ items, layout = 'vertical' }: InfoListProps) {
+const INFO_TONE_COLORS: Record<InfoTone, string> = {
+  default: 'var(--text)',
+  blue: 'var(--blue)',
+  green: 'var(--green)',
+  yellow: 'var(--yellow)',
+  red: 'var(--red)',
+  muted: 'var(--text2)',
+}
+
+export function InfoList({ items, columns = 2, layout = 'horizontal' }: InfoListProps) {
   return (
-    <dl className={styles.infoList} data-layout={layout}>
-      {items.map((item, index) => (
-        <div key={index} className={styles.infoItem}>
-          <dt className={styles.infoLabel}>{item.label}</dt>
-          <dd className={styles.infoValue} data-tone={item.tone || 'default'}>
+    <Descriptions
+      column={columns}
+      layout={layout}
+      size="small"
+      bordered={false}
+      colon={false}
+      items={items.map((item, idx) => ({
+        key: idx,
+        label: <span style={{ color: 'var(--text2)', fontSize: 12 }}>{item.label}</span>,
+        children: (
+          <span style={{ color: INFO_TONE_COLORS[item.tone || 'default'], fontSize: 13 }}>
             {item.value}
-          </dd>
-        </div>
-      ))}
-    </dl>
+          </span>
+        ),
+      }))}
+    />
   )
 }
 
 // ============================================================================
-// SimpleTable - 简易数据表格
+// SimpleTable - 简单表格
+// 兼容旧 props: columns[{label,key,render(value,row,index),width,align}], rows, emptyText, rowKey
 // ============================================================================
 
-interface Column<T = Record<string, unknown>> {
+export interface SimpleTableColumn<T> {
   key: string
-  label: string
-  width?: string
+  label: ReactNode
   render?: (value: unknown, row: T, index: number) => ReactNode
+  width?: number | string
+  align?: 'left' | 'center' | 'right'
 }
 
-interface SimpleTableProps<T = Record<string, unknown>> {
-  columns: Column<T>[]
+interface SimpleTableProps<T> {
+  columns: SimpleTableColumn<T>[]
   rows: T[]
-  emptyText?: string
+  emptyText?: ReactNode
+  rowKey?: keyof T | ((row: T) => string | number)
+  size?: 'small' | 'middle' | 'large'
 }
 
 export function SimpleTable<T extends Record<string, unknown>>({
   columns,
   rows,
   emptyText = '暂无数据',
+  rowKey,
+  size = 'small',
 }: SimpleTableProps<T>) {
+  const antColumns: ColumnsType<T> = columns.map((col) => ({
+    key: col.key,
+    title: col.label,
+    dataIndex: col.key,
+    width: col.width,
+    align: col.align,
+    render: col.render
+      ? (value: unknown, record: T, index: number) => col.render!(value, record, index)
+      : undefined,
+  }))
+
+  const resolveRowKey = (record: T, index?: number): string => {
+    if (typeof rowKey === 'function') return String(rowKey(record))
+    if (rowKey && record[rowKey] != null) return String(record[rowKey])
+    if (record.id != null) return String(record.id)
+    return String(index ?? 0)
+  }
+
   return (
-    <div className={styles.tableWrapper}>
-      <table className={styles.simpleTable}>
-        <thead>
-          <tr>
-            {columns.map((col) => (
-              <th key={col.key} style={{ width: col.width }}>
-                {col.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 ? (
-            <tr>
-              <td colSpan={columns.length} className={styles.tableEmpty}>
-                {emptyText}
-              </td>
-            </tr>
-          ) : (
-            rows.map((row, rowIndex) => (
-              <tr key={rowIndex}>
-                {columns.map((col) => (
-                  <td key={col.key}>
-                    {col.render ? col.render(row[col.key], row, rowIndex) : String(row[col.key] ?? '')}
-                  </td>
-                ))}
-              </tr>
-            ))
-          )}
-        </tbody>
-      </table>
-    </div>
+    <Table<T>
+      columns={antColumns}
+      dataSource={rows}
+      rowKey={resolveRowKey}
+      size={size}
+      pagination={false}
+      locale={{ emptyText: emptyText ?? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+      scroll={{ x: 'max-content' }}
+    />
   )
 }

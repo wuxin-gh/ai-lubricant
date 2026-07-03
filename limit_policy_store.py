@@ -110,16 +110,48 @@ def seconds_until_today_end() -> int:
     return max(1, int((tomorrow - now).total_seconds()))
 
 
+def seconds_until_week_end() -> int:
+    """到本周日 23:59:59 的秒数（周一为一周起点）。"""
+    now = datetime.now()
+    # weekday(): 周一=0 ... 周日=6；本周日 = 今天 + (6 - weekday) 天
+    days_to_sunday = 6 - now.weekday()
+    sunday_end = (now + timedelta(days=days_to_sunday)).replace(hour=23, minute=59, second=59, microsecond=0)
+    return max(1, int((sunday_end - now).total_seconds()))
+
+
+def seconds_until_month_end() -> int:
+    """到当月最后一天 23:59:59 的秒数。"""
+    now = datetime.now()
+    # 下月 1 号 0 点 减 1 秒 = 本月最后一天 23:59:59
+    if now.month == 12:
+        next_month_first = now.replace(year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    else:
+        next_month_first = now.replace(month=now.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    month_end = next_month_first - timedelta(seconds=1)
+    return max(1, int((month_end - now).total_seconds()))
+
+
 # 冻结条件类型
-FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception")
+FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type")
 # 比较运算符
 FREEZE_OPERATORS = ("==", "!=", "<=", ">=", "<", ">", "exists")
 # 冻结方式：
-#   account_daily        账号当天不可用（到当天结束）
-#   account_model_daily  账号对应模型当天不可用（到当天结束）
-#   account_permanent    账号永久不可用（需人工解冻）
-#   fixed_duration       冻结固定时长（freeze_seconds 秒）
-FREEZE_MODES = ("account_daily", "account_model_daily", "account_permanent", "fixed_duration")
+#   account_daily          账号当天不可用（到当天结束）
+#   account_model_daily    账号对应模型当天不可用（到当天结束）
+#   account_permanent      账号永久不可用（需人工解冻）
+#   fixed_duration         账号冻结固定时长（freeze_seconds 秒）
+#   account_model_fixed    账号对应模型固定时长冻结（freeze_seconds 秒）
+#   account_model_weekly   账号对应模型本周内不可用（到本周日结束）
+#   account_model_monthly  账号对应模型本月内不可用（到本月结束）
+FREEZE_MODES = (
+    "account_daily",
+    "account_model_daily",
+    "account_permanent",
+    "fixed_duration",
+    "account_model_fixed",
+    "account_model_weekly",
+    "account_model_monthly",
+)
 
 # 永久冻结用一个很大的 TTL 表示（约 10 年），渠道侧只看 key 是否存在/TTL。
 PERMANENT_FREEZE_SECONDS = 10 * 365 * 24 * 3600
@@ -199,10 +231,10 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
         return None
 
     key = str(rule.get("key") or "").strip()
-    # status_code 条件不需要 key（默认比较状态码本身）；headers 条件必须有 key。
+    # status_code / error_type 条件不需要 key（默认比较状态码/错误码本身）；headers 条件必须有 key。
     if condition == "headers" and not key:
         return None
-    if condition == "exception":
+    if condition in ("status_code", "exception", "error_type"):
         key = ""
 
     operator = str(rule.get("operator") or "").strip()
@@ -224,7 +256,7 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
         value = ""
 
     freeze_seconds = _int_value(rule.get("freeze_seconds"), 0)
-    if freeze_mode == "fixed_duration" and freeze_seconds <= 0:
+    if freeze_mode in ("fixed_duration", "account_model_fixed") and freeze_seconds <= 0:
         return None
     if freeze_seconds < 0:
         freeze_seconds = 0
@@ -266,7 +298,7 @@ def validate_freeze_policy(policy: dict | None) -> dict:
             raise ValueError(f"第 {idx + 1} 条冻结规则必须是 JSON 对象")
         condition = str(rule.get("condition") or "").strip().lower()
         if condition not in FREEZE_CONDITION_TYPES:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception）")
+            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception/error_type）")
         freeze_mode = str(rule.get("freeze_mode") or "").strip().lower()
         if freeze_mode not in FREEZE_MODES:
             raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_mode 非法")
@@ -280,8 +312,8 @@ def validate_freeze_policy(policy: dict | None) -> dict:
                 raise ValueError(f"第 {idx + 1} 条冻结规则 headers 条件必须填写 key")
             if operator != "exists" and (rule.get("value") is None or str(rule.get("value")).strip() == ""):
                 raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
-        if freeze_mode == "fixed_duration" and _int_value(rule.get("freeze_seconds"), 0) <= 0:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 fixed_duration 必须填写正整数 freeze_seconds")
+        if freeze_mode in ("fixed_duration", "account_model_fixed") and _int_value(rule.get("freeze_seconds"), 0) <= 0:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 {freeze_mode} 必须填写正整数 freeze_seconds")
     return normalize_freeze_policy(policy)
 
 
@@ -302,6 +334,12 @@ def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
         return {"scope": "account", "seconds": PERMANENT_FREEZE_SECONDS, "permanent": True}
     if mode == "fixed_duration":
         return {"scope": "account", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
+    if mode == "account_model_fixed":
+        return {"scope": "account_model", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
+    if mode == "account_model_weekly":
+        return {"scope": "account_model", "seconds": seconds_until_week_end(), "permanent": False}
+    if mode == "account_model_monthly":
+        return {"scope": "account_model", "seconds": seconds_until_month_end(), "permanent": False}
     return {"scope": "account", "seconds": 0, "permanent": False}
 
 
@@ -311,6 +349,7 @@ def match_freeze_rules(
     status_code: int | None = None,
     headers: dict | None = None,
     exception: bool = False,
+    error_code: str | None = None,
 ) -> dict | None:
     """根据响应上下文匹配冻结规则，返回第一条命中的冻结动作。
 
@@ -345,6 +384,10 @@ def match_freeze_rules(
             actual = status_code
         elif condition == "headers":
             actual = header_map.get(rule["key"].strip().lower())
+        elif condition == "error_type":
+            if not error_code:
+                continue
+            actual = error_code
         else:  # exception
             if not exception:
                 continue

@@ -22,6 +22,29 @@ class RedisLimitBackend:
             return None
 
     @classmethod
+    def _key(cls, key: str) -> str:
+        """拼接 Redis 客户端的 key 前缀。
+
+        coredis 原生方法（scan_iter/pipeline/ttl/keys 等）不会经过
+        RedisJdbc.get_key 加前缀，只有被显式覆写的方法（get/set/...）才加。
+        因此所有直接走原生方法的 key 都必须在这里显式补前缀，否则读写不对称。
+        """
+        redis = cls.redis()
+        prefix = getattr(redis, "prefix_key", None)
+        if prefix:
+            return f"{prefix}:{key}"
+        return key
+
+    @classmethod
+    def _bare_key(cls, key: str) -> str:
+        """把 scan 返回的带前缀 key 还原成裸 key（供覆写方法 get/set/delete 使用）。"""
+        redis = cls.redis()
+        prefix = getattr(redis, "prefix_key", None)
+        if prefix and key.startswith(f"{prefix}:"):
+            return key[len(prefix) + 1:]
+        return key
+
+    @classmethod
     async def count_events(cls, key: str, window_seconds: int) -> int | None:
         redis = cls.redis()
         if redis is None:
@@ -180,7 +203,7 @@ class RedisLimitBackend:
         key = f"limit:cooldown:{provider}:{username}"
         try:
             raw = await redis.get(key)
-            ttl = await redis.ttl(key)
+            ttl = await redis.ttl(cls._key(key))
             remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
             if remaining <= 0:
                 return None
@@ -236,7 +259,7 @@ class RedisLimitBackend:
         if redis is None:
             return 0
         deleted = 0
-        pattern = f"limit:cooldown:{provider}:*"
+        pattern = cls._key(f"limit:cooldown:{provider}:*")
         try:
             keys: list[str] = []
             async for key in redis.scan_iter(match=pattern, count=200):
@@ -244,12 +267,13 @@ class RedisLimitBackend:
                     key = key.decode("utf-8", errors="replace")
                 keys.append(str(key))
             if keys:
+                bare_keys = [cls._bare_key(k) for k in keys]
                 try:
-                    await redis.delete(*keys)
-                    deleted = len(keys)
+                    await redis.delete(*bare_keys)
+                    deleted = len(bare_keys)
                 except Exception:
                     # DELETE 可能因 key 已被 TTL 清除而部分失败，逐个再补一次
-                    for k in keys:
+                    for k in bare_keys:
                         try:
                             await redis.delete(k)
                             deleted += 1
@@ -289,7 +313,7 @@ class RedisLimitBackend:
         key = f"limit:cooldown:{provider}:{username}:model:{model}"
         try:
             raw = await redis.get(key)
-            ttl = await redis.ttl(key)
+            ttl = await redis.ttl(cls._key(key))
             remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
             if remaining <= 0:
                 return None
@@ -327,7 +351,7 @@ class RedisLimitBackend:
         redis = cls.redis()
         if redis is None:
             return {}
-        pattern = f"limit:cooldown:{provider}:*:model:*"
+        pattern = cls._key(f"limit:cooldown:{provider}:*:model:*")
         try:
             keys = []
             async for key in redis.scan_iter(match=pattern):
@@ -354,12 +378,13 @@ class RedisLimitBackend:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 reason = str(raw or "")
+                bare_key = cls._bare_key(key)
                 prefix = f"limit:cooldown:{provider}:"
-                suffix_start = key.find(":model:")
+                suffix_start = bare_key.find(":model:")
                 if suffix_start < 0:
                     continue
-                username = key[len(prefix):suffix_start]
-                model_id = key[suffix_start + 7:]
+                username = bare_key[len(prefix):suffix_start]
+                model_id = bare_key[suffix_start + 7:]
                 if not username or not model_id:
                     continue
                 result.setdefault(username, []).append({
@@ -383,7 +408,7 @@ class RedisLimitBackend:
             return {}
         try:
             keys = []
-            async for key in redis.scan_iter(match="limit:cooldown:*:model:*"):
+            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*:model:*")):
                 if isinstance(key, bytes):
                     key = key.decode("utf-8", errors="replace")
                 keys.append(str(key))
@@ -408,16 +433,17 @@ class RedisLimitBackend:
                     raw = raw.decode("utf-8", errors="replace")
                 reason = str(raw or "")
                 # key: limit:cooldown:{provider}:{username}:model:{model_id}
-                suffix_start = key.find(":model:")
+                bare_key = cls._bare_key(key)
+                suffix_start = bare_key.find(":model:")
                 if suffix_start < 0:
                     continue
-                rest = key[len("limit:cooldown:"):suffix_start]
+                rest = bare_key[len("limit:cooldown:"):suffix_start]
                 colon = rest.find(":")
                 if colon < 0:
                     continue
                 provider = rest[:colon]
                 username = rest[colon + 1:]
-                model_id = key[suffix_start + 7:]
+                model_id = bare_key[suffix_start + 7:]
                 if not provider or not username or not model_id:
                     continue
                 result.setdefault(provider, {}).setdefault(username, []).append({
@@ -441,17 +467,18 @@ class RedisLimitBackend:
         if redis is None or not usernames:
             return {}
         try:
-            keys = [f"limit:cooldown:{provider}:{u}" for u in usernames]
+            bare_keys = [f"limit:cooldown:{provider}:{u}" for u in usernames]
+            full_keys = [cls._key(k) for k in bare_keys]
 
             async with redis.pipeline(transaction=False) as pipe:
-                for key in keys:
+                for key in full_keys:
                     pipe.ttl(key)
                     pipe.get(key)
 
             now = time.time()
             result = {}
             raw_results = pipe._results or ()
-            for i, key in enumerate(keys):
+            for i, key in enumerate(bare_keys):
                 ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
                 raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
                 remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
@@ -491,7 +518,7 @@ class RedisLimitBackend:
         try:
             # 只取不含 :model: 的冷却 key
             keys = []
-            async for key in redis.scan_iter(match="limit:cooldown:*"):
+            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*")):
                 if isinstance(key, bytes):
                     key = key.decode("utf-8", errors="replace")
                 key_str = str(key)
@@ -532,7 +559,7 @@ class RedisLimitBackend:
                     except (TypeError, ValueError):
                         pass
                 # key: limit:cooldown:{provider}:{username}
-                rest = key[len("limit:cooldown:"):]
+                rest = cls._bare_key(key)[len("limit:cooldown:"):]
                 colon = rest.find(":")
                 if colon < 0:
                     continue
@@ -548,6 +575,85 @@ class RedisLimitBackend:
             return result
         except Exception:
             return {}
+
+    @classmethod
+    async def scan_all_cooldowns(cls) -> dict[str, dict[str, dict]]:
+        """一次 SCAN 获取所有账号级和账号-模型级冻结状态。
+
+        冻结布尔以 SCAN 时 key 是否存在为准；TTL 仅作为展示字段，
+        不参与是否冻结判断，避免扫描到的 key 被 TTL 竞态过滤掉。
+        返回结构：
+        {
+          "accounts": {provider: {username: {remaining, until, reason}}},
+          "models": {provider: {username: [{model, remaining, until, reason}]}}
+        }
+        """
+        redis = cls.redis()
+        if redis is None:
+            return {"accounts": {}, "models": {}}
+        try:
+            keys = []
+            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*")):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                key_str = str(key)
+                bare = cls._bare_key(key_str)
+                if not bare.startswith("limit:cooldown:") or not bare[len("limit:cooldown:"):]:
+                    continue
+                keys.append(key_str)
+            if not keys:
+                return {"accounts": {}, "models": {}}
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.ttl(key)
+                    pipe.get(key)
+
+            now = time.time()
+            accounts: dict[str, dict[str, dict]] = {}
+            models: dict[str, dict[str, list[dict]]] = {}
+            raw_results = pipe._results or ()
+            for i, key in enumerate(keys):
+                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
+                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
+                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                reason = str(raw or "")
+                status = {
+                    "remaining": remaining,
+                    "until": int(now + remaining) if remaining > 0 else 0,
+                    "reason": reason,
+                }
+
+                rest = cls._bare_key(key)[len("limit:cooldown:"):]
+                model_marker = ":model:"
+                if model_marker in rest:
+                    subject, model_id = rest.split(model_marker, 1)
+                    colon = subject.find(":")
+                    if colon < 0:
+                        continue
+                    provider = subject[:colon]
+                    username = subject[colon + 1:]
+                    if not provider or not username or not model_id:
+                        continue
+                    models.setdefault(provider, {}).setdefault(username, []).append({
+                        "model": model_id,
+                        **status,
+                    })
+                    continue
+
+                colon = rest.find(":")
+                if colon < 0:
+                    continue
+                provider = rest[:colon]
+                username = rest[colon + 1:]
+                if not provider or not username:
+                    continue
+                accounts.setdefault(provider, {})[username] = status
+            return {"accounts": accounts, "models": models}
+        except Exception:
+            return {"accounts": {}, "models": {}}
 
     @staticmethod
     def calendar_window_id(calendar: str, now: datetime | None = None) -> tuple[str, int]:

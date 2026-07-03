@@ -1,0 +1,116 @@
+"""Plugin loader — 在 Runtime 进程内加载 custom 类插件的 Python 源码。
+
+插件契约：源码必须暴露 register(reg) 函数，reg.tool(...) 装饰器登记工具。
+
+    def register(reg):
+        @reg.tool(name="echo", description="回声",
+                  params={"type":"object","properties":{"text":{"type":"string"}},"required":["text"]})
+        async def echo(args, ctx):
+            return {"text": args["text"]}
+
+工具函数签名统一 async def fn(args: dict, ctx: PluginContext) -> Any。
+ctx 注入：env（环境变量）、log（loguru logger）、http（共享 aiohttp session 工厂）。
+
+加载在独立命名空间内 exec，加载失败抛 PluginLoadError，调用方负责回滚。
+这是执行任意代码——安全靠「版本必须通过 AI 安全审查才能 activate」这层闸门保证，
+Runtime 进程内不做静态沙箱（Python 无法真正沙箱）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Awaitable
+
+from loguru import logger
+
+
+class PluginLoadError(Exception):
+    """插件加载失败（编译/契约/执行）。"""
+
+
+@dataclass
+class ToolDef:
+    name: str
+    description: str
+    params: dict
+    handler: Callable[[dict, "PluginContext"], Awaitable[Any]]
+
+
+@dataclass
+class PluginContext:
+    """注入给工具函数的运行时上下文。"""
+    plugin_name: str
+    env: dict = field(default_factory=dict)
+    log = logger  # loguru logger，类属性即可
+
+    def http_session(self):
+        """共享的 aiohttp session 工厂，避免每个插件各自管理连接池。"""
+        import aiohttp
+        from providers.base import make_insecure_connector
+        return aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=120),
+            connector=make_insecure_connector(),
+        )
+
+
+class PluginRegistrar:
+    """register(reg) 执行期间收集工具定义。"""
+
+    def __init__(self, plugin_name: str, env: dict | None = None):
+        self.plugin_name = plugin_name
+        self.env = env or {}
+        self.tools: list[ToolDef] = []
+        self._names: set[str] = set()
+
+    def tool(self, name: str, *, description: str = "", params: dict | None = None):
+        if not name or not isinstance(name, str):
+            raise PluginLoadError(f"invalid tool name: {name!r}")
+        if name in self._names:
+            raise PluginLoadError(f"duplicate tool name in plugin: {name}")
+        self._names.add(name)
+        if params is None:
+            params = {"type": "object", "properties": {}}
+        if not isinstance(params, dict):
+            raise PluginLoadError(f"tool {name} params must be a JSON Schema dict")
+
+        def deco(fn: Callable[[dict, PluginContext], Awaitable[Any]]):
+            if not callable(fn):
+                raise PluginLoadError(f"tool {name} handler is not callable")
+            self.tools.append(ToolDef(name=name, description=description, params=params, handler=fn))
+            return fn
+
+        return deco
+
+
+def load_plugin_source(code: str, plugin_name: str, env: dict | None = None) -> PluginRegistrar:
+    """编译并执行插件源码，返回收集到的工具定义。
+
+    失败时抛 PluginLoadError，调用方据此回滚（不替换已加载的旧版本）。
+    """
+    if not code or not code.strip():
+        raise PluginLoadError("empty plugin source")
+
+    try:
+        compiled = compile(code, f"<mcp_plugin:{plugin_name}>", "exec")
+    except SyntaxError as e:
+        raise PluginLoadError(f"compile failed: {e}") from e
+
+    ns: dict = {"__name__": f"mcp_plugin_{plugin_name}"}
+    try:
+        exec(compiled, ns)  # noqa: S102 — 受信任来源（AI 审查通过 + 管理员激活）
+    except Exception as e:
+        raise PluginLoadError(f"exec failed: {type(e).__name__}: {e}") from e
+
+    register_fn = ns.get("register")
+    if not callable(register_fn):
+        raise PluginLoadError("plugin source must define register(reg)")
+
+    registrar = PluginRegistrar(plugin_name, env=env)
+    try:
+        register_fn(registrar)
+    except Exception as e:
+        raise PluginLoadError(f"register() failed: {type(e).__name__}: {e}") from e
+
+    if not registrar.tools:
+        raise PluginLoadError("register() did not register any tool")
+
+    return registrar

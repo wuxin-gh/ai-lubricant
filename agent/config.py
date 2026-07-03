@@ -12,6 +12,9 @@ class AgentConfig:
     api_key: str = ""
     model: str = ""
 
+    # 关联 agent_llm_configs.id（agent 服务专用 LLM 配置；空表示用默认 LLM 配置）
+    llm_config_id: int | None = None
+
     # Subagent 默认 LLM（可选覆盖）
     subagent_api_key: str = ""
     subagent_model: str = ""
@@ -60,6 +63,7 @@ class AgentConfig:
             "enabled": self.enabled,
             "api_key": self.api_key,
             "model": self.model,
+            "llm_config_id": self.llm_config_id,
             "subagent_api_key": self.subagent_api_key,
             "subagent_model": self.subagent_model,
             "max_turns": self.max_turns,

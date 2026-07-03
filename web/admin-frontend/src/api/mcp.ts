@@ -17,11 +17,18 @@ export interface McpService {
   version: string | null;
   author: string | null;
   docs_url: string | null;
-  install_command: string | null;
+  install_command?: string | null;
   source: string | null;
   template: boolean;
   builtin: boolean;
   enabled: boolean;
+  kind?: string | null;
+  expose?: string | null;
+  active_version_id?: number | null;
+  runtime_status?: string | null;
+  runtime_last_error?: string | null;
+  runtime_restarts?: number | null;
+  runtime_last_ping?: string | null;
   tools_cache: McpTool[] | null;
   tools_cached_at: string | null;
   created_at: string;
@@ -33,6 +40,33 @@ export interface McpTool {
   description: string;
   input_schema: Record<string, unknown>;
   service_name: string;
+}
+
+export interface McpEnvVar {
+  id?: number;
+  key: string;
+  value: string;
+  secret: boolean;
+  description?: string;
+  masked?: boolean;
+  updated_at?: string | null;
+}
+
+export interface McpClientConfig {
+  service_id: number;
+  service_name: string;
+  transport: string;
+  sse_url: string;
+  runtime_status?: string | null;
+  enabled?: boolean;
+  configs: Record<string, unknown>;
+}
+
+export interface McpRuntimeActionResult {
+  ok: boolean;
+  status?: string;
+  tools?: number;
+  error?: string;
 }
 
 export interface CreateMcpPayload {
@@ -99,5 +133,34 @@ export async function testMcpService(id: number): Promise<{ ok: boolean; message
 
 export async function getMcpServiceTools(id: number): Promise<McpTool[]> {
   const { data } = await request.get(`/mcp/services/${id}/tools`);
+  return data;
+}
+
+export async function listMcpEnvVars(id: number): Promise<McpEnvVar[]> {
+  const { data } = await request.get(`/mcp/services/${id}/env-vars`);
+  return Array.isArray(data) ? data : [];
+}
+
+export async function saveMcpEnvVars(id: number, items: McpEnvVar[]): Promise<McpEnvVar[]> {
+  const { data } = await request.put(`/mcp/services/${id}/env-vars`, { items });
+  return Array.isArray(data) ? data : [];
+}
+
+export async function deleteMcpEnvVar(id: number, key: string): Promise<void> {
+  await request.delete(`/mcp/services/${id}/env-vars/${encodeURIComponent(key)}`);
+}
+
+export async function startMcpService(id: number): Promise<McpRuntimeActionResult> {
+  const { data } = await request.post(`/mcp/runtime/services/${id}/start`);
+  return data;
+}
+
+export async function stopMcpService(id: number): Promise<McpRuntimeActionResult> {
+  const { data } = await request.post(`/mcp/runtime/services/${id}/stop`);
+  return data;
+}
+
+export async function getMcpClientConfig(id: number): Promise<McpClientConfig> {
+  const { data } = await request.get(`/mcp/runtime/services/${id}/client-config`);
   return data;
 }

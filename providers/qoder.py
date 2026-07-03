@@ -54,6 +54,22 @@ class QoderProvider(BaseProvider):
     PROVIDER_NAME = "qoder"
     SUPPORTS_MULTI_MESSAGES = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        return {
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "Qoder AI",
+            "add_methods": ["manual_form"],
+            "fields": [
+                {"key": "api_key", "label": "PAT / API Key", "type": "password", "secret": True, "required": True, "help_text": "Qoder Personal Access Token，会以 Bearer token 访问 OpenAPI。", "section": "Qoder AI"},
+                {"key": "environment", "label": "环境", "type": "select", "section": "Qoder AI", "options": [{"label": "production", "value": "production"}, {"label": "test", "value": "test"}, {"label": "daily", "value": "daily"}]},
+                {"key": "region", "label": "区域", "type": "select", "section": "Qoder AI", "options": [{"label": "intl", "value": "intl"}, {"label": "cn", "value": "cn"}]},
+            ],
+            "auth_start": {"enabled": False},
+            "add_guidance": "在 Qoder 控制台创建 Personal Access Token 后填写到 PAT / API Key。默认使用 production / intl。",
+            "metadata_badges": ["environment", "region"],
+        }
+
     def __init__(
         self,
         username: str,

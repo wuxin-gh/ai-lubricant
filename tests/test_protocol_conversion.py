@@ -364,7 +364,40 @@ def test_base_chat_usage_tokens_only_stream_completes():
         "data: [DONE]\n\n",
     ])
     out = asyncio.run(_drain_chat(provider))
+    usage_payloads = []
+    for piece in out:
+        if not isinstance(piece, str):
+            continue
+        for payload in iter_sse_payloads(piece):
+            if isinstance(payload, dict) and payload.get("usage"):
+                usage_payloads.append(payload["usage"])
+    assert len(usage_payloads) == 1
+    assert usage_payloads[0]["prompt_tokens"] == 5
+    assert usage_payloads[0]["completion_tokens"] == 7
+    assert usage_payloads[0]["total_tokens"] == 12
     assert any(isinstance(p, str) and "data: [DONE]" in p for p in out)
+
+
+def test_base_chat_estimates_usage_when_upstream_omits_usage():
+    provider = _FakeStreamProvider([
+        'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}\n\n',
+        'data: [DONE]\n\n',
+    ])
+    out = asyncio.run(_drain_chat(provider))
+    usage_payloads = []
+    for piece in out:
+        if not isinstance(piece, str):
+            continue
+        for payload in iter_sse_payloads(piece):
+            if isinstance(payload, dict) and payload.get("usage"):
+                usage_payloads.append(payload["usage"])
+    assert usage_payloads, out
+    usage = usage_payloads[-1]
+    assert usage["prompt_tokens"] > 0
+    assert usage["completion_tokens"] > 0
+    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+
 
 
 def test_base_chat_tool_calls_only_stream_completes():

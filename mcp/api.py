@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+import aiohttp
+from fastapi import APIRouter, HTTPException, Header
 from pydantic import BaseModel, Field
 
+import mcp_plugin_store
 from agent.mcp_client import MCPManager, MCPServerConfig
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
@@ -51,6 +54,17 @@ class UpdateMCPServiceRequest(BaseModel):
     enabled: bool | None = None
 
 
+class MCPEnvVar(BaseModel):
+    key: str = Field(..., min_length=1, max_length=100)
+    value: str = ""
+    secret: bool = False
+    description: str = ""
+
+
+class UpdateMCPEnvVarsRequest(BaseModel):
+    items: list[MCPEnvVar] = []
+
+
 # ── CRUD endpoints ──
 
 @router.get("/catalog")
@@ -59,7 +73,13 @@ async def list_catalog() -> list[dict]:
     if not PostgresClient.pool:
         return []
     async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch("SELECT * FROM mcp_services WHERE template=TRUE ORDER BY source NULLS LAST, category, name")
+        rows = await conn.fetch(
+            """
+            SELECT * FROM mcp_services
+            WHERE template=TRUE OR (builtin=TRUE AND source='system')
+            ORDER BY source NULLS LAST, category, name
+            """
+        )
     return [_service_row_to_dict(row) for row in rows]
 
 
@@ -84,6 +104,33 @@ async def get_service(service_id: int) -> dict:
     if not row:
         raise HTTPException(404, f"MCP service {service_id} not found")
     return _service_row_to_dict(row)
+
+
+@router.get("/services/{service_id}/env-vars")
+async def list_service_env_vars(service_id: int) -> list[dict]:
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return await mcp_plugin_store.list_service_env_vars(service_id, mask_secret=True)
+
+
+@router.put("/services/{service_id}/env-vars")
+async def update_service_env_vars(service_id: int, request: UpdateMCPEnvVarsRequest) -> list[dict]:
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return await mcp_plugin_store.replace_service_env_vars(
+        service_id,
+        [item.model_dump() for item in request.items],
+    )
+
+
+@router.delete("/services/{service_id}/env-vars/{key}")
+async def delete_service_env_var(service_id: int, key: str) -> dict:
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    deleted = await mcp_plugin_store.delete_service_env_var(service_id, key)
+    if not deleted:
+        raise HTTPException(404, f"MCP env var '{key}' not found")
+    return {"ok": True}
 
 
 @router.post("/services")
@@ -280,8 +327,167 @@ async def list_service_tools(service_id: int) -> list[dict]:
 
 
 def _service_row_to_dict(row) -> dict:
-    d = dict(row)
-    for key in ("created_at", "updated_at", "tools_cached_at"):
-        if key in d and d[key] is not None:
-            d[key] = d[key].isoformat()
-    return d
+    return mcp_plugin_store.service_row_to_dict(row)
+
+
+# ── MCP Runtime: 插件版本管理 + 安全审查 + 热加载 ──
+# 这些端点代理到 MCP Runtime 进程（默认 8003）。Runtime 负责实际加载与 AI 审查，
+# 主服务只做转发并复用 admin session 鉴权。Runtime 不可达时返回 503。
+
+
+async def _require_admin(authorization: str | None) -> None:
+    from admin import _require_admin as _ra
+    await _ra(authorization)
+
+
+def _runtime_base() -> str:
+    host = os.environ.get("MCP_RUNTIME_HOST", "127.0.0.1")
+    port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
+    return f"http://{host}:{port}"
+
+
+def _runtime_public_base() -> str:
+    """Base URL shown to third-party MCP clients.
+
+    MCP_RUNTIME_PUBLIC_URL can be set when clients connect from outside the
+    server host; otherwise we expose the local runtime URL.
+    """
+    return os.environ.get("MCP_RUNTIME_PUBLIC_URL", _runtime_base()).rstrip("/")
+
+
+async def _runtime_proxy(method: str, path: str, authorization: str | None, *, json_body: Any = None) -> Any:
+    """转发请求到 MCP Runtime，透传 admin token 与错误状态码。"""
+    url = f"{_runtime_base()}{path}"
+    headers = {"Authorization": authorization or ""}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.request(method, url, headers=headers, json=json_body, timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                text = await resp.text()
+                try:
+                    data = json.loads(text) if text else None
+                except Exception:
+                    data = text
+                if resp.status >= 400:
+                    raise HTTPException(resp.status, data if isinstance(data, str) else (data or {}).get("detail", text))
+                return data
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"MCP Runtime 不可达: {e}")
+
+
+@router.get("/runtime/services")
+async def runtime_list_services(authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("GET", "/mcp/admin/services", authorization)
+
+
+@router.get("/runtime/services/{service_id}/versions")
+async def runtime_list_versions(service_id: int, authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("GET", f"/mcp/admin/services/{service_id}/versions", authorization)
+
+
+class CreateVersionPayload(BaseModel):
+    code: str = ""
+    config_json: dict = {}
+    author: str = ""
+    source: str = "manual"
+
+
+@router.post("/runtime/services/{service_id}/versions")
+async def runtime_create_version(service_id: int, payload: CreateVersionPayload, authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/versions", authorization, json_body=payload.model_dump())
+
+
+@router.post("/runtime/versions/{version_id}/security-check")
+async def runtime_security_check(version_id: int, authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/versions/{version_id}/security-check", authorization)
+
+
+@router.post("/runtime/versions/{version_id}/activate")
+async def runtime_activate(version_id: int, authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/versions/{version_id}/activate", authorization)
+
+
+@router.post("/runtime/services/{service_id}/deactivate")
+async def runtime_deactivate(service_id: int, authorization: str | None = Header(None)):
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/deactivate", authorization)
+
+
+@router.post("/runtime/services/{service_id}/start")
+async def runtime_start_service(service_id: int, authorization: str | None = Header(None)):
+    """启动 MCP 服务：builtin 走 adapter，custom 走 active version 热加载。"""
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/start", authorization)
+
+
+@router.post("/services/{service_id}/start")
+async def start_service(service_id: int, authorization: str | None = Header(None)):
+    """启动 MCP 服务（管理页使用的短路径）。"""
+    return await runtime_start_service(service_id, authorization)
+
+
+@router.post("/runtime/services/{service_id}/stop")
+async def runtime_stop_service(service_id: int, authorization: str | None = Header(None)):
+    """停止 MCP 服务：从 runtime 卸载。"""
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/stop", authorization)
+
+
+@router.post("/services/{service_id}/stop")
+async def stop_service(service_id: int, authorization: str | None = Header(None)):
+    """停止 MCP 服务（管理页使用的短路径）。"""
+    return await runtime_stop_service(service_id, authorization)
+
+
+@router.get("/runtime/services/{service_id}/client-config")
+async def runtime_client_config(service_id: int, authorization: str | None = Header(None)):
+    """返回第三方客户端连接本 MCP 服务的 SSE 配置片段。"""
+    await _require_admin(authorization)
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    name = service["name"]
+    base = _runtime_public_base()
+    sse_url = f"{base}/mcp/{name}/sse"
+    # Claude Desktop 风格的 SSE 配置；其它 MCP 客户端字段名略有差异但结构一致。
+    claude_desktop = {
+        "mcpServers": {
+            name: {"url": sse_url, "transport": "sse"}
+        }
+    }
+    cursor = {
+        "mcpServers": {
+            name: {"url": sse_url, "transport": "sse"}
+        }
+    }
+    generic = {
+        "transport": "sse",
+        "url": sse_url,
+        "messages_endpoint": f"{base}/mcp/{name}/messages",
+        "note": "SSE 连接后，endpoint 事件会返回带 session_id 的 messages 地址。",
+    }
+    return {
+        "service_id": service_id,
+        "service_name": name,
+        "transport": "sse",
+        "sse_url": sse_url,
+        "runtime_status": service.get("runtime_status"),
+        "enabled": service.get("enabled"),
+        "configs": {
+            "claude_desktop": claude_desktop,
+            "cursor": cursor,
+            "generic": generic,
+        },
+    }
+
+
+@router.get("/services/{service_id}/client-config")
+async def client_config(service_id: int, authorization: str | None = Header(None)):
+    """返回第三方客户端连接配置（管理页使用的短路径）。"""
+    return await runtime_client_config(service_id, authorization)

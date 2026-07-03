@@ -224,6 +224,7 @@ export async function getThinkingGlobalConfig(): Promise<ThinkingGlobalConfig> {
 export async function updateThinkingGlobalConfig(body: {
   reasoning_owned_by: string[];
   thinking_global_enabled: boolean;
+  simulated_client_defaults?: { reasoning_effort?: string; auto_search?: boolean };
 }): Promise<{ ok: boolean }> {
   const response = await request.put<{ ok: boolean }>(
     "/admin/config/thinking-global",

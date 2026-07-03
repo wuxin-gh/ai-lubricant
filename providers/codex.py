@@ -102,6 +102,21 @@ class CodexProvider(CustomProvider):
     PROVIDER_NAME = "codex"
     SUPPORTS_MULTI_MESSAGES = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        return {
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "OpenAI Codex",
+            "add_methods": ["manual_form", "device_code"],
+            "fields": [
+                {"key": "refresh_token", "label": "refresh_token", "type": "password", "secret": True, "help_text": "可手动填写，也可使用设备码授权自动获取。", "section": "OpenAI Codex"},
+                {"key": "account_id", "label": "Account ID", "type": "text", "readonly": False, "section": "OpenAI Codex"},
+            ],
+            "auth_start": {"enabled": True, "label": "设备码授权", "mode": "device_code", "description": "打开 OpenAI 设备授权页面并输入 user_code 完成授权。"},
+            "add_guidance": "推荐使用设备码授权；授权完成后系统保存 refresh_token 并自动刷新 access_token。",
+            "metadata_badges": ["account_id", "email"],
+        }
+
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         kwargs.setdefault("protocol", "responses")
         kwargs.setdefault("base_url", CODEX_BASE_URL)
@@ -118,118 +133,126 @@ class CodexProvider(CustomProvider):
         if not self.refresh_token and password:
             self.refresh_token = password
 
-        # OAuth device flow 进行中的状态（类级别共享）
-        if not hasattr(CodexProvider, "_pending_device_auth"):
-            CodexProvider._pending_device_auth: dict = {}
-        if not hasattr(CodexProvider, "_device_auth_lock"):
-            CodexProvider._device_auth_lock = asyncio.Lock()
-
-    def is_init(self) -> bool:
-        return bool(self.refresh_token)
-
     # ────────────── OAuth Device Flow ──────────────
 
-    async def start_device_flow(self) -> dict:
-        """启动 OAuth device flow，返回 {device_auth_id, user_code, verification_uri, expires_in}。"""
-        async with self._device_auth_lock:
-            if self._pending_device_auth.get("status") == "pending":
-                return self._pending_device_auth
-
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": CODEX_USER_AGENT,
-            }
-            body = {"client_id": CODEX_CLIENT_ID}
-
-            async with aiohttp.ClientSession() as session:
-                async with session.post(DEVICE_AUTH_USERCODE_URL, headers=headers, json=body, proxy=self.proxy) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        raise HTTPException(status_code=502, detail=f"OpenAI device code 请求失败: HTTP {resp.status} {text[:200]}")
-                    result = await resp.json()
-
-            device_auth_id = result.get("device_auth_id", "")
-            user_code = result.get("user_code", "")
-            interval_raw = result.get("interval", 5)
-            try:
-                interval = max(int(interval_raw), 1) + 3  # 加安全边距
-            except (TypeError, ValueError):
-                interval = 8
-            expires_in = result.get("expires_in") or 900
-
-            self._pending_device_auth = {
-                "status": "pending",
-                "device_auth_id": device_auth_id,
-                "user_code": user_code,
-                "verification_uri": DEVICE_VERIFICATION_URL,
-                "expires_in": expires_in,
-                "interval": interval,
-                "started_at": time.time(),
-            }
-
-            # 后台轮询
-            asyncio.create_task(self._poll_device_flow(device_auth_id, user_code, interval, expires_in))
-
-            return {
-                "device_auth_id": device_auth_id,
-                "user_code": user_code,
-                "verification_uri": DEVICE_VERIFICATION_URL,
-                "expires_in": expires_in,
-            }
-
-    async def _poll_device_flow(self, device_auth_id: str, user_code: str, interval: int, expires_in: int):
-        """后台轮询 device flow。"""
-        deadline = time.time() + expires_in
+    async def begin_device_flow(self) -> dict:
+        """启动 OAuth device flow，无副作用（不写实例状态、不 create_task）。"""
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": CODEX_USER_AGENT,
+        }
+        body = {"client_id": CODEX_CLIENT_ID}
+        logger.info(f"[codex] begin_device_flow POST {DEVICE_AUTH_USERCODE_URL} proxy={self.proxy!r}")
 
         try:
-            while time.time() < deadline:
-                await asyncio.sleep(interval)
-                headers = {
-                    "Content-Type": "application/json",
-                    "User-Agent": CODEX_USER_AGENT,
-                }
-                body = {"device_auth_id": device_auth_id, "user_code": user_code}
-
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(DEVICE_AUTH_TOKEN_URL, headers=headers, json=body, proxy=self.proxy) as resp:
-                        if resp.status == 403 or resp.status == 404:
-                            # 等待用户授权
-                            continue
-                        if resp.status == 410:
-                            # 过期
-                            self._pending_device_auth["status"] = "expired"
-                            logger.warning("[codex] device flow expired (410 Gone)")
-                            return
-                        if resp.status != 200:
-                            text = await resp.text()
-                            logger.warning(f"[codex] device flow poll failed: HTTP {resp.status} {text[:200]}")
-                            continue
-                        result = await resp.json()
-
-                authorization_code = result.get("authorization_code", "")
-                code_verifier = result.get("code_verifier", "")
-                if not authorization_code or not code_verifier:
-                    continue
-
-                # 用 authorization_code 换取 tokens
-                token_result = await self._exchange_token(authorization_code, code_verifier)
-                if token_result:
-                    self._pending_device_auth["status"] = "authorized"
-                    self._pending_device_auth["account_id"] = self.account_id
-                    self._pending_device_auth["email"] = token_result.get("email", "")
-                    logger.info(f"[codex] device flow authorized: account_id={self.account_id}")
-                else:
-                    self._pending_device_auth["status"] = "error"
-                    self._pending_device_auth["error"] = "token exchange failed"
-                return
-
-            # 超时
-            self._pending_device_auth["status"] = "expired"
-            logger.warning("[codex] device flow expired (timeout)")
+            async with aiohttp.ClientSession() as session:
+                async with session.post(DEVICE_AUTH_USERCODE_URL, headers=headers, json=body, proxy=self.proxy) as resp:
+                    raw_text = ""
+                    if resp.status != 200:
+                        raw_text = await resp.text()
+                        logger.error(
+                            f"[codex] begin_device_flow 上游非 200: "
+                            f"status={resp.status} url={DEVICE_AUTH_USERCODE_URL} "
+                            f"proxy={self.proxy!r} body={raw_text[:500]}"
+                        )
+                        detail = f"OpenAI device code 请求失败: HTTP {resp.status} {raw_text[:200]}"
+                        # 地区封锁 + 未配代理：OpenAI 不支持当前地区直连，引导用户配代理
+                        if not self.proxy and (
+                            "unsupported_country_region_territory" in raw_text
+                            or "Country, region" in raw_text
+                        ):
+                            detail += "。该账号未配置代理，OpenAI 不支持当前地区直连，请在渠道账号页为该账号选择代理后重试。"
+                        raise HTTPException(
+                            status_code=502,
+                            detail=detail,
+                        )
+                    result = await resp.json()
+        except HTTPException:
+            raise
+        except aiohttp.ClientError as e:
+            logger.error(f"[codex] begin_device_flow 网络异常: {type(e).__name__}: {e} url={DEVICE_AUTH_USERCODE_URL} proxy={self.proxy!r}")
+            raise HTTPException(status_code=502, detail=f"OpenAI device code 网络异常: {type(e).__name__}: {e}")
+        except asyncio.TimeoutError:
+            logger.error(f"[codex] begin_device_flow 超时 url={DEVICE_AUTH_USERCODE_URL} proxy={self.proxy!r}")
+            raise HTTPException(status_code=504, detail="OpenAI device code 请求超时")
         except Exception as e:
-            self._pending_device_auth["status"] = "error"
-            self._pending_device_auth["error"] = str(e)
-            logger.error(f"[codex] device flow polling error: {e}")
+            logger.error(f"[codex] begin_device_flow 异常: {type(e).__name__}: {e} url={DEVICE_AUTH_USERCODE_URL} proxy={self.proxy!r}")
+            raise HTTPException(status_code=502, detail=f"OpenAI device code 异常: {type(e).__name__}: {e}")
+
+        device_auth_id = result.get("device_auth_id", "")
+        user_code = result.get("user_code", "")
+        interval_raw = result.get("interval", 5)
+        try:
+            interval = max(int(interval_raw), 1) + 3  # 加安全边距
+        except (TypeError, ValueError):
+            interval = 8
+        expires_in = result.get("expires_in") or 900
+
+        logger.info(f"[codex] begin_device_flow ok device_auth_id={device_auth_id} user_code={user_code} interval={interval}")
+
+        return {
+            "task_type": "device_code",
+            "auth_url": DEVICE_VERIFICATION_URL,
+            "user_code": user_code,
+            "verification_uri": DEVICE_VERIFICATION_URL,
+            "expires_in": expires_in,
+            "interval": interval,
+            "poll_params": {
+                "device_auth_id": device_auth_id,
+                "user_code": user_code,
+                "interval": interval,
+            },
+        }
+
+    async def poll_device_flow(self, poll_params: dict) -> dict:
+        """单步轮询 device flow。"""
+        device_auth_id = poll_params.get("device_auth_id", "")
+        user_code = poll_params.get("user_code", "")
+
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": CODEX_USER_AGENT,
+        }
+        body = {"device_auth_id": device_auth_id, "user_code": user_code}
+        logger.debug(f"[codex] poll_device_flow POST {DEVICE_AUTH_TOKEN_URL} device_auth_id={device_auth_id}")
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(DEVICE_AUTH_TOKEN_URL, headers=headers, json=body, proxy=self.proxy) as resp:
+                    if resp.status == 403 or resp.status == 404:
+                        return {"status": "pending"}
+                    if resp.status == 410:
+                        logger.warning("[codex] poll device flow expired (410 Gone)")
+                        return {"status": "expired"}
+                    if resp.status != 200:
+                        text = await resp.text()
+                        logger.warning(f"[codex] poll device flow 非 200（按 pending 处理）: HTTP {resp.status} {text[:300]}")
+                        return {"status": "pending"}
+                    result = await resp.json()
+        except Exception as e:
+            logger.warning(f"[codex] poll device flow error: {type(e).__name__}: {e}")
+            return {"status": "pending"}
+
+        logger.debug(f"[codex] poll_device_flow 响应 keys={list(result.keys())}")
+        authorization_code = result.get("authorization_code", "")
+        code_verifier = result.get("code_verifier", "")
+        if not authorization_code or not code_verifier:
+            logger.warning(f"[codex] poll_device_flow 响应缺少 authorization_code/code_verifier，原始={str(result)[:300]}")
+            return {"status": "pending"}
+
+        token_result = await self._exchange_token(authorization_code, code_verifier)
+        if not token_result:
+            return {"status": "error", "error": "token exchange failed"}
+
+        account_data = {
+            "refresh_token": self.refresh_token,
+            "access_token": self.access_token,
+            "access_token_expires_at_ms": self.access_token_expires_at_ms,
+            "account_id": self.account_id,
+            "user_email": token_result.get("email", ""),
+        }
+        logger.info(f"[codex] poll device flow authorized: account_id={self.account_id}")
+        return {"status": "authorized", "account_data": account_data}
 
     async def _exchange_token(self, authorization_code: str, code_verifier: str) -> dict | None:
         """用 authorization_code + code_verifier 换取 access_token + refresh_token。"""
@@ -247,13 +270,15 @@ class CodexProvider(CustomProvider):
 
         try:
             async with aiohttp.ClientSession() as session:
+                logger.info(f"[codex] token exchange POST {OAUTH_TOKEN_URL}")
                 async with session.post(OAUTH_TOKEN_URL, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()
-                        logger.error(f"[codex] token exchange failed: HTTP {resp.status} {text[:200]}")
+                        logger.error(f"[codex] token exchange failed: HTTP {resp.status} {text[:500]}")
                         return None
                     result = await resp.json()
 
+            logger.debug(f"[codex] token exchange 响应 keys={list(result.keys())}")
             access_token = result.get("access_token", "")
             refresh_token = result.get("refresh_token", "")
             id_token = result.get("id_token", "")
@@ -278,8 +303,8 @@ class CodexProvider(CustomProvider):
                 self.account_id = _extract_account_id(claims)
                 email = claims.get("email", "")
 
-            # 持久化 refresh_token
-            await self._persist_refresh_token()
+            # 授权完成时不自行落库：由 admin /auth/status 统一写配置，
+            # 避免并发写同一配置文件导致数据丢失/异常。
 
             return {"email": email}
         except Exception as e:
@@ -352,39 +377,56 @@ class CodexProvider(CustomProvider):
             return
         await self._refresh_access_token()
 
+    async def refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
+        if account.get("refresh_token"):
+            self.refresh_token = account["refresh_token"]
+        if account.get("account_id"):
+            self.account_id = account["account_id"]
+        await self._refresh_access_token()
+        return {
+            "refresh_token": self.refresh_token,
+            "password": self.refresh_token,
+            "account_id": self.account_id,
+            "access_token": self.access_token,
+            "access_token_expires_at_ms": self.access_token_expires_at_ms,
+        }
+
     async def _persist_refresh_token(self):
-        """将 refresh_token 持久化到数据库配置。"""
+        """运行时 token 刷新轮换时，把新 token 写回配置。
+
+        授权完成时的落库由 admin /auth/status 统一处理（用真实渠道名），
+        这里只在运行时自动刷新 token 的兜底场景使用，渠道名取 self.PROVIDER_NAME。
+        """
+        provider_name = self.PROVIDER_NAME or "codex"
         try:
             import config
             from rate_limiter import ModelClientPool
 
-            provider_cfg = await config.CONFIG_STORE.read_provider_async("codex")
+            provider_cfg = await config.CONFIG_STORE.read_provider_async(provider_name)
             if not provider_cfg:
-                provider_cfg = default_codex_config()
+                return  # 配置不存在说明渠道未正式创建，不强制写入
             accounts = provider_cfg.setdefault("accounts", [])
-            if accounts:
-                accounts[0]["password"] = self.refresh_token
-                accounts[0]["refresh_token"] = self.refresh_token
-                accounts[0]["account_id"] = self.account_id
-            else:
-                accounts.append({
-                    "username": self.account_id or "codex-user",
-                    "password": self.refresh_token,
-                    "refresh_token": self.refresh_token,
-                    "account_id": self.account_id,
-                    "switch": True,
-                })
-            await config.CONFIG_STORE.write_provider_async("codex", provider_cfg)
-            await config.Config.reload_async()
+            target = None
+            for acc in accounts:
+                if acc.get("username") == self.username or (accounts and acc is accounts[0]):
+                    target = acc
+                    break
+            if target is None and accounts:
+                target = accounts[0]
+            if target is not None:
+                target["password"] = self.refresh_token
+                target["refresh_token"] = self.refresh_token
+                target["account_id"] = self.account_id
+                await config.CONFIG_STORE.write_provider_async(provider_name, provider_cfg)
+                await config.Config.reload_async()
 
-            # 热更新运行池
-            pool = ModelClientPool.get_provider_pool("codex")
+            pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
                 for client in pool.clients:
-                    provider = client.provider
-                    if isinstance(provider, CodexProvider):
-                        provider.refresh_token = self.refresh_token
-                        provider.account_id = self.account_id
+                    p = client.provider
+                    if isinstance(p, CodexProvider):
+                        p.refresh_token = self.refresh_token
+                        p.account_id = self.account_id
                     client.auth_ok = True
                     client.auth_error = ""
         except Exception as e:
@@ -468,6 +510,7 @@ class CodexProvider(CustomProvider):
                 "POST", self._chat_url(), self._headers(kwargs=kwargs), json=data,
                 on_headers=_on_headers,
                 response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if self.is_sse_comment_only(event):

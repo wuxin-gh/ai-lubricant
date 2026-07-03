@@ -1,401 +1,122 @@
-"""Integration tests for reasoning_effort compatibility feature.
+"""Integration tests for protocol-level thinking/reasoning parameter handling.
 
-Tests the complete request flow from client request through provider classification
-to final payload building, covering:
-- OpenAI, Anthropic, Responses protocols
-- codex-cli client simulation filling system parameters
-- is_thinking=False force-disabling thinking/reasoning parameters
-- Global switch ON/OFF behavior
+Tests the new behavior after removing the thinking-system classification:
+- OpenAI protocol: reasoning_effort passes through, no Qwen params injected
+- Anthropic protocol: thinking passes through, no Qwen params injected
+- Responses protocol: reasoning passes through, no Qwen params injected
+- Cross-protocol: reasoning_effort <-> thinking <-> reasoning conversion
+- No non-standard params (thinking_mode/thinking_enabled/auto_thinking/etc.) leak into payload
 """
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from providers.custom import CustomProvider
 
 
 @pytest.fixture
-def mock_model_pool():
-    """Mock ModelClientPool.get_model_info"""
-    with patch('rate_limiter.ModelClientPool') as mock_pool:
-        mock_pool.get_model_info.return_value = {"owned_by": "test", "is_thinking": True}
-        yield mock_pool
+def provider_openai():
+    return CustomProvider("user", "key", base_url="https://example.com", protocol="openai", api_key="test-key")
 
 
 @pytest.fixture
-def mock_config():
-    """Mock Config methods"""
-    with patch('providers.custom.Config') as mock:
-        mock.get_reasoning_owned_by.return_value = ["openai", "deepseek", "google"]
-        mock.get_thinking_defaults.return_value = {
-            "thinking_mode": "Fast",
-            "thinking_enabled": False,
-            "auto_thinking": False,
-            "thinking_format": "summary",
-            "auto_search": False,
-        }
-        mock.get_reasoning_defaults.return_value = {
-            "reasoning_effort": "xhigh",
-            "research_mode": "normal",
-        }
-        mock.get_thinking_global_enabled.return_value = True
-        yield mock
+def provider_anthropic():
+    return CustomProvider("user", "key", base_url="https://example.com", protocol="anthropic", api_key="test-key")
 
 
-class TestOpenAIProtocolIntegration:
-    """OpenAI 协议集成测试"""
+@pytest.fixture
+def provider_responses():
+    return CustomProvider("user", "key", base_url="https://example.com", protocol="responses", api_key="test-key")
 
-    def test_reasoning_model_receives_reasoning_effort(self, mock_model_pool, mock_config):
-        """Scenario 1: OpenAI model (reasoning system) receives reasoning_effort"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key"
-        )
-        
+
+NONSTANDARD_KEYS = (
+    "thinking_mode", "thinking_enabled", "auto_thinking",
+    "thinking_format", "auto_search", "research_mode", "thinking_budget",
+)
+
+
+class TestOpenAIProtocol:
+    """OpenAI 协议：reasoning_effort 透传，不注入非标准参数"""
+
+    def test_reasoning_effort_passes_through(self, provider_openai):
         kwargs = {"reasoning_effort": "high"}
-        payload = provider._build_openai_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: payload contains reasoning_effort, not thinking_enabled
+        payload = provider_openai._build_openai_payload("gpt-4", [{"role": "user", "content": "test"}], False, **kwargs)
         assert payload.get("reasoning_effort") == "high"
-        assert "thinking_enabled" not in payload
-        assert "thinking_mode" not in payload
 
-    def test_qwen_model_receives_thinking_params(self, mock_model_pool, mock_config):
-        """Scenario 2: Qwen model (thinking system) receives thinking parameters"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "qwen",
-            "is_thinking": True,
+    def test_no_nonstandard_params_injected(self, provider_openai):
+        """普通请求不应被注入任何非标准参数"""
+        payload = provider_openai._build_openai_payload("gpt-4", [{"role": "user", "content": "test"}], False)
+        for key in NONSTANDARD_KEYS:
+            assert key not in payload, f"payload should not contain {key}"
+
+    def test_client_nonstandard_params_not_forwarded(self, provider_openai):
+        """即使用户传了非标准参数，也不应进入 OpenAI payload"""
+        kwargs = {"thinking_mode": "Thinking", "thinking_enabled": True, "auto_search": True}
+        payload = provider_openai._build_openai_payload("gpt-4", [{"role": "user", "content": "test"}], False, **kwargs)
+        for key in NONSTANDARD_KEYS:
+            assert key not in payload, f"payload should not forward {key}"
+
+
+class TestAnthropicProtocol:
+    """Anthropic 协议：thinking 透传，不注入非标准参数"""
+
+    def test_thinking_passes_through_via_raw_body(self, provider_anthropic):
+        """同协议（anthropic→anthropic）：原始 body 里的 thinking 原样透传"""
+        raw_anthropic_body = {
+            "model": "claude-3",
+            "messages": [{"role": "user", "content": "test"}],
+            "max_tokens": 1024,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
         }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key"
+        payload = provider_anthropic._build_anthropic_payload(
+            "claude-3", [{"role": "user", "content": "test"}], False,
+            _raw_anthropic_body=raw_anthropic_body, _client_protocol="anthropic",
         )
-        
-        kwargs = {"thinking_enabled": True}
-        payload = provider._build_openai_payload(
-            "qwen-plus",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: payload contains thinking_enabled, not reasoning_effort
-        assert payload.get("thinking_enabled") is True
-        assert "reasoning_effort" not in payload
-        assert "research_mode" not in payload
+        assert payload.get("thinking") == {"type": "enabled", "budget_tokens": 1024}
 
-    def test_is_thinking_false_disables_thinking_params(self, mock_model_pool, mock_config):
-        """Scenario 3: is_thinking=False force-disables thinking parameters for thinking system"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "qwen",
-            "is_thinking": False,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key"
-        )
-        
-        kwargs = {"thinking_enabled": True, "thinking_mode": "Thinking"}
-        payload = provider._build_openai_payload(
-            "some-model",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: thinking params are overridden to disabled state
-        assert payload.get("thinking_enabled") is False
-        assert payload.get("thinking_mode") == "Fast"
-        assert payload.get("auto_thinking") is False
-
-    def test_codex_cli_fills_reasoning_defaults(self, mock_model_pool, mock_config):
-        """Scenario 4: codex-cli client fills reasoning defaults"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key",
-            client_preset="codex-cli"
-        )
-        
-        kwargs = {}
-        payload = provider._build_openai_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: all reasoning defaults are filled
-        assert payload.get("reasoning_effort") == "xhigh"
-        assert payload.get("research_mode") == "normal"
-        assert "thinking_enabled" not in payload
-
-    def test_codex_cli_fills_thinking_defaults(self, mock_model_pool, mock_config):
-        """Scenario 4b: codex-cli client fills thinking defaults"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "qwen",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key",
-            client_preset="codex-cli"
-        )
-        
-        kwargs = {}
-        payload = provider._build_openai_payload(
-            "qwen-plus",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: all thinking defaults are filled
-        assert payload.get("thinking_mode") == "Fast"
-        assert payload.get("thinking_enabled") is False
-        assert payload.get("auto_thinking") is False
-        assert payload.get("thinking_format") == "summary"
-        assert payload.get("auto_search") is False
-        assert "reasoning_effort" not in payload
-
-    def test_global_switch_off_no_defaults(self, mock_model_pool, mock_config):
-        """Scenario 5: Global switch OFF, no default filling"""
-        mock_config.get_thinking_global_enabled.return_value = False
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key"
-        )
-        
-        kwargs = {}
-        payload = provider._build_openai_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: no default filling
-        assert "reasoning_effort" not in payload
-        assert "research_mode" not in payload
-        assert "thinking_enabled" not in payload
-        assert "thinking_mode" not in payload
-
-    def test_explicit_values_override_defaults(self, mock_model_pool, mock_config):
-        """Client explicit values override defaults"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="openai",
-            api_key="test-key"
-        )
-        
-        kwargs = {"reasoning_effort": "low"}
-        payload = provider._build_openai_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: use client value, not default
-        assert payload.get("reasoning_effort") == "low"
-
-
-class TestAnthropicProtocolIntegration:
-    """Anthropic 协议集成测试"""
-
-    def test_claude_model_receives_thinking_params(self, mock_model_pool, mock_config):
-        """Scenario 6: Claude model (thinking system) receives thinking parameters via Anthropic protocol"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "anthropic",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="anthropic",
-            api_key="test-key"
-        )
-        
-        kwargs = {"thinking_enabled": True}
-        payload = provider._build_anthropic_payload(
-            "claude-3-opus",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: Anthropic payload contains thinking structure
-        assert payload.get("thinking") is not None
-        assert payload["thinking"]["type"] == "enabled"
-        # Should not contain reasoning_effort (OpenAI-specific)
-        assert "reasoning_effort" not in payload
-
-    def test_anthropic_protocol_no_reasoning_effort_field(self, mock_model_pool, mock_config):
-        """Anthropic protocol should not contain reasoning_effort field"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",  # reasoning system
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="anthropic",
-            api_key="test-key"
-        )
-        
+    def test_no_reasoning_effort_in_anthropic(self, provider_anthropic):
+        """Anthropic payload 不应包含 OpenAI 的 reasoning_effort"""
         kwargs = {"reasoning_effort": "high"}
-        payload = provider._build_anthropic_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: Anthropic payload does not contain reasoning_effort
+        payload = provider_anthropic._build_anthropic_payload("claude-3", [{"role": "user", "content": "test"}], False, **kwargs)
         assert "reasoning_effort" not in payload
 
+    def test_no_nonstandard_params_injected(self, provider_anthropic):
+        payload = provider_anthropic._build_anthropic_payload("claude-3", [{"role": "user", "content": "test"}], False)
+        for key in NONSTANDARD_KEYS:
+            assert key not in payload, f"payload should not contain {key}"
 
-class TestResponsesProtocolIntegration:
-    """Responses 协议集成测试"""
 
-    def test_responses_protocol_thinking_model(self, mock_model_pool, mock_config):
-        """Scenario 7: Responses protocol thinking model"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "qwen",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="responses",
-            api_key="test-key"
-        )
-        
-        kwargs = {"thinking_enabled": True}
-        payload = provider._build_responses_payload(
-            "qwen-plus",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: Responses payload uses instructions/input structure
+class TestResponsesProtocol:
+    """Responses 协议：reasoning 透传"""
+
+    def test_responses_payload_structure(self, provider_responses):
+        payload = provider_responses._build_responses_payload("gpt-4", [{"role": "user", "content": "test"}], False)
         assert payload.get("model") is not None
         assert "input" in payload or "instructions" in payload
 
-    def test_responses_protocol_reasoning_model(self, mock_model_pool, mock_config):
-        """Responses protocol reasoning model"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="responses",
-            api_key="test-key"
-        )
-        
-        kwargs = {"reasoning_effort": "high"}
-        payload = provider._build_responses_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            **kwargs
-        )
-        
-        # Verify: Responses payload structure is correct
-        assert payload.get("model") is not None
-        assert payload.get("stream") is False
+    def test_no_nonstandard_params_injected(self, provider_responses):
+        payload = provider_responses._build_responses_payload("gpt-4", [{"role": "user", "content": "test"}], False)
+        for key in NONSTANDARD_KEYS:
+            assert key not in payload, f"payload should not contain {key}"
 
 
-class TestCrossProtocolConsistency:
-    """跨协议一致性测试"""
+class TestSupportedProtocols:
+    """supported_protocols 配置"""
 
-    def test_same_model_different_protocols_consistent_classification(self, mock_model_pool, mock_config):
-        """Same model has consistent classification across different protocols"""
-        mock_model_pool.get_model_info.return_value = {
-            "owned_by": "openai",
-            "is_thinking": True,
-        }
-        
-        # OpenAI protocol
-        openai_provider = CustomProvider(
+    def test_default_supported_protocols_equals_protocol(self):
+        p = CustomProvider("user", "key", base_url="https://example.com", protocol="anthropic", api_key="test-key")
+        assert p.supported_protocols == ["anthropic"]
+
+    def test_custom_supported_protocols(self):
+        p = CustomProvider(
             "user", "key",
             base_url="https://example.com",
             protocol="openai",
-            api_key="test-key"
+            api_key="test-key",
+            supported_protocols=["openai", "anthropic", "responses"],
         )
-        
-        openai_payload = openai_provider._build_openai_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            reasoning_effort="high",
-        )
-        
-        # Anthropic protocol
-        anthropic_provider = CustomProvider(
-            "user", "key",
-            base_url="https://example.com",
-            protocol="anthropic",
-            api_key="test-key"
-        )
-        
-        anthropic_payload = anthropic_provider._build_anthropic_payload(
-            "gpt-4",
-            [{"role": "user", "content": "test"}],
-            False,
-            reasoning_effort="high",
-        )
-        
-        # OpenAI payload has reasoning_effort
-        assert openai_payload.get("reasoning_effort") == "high"
-        # Anthropic payload should not have reasoning_effort (protocol doesn't support it)
-        assert "reasoning_effort" not in anthropic_payload
+        assert "anthropic" in p.supported_protocols
+        assert "responses" in p.supported_protocols
+        assert "openai" in p.supported_protocols
 
 
 if __name__ == "__main__":

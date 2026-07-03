@@ -1,6 +1,5 @@
 """通义千问模型提供商"""
 import asyncio
-import datetime
 import hashlib
 import json
 import random
@@ -22,41 +21,48 @@ class QwenProvider(BaseProvider):
     PROVIDER_NAME = "qwen"
 
     DEFAULT_HEADERS = {
-        'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        'Source': 'web',
-        'Version': '0.2.27'
+        'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        'Accept': "application/json, text/plain, */*",
+        'Accept-Language': "zh-CN,zh;q=0.9,en;q=0.8",
+        'Referer': f"{BASE_URL}/",
+        'Origin': BASE_URL,
+        'Connection': "keep-alive",
+        'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+        'sec-ch-ua-mobile': "?0",
+        'sec-ch-ua-platform': '"Windows"',
+        'sec-fetch-dest': "empty",
+        'sec-fetch-mode': "cors",
+        'sec-fetch-site': "same-origin",
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.token = None
         self._cookie_key = f"model-api:qwen:{username}"
+        self._full_cookie_key = f"model-api:qwen:cookies:{username}"
+        self._full_cookies = None
         self._hashed_password = hashlib.sha256(password.encode('utf-8')).hexdigest()
         self._last_thinking_summary = ""
 
     async def _clear_auth_token(self) -> None:
         """Clear the in-memory and cached Qwen token."""
         self.token = None
+        self._full_cookies = None
         try:
             await JdbcClient.redis.delete(self._cookie_key)
+            await JdbcClient.redis.delete(self._full_cookie_key)
         except Exception:
             logger.warning(f"Qwen {self.username} clear token cache failed: {traceback.format_exc()}")
 
     # ==================== 内部方法 ====================
     def _build_auth_headers(self) -> dict:
         """构建认证 headers"""
-        resp = {
-            "Content-Type": "application/json",
-
-            'User-Agent': self.DEFAULT_HEADERS['User-Agent'],
-            'Source': 'web',
-            'Version': '0.2.27',
-            'X-Request-Id': str(uuid.uuid4()),
-            'Timezone': datetime.datetime.now().strftime('%a %b %d %Y %H:%M:%S GMT+0800')
-        }
+        resp = dict(self.DEFAULT_HEADERS)
+        resp["Content-Type"] = "application/json"
+        resp['x-request-id'] = str(uuid.uuid4())
         if self.token is not None:
-            resp["Authorization"] = f"Bearer {self.token}"
-            resp['Cookie'] = f"token={self.token}"
+            # qwen.ai 仅通过 Cookie 鉴权，不带 Authorization
+            resp['Cookie'] = self._full_cookies or f"token={self.token}"
         return resp
 
     # ==================== 认证相关 ====================
@@ -73,6 +79,9 @@ class QwenProvider(BaseProvider):
             if token is not None:
                 logger.debug(f"Qwen {self.username} login success")
                 self.token = token
+                cached_cookies = await JdbcClient.redis.get(self._full_cookie_key)
+                if cached_cookies is not None:
+                    self._full_cookies = cached_cookies.decode("utf-8") if isinstance(cached_cookies, bytes) else cached_cookies
                 if is_check and not await self.check_auth():
                     await self._clear_auth_token()
                 else:
@@ -96,7 +105,15 @@ class QwenProvider(BaseProvider):
                         logger.debug(self.username)
                         logger.debug(resp)
                     self.token = token_cookie.value
-                    await JdbcClient.redis.set(self._cookie_key, self.token, ex=(30 * 24 - random.randint(1, 10)) * 60 * 60)
+                    # 保存登录后服务端 set 的完整 cookie 集合，后续请求整体回带
+                    cookie_pairs = []
+                    for key, morsel in response.cookies.items():
+                        cookie_pairs.append(f"{key}={morsel.value}")
+                    full_cookie = "; ".join(cookie_pairs) or f"token={self.token}"
+                    self._full_cookies = full_cookie
+                    ttl = (30 * 24 - random.randint(1, 10)) * 60 * 60
+                    await JdbcClient.redis.set(self._cookie_key, self.token, ex=ttl)
+                    await JdbcClient.redis.set(self._full_cookie_key, full_cookie, ex=ttl)
                     if resp.get('success'):
                         logger.debug(f"Qwen {self.username} login response: {resp['data']['name']} - {resp['data']['id']}")
                     else:
@@ -194,6 +211,20 @@ class QwenProvider(BaseProvider):
         return feature_config
 
     # ==================== 聊天接口 ====================
+
+    def build_tools_prompt(self, tools: list[dict]) -> str:
+        tools_prompt = super().build_tools_prompt(tools)
+        if not tools_prompt:
+            return ""
+        return (
+            tools_prompt
+            + "\n\n"
+            + "Qwen provider note: the available tools above are local client tools. "
+              "Do not call or emit Qwen/server-side function_call messages for these tools. "
+              "When a local tool is needed, output only the XML tool_call format described above, "
+              "using exactly one listed tool name, then stop."
+        )
+
     async def _do_stream_chat(
         self,
         model_id: str,
@@ -203,7 +234,6 @@ class QwenProvider(BaseProvider):
         """Qwen 流式聊天"""
 
         tools = kwargs.get('tools')
-        temperature = kwargs.get('temperature', 0.7)
 
         feature_config = self._build_feature_config(kwargs)
 
@@ -242,25 +272,25 @@ class QwenProvider(BaseProvider):
             "model": model_id,
             "parent_id": None,
             "messages": request_messages,
-            "temperature": temperature,
             "timestamp": int(time.time()),
         }
 
         if tools:
             data["response_format"] = {"type": "json_object"}
-        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()
         params = {'chat_id': chat_id}
 
         chunk_count = 0
+        final_usage = None
         self._last_thinking_summary = ""
         try:
             async for message in self.send_sse_request(
                 "POST", url, headers,
                 params=params, data=json.dumps(data, ensure_ascii=False),
                 response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_request_body_callback=kwargs.get("router_request_body_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback")
             ):
@@ -268,13 +298,16 @@ class QwenProvider(BaseProvider):
                     yield {}
                 chunk_count += 1
                 content, thinking, tool_calls, usage = self._parse_qwen_sse_data(message)
-                if content or thinking or tool_calls or usage:
+                if usage:
+                    final_usage = usage
+                if content or thinking or tool_calls:
                     yield {
                         "content": content,
                         "thinking": thinking,
                         "tool_calls": tool_calls,
-                        "usage": usage
                     }
+            if final_usage:
+                yield {"usage": final_usage}
         finally:
             asyncio.create_task(self._delete_chat(chat_id))
 
@@ -288,7 +321,6 @@ class QwenProvider(BaseProvider):
         await self.init_auth()
 
         tools = kwargs.get('tools')
-        temperature = kwargs.get('temperature', 0.7)
 
         feature_config = self._build_feature_config(kwargs)
 
@@ -324,13 +356,11 @@ class QwenProvider(BaseProvider):
             "model": model_id,
             "parent_id": None,
             "messages": request_messages,
-            "temperature": temperature,
             "timestamp": int(time.time()),
         }
 
         if tools:
             data["response_format"] = {"type": "json_object"}
-        self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/api/v2/chat/completions"
         headers = self._build_auth_headers()
@@ -347,6 +377,7 @@ class QwenProvider(BaseProvider):
                 "POST", url, headers,
                 params=params, data=json.dumps(data, ensure_ascii=False),
                 response_headers_callback=kwargs.get("response_headers_callback"),
+                router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_request_body_callback=kwargs.get("router_request_body_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback")
             ):

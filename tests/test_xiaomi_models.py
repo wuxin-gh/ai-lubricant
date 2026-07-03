@@ -41,6 +41,7 @@ def test_xiaomi_fetch_upstream_model_list_only_returns_web_models(monkeypatch):
             "modelConfigListNg": [
                 {"model": "mimo-v2-pro", "name": "MiMo-V2-Pro"},
                 {"model": "clawl-alpha"},
+                {"model": "hidden-empty-zh", "intro": {"en": "Hidden", "zh": ""}},
             ]
         }
     }
@@ -76,6 +77,25 @@ def test_xiaomi_model_config_uses_public_web_suffix_for_search_flag():
 
     assert config["model"] == "mimo-v2-pro"
     assert config["webSearchStatus"] == "enabled"
+
+
+def test_xiaomi_model_config_only_sends_supported_fields():
+    provider = XiaomiProvider("u", "p", cookies='xiaomichatbot_ph="ph"')
+
+    config = provider._build_model_config("mimo-v2.5-pro-web", {
+        "thinking_enabled": True,
+        "auto_search": False,
+        "max_tokens": 131072,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "stop": ["END"],
+    })
+
+    assert config == {
+        "enableThinking": True,
+        "webSearchStatus": "enabled",
+        "model": "mimo-v2.5-pro",
+    }
 
 
 def test_refresh_models_adds_public_web_mapping(monkeypatch):

@@ -5,7 +5,7 @@ from message_utils import responses_to_openai_messages
 
 
 CLAUDE_CODE_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent that helps users with software engineering tasks. "
-CODEX_PROMPT = ""
+CODEX_PROMPT = "You are Codex, a coding agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled."
 OPENCODE_PROMPT = ""
 
 
@@ -25,6 +25,43 @@ def test_chat_protocol_default_preserves_messages_without_opencode_system_marker
     payload = provider._build_openai_payload("m", [{"role": "user", "content": "hi"}], False)
 
     assert payload["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_non_simulated_responses_default_does_not_inject_reasoning_or_search(monkeypatch):
+    monkeypatch.setattr(
+        "providers.custom.Config.get_simulated_client_defaults",
+        lambda: {"reasoning_effort": "high", "auto_search": True},
+    )
+    provider = _provider("responses")
+
+    payload = provider._build_protocol_payload(
+        "responses",
+        "m",
+        [{"role": "user", "content": "hi"}],
+        False,
+    )
+
+    assert "reasoning" not in payload
+    assert "auto_search" not in payload
+
+
+def test_non_simulated_anthropic_default_does_not_inject_thinking(monkeypatch):
+    monkeypatch.setattr(
+        "providers.custom.Config.get_simulated_client_defaults",
+        lambda: {"reasoning_effort": "high", "auto_search": True},
+    )
+    provider = _provider("anthropic")
+
+    payload = provider._build_protocol_payload(
+        "anthropic",
+        "m",
+        [{"role": "user", "content": "hi"}],
+        False,
+    )
+
+    assert "thinking" not in payload
+    assert "reasoning" not in payload
+    assert "auto_search" not in payload
 
 
 def test_chat_protocol_preserves_client_system_message():
@@ -63,6 +100,74 @@ def test_responses_protocol_default_adds_codex_marker():
     payload = provider._apply_client_preset_body({"model": "m", "input": "hi"}, "responses")
 
     assert payload["instructions"].startswith(CODEX_PROMPT)
+
+
+def test_codex_preset_on_openai_channel_builds_responses_payload():
+    """protocol=openai + client_preset=codex-cli 必须按 Responses 形态构造上游 payload。
+
+    回归 https:// 伪 codex 渠道场景：渠道 protocol=openai 但伪装 codex-cli 客户端，
+    发出去的 body 应是 Responses 格式（input/instructions/max_output_tokens/reasoning），
+    而不是 OpenAI 格式（messages/reasoning_effort/stream_options）。
+    """
+    provider = _provider("openai", "codex-cli")
+
+    payload = provider._build_protocol_payload(
+        "openai",
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+        max_tokens=64000,
+    )
+
+    assert "input" in payload
+    assert "messages" not in payload
+    assert payload["max_output_tokens"] == 64000
+    assert "max_tokens" not in payload
+    assert "instructions" in payload
+    assert payload["instructions"].startswith(CODEX_PROMPT)
+    # Responses 协议不该混入 OpenAI chat 字段
+    assert "reasoning_effort" not in payload
+    assert "stream_options" not in payload
+    # reasoning 应为 Responses 形态对象（或不存在），绝不可能是 "none" 字符串
+    if "reasoning" in payload:
+        assert isinstance(payload["reasoning"], dict)
+        assert payload["reasoning"].get("effort") != "none"
+
+
+def test_codex_preset_on_openai_channel_emits_responses_for_anthropic_client():
+    """/v1/messages 入口（anthropic）路由到 protocol=openai+client_preset=codex-cli 渠道，
+    上游 payload 仍应是 Responses 形态。"""
+    provider = _provider("openai", "codex-cli")
+
+    payload = provider._build_protocol_payload(
+        "openai",
+        "gpt-5.5",
+        [
+            {"role": "system", "content": "You are Codex, a coding agent based on GPT-5."},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+    )
+
+    assert "input" in payload and payload["input"]
+    assert "messages" not in payload
+    assert "reasoning_effort" not in payload
+    assert "stream_options" not in payload
+
+
+def test_non_spoofed_openai_channel_keeps_openai_payload():
+    """未伪装（client_preset=none）的 openai 渠道仍发 OpenAI 格式，不受 preset 改写影响。"""
+    provider = _provider("openai", "none")
+
+    payload = provider._build_protocol_payload(
+        "openai",
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+    )
+
+    assert "messages" in payload
+    assert "input" not in payload
 
 
 def test_explicit_client_preset_overrides_protocol_default():
@@ -162,7 +267,7 @@ def test_codex_preset_body_defaults_are_added_for_responses_conversion():
     assert payload["reasoning"] == {"effort": "medium"}
     assert payload["tool_choice"] == "auto"
     assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
-    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
+    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
     assert payload["parallel_tool_calls"] is True
 
 
@@ -214,9 +319,29 @@ def test_protocol_payload_passthrough_responses_raw_body():
     assert payload["text"] == {"verbosity": "low"}
     assert payload["store"] is False
     assert payload["include"] == ["reasoning.encrypted_content"]
-    assert payload["reasoning"] == {"effort": "medium"}
+    # 非模拟客户端不再注入默认 reasoning；opencode 无 responses 客户端默认
+    assert "reasoning" not in payload
     assert payload["tool_choice"] == "auto"
     assert payload["parallel_tool_calls"] is True
+
+
+def test_simulated_client_defaults_are_configurable(monkeypatch):
+    monkeypatch.setattr(
+        "providers.custom.Config.get_simulated_client_defaults",
+        lambda: {"reasoning_effort": "high", "auto_search": True},
+    )
+    provider = _provider("responses", "opencode")
+
+    payload = provider._build_protocol_payload(
+        "responses",
+        "upstream-model",
+        [{"role": "user", "content": "ignored"}],
+        False,
+        _raw_responses_body={"model": "client-model", "input": "hi", "stream": False},
+    )
+
+    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["auto_search"] is True
 
 
 def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
@@ -239,7 +364,7 @@ def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
     assert payload["reasoning"] == {"effort": "medium"}
     assert payload["tool_choice"] == "auto"
     assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
-    assert payload["prompt_cache_key"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
+    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
     assert payload["parallel_tool_calls"] is True
 
 
@@ -253,9 +378,10 @@ def test_claude_code_preset_body_defaults_are_added_for_anthropic_conversion():
         False,
     )
 
-    assert payload["thinking"] == {"type": "disabled"}
-    assert payload["max_tokens"] == 64
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["max_tokens"] == 64000
     assert payload["stop_sequences"] == ["</block>"]
+    assert payload["context_management"] == {"edits": []}
     assert "session_id" in payload["metadata"]["user_id"]
 
 

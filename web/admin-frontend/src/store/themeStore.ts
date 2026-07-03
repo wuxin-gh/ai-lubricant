@@ -12,6 +12,7 @@ const VALID_THEMES: ThemeValue[] = ['midnight', 'slate', 'emerald', 'light']
 
 function applyTheme(theme: ThemeValue): void {
   document.body.className = 'theme-' + theme
+  document.body.classList.toggle('light', theme === 'light')
 }
 
 export const useThemeStore = create<ThemeState>()(

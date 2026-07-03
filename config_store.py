@@ -158,6 +158,13 @@ class PostgresConfigStore:
             self._providers_cache[name] = data
         return data
 
+    async def read_provider_base_async(self, name: str) -> dict:
+        """只读渠道基础配置，不查账号表，供基础配置接口使用。"""
+        data = await PostgresClient.get_provider_base_config(name)
+        if data is None:
+            raise FileNotFoundError(f"provider '{name}' 不存在")
+        return data
+
     async def write_provider_async(self, name: str, data: dict) -> None:
         await PostgresClient.set_provider_config(name, data)
         if self._providers_cache is not None:
@@ -326,6 +333,9 @@ class RedisConfigCache:
         data = await self.store.read_provider_async(name)
         await self.set_provider_cache(name, data)
         return data
+
+    async def read_provider_base_async(self, name: str) -> dict:
+        return await self.store.read_provider_base_async(name)
 
     def write_provider(self, name: str, data: dict) -> None:
         self.store.write_provider(name, data)

@@ -24,6 +24,24 @@ class TabbitProvider(BaseProvider):
     BASE_URL = "https://web.tabbit-ai.com"
     PROVIDER_NAME = "tabbit"
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        return {
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "Tabbit AI",
+            "add_methods": ["manual_form"],
+            "fields": [
+                {"key": "client_id", "label": "client_id", "type": "text", "section": "Tabbit Token", "placeholder": "留空使用默认 client_id"},
+                {"key": "client_secret", "label": "client_secret", "type": "password", "secret": True, "section": "Tabbit Token", "placeholder": "留空使用默认 client_secret"},
+                {"key": "refresh_token", "label": "refresh_token", "type": "password", "secret": True, "section": "Tabbit Token", "help_text": "refresh_token 会持久化并用于刷新 access_token。"},
+                {"key": "access_token", "label": "access_token", "type": "password", "secret": True, "section": "Tabbit Token", "readonly": False},
+                {"key": "access_token_expires_at", "label": "Token 过期时间", "type": "datetime", "readonly": True, "section": "Tabbit Token"},
+            ],
+            "auth_start": {"enabled": False},
+            "add_guidance": "登录 Tabbit 后从浏览器开发者工具的网络请求中找到 /proxy/v0/oauth/token，复制 refresh_token；client_id/client_secret 可留空使用默认值。",
+            "metadata_badges": ["user_id"],
+        }
+
     def __init__(self, username: str = "", password: str = "", proxy: str = None,
                  client_id: str = "", client_secret: str = "", refresh_token: str = "",
                  **kwargs):
@@ -52,6 +70,23 @@ class TabbitProvider(BaseProvider):
             if await self.check_auth():
                 return True
         return await self._login()
+
+    async def refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
+        if account.get("client_id"):
+            self.client_id = account["client_id"]
+        if account.get("client_secret"):
+            self.client_secret = account["client_secret"]
+        if account.get("refresh_token"):
+            self.refresh_token = account["refresh_token"]
+        ok = await self._login()
+        if not ok:
+            raise HTTPException(status_code=401, detail="Tabbit token 刷新失败")
+        return {
+            "access_token": self.access_token,
+            "expires_at": self._access_token_expires_at,
+            "refresh_token": self.refresh_token,
+            "user_id": self._user_id,
+        }
 
     async def _load_auth_from_db(self) -> bool:
         try:

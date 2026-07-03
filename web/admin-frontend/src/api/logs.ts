@@ -14,6 +14,8 @@ export interface RequestLogQuery {
   success?: boolean;
   status?: string;
   stream?: boolean;
+  client_type?: string;
+  session_id?: string;
   start_time?: number;
   end_time?: number;
   limit?: number;

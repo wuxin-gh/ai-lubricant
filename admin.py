@@ -3,8 +3,8 @@ import asyncio
 import hashlib
 import inspect
 import json
-import logging
 import os
+import random
 import re
 import secrets
 import time
@@ -12,34 +12,42 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from functools import wraps
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Header, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from loguru import logger
 
 import config
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, validate_cooldown_policy, validate_freeze_policy
-from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider
+from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, AtomcodeProvider, TabbitProvider, QoderProvider, CopilotProvider, CodexProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider
+from providers.atomcode import default_atomcode_config
+from providers.codex import default_codex_config
+from providers.copilot import default_copilot_config
+from providers.codebuddy import CodeBuddyProvider, default_codebuddy_config
 from providers.cloudflare import CloudflareProvider
 from providers.hhhl import default_hhhl_config
+from providers.mimocode_free import default_mimocode_free_config, MimoCodeFreeProvider
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
-from usage_utils import normalize_usage
+from usage_utils import merge_usage, normalize_usage
 from relay_admin import RelayAccountClient, build_relay_client
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin")
 
 # admin 登录 session 使用 Redis 缓存，key: admin:session:{token}
 ADMIN_SESSION_PREFIX = "admin:session"
 ADMIN_SESSION_TTL = 86400 * 7  # 7 天
+ACCOUNT_AUTH_STATE_PREFIX = "admin:account-auth"
+ACCOUNT_AUTH_STATE_TTL = 900
 _admin_sessions_mem: dict[str, dict] = {}
+_account_auth_states_mem: dict[str, dict] = {}
 
 
 def _get_redis():
@@ -80,6 +88,331 @@ async def _del_admin_session(token: str):
     if redis is not None:
         key = f"{ADMIN_SESSION_PREFIX}:{token}"
         await redis.delete(key)
+
+
+async def _set_account_auth_state(state: str, data: dict):
+    # 若调用方已带 expires_at（device_code 授权任务），沿用它，使 TTL 不被每次轮询刷新；
+    # 否则按默认 TTL 计算一个新的过期点（callback 型授权）。
+    data = data or {}
+    expires_at = float(data.get("expires_at") or 0) or (time.time() + ACCOUNT_AUTH_STATE_TTL)
+    payload = {**data, "expires_at": expires_at}
+    _account_auth_states_mem[state] = payload
+    redis = _get_redis()
+    if redis is not None:
+        ttl = max(int(expires_at - time.time()), 1)
+        key = f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}"
+        await redis.set(key, json.dumps(payload, ensure_ascii=False), ex=ttl)
+
+
+async def _get_account_auth_state(state: str) -> dict | None:
+    redis = _get_redis()
+    if redis is not None:
+        key = f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}"
+        raw = await redis.get(key)
+        if raw:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict) and time.time() < float(payload.get("expires_at") or 0):
+                return payload
+    payload = _account_auth_states_mem.get(state)
+    if payload and time.time() < float(payload.get("expires_at") or 0):
+        return payload
+    _account_auth_states_mem.pop(state, None)
+    return None
+
+
+async def _del_account_auth_state(state: str):
+    _account_auth_states_mem.pop(state, None)
+    redis = _get_redis()
+    if redis is not None:
+        await redis.delete(f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}")
+
+
+_AUTH_SECRET_KEYS = {
+    "refresh_token", "access_token", "github_token", "copilot_token",
+    "password", "id_token", "user_info",
+}
+
+
+def _mask_auth_dict(data: dict) -> dict:
+    """脱敏授权字典：secret 字段只保留首尾各 4 位，其余打码。供日志使用。"""
+    if not isinstance(data, dict):
+        return {}
+    out: dict = {}
+    for k, v in data.items():
+        if k in _AUTH_SECRET_KEYS and isinstance(v, str) and v:
+            out[k] = (v[:4] + "****" + v[-4:]) if len(v) > 8 else "****"
+        elif isinstance(v, dict):
+            out[k] = _mask_auth_dict(v)
+        else:
+            out[k] = v
+    return out
+
+
+# ==================== Device Code 授权中央扫描器 ====================
+# 单一常驻 task，轮询所有 device_code 类型的授权任务（Redis 为唯一事实源）。
+# 重启后从 Redis 恢复 pending 任务继续轮询；TTL 过期 = 自动取消。
+
+_auth_scanner_task: "asyncio.Task | None" = None
+# 扫描器复用的 provider 实例（按渠道名缓存，poll_device_flow 只读 proxy/user_agent）
+_auth_scanner_instances: dict[str, Any] = {}
+
+
+async def _list_pending_device_code_tasks() -> list[tuple[str, dict]]:
+    """枚举所有 status=pending 的 device_code 授权任务 → [(state, record)]。
+
+    Redis 模式：SCAN admin:account-auth:* 逐个 GET。
+    内存回退：遍历 _account_auth_states_mem。
+    """
+    now = time.time()
+    out: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    redis = _get_redis()
+    if redis is not None:
+        try:
+            async for raw_key in redis.scan_iter(match=f"{ACCOUNT_AUTH_STATE_PREFIX}:*"):
+                key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
+                state = key.rsplit(":", 1)[-1]
+                if state in seen:
+                    continue
+                seen.add(state)
+                record = await _get_account_auth_state(state)
+                if record and record.get("task_type") == "device_code" and record.get("status") == "pending":
+                    out.append((state, record))
+        except Exception as e:
+            logger.error(f"[auth-scanner] scan redis failed: {e}")
+    # 内存兜底（Redis 不可用，或部分只在内存里）
+    for state, record in list(_account_auth_states_mem.items()):
+        if state in seen:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("task_type") != "device_code" or record.get("status") != "pending":
+            continue
+        if now >= float(record.get("expires_at") or 0):
+            continue
+        out.append((state, record))
+    return out
+
+
+def _build_scanner_instance(provider_name: str, cfg: dict):
+    """构造（或复用）用于轮询的 provider 实例。poll_device_flow 只读 proxy/user_agent。"""
+    inst = _auth_scanner_instances.get(provider_name)
+    if inst is not None:
+        return inst
+    provider_class = _get_provider_class(provider_name, cfg)
+    extra = _provider_extra(provider_name, cfg)
+    proxy = _resolve_account_proxy({"proxy": cfg.get("proxy")}) if cfg.get("proxy") else None
+    inst = provider_class(username="", password="", proxy=proxy, **extra)
+    _auth_scanner_instances[provider_name] = inst
+    return inst
+
+
+async def _poll_one_auth_task(state: str, record: dict):
+    """对单个 device_code 任务执行一次轮询，结果写回 state_data。"""
+    provider_name = record.get("provider", "")
+    poll_params = record.get("poll_params") or {}
+    now = time.time()
+
+    # 过期检查（双保险，TTL 也会删 key）
+    if now >= float(record.get("expires_at") or 0):
+        record["status"] = "expired"
+        await _set_account_auth_state(state, record)
+        _auth_scanner_instances.pop(provider_name, None)
+        logger.info(f"[auth-scanner] task expired provider={provider_name} state={state}")
+        return
+
+    try:
+        cfg = await _read_provider_config(provider_name)
+        inst = _build_scanner_instance(provider_name, cfg)
+        result = await asyncio.wait_for(inst.poll_device_flow(poll_params), timeout=30)
+    except asyncio.TimeoutError:
+        logger.warning(f"[auth-scanner] poll timeout provider={provider_name} state={state}")
+        record["next_poll_at"] = now + max(int(record.get("interval") or 5), 1)
+        await _set_account_auth_state(state, record)
+        return
+    except Exception as e:
+        logger.error(f"[auth-scanner] poll error provider={provider_name} state={state}: {e}")
+        record["next_poll_at"] = now + max(int(record.get("interval") or 5), 1)
+        await _set_account_auth_state(state, record)
+        return
+
+    status = (result or {}).get("status", "pending")
+    if status == "pending":
+        record["next_poll_at"] = now + max(int(record.get("interval") or 5), 1)
+        await _set_account_auth_state(state, record)
+        return
+
+    if status == "authorized":
+        record["status"] = "authorized"
+        record["account_data"] = result.get("account_data") or {}
+        await _set_account_auth_state(state, record)
+        logger.info(
+            f"[auth-scanner] task authorized provider={provider_name} state={state} "
+            f"account_data={_mask_auth_dict(record['account_data'])}"
+        )
+    else:  # expired / error
+        record["status"] = status
+        record["error"] = result.get("error", "")
+        await _set_account_auth_state(state, record)
+        logger.info(f"[auth-scanner] task {status} provider={provider_name} state={state} error={record.get('error')!r}")
+    _auth_scanner_instances.pop(provider_name, None)
+
+
+async def _auth_scanner_loop():
+    """常驻扫描循环：每秒检查到期的 device_code 任务并轮询。"""
+    logger.info("[auth-scanner] loop started")
+    while True:
+        try:
+            await asyncio.sleep(1)
+            now = time.time()
+            tasks = await _list_pending_device_code_tasks()
+            due = [(s, r) for s, r in tasks if now >= float(r.get("next_poll_at") or 0)]
+            if due:
+                await asyncio.gather(*[_poll_one_auth_task(s, r) for s, r in due], return_exceptions=True)
+        except asyncio.CancelledError:
+            logger.info("[auth-scanner] loop cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"[auth-scanner] loop error: {e}")
+            await asyncio.sleep(5)
+
+
+async def start_auth_scanner():
+    """启动 device_code 授权中央扫描器（lifespan 调用）。"""
+    global _auth_scanner_task
+    if _auth_scanner_task and not _auth_scanner_task.done():
+        return
+    _auth_scanner_task = asyncio.create_task(_auth_scanner_loop())
+
+
+async def stop_auth_scanner():
+    """停止扫描器（lifespan 调用）。"""
+    global _auth_scanner_task
+    if _auth_scanner_task and not _auth_scanner_task.done():
+        _auth_scanner_task.cancel()
+        try:
+            await _auth_scanner_task
+        except asyncio.CancelledError:
+            pass
+    _auth_scanner_task = None
+    _auth_scanner_instances.clear()
+
+
+# ==================== atomcode 每日定时刷新 ====================
+# 每天本地 10:00 对所有 atomcode 渠道的账号调 refresh_account_auth，
+# 主动刷新 access_token 并写回配置。检查登录态（不刷新）由 check_auth 在
+# 健康检测/定期 check_account 中完成，与本定时刷新职责分离。
+_atomcode_daily_task: asyncio.Task | None = None
+
+
+def _seconds_until_next_10am() -> float:
+    """距下一个本地 10:00 的秒数。"""
+    now = datetime.now()
+    target = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    if now >= target:
+        # 今天 10:00 已过，算到明天 10:00
+        import calendar
+        from datetime import timedelta
+        target = target + timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+async def _refresh_one_atomcode_account(name: str, cfg: dict, account: dict, index: int) -> bool:
+    """刷新单个 atomcode 账号 token 并写回配置 + reload 池。成功返回 True。"""
+    username = account.get("username") or ""
+    try:
+        provider_class = _get_provider_class(name, cfg)
+        if provider_class is not AtomcodeProvider:
+            return False
+        pool = ModelClientPool.get_provider_pool(name)
+        provider = None
+        if pool:
+            for client in pool.clients:
+                if client.username == username:
+                    provider = client.provider
+                    break
+        if provider is None:
+            runtime_acc = dict(account)
+            runtime_acc["proxy"] = _resolve_account_proxy(account)
+            extra = _provider_extra(name, cfg)
+            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+            provider = provider_class(
+                username=runtime_acc.get("username", username),
+                password=runtime_acc.get("password", ""),
+                proxy=runtime_acc.get("proxy"),
+                **extra,
+            )
+        updates = await provider.refresh_account_auth(dict(account), cfg)
+        if not isinstance(updates, dict):
+            logger.warning(f"[atomcode-daily] {name}/{username} refresh returned non-dict")
+            return False
+        merged = dict(account)
+        merged.update({k: v for k, v in updates.items() if v is not None})
+        merged = _normalize_account_proxy_ref(merged, _read_proxies())
+        cfg.setdefault("accounts", [])[index] = merged
+        _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
+        logger.info(f"[atomcode-daily] {name}/{username} token 刷新成功")
+        return True
+    except Exception as e:
+        logger.error(f"[atomcode-daily] {name}/{username} token 刷新失败: {e}")
+        return False
+
+
+async def _atomcode_daily_refresh_loop():
+    logger.info("[atomcode-daily] 定时刷新任务启动")
+    while True:
+        try:
+            await asyncio.sleep(_seconds_until_next_10am())
+        except asyncio.CancelledError:
+            break
+        try:
+            providers = await config.Config.get_providers()
+            for name in list(providers.keys()):
+                try:
+                    cfg = await _read_provider_config(name)
+                except Exception:
+                    continue
+                if _get_provider_class(name, cfg) is not AtomcodeProvider:
+                    continue
+                accounts = cfg.get("accounts", []) or []
+                changed = False
+                for idx, acc in enumerate(accounts):
+                    if not isinstance(acc, dict) or acc.get("switch") is False:
+                        continue
+                    ok = await _refresh_one_atomcode_account(name, cfg, acc, idx)
+                    if ok:
+                        changed = True
+                if changed:
+                    try:
+                        await _write_provider_config(name, cfg)
+                    except Exception as e:
+                        logger.error(f"[atomcode-daily] {name} 写回配置失败: {e}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"[atomcode-daily] loop error: {e}")
+
+
+async def start_atomcode_daily_refresh():
+    global _atomcode_daily_task
+    if _atomcode_daily_task and not _atomcode_daily_task.done():
+        return
+    _atomcode_daily_task = asyncio.create_task(_atomcode_daily_refresh_loop())
+
+
+async def stop_atomcode_daily_refresh():
+    global _atomcode_daily_task
+    if _atomcode_daily_task and not _atomcode_daily_task.done():
+        _atomcode_daily_task.cancel()
+        try:
+            await _atomcode_daily_task
+        except asyncio.CancelledError:
+            pass
+    _atomcode_daily_task = None
 
 
 def _admin_stream_payloads(chunk) -> list[dict]:
@@ -139,7 +472,7 @@ def _admin_validate_upstream_usage_payload(payload) -> None:
         if usage is None:
             continue
         normalized = normalize_usage(usage)
-        if normalized["completion_tokens"] <= 0:
+        if normalized["completion_tokens"] <= 0 and not _has_first_token_content(data):
             raise HTTPException(status_code=502, detail=UPSTREAM_ZERO_COMPLETION_MESSAGE)
 
 
@@ -329,7 +662,132 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
-        }
+        },
+        "copilot": default_copilot_config(),
+        "codex": default_codex_config(),
+        "atomcode": default_atomcode_config(),
+        "codebuddy": default_codebuddy_config(),
+        "mimocode-free": default_mimocode_free_config(),
+        "qwen": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "通义千问",
+            "protocol": "openai",
+            "base_url": "https://chat.qwen.ai",
+            "chat_path": "/api/v2/chat/completions",
+            "models_path": "/api/models",
+            "supports_stream": True,
+            "auto_update_models": True,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "xiaomi": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "小米 AI",
+            "protocol": "openai",
+            "base_url": "https://aistudio.xiaomimimo.com",
+            "chat_path": "/open-apis/bot/chat",
+            "models_path": "/open-apis/bot/config",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "eaichat": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "中国电信 EAI",
+            "protocol": "openai",
+            "base_url": "https://eaichat.ctyun.cn",
+            "chat_path": "/ai/portal/v3/openai/chat/completions",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "jiekou": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Jiekou AI",
+            "protocol": "openai",
+            "base_url": "https://jiekou.ai",
+            "chat_path": "/api/free-trial/chat",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "zenmux": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Zenmux AI",
+            "protocol": "openai",
+            "base_url": "https://zenmux.ai",
+            "chat_path": "/api/v1/chat/completions",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "puter": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Puter AI",
+            "protocol": "openai",
+            "base_url": "https://api.puter.com",
+            "chat_path": "/drivers/call",
+            "models_path": "/puterai/chat/models/details",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "gemini": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Google Gemini",
+            "protocol": "gemini",
+            "base_url": "",
+            "chat_path": "",
+            "models_path": "",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
+        "tabbit": {
+            "enabled": True,
+            "type": "builtin",
+            "remark": "Tabbit AI",
+            "protocol": "openai",
+            "base_url": "https://web.tabbit-ai.com",
+            "chat_path": "/api/v1/chat/completion",
+            "models_path": "/proxy/v1/model_config/models",
+            "supports_stream": True,
+            "auto_update_models": False,
+            "timeout": 600,
+            "client_preset": "none",
+            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
+            "accounts": [],
+        },
     }
     cfg = defaults.get(name)
     return dict(cfg) if cfg else None
@@ -501,6 +959,22 @@ async def _read_provider_config(name: str) -> dict:
     builtin_cfg = _builtin_provider_default_config(name)
     try:
         stored_cfg = await CONFIG_STORE.read_provider_async(name)
+        if stored_cfg is not None:
+            if builtin_cfg is not None:
+                merged = dict(builtin_cfg)
+                merged.update(stored_cfg)
+                return merged
+            return stored_cfg
+    except (FileNotFoundError, AttributeError):
+        pass
+    raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+
+
+async def _read_provider_base_config(name: str) -> dict:
+    """只读渠道基础配置（不含 accounts），供基础配置接口使用。"""
+    builtin_cfg = _builtin_provider_default_config(name)
+    try:
+        stored_cfg = await CONFIG_STORE.read_provider_base_async(name)
         if stored_cfg is not None:
             if builtin_cfg is not None:
                 merged = dict(builtin_cfg)
@@ -831,6 +1305,25 @@ async def _load_provider_runtime(name: str, cfg: dict):
         await ModelClientPool.refresh_models()
 
 
+async def _ensure_provider_runtime(name: str, cfg: dict | None = None) -> bool:
+    """确保渠道运行池已加载。配置存在但池缺失时按配置重建池（兼容历史配置/热更新遗漏）。返回是否已就绪。"""
+    if ModelClientPool.get_provider_pool(name):
+        return True
+    try:
+        cfg = cfg or await _read_provider_config(name)
+    except HTTPException:
+        return False
+    await _load_provider_runtime(name, cfg)
+    return ModelClientPool.get_provider_pool(name) is not None
+
+
+
+async def _ensure_provider_runtime_loaded(name: str, cfg: dict | None = None):
+    if ModelClientPool.get_provider_pool(name):
+        return
+    await _load_provider_runtime(name, cfg or await _read_provider_config(name))
+
+
 def _get_provider_class(name: str, cfg: dict | None = None):
     """根据渠道名称或配置获取对应的 Provider 类"""
     mapping = {
@@ -838,6 +1331,20 @@ def _get_provider_class(name: str, cfg: dict | None = None):
         "hhhl": HhhlProvider,
         "cloudflare": CloudflareProvider,
         "edgeone-ai": EdgeOneAIProvider,
+        "qoder": QoderProvider,
+        "tabbit": TabbitProvider,
+        "copilot": CopilotProvider,
+        "codex": CodexProvider,
+        "atomcode": AtomcodeProvider,
+        "codebuddy": CodeBuddyProvider,
+        "mimocode-free": MimoCodeFreeProvider,
+        "qwen": QwenProvider,
+        "xiaomi": XiaomiProvider,
+        "eaichat": EaiChatProvider,
+        "jiekou": JiekouProvider,
+        "zenmux": ZenmuxProvider,
+        "puter": PuterProvider,
+        "gemini": GeminiProvider,
     }
     # 直接匹配名称
     cls = mapping.get(name)
@@ -922,7 +1429,6 @@ _PROVIDER_HOT_ATTRS = {
     "supports_tts": "supports_tts",
     "upstream_stream": "upstream_stream",
     "auto_update_models": "auto_update_models",
-    "minimal_model_params": "minimal_model_params",
     "timeout": "timeout_seconds",
     "client_preset": "client_preset",
     "remark": "channel_remark",
@@ -1068,23 +1574,24 @@ async def check_auth(token: str = Header(None, alias="Authorization")):
 
 
 # ==================== 页面 ====================
-
-_ADMIN_PAGE_FILE = Path(__file__).parent / "static" / "admin.html"
+# 旧的静态 admin.html 已废弃并移除；管理后台统一由 React SPA (web/admin-frontend/dist) 提供。
+# 此处仅保留 SPA 兜底，确保历史书签 / 子路径刷新仍能进入后台。
+_ADMIN_INDEX_FILE = Path(__file__).parent / "web" / "admin-frontend" / "dist" / "index.html"
 
 
 @router.get("")
 async def admin_page():
-    return FileResponse(_ADMIN_PAGE_FILE)
+    return FileResponse(_ADMIN_INDEX_FILE)
 
 
 @router.get("/page/{name}", include_in_schema=False)
 async def admin_static_page(name: str):
-    return FileResponse(_ADMIN_PAGE_FILE)
+    return FileResponse(_ADMIN_INDEX_FILE)
 
 
 @router.get("/provider/{name}", include_in_schema=False)
 async def admin_provider_page(name: str):
-    return FileResponse(_ADMIN_PAGE_FILE)
+    return FileResponse(_ADMIN_INDEX_FILE)
 
 
 # ==================== 主配置 ====================
@@ -1170,6 +1677,7 @@ async def get_thinking_global_config(token: str = Header(None, alias="Authorizat
         "thinking_global_enabled": config.Config.get_thinking_global_enabled(),
         "thinking_defaults": config.Config.get_thinking_defaults(),
         "reasoning_defaults": config.Config.get_reasoning_defaults(),
+        "simulated_client_defaults": config.Config.get_simulated_client_defaults(),
     }
 
 
@@ -1187,6 +1695,11 @@ async def update_thinking_global_config(data: dict, token: str = Header(None, al
         if not isinstance(enabled, bool):
             raise HTTPException(status_code=400, detail="thinking_global_enabled 必须是 boolean")
         config.Config.set_thinking_global_enabled(enabled)
+    if "simulated_client_defaults" in data:
+        sc = data["simulated_client_defaults"]
+        if not isinstance(sc, dict):
+            raise HTTPException(status_code=400, detail="simulated_client_defaults 必须是对象")
+        config.Config.set_simulated_client_defaults(sc)
     return {"ok": True}
 
 
@@ -1270,24 +1783,20 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
 @router.put("/config/main/data-retention")
 async def update_data_retention_config(
     log_days: int = 30,
-    keep_response_hours: Optional[int] = None,
     token: str = Header(None, alias="Authorization"),
 ):
     await _require_admin(token)
     if log_days < 1:
         raise HTTPException(status_code=400, detail="log_days 最小为 1")
-    if keep_response_hours is not None and keep_response_hours < 1:
-        raise HTTPException(status_code=400, detail="keep_response_hours 最小为 1")
     cfg = _read_json(CONFIG_FILE)
     retention = cfg.setdefault("data_retention", {})
     retention["log_days"] = log_days
-    if keep_response_hours is not None:
-        retention["keep_response_hours"] = keep_response_hours
+    # 响应体保留已下线，移除旧键避免残留策略生效
+    retention.pop("keep_response_hours", None)
     _write_json(CONFIG_FILE, cfg)
     return {
         "ok": True,
         "log_days": log_days,
-        "keep_response_hours": retention.get("keep_response_hours", log_days * 24),
     }
 
 
@@ -1890,6 +2399,7 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "provider_whitelist": whitelist,
             "provider_blacklist": blacklist,
             "backup_model_group": backup_name,
+            "response_model": (str(group.get("response_model")) if group.get("response_model") is not None else existing_group.get("response_model", "")).strip(),
             **scope,
         }
 
@@ -1974,7 +2484,6 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "timeout": cfg.get("timeout", 600),
         "health_check": cfg.get("health_check", {}),
         "client_preset": cfg.get("client_preset", "none"),
-        "minimal_model_params": cfg.get("minimal_model_params", False),
         "billing_mode": cfg.get("billing_mode", "token"),
         "balance": cfg.get("balance", {}),
         "models": _provider_models(name),
@@ -2044,29 +2553,67 @@ async def _get_account_model_cooldowns(provider_name: str, username: str) -> lis
 
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     pool = ModelClientPool.get_provider_pool(name)
-    accounts = []
-    provider_models = _provider_models(name)
-    model_tpm_limit = int(cfg.get("rate_limit", {}).get("tpm_per_model", 0) or 0)
-    model_tpm_usage = []
-    for model_id in provider_models:
-        redis_used = await RedisLimitBackend.sum_events(f"model:{model_id}:tokens", 60)
-        if redis_used is None:
-            now = time.time()
-            redis_used = sum(n for t, n in ModelClientPool._model_token_usages[model_id] if now - t < 60)
-        model_tpm_usage.append({
-            "model": model_id,
-            "used": int(redis_used or 0),
-            "limit": model_tpm_limit,
-        })
-
     clients = pool.clients if pool else []
+    client_by_username = {c.username: c for c in clients}
+    rate_limit = cfg.get("rate_limit", {}) or {}
+
     # 批量预取冷却状态（单次 SCAN + pipeline，替代逐账号 Redis 调用）
     model_cooldowns_map = await RedisLimitBackend.batch_get_provider_model_cooldowns(name)
     account_cooldowns_map = await RedisLimitBackend.batch_get_account_cooldowns(
-        name, [c.username for c in clients]
+        name, list(client_by_username.keys())
     )
 
-    for client in clients:
+    accounts = []
+    seen_usernames: set[str] = set()
+    proxies = _read_proxies()
+    proxy_url_by_ref: dict[str, str] = {}
+    for proxy in proxies:
+        proxy_url = (proxy.get("url") or "").strip()
+        for ref in (proxy.get("id"), proxy.get("name"), proxy.get("url")):
+            ref_value = (ref or "").strip()
+            if ref_value:
+                proxy_url_by_ref[ref_value] = proxy_url
+    for acc in cfg.get("accounts", []):
+        if not isinstance(acc, dict):
+            continue
+        username = (acc.get("username") or "").strip()
+        if not username or username in seen_usernames:
+            continue
+        seen_usernames.add(username)
+
+        account_info = dict(acc)
+        proxy_ref = (account_info.get("proxy_id") or account_info.get("proxy") or "").strip()
+        account_info["proxy_url"] = proxy_url_by_ref.get(proxy_ref, (account_info.get("proxy") or "").strip())
+        client = client_by_username.get(username)
+        if client is None:
+            account_info.update({
+                "username": username,
+                "switch": acc.get("switch") is not False,
+                "auth": False,
+                "auth_checked_at": None,
+                "auth_error": None,
+                "rpm_limit": acc.get("rpm_limit", rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0))),
+                "tpm_limit": acc.get("tpm_limit", rate_limit.get("tpm_per_account", 0)),
+                "concurrent_limit": acc.get("concurrent_limit", acc.get("concurrent_per_account", rate_limit.get("concurrent_per_account", 0))),
+                "concurrent_used": 0,
+                "rpm_used": 0,
+                "rpm_available": 0,
+                "tpm_used": 0,
+                "tpm_available": acc.get("tpm_limit", rate_limit.get("tpm_per_account", 0)),
+                "disabled": True,
+                "disable_reason": "账号开关已关闭" if acc.get("switch") is False else "账号未加载",
+                "priority": acc.get("priority", cfg.get("account_priority", 0)),
+                "weight": acc.get("weight", cfg.get("account_weight", 0)),
+                "cooldown": False,
+                "cooldown_reason": "",
+                "cooldown_remaining": 0,
+                "cooldown_until": 0,
+                "cooldown_scope": "none",
+                "model_cooldowns": [],
+            })
+            accounts.append(account_info)
+            continue
+
         now = time.time()
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
@@ -2092,33 +2639,8 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         else:
             cooldown_scope = "none"
 
-        quota_snapshot = {}
-        get_quota_snapshot = getattr(client.provider, "get_quota_snapshot", None)
-        if get_quota_snapshot:
-            quota_result = get_quota_snapshot()
-            quota_snapshot = await quota_result if inspect.isawaitable(quota_result) else quota_result
-        # 优先使用 WindowQuota.dimensions() 统一格式
-        if hasattr(client.provider, "quotas") and hasattr(client.provider.quotas, "dimensions"):
-            try:
-                dims = client.provider.quotas.dimensions()
-                if dims:
-                    quota_snapshot["_dimensions"] = [d.to_snapshot() for d in dims]
-            except Exception:
-                pass
-        dimensions = quota_snapshot.get("_dimensions") or quota_snapshot.get("dimensions") or []
-        daily_requests_remaining = quota_snapshot.get("daily_requests_remaining")
-        daily_requests_limit = quota_snapshot.get("daily_requests_limit")
-        model_daily_remaining = dict(quota_snapshot.get("model_daily_remaining") or {})
-        for dim in dimensions:
-            dim_name = dim.get("name")
-            if dim_name == "requests_daily":
-                daily_requests_remaining = dim.get("remaining")
-                daily_requests_limit = dim.get("limit")
-            elif isinstance(dim_name, str) and dim_name.startswith("requests_daily_model:"):
-                model_daily_remaining[dim_name.split(":", 1)[1]] = dim.get("remaining")
-
-        account_info = {
-            "username": client.username,
+        account_info.update({
+            "username": username,
             "switch": True,
             "auth": client.auth_ok,
             "auth_checked_at": client.auth_checked_at,
@@ -2141,66 +2663,59 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "cooldown_until": int(now + cooldown_remaining) if account_cooldown else 0,
             "cooldown_scope": cooldown_scope,
             "model_cooldowns": model_cooldowns,
-            "daily_requests_remaining": daily_requests_remaining,
-            "daily_requests_limit": daily_requests_limit,
-            "model_daily_remaining": model_daily_remaining,
-            "model_tpm_usage": model_tpm_usage,
-            "quota_source": quota_snapshot.get("quota_source"),
-            "quota_updated_at": quota_snapshot.get("quota_updated_at", 0),
-            "quota_redis_available": quota_snapshot.get("quota_redis_available"),
-            "_dimensions": dimensions,
-        }
+        })
 
         provider = client.provider
         if hasattr(provider, 'access_token') and hasattr(provider, '_access_token_expires_at'):
             account_info["has_access_token"] = bool(provider.access_token)
             account_info["token_expires_at"] = provider._access_token_expires_at
+        elif getattr(provider, 'access_token', None):
+            account_info["has_access_token"] = True
+        token_expires_at_ms = getattr(provider, 'access_token_expires_at_ms', None)
+        if token_expires_at_ms:
+            try:
+                account_info["token_expires_at"] = float(token_expires_at_ms) / 1000
+            except (TypeError, ValueError):
+                pass
         if hasattr(provider, 'cookies') and provider.cookies:
             account_info["has_cookies"] = True
 
         accounts.append(account_info)
-
-    pool_usernames = {a["username"] for a in accounts}
-    for acc in cfg.get("accounts", []):
-        if acc["username"] not in pool_usernames:
-            accounts.append({
-                "username": acc["username"],
-                "switch": False,
-                "auth": False,
-                "rpm_limit": cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0)),
-                "tpm_limit": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
-                "concurrent_limit": acc.get("concurrent_limit", acc.get("concurrent_per_account", cfg.get("rate_limit", {}).get("concurrent_per_account", 0))),
-                "concurrent_used": 0,
-                "rpm_used": 0,
-                "rpm_available": 0,
-                "tpm_used": 0,
-                "tpm_available": cfg.get("rate_limit", {}).get("tpm_per_account", 0),
-                "disabled": True,
-                "disable_reason": "账号开关已关闭",
-                "priority": acc.get("priority", cfg.get("account_priority", 0)),
-                "weight": acc.get("weight", cfg.get("account_weight", 0)),
-                "cooldown": False,
-                "cooldown_reason": "",
-                "cooldown_remaining": 0,
-                "cooldown_scope": "none",
-                "model_cooldowns": [],
-            })
     return accounts
 
 
-def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = None, model_cooldowns_all: dict | None = None) -> dict:
+def _provider_account_status_response(name: str, cooldowns_all: dict) -> dict:
+    cooldowns_all = cooldowns_all or {}
+    account_cooldowns = (cooldowns_all.get("accounts") or {}).get(name, {})
+    model_cooldowns = (cooldowns_all.get("models") or {}).get(name, {})
+    usernames = sorted(set(account_cooldowns.keys()) | set(model_cooldowns.keys()))
+    accounts = []
+    for username in usernames:
+        account_status = account_cooldowns.get(username)
+        model_statuses = model_cooldowns.get(username, []) or []
+        accounts.append({
+            "username": username,
+            "cooldown": True,
+            "cooldown_scope": "mixed" if account_status and model_statuses else ("account" if account_status else "model"),
+            "cooldown_reason": str((account_status or {}).get("reason") or ""),
+            "cooldown_remaining": int((account_status or {}).get("remaining") or 0),
+            "cooldown_until": int((account_status or {}).get("until") or 0),
+            "account_cooldown": account_status,
+            "model_cooldowns": model_statuses,
+        })
+    return {"ok": True, "provider": name, "accounts": accounts}
+
+
+def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = None, cooldowns_all: dict | None = None) -> dict:
     pool = ModelClientPool.get_provider_pool(name)
     clients = pool.clients if pool else []
     accounts_cfg = cfg.get("accounts", []) or []
     enabled_accounts = [a for a in accounts_cfg if a.get("switch") is not False]
-    now = time.time()
-    model_cooldowns_map = (model_cooldowns_all or {}).get(name, {})
-    cooldown_account_count = 0
-    for c in clients:
-        account_cooldown = now < getattr(c, "_cooldown_until", 0)
-        has_model_cooldown = bool(model_cooldowns_map.get(c.username))
-        if account_cooldown or has_model_cooldown:
-            cooldown_account_count += 1
+    cooldowns_all = cooldowns_all or {}
+    account_cooldowns_map = (cooldowns_all.get("accounts") or {}).get(name, {})
+    model_cooldowns_map = (cooldowns_all.get("models") or {}).get(name, {})
+    frozen_usernames = set(account_cooldowns_map.keys()) | set(model_cooldowns_map.keys())
+    cooldown_account_count = len(frozen_usernames)
     return {
         "id": name,
         "name": name,
@@ -2226,15 +2741,17 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
 async def list_providers(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     provider_configs = await config.Config.get_providers()
-    names = _provider_names(provider_configs)
+    # 仅返回已在 Postgres 持久化（即真正“已创建”）的渠道。
+    # 不要并入 ModelClientPool 运行时注册的内置渠道模板，否则未创建的渠道也会出现在列表中。
+    names = sorted((provider_configs or {}).keys())
     models_map = _build_provider_models_map()
-    # 全局只查两次 Redis：一次 SCAN 所有模型冷却，一次构建路由表
-    model_cooldowns_all = await RedisLimitBackend.batch_get_all_model_cooldowns()
+    # 一次 SCAN 拿到所有冻结 key（账号级 + 账号-模型级），冻结布尔以 key 存在性为准
+    cooldowns_all = await RedisLimitBackend.scan_all_cooldowns()
     results = [
         _provider_summary_response(
             name, provider_configs.get(name, {}),
             models=models_map.get(name, []),
-            model_cooldowns_all=model_cooldowns_all,
+            cooldowns_all=cooldowns_all,
         )
         for name in names
     ]
@@ -2245,8 +2762,6 @@ async def list_providers(token: str = Header(None, alias="Authorization")):
 async def delete_provider(name: str, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
-    if not _is_custom_provider_config(cfg):
-        raise HTTPException(status_code=400, detail="内置渠道不能删除，请改为禁用")
 
     main_cfg = await _read_json_async(CONFIG_FILE)
     old_data = {
@@ -2272,8 +2787,427 @@ async def delete_provider(name: str, token: str = Header(None, alias="Authorizat
 @router.get("/providers/{name}/base")
 async def get_provider_base_config(name: str, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = await _read_provider_config(name)
+    cfg = await _read_provider_base_config(name)
     return _provider_base_response(name, cfg)
+
+
+def _normalize_account_schema(name: str, cfg: dict, schema: dict | None) -> dict:
+    base = {
+        "provider_name": name,
+        "display_name": cfg.get("remark") or name,
+        "add_methods": ["manual_form"],
+        "fields": [],
+        "auth_start": {"enabled": False},
+        "add_guidance": "",
+        "metadata_badges": [],
+    }
+    if isinstance(schema, dict):
+        base.update(schema)
+    override = cfg.get("account_schema")
+    if isinstance(override, dict):
+        base.update(override)
+    base["provider_name"] = name
+    base["display_name"] = base.get("display_name") or cfg.get("remark") or name
+    if not isinstance(base.get("add_methods"), list):
+        base["add_methods"] = ["manual_form"]
+    base["add_methods"] = [str(m) for m in base.get("add_methods") or ["manual_form"] if m]
+    fields = []
+    for field in base.get("fields") or []:
+        if not isinstance(field, dict) or not field.get("key"):
+            continue
+        fields.append({
+            "type": "text",
+            "required": False,
+            "readonly": False,
+            "secret": False,
+            "span": 1,
+            **field,
+            "key": str(field.get("key")),
+            "label": str(field.get("label") or field.get("key")),
+        })
+    base["fields"] = fields
+    if not isinstance(base.get("auth_start"), dict):
+        base["auth_start"] = {"enabled": False}
+    if not isinstance(base.get("metadata_badges"), list):
+        base["metadata_badges"] = []
+    return base
+
+
+def _provider_account_schema(name: str, cfg: dict) -> dict:
+    provider_class = _get_provider_class(name, cfg)
+    schema = None
+    try:
+        schema_fn = getattr(provider_class, "account_schema", None)
+        if schema_fn:
+            schema = schema_fn()
+    except Exception as e:
+        logger.warning("获取渠道 %s 账号 schema 失败: %s", name, e)
+    return _normalize_account_schema(name, cfg, schema)
+
+
+def _account_auth_callback_html(ok: bool, message: str, provider_name: str, username: str = "") -> str:
+    payload = {"ok": ok, "provider": provider_name, "username": username, "message": message}
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    title = "授权成功" if ok else "授权失败"
+    color = "#16a34a" if ok else "#dc2626"
+    return f"""<!doctype html>
+<html lang=\"zh-CN\">
+<head><meta charset=\"utf-8\"><title>{title}</title></head>
+<body style=\"font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 32px; line-height: 1.6;\">
+  <h2 style=\"color: {color}; margin: 0 0 12px;\">{title}</h2>
+  <p id=\"message\" style=\"color: #475569;\"></p>
+  <p style=\"color: #94a3b8; font-size: 13px;\">此窗口将自动关闭，请回到管理后台查看账号状态。</p>
+  <script>
+    const payload = {payload_json};
+    document.getElementById('message').textContent = payload.message || '';
+    if (window.opener) {{
+      window.opener.postMessage({{ type: 'model-api-account-auth', ...payload }}, '*');
+    }}
+    if (payload.ok) {{ setTimeout(() => window.close(), 900); }}
+  </script>
+</body>
+</html>"""
+
+
+def _provider_account_auth_redirect_uri(request: Request, name: str) -> str:
+    try:
+        return str(request.url_for("account_auth_callback", name=name))
+    except Exception:
+        base = str(request.base_url).rstrip("/")
+        return f"{base}/admin/providers/{quote(name)}/accounts/auth/callback"
+
+
+def _account_from_auth_result(result: dict) -> dict:
+    account = result.get("account") if isinstance(result, dict) else None
+    if isinstance(account, dict):
+        return dict(account)
+    if isinstance(result, dict):
+        return dict(result)
+    return {}
+
+
+def _upsert_account_in_config(cfg: dict, incoming: dict) -> tuple[dict, dict | None]:
+    account = dict(incoming or {})
+    username = (
+        account.get("username")
+        or account.get("user_name")
+        or account.get("user_email")
+        or account.get("account_id")
+        or account.get("email")
+        or ""
+    ).strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="回调未返回账号用户名")
+    account["username"] = username
+    account.setdefault("switch", True)
+    account.setdefault("add_method", "callback")
+    accounts = cfg.setdefault("accounts", [])
+    old_account = None
+    for index, existing in enumerate(accounts):
+        if isinstance(existing, dict) and existing.get("username") == username:
+            old_account = dict(existing)
+            merged = dict(existing)
+            merged.update({k: v for k, v in account.items() if v is not None})
+            accounts[index] = merged
+            return merged, old_account
+    accounts.append(account)
+    return account, None
+
+
+@router.get("/providers/{name}/account-schema")
+async def get_provider_account_schema(name: str, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    return _provider_account_schema(name, cfg)
+
+
+@router.post("/providers/{name}/accounts/auth/start")
+async def start_provider_account_auth(name: str, data: dict, request: Request, token: str = Header(None, alias="Authorization")):
+    """启动账号授权（callback / device-code 统一入口）。
+
+    callback 型：依赖 callback 端点写 completed，无轮询。
+    device_code 型：调用 provider.begin_device_flow() 拿 poll_params，存进 state_data
+                   交给中央扫描器 _auth_scanner_loop 轮询。
+    """
+    admin_token = await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    provider_class = _get_provider_class(name, cfg)
+    account = data.get("account") if isinstance(data.get("account"), dict) else data
+    account = dict(account or {})
+    state = secrets.token_urlsafe(32)
+    redirect_uri = _provider_account_auth_redirect_uri(request, name)
+    state_data = {
+        "provider": name,
+        "account": account,
+        "admin": admin_token[:16],
+        "created_at": time.time(),
+        "redirect_uri": redirect_uri,
+    }
+    await _set_account_auth_state(state, state_data)
+    try:
+        try:
+            result = await provider_class.build_account_auth_start(name, account, redirect_uri, state, cfg)
+            # callback 型：保持旧行为，不写入 task_type，扫描器会跳过
+        except HTTPException as e:
+            begin_device_flow = getattr(provider_class, "begin_device_flow", None)
+            if e.status_code != 501 or not begin_device_flow:
+                raise
+            runtime_acc = dict(account)
+            runtime_acc.setdefault("username", account.get("username") or f"{name}-auth")
+            runtime_acc["proxy"] = _resolve_account_proxy(runtime_acc)
+            extra = _provider_extra(name, cfg)
+            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+            provider = provider_class(
+                username=runtime_acc.get("username"),
+                password=runtime_acc.get("password", ""),
+                proxy=runtime_acc.get("proxy"),
+                **extra,
+            )
+            result = await begin_device_flow.__func__(provider) if isinstance(begin_device_flow, classmethod) else await provider.begin_device_flow()
+            if not isinstance(result, dict):
+                raise HTTPException(status_code=500, detail="provider.begin_device_flow 返回格式错误")
+            if result.get("task_type") != "device_code":
+                raise HTTPException(status_code=500, detail="provider.begin_device_flow 未声明 task_type=device_code")
+
+            # 把 device_code 授权进度写进 state_data，中央扫描器从此读取
+            now = time.time()
+            interval = max(int(result.get("interval") or 5), 1)
+            expires_in = int(result.get("expires_in") or 900)
+            state_data.update({
+                "task_type": "device_code",
+                "status": "pending",
+                "interval": interval,
+                "poll_params": result.get("poll_params") or {},
+                "next_poll_at": now + interval,  # 第一次 tick 就开始轮询
+                "expires_at": now + expires_in,
+                "user_code": result.get("user_code", ""),
+                "verification_uri": result.get("verification_uri", ""),
+            })
+            await _set_account_auth_state(state, state_data)
+
+            auth_url = result.get("auth_url") or result.get("verification_uri") or result.get("login_url")
+            if auth_url:
+                result.setdefault("auth_url", auth_url)
+            result.setdefault("mode", "device_code")
+            result.setdefault("poll_status", True)
+            result.setdefault("poll_interval", interval)
+            # provider 内部 state（broker state）与后端管理态 state 是两个东西，前端不要混
+            if "state" in result:
+                result["provider_state"] = result.pop("state")
+            logger.info(
+                f"[admin] auth/start device_code provider={name} state={state} "
+                f"interval={interval}s expires_in={expires_in}s user_code={state_data['user_code']!r}"
+            )
+    except HTTPException as e:
+        await _del_account_auth_state(state)
+        logger.warning(
+            f"[admin] auth/start 失败 provider={name} status={e.status_code} detail={str(e.detail)[:300]}"
+        )
+        raise
+    except Exception as e:
+        await _del_account_auth_state(state)
+        import aiohttp as _aiohttp
+        logger.error(f"[admin] auth/start 未预期异常 provider={name}: {type(e).__name__}: {e}")
+        if isinstance(e, (_aiohttp.ClientError, _aiohttp.ClientConnectorError, _aiohttp.ClientConnectorDNSError)):
+            raise HTTPException(
+                status_code=502,
+                detail=f"无法连接授权服务（{name}）：{type(e).__name__}。请检查网络或为该渠道配置代理后重试。",
+            ) from e
+        raise
+    if not isinstance(result, dict):
+        await _del_account_auth_state(state)
+        raise HTTPException(status_code=500, detail="渠道授权入口返回格式错误")
+    return {"ok": True, "state": state, "redirect_uri": redirect_uri, **result}
+
+
+@router.get("/providers/{name}/accounts/auth/callback", name="account_auth_callback")
+async def account_auth_callback(name: str, request: Request):
+    params = dict(request.query_params)
+    state = (params.get("state") or "").strip()
+    if not state:
+        return HTMLResponse(_account_auth_callback_html(False, "缺少 state 参数", name), status_code=400)
+    state_data = await _get_account_auth_state(state)
+    if not state_data or state_data.get("provider") != name:
+        return HTMLResponse(_account_auth_callback_html(False, "授权状态已过期或不匹配，请重新发起授权", name), status_code=400)
+    try:
+        cfg = await _read_provider_config(name)
+        provider_class = _get_provider_class(name, cfg)
+        result = await provider_class.handle_account_auth_callback(name, params, state_data, cfg)
+        account = _account_from_auth_result(result)
+        account, old_account = _upsert_account_in_config(cfg, account)
+        account = _normalize_account_proxy_ref(account, _read_proxies())
+        # _normalize_account_proxy_ref 返回新 dict，写回最新列表。
+        for index, existing in enumerate(cfg.get("accounts", [])):
+            if isinstance(existing, dict) and existing.get("username") == account.get("username"):
+                cfg["accounts"][index] = account
+                break
+        await _write_provider_config(name, cfg)
+        _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
+        await _log_operation("", "account_auth_callback", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
+        await _del_account_auth_state(state)
+        message = "账号授权成功，已写入账号列表"
+        return HTMLResponse(_account_auth_callback_html(True, message, name, account.get("username") or ""))
+    except Exception as e:
+        detail = getattr(e, "detail", str(e))
+        status = getattr(e, "status_code", 500)
+        return HTMLResponse(_account_auth_callback_html(False, str(detail), name), status_code=status)
+
+
+@router.get("/providers/{name}/accounts/auth/status")
+async def get_provider_account_auth_status(name: str, state: str, token: str = Header(None, alias="Authorization")):
+    """查询账号授权状态（统一 callback 和 device-code）。
+
+    所有状态从 Redis/内存 state_data 读取，不再读 provider 类/实例属性。
+    404 = state 不存在（TTL 过期或被 cancel 删）= 前端应显示"已过期/取消"。
+    """
+    await _require_admin(token)
+    state_data = await _get_account_auth_state(state)
+    logger.info(
+        f"[admin] auth/status ENTER provider={name} state={state} "
+        f"state_found={state_data is not None} "
+        f"state_provider={(state_data or {}).get('provider')!r} "
+        f"task_type={(state_data or {}).get('task_type')!r} "
+        f"status={(state_data or {}).get('status')!r}"
+    )
+    if not state_data or state_data.get("provider") != name:
+        logger.warning(
+            f"[admin] auth/status 404 provider={name} state={state} "
+            f"reason={'missing' if not state_data else 'provider_mismatch'}"
+        )
+        raise HTTPException(status_code=404, detail="授权状态已过期或不存在")
+
+    task_status = state_data.get("status", "idle")
+    result: dict = {"status": task_status, "state": state}
+
+    # callback 型完成（由 account_auth_callback 端点写入 completed）
+    if state_data.get("completed"):
+        return {
+            "status": "completed",
+            "account": state_data.get("account"),
+            "message": state_data.get("message", "授权已完成"),
+        }
+
+    # device_code 型：读 state_data 里的进度
+    if state_data.get("task_type") == "device_code":
+        if task_status == "pending":
+            result["user_code"] = state_data.get("user_code", "")
+            result["verification_uri"] = state_data.get("verification_uri", "")
+            created_at = state_data.get("created_at") or state_data.get("next_poll_at") or time.time()
+            result["elapsed"] = int(time.time() - created_at)
+        elif task_status == "authorized":
+            # 扫描器已把 account_data 写进 state_data，在此落库写配置
+            account_data = dict(state_data.get("account_data") or {})
+            account_data.setdefault("username", account_data.get("user_name") or account_data.get("user_email") or account_data.get("account_id") or f"{name}-user")
+            account_data.setdefault("password", account_data.get("github_token") or account_data.get("refresh_token") or "")
+            account_data.setdefault("switch", True)
+            account_data.setdefault("add_method", "device_code")
+
+            logger.info(
+                f"[admin] auth/status AUTHORIZED provider={name} state={state} "
+                f"account_username={account_data.get('username')!r} "
+                f"account_data={_mask_auth_dict(account_data)}"
+            )
+
+            try:
+                cfg = await _read_provider_config(name)
+                account, old_account = _upsert_account_in_config(cfg, account_data)
+                account = _normalize_account_proxy_ref(account, _read_proxies())
+                for index, existing in enumerate(cfg.get("accounts", [])):
+                    if isinstance(existing, dict) and existing.get("username") == account.get("username"):
+                        cfg["accounts"][index] = account
+                        break
+                await _write_provider_config(name, cfg)
+                _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
+                await _log_operation("", "device_code_auth_complete", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
+                logger.info(f"[admin] auth/status 落库成功 provider={name} state={state} username={account.get('username')!r}")
+            except Exception as e:
+                logger.error(f"[admin] device-code auth 落库失败 provider={name} state={state}: {e}")
+                account = account_data
+
+            # 标记完成，清理 state
+            state_data["status"] = "completed"
+            state_data["completed"] = True
+            state_data["account"] = account
+            state_data["message"] = "设备码授权成功，已写入账号列表"
+            # 不再写 Redis（TTL 自然过期），只更新内存中的标记
+            _account_auth_states_mem[state] = state_data
+
+            result["status"] = "completed"
+            result["account"] = account
+            result["message"] = "设备码授权成功"
+        elif task_status == "error":
+            result["error"] = state_data.get("error", "授权失败")
+        elif task_status == "expired":
+            result["message"] = "授权已过期，请重新发起"
+
+    logger.info(
+        f"[admin] auth/status RETURN provider={name} state={state} "
+        f"result.status={result.get('status')} keys={list(result.keys())} "
+        f"result={_mask_auth_dict(result)}"
+    )
+    return result
+
+
+@router.post("/providers/{name}/accounts/auth/cancel")
+async def cancel_provider_account_auth(name: str, state: str, token: str = Header(None, alias="Authorization")):
+    """取消进行中的账号授权：删除 state（Redis + 内存）。
+
+    state 删除后扫描器自然不再轮询，前端下次查 /auth/status 得 404 = 已取消。
+    """
+    await _require_admin(token)
+    state_data = await _get_account_auth_state(state)
+    if state_data and state_data.get("provider") == name:
+        await _del_account_auth_state(state)
+        logger.info(f"[admin] auth/cancel provider={name} state={state} deleted")
+    return {"ok": True}
+
+
+@router.post("/providers/{name}/accounts/{username}/refresh-auth")
+async def refresh_provider_account_auth(name: str, username: str, token: str = Header(None, alias="Authorization")):
+    admin_token = await _require_admin(token)
+    cfg = await _read_provider_config(name)
+    accounts = cfg.get("accounts", [])
+    target_index = None
+    target = None
+    for index, account in enumerate(accounts):
+        if isinstance(account, dict) and account.get("username") == username:
+            target_index = index
+            target = account
+            break
+    if target_index is None or target is None:
+        raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
+
+    pool = ModelClientPool.get_provider_pool(name)
+    provider = None
+    if pool:
+        for client in pool.clients:
+            if client.username == username:
+                provider = client.provider
+                break
+    if provider is None:
+        provider_class = _get_provider_class(name, cfg)
+        runtime_acc = dict(target)
+        runtime_acc["proxy"] = _resolve_account_proxy(target)
+        extra = _provider_extra(name, cfg)
+        extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+        provider = provider_class(
+            username=runtime_acc.get("username", username),
+            password=runtime_acc.get("password", ""),
+            proxy=runtime_acc.get("proxy"),
+            **extra,
+        )
+
+    updates = await provider.refresh_account_auth(dict(target), cfg)
+    if not isinstance(updates, dict):
+        raise HTTPException(status_code=500, detail="刷新授权返回格式错误")
+    merged = dict(target)
+    merged.update({k: v for k, v in updates.items() if v is not None})
+    merged = _normalize_account_proxy_ref(merged, _read_proxies())
+    accounts[target_index] = merged
+    await _write_provider_config(name, cfg)
+    _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
+    await _log_operation(admin_token, "refresh_account_auth", "account", username, {"provider": name, "account": target}, {"provider": name, "account": merged})
+    return {"ok": True, "username": merged.get("username", username)}
 
 
 @router.get("/providers/{name}/accounts")
@@ -2289,6 +3223,14 @@ async def get_provider_duplicate_tokens(name: str, token: str = Header(None, ali
     cfg = await _read_provider_config(name)
     duplicates = _find_duplicate_account_tokens(cfg.get("accounts", []))
     return {"ok": True, "duplicates": duplicates}
+
+
+@router.get("/providers/{name}/accounts/status")
+async def get_provider_account_status(name: str, token: str = Header(None, alias="Authorization")):
+    """返回渠道下所有冻结账号状态（账号级 + 账号-模型级），冻结以 Redis key 存在性为准。"""
+    await _require_admin(token)
+    cooldowns_all = await RedisLimitBackend.scan_all_cooldowns()
+    return _provider_account_status_response(name, cooldowns_all)
 
 
 def _apply_policy_to_runtime(provider_name: str, policy: dict):
@@ -2338,9 +3280,7 @@ async def update_provider_limit_policy(name: str, data: dict, token: str = Heade
 @router.get("/config/providers/{name}")
 async def get_provider_raw_config(name: str, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    if not await _provider_config_exists(name):
-        raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
-    return await _read_provider_config(name)
+    return await _read_provider_base_config(name)
 
 
 def _custom_provider_config_from_payload(data: dict) -> dict:
@@ -2439,7 +3379,10 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         cfg = _custom_provider_config_from_payload(data)
 
     cfg["remark"] = cfg.get("remark") or remark or name
+    initial_models = data.get("models")
     await _write_provider_config(name, cfg)
+    if isinstance(initial_models, list):
+        await PostgresClient.bulk_replace_provider_models(name, initial_models)
     await _load_provider_runtime(name, cfg)
     await _log_operation(token, "create_provider", "provider", name, None, cfg)
     return {"ok": True, "name": name}
@@ -2468,7 +3411,7 @@ async def preview_custom_provider_upstream_models(data: dict, token: str = Heade
 _BUILTIN_PROVIDER_TYPES: dict[str, dict] = {
     "hhhl": {"remark": "HHHL", "description": "HHHL 社区渠道"},
     "kimi-ai": {"remark": "kimi-ai.chat", "description": "Kimi AI"},
-    "cloudflare": {"remark": "Cloudflare Workers AI", "description": "Cloudflare Workers AI"},
+    "cloudflare": {"remark": "Cloudflare Workers AI", "description": "Cloudflare Workers AI", "doc_url": ""},
     "edgeone-ai": {"remark": "EdgeOne AI", "description": "EdgeOne AI"},
     "mimocode-free": {"remark": "MiMoCode Free", "description": "MiMoCode Free (api.xiaomimimo.com)"},
     "copilot": {"remark": "GitHub Copilot", "description": "GitHub Copilot"},
@@ -2482,6 +3425,8 @@ _BUILTIN_PROVIDER_TYPES: dict[str, dict] = {
     "gemini": {"remark": "Google Gemini", "description": "Google Gemini (gemini_webapi)"},
     "tabbit": {"remark": "Tabbit AI", "description": "Tabbit AI"},
     "qoder": {"remark": "Qoder AI", "description": "Qoder AI (Gemini 协议, PAT 鉴权)"},
+    "atomcode": {"remark": "Atomcode (AtomGit)", "description": "Atomcode (AtomGit 网关, Anthropic 协议)"},
+    "codebuddy": {"remark": "CodeBuddy (Tencent)", "description": "腾讯 CodeBuddy Code (OpenAI 协议, Bearer + X-User-Id 鉴权)"},
 }
 
 
@@ -3258,6 +4203,8 @@ async def delete_provider_model_endpoint(name: str, upstream_model_id: str, auth
 async def refresh_provider_models(name: str, authorization: Optional[str] = Header(None)):
     """手动刷新模型列表"""
     await _require_admin(authorization)
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     upstream = await ModelClientPool.fetch_provider_upstream_models(name)
     await ModelClientPool.refresh_models()
     return {"ok": True, **upstream}
@@ -3267,6 +4214,8 @@ async def refresh_provider_models(name: str, authorization: Optional[str] = Head
 async def get_provider_upstream_models(name: str, authorization: Optional[str] = Header(None)):
     """获取渠道上游全量模型列表，用于管理白名单。"""
     await _require_admin(authorization)
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     return {"ok": True, **await ModelClientPool.fetch_provider_upstream_models(name)}
 
 
@@ -3274,6 +4223,8 @@ async def get_provider_upstream_models(name: str, authorization: Optional[str] =
 async def health_check_provider(name: str, authorization: Optional[str] = Header(None)):
     """手动检测渠道可用性"""
     await _require_admin(authorization)
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -3335,7 +4286,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         "remark", "price_remark", "protocol", "base_url", "chat_path", "models_path", "image_path", "video_path", "speech_path",
         "supports_image_generation", "supports_video_generation", "supports_tts",
         "account_priority", "account_weight", "upstream_stream", "auto_update_models",
-        "timeout", "health_check", "client_preset", "rate_limit", "minimal_model_params", "billing_mode", "balance"
+        "timeout", "health_check", "client_preset", "rate_limit", "billing_mode", "balance"
     ):
         if key in data:
             cfg[key] = data[key]
@@ -3369,7 +4320,11 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     cfg.setdefault("accounts", []).append(data)
     await _write_provider_config(name, cfg)
 
-    _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
+    if ModelClientPool.get_provider_pool(name):
+        _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
+    else:
+        # 渠道配置存在但运行池缺失（如历史配置、热更新遗漏）— 走完整加载
+        await _load_provider_runtime(name, cfg)
     await _log_operation(token, "add_account", "account", data.get("username"), None, {"provider": name, "account": data})
     return {"ok": True, "username": data.get("username")}
 
@@ -3379,14 +4334,35 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     data = _normalize_account_proxy_ref(data, _read_proxies())
+    secret_keys = {
+        "password",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "github_token",
+        "api_key",
+        "authorization",
+        "cookie",
+        "cookies",
+        "session",
+        "access_token_expires_at_ms",
+    }
     for i, acc in enumerate(cfg.get("accounts", [])):
         if acc.get("username") == username:
-            cfg["accounts"][i] = data
+            merged = dict(acc)
+            merged.update(data)
+            # 前端编辑账号时通常不会回传 password/token 等 secret 字段；
+            # 不能用表单数据整体替换账号，否则 OAuth/设备码授权得到的 token 会被清空。
+            for key in secret_keys:
+                if acc.get(key) not in (None, "") and data.get(key) in (None, ""):
+                    merged[key] = acc.get(key)
+            cfg["accounts"][i] = merged
             await _write_provider_config(name, cfg)
 
-            if data.get("username") != username:
+            if merged.get("username") != username:
                 _remove_account_from_pool(name, username)
-            _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
+            _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
 
@@ -3453,6 +4429,248 @@ def _format_admin_error(error) -> str:
     return _format_message(error)
 
 
+# 不同服务商在「超出上下文长度」时报错时的常见文本模式，统一抽出 (model max context length) -> intercept number
+_CONTEXT_LIMIT_PATTERNS = [
+    re.compile(r"(?:maximum |max\.? )?context length[^0-9]{0,40}?(\d{4,})\s*tokens?", re.I),
+    re.compile(r"max(?:imum)?[^0-9]{0,12}?(\d{4,})[^0-9]{0,4}?tokens?", re.I),
+    re.compile(r"(\d{4,})\s*tokens?[^0-9]{0,4}?limit", re.I),
+    re.compile(r"context[_\s-]*window[^0-9]{0,40}?(\d{4,})", re.I),
+    re.compile(r"(?:supports?|supports up to)\s+(\d{4,})\s+tokens?", re.I),
+    re.compile(r"(?:令牌|上下文|最大)[^\d]{0,18}?(\d{4,})", re.I),
+]
+
+
+# 降级探测目标 token 数枚举：超大探测未拿到上下文上限时，用「确定能处理」的绝对小尺寸验证模型连通性。
+# 不采用声称上下文的相对比例：声称值可能虚标，降级目的就是绕开虚标。
+_FALLBACK_SIZES: dict[str, int] = {
+    "4k": 4000,
+    "8k": 8000,
+    "16k": 16000,
+    "32k": 32000,
+}
+
+
+def _extract_context_limit(error_text) -> int | None:
+    """从上游错误文本中提取实际允许的最大 token 数；找不到返回 None。"""
+    text = _format_admin_error(error_text) if not isinstance(error_text, str) else str(error_text or "")
+    if not text:
+        return None
+    for pat in _CONTEXT_LIMIT_PATTERNS:
+        m = pat.search(text)
+        if m:
+            try:
+                value = int(m.group(1))
+            except (TypeError, ValueError):
+                continue
+            if value >= 1024:
+                return value
+    return None
+
+
+def _collect_text_parts(value, parts: list[str], max_parts: int = 80) -> None:
+    if len(parts) >= max_parts or value is None:
+        return
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) >= 20:
+            parts.append(text[:12000])
+        return
+    if isinstance(value, list):
+        for item in value:
+            _collect_text_parts(item, parts, max_parts)
+            if len(parts) >= max_parts:
+                break
+        return
+    if isinstance(value, dict):
+        for key in ("content", "text", "input", "prompt", "message"):
+            if key in value:
+                _collect_text_parts(value.get(key), parts, max_parts)
+        messages = value.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
+                if isinstance(message, dict):
+                    _collect_text_parts(message.get("content"), parts, max_parts)
+                    if len(parts) >= max_parts:
+                        break
+
+
+async def _build_context_probe_messages(target_tokens: int) -> list[dict]:
+    """用历史请求内容拼接自然的大消息，避免单行重复字符看起来像探测流量。"""
+    target_chars = max(12000, target_tokens * 2)
+    snippets: list[str] = []
+    if PostgresClient.pool:
+        async with PostgresClient.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT request_body FROM request_logs
+                WHERE request_body IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT 200
+                """
+            )
+        for row in rows:
+            body = row["request_body"]
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except Exception:
+                    pass
+            _collect_text_parts(body, snippets)
+            if sum(len(s) for s in snippets) >= target_chars:
+                break
+
+    if not snippets:
+        snippets = [
+            "请阅读下面的项目资料、接口记录、用户反馈和排查笔记，并在最后给出结构化总结。资料包含多段历史上下文，请不要忽略任何细节。",
+            "背景：系统需要在多个模型渠道之间做路由、日志追踪、错误归因、用量统计和管理端展示。下面是若干条历史请求、排查记录和配置说明的混合文本。",
+            "任务要求：逐段归纳关键事实，识别重复信息，保留所有数字、模型名、接口路径、错误码、时间、账号和渠道相关线索。",
+            "分析时请按模块拆分：渠道配置、模型映射、请求日志、用量统计、重试策略、前端交互、数据库字段、测试覆盖、风险点和后续建议。",
+        ]
+
+    chunks: list[str] = []
+    total = 0
+    i = 0
+    while total < target_chars:
+        src = snippets[i % len(snippets)]
+        block = f"资料片段 {i + 1}:\n{src}\n\n请结合前后文继续分析这一片段中的配置、模型、接口、错误和用量线索。"
+        chunks.append(block)
+        total += len(block)
+        i += 1
+
+    messages = [{"role": "system", "content": "你是一个严谨的技术分析助手，需要处理大量真实项目资料并给出准确总结。"}]
+    buffer: list[str] = []
+    buffer_len = 0
+    for block in chunks:
+        buffer.append(block)
+        buffer_len += len(block)
+        if buffer_len >= 16000:
+            messages.append({"role": "user", "content": "\n\n".join(buffer)})
+            buffer = []
+            buffer_len = 0
+    if buffer:
+        messages.append({"role": "user", "content": "\n\n".join(buffer)})
+    return messages
+
+
+async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallback_size: str):
+    """降级探测：用「确定能处理」的正常大小请求验证模型连通性。
+
+    超大探测未能解析出上下文上限时调用。max_tokens 固定 1024、非流式，
+    chat 循环正常结束即视为「模型能处理该大小」。返回降级结果字典与用于日志的
+    上下游快照。
+    """
+    fb_messages = await _build_context_probe_messages(target_tokens)
+    fb_request_body = {
+        "model": model_id,
+        "messages": fb_messages,
+        "max_tokens": 1024,
+        "stream": False,
+    }
+
+    fb_upstream_headers: dict = {}
+    fb_router_request_headers: dict = {}
+    fb_router_request_body: dict | None = None
+    fb_router_response_body = None
+
+    def _fb_resp_headers(headers):
+        fb_upstream_headers.clear()
+        if isinstance(headers, dict):
+            fb_upstream_headers.update(headers)
+
+    def _fb_req_headers(headers):
+        fb_router_request_headers.clear()
+        if isinstance(headers, dict):
+            sensitive = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
+            fb_router_request_headers.update({
+                str(k): "***" if any(p in str(k).lower() for p in sensitive) else str(v)
+                for k, v in headers.items()
+            })
+
+    def _fb_req_body(payload):
+        nonlocal fb_router_request_body
+        fb_router_request_body = payload
+
+    def _fb_resp_body(payload):
+        nonlocal fb_router_response_body
+        if fb_router_response_body is None:
+            fb_router_response_body = payload
+        elif isinstance(fb_router_response_body, list):
+            fb_router_response_body.append(payload)
+        else:
+            fb_router_response_body = [fb_router_response_body, payload]
+
+    fb_start = time.time()
+    fb_ok = False
+    fb_err = ""
+    fb_sample = ""
+    try:
+        async for chunk in client.provider.chat(
+            model_id, fb_messages, stream=False,
+            response_headers_callback=_fb_resp_headers,
+            router_request_headers_callback=_fb_req_headers,
+            router_request_body_callback=_fb_req_body,
+            router_response_body_callback=_fb_resp_body,
+        ):
+            if isinstance(chunk, dict):
+                # 提取少量返回文本作为成功佐证
+                if not fb_sample:
+                    fb_sample = _extract_sample_text(chunk)
+                fb_router_response_body = chunk
+            elif isinstance(chunk, str):
+                fb_err += chunk[:500]
+        # 循环正常结束：模型能处理该大小
+        fb_ok = True
+    except HTTPException as e:
+        fb_err = _format_admin_error(getattr(e, "detail", str(e)) or str(e))
+    except Exception as e:
+        fb_err = _format_admin_error(getattr(e, "message", str(e)) or str(e))
+
+    fb_duration = int((time.time() - fb_start) * 1000)
+    fallback: dict = {
+        "size": fallback_size,
+        "target_tokens": target_tokens,
+        "ok": fb_ok,
+        "duration_ms": fb_duration,
+    }
+    if fb_err:
+        fallback["error_message"] = fb_err
+    if fb_sample:
+        fallback["sample"] = fb_sample[:500]
+
+    log_snapshot = {
+        "request_body": fb_request_body,
+        "upstream_headers": dict(fb_upstream_headers) if fb_upstream_headers else None,
+        "router_request_headers": dict(fb_router_request_headers) if fb_router_request_headers else None,
+        "router_request_body": fb_router_request_body,
+        "router_response_body": fb_router_response_body,
+        "duration_ms": fb_duration,
+        "ok": fb_ok,
+        "error": fb_err if not fb_ok else "",
+    }
+    return fallback, log_snapshot
+
+
+def _extract_sample_text(chunk) -> str:
+    """从 chat 返回的 chunk 中提取少量文本用于成功佐证。"""
+    if isinstance(chunk, str):
+        return chunk[:500]
+    if isinstance(chunk, dict):
+        # 常见结构：choices[].delta.content / choices[].message.content / content
+        choices = chunk.get("choices")
+        if isinstance(choices, list):
+            for ch in choices:
+                if isinstance(ch, dict):
+                    msg = ch.get("message") or ch.get("delta")
+                    if isinstance(msg, dict):
+                        c = msg.get("content")
+                        if isinstance(c, str) and c.strip():
+                            return c[:500]
+        c = chunk.get("content")
+        if isinstance(c, str) and c.strip():
+            return c[:500]
+    return ""
+
+
 @router.post("/providers/{name}/accounts/test")
 async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -3461,7 +4679,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
     model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
-    model = ModelClientPool.resolve_upstream_id(name, model)
+    upstream_model_id = ModelClientPool.resolve_upstream_id(name, model)
     test_type = data.get("test_type", "health")
     results = []
     for c in pool.clients:
@@ -3481,6 +4699,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             "provider_name": name,
             "account_username": c.username,
             "model": model,
+            "actual_model": model,
             "endpoint": f"/admin/providers/{name}/accounts/test",
             "success": False,
             "status": "error",
@@ -3541,13 +4760,13 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     "router_request_body_callback": _router_request_body_callback,
                     "router_response_body_callback": _router_response_body_callback,
                 }
-                last_usage_payload = None
-                async for chunk in c.provider.chat(model, test_messages, stream=stream, **chat_kwargs):
+                accumulated_usage = {}
+                async for chunk in c.provider.chat(upstream_model_id, test_messages, stream=stream, **chat_kwargs):
                     if stream:
                         for data in _admin_stream_payloads(chunk):
                             usage = _admin_extract_usage_payload(data)
                             if usage is not None:
-                                last_usage_payload = chunk
+                                accumulated_usage = merge_usage(accumulated_usage, usage)
                     else:
                         _admin_validate_upstream_usage_payload(chunk)
                     upstream_model = _admin_extract_response_model(chunk)
@@ -3561,6 +4780,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                             chunks.append(str(chunk)[:500])
                             if len(chunks) >= 3:
                                 preview_full = True
+                        if _has_first_token_content(chunk):
+                            final_text += " "
                         if isinstance(chunk, str):
                             for line in chunk.split("\n"):
                                 if not line.startswith("data:"):
@@ -3573,7 +4794,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                                 except json.JSONDecodeError:
                                     continue
                                 if evt.get("usage"):
-                                    usage_info = evt["usage"]
+                                    usage_info = merge_usage(usage_info, evt["usage"])
                                 for choice in evt.get("choices", []) or []:
                                     delta = choice.get("delta") or {}
                                     if delta.get("content"):
@@ -3583,13 +4804,14 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                         chunks.append(str(chunk)[:500])
                         if isinstance(chunk, dict):
                             if chunk.get("usage"):
-                                usage_info = chunk["usage"]
+                                usage_info = merge_usage(usage_info, chunk["usage"])
                             for choice in chunk.get("choices", []) or []:
                                 msg = choice.get("message") or {}
                                 if msg.get("content"):
                                     final_text += msg["content"]
-                if stream and last_usage_payload is not None:
-                    _admin_validate_upstream_usage_payload(last_usage_payload)
+                if stream and accumulated_usage:
+                    if not final_text:
+                        raise HTTPException(status_code=502, detail=UPSTREAM_ZERO_COMPLETION_MESSAGE)
                 result = {"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000], "duration_ms": int((time.time() - start_time) * 1000)}
                 if usage_info:
                     result["usage"] = usage_info
@@ -3638,6 +4860,217 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             if first_token_ms is not None and "first_token_ms" not in log_data:
                 log_data["first_token_ms"] = first_token_ms
             await PostgresClient.insert_request_log(log_data)
+    return {"ok": True, "results": results}
+
+
+@router.post("/providers/{name}/accounts/detect-model")
+async def detect_provider_model(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """渠道实际模型探测。
+
+    入参只需渠道名 + 渠道模型 id（可选 username）。后端用该模型在 model_metadata
+    中查到的声称上下文长度 max_context_tokens 作为基准，构造一个略大于它的超大
+    消息体故意触发「上下文长度超限」错误，从报错文本中解析出实际支持的最大 token
+    数，再反查 model_metadata 中 context_length 与之接近的模型，推断底层真实模型。
+
+    若该模型在 metadata 中没有 max_context_tokens，则用一个兜底值（256000，覆盖
+    绝大多数模型）作为基准。
+    """
+    await _require_admin(token)
+    pool = ModelClientPool.get_provider_pool(name)
+    if not pool:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    if not pool.clients:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 无可用账号")
+
+    # username 为空时随机选一个账号，不是全部账号
+    username = (data.get("username") or "").strip()
+    if username:
+        usernames = [username]
+    else:
+        usernames = [random.choice(pool.clients).username]
+
+    upstream_model_id = (data.get("upstream_model_id") or data.get("model") or "").strip()
+    if not upstream_model_id:
+        raise HTTPException(status_code=400, detail="必须提供 upstream_model_id（渠道模型 id）")
+    stream = bool(data.get("stream", False))
+
+    # 降级探测大小（超大探测未拿到上限时用，验证模型连通性）。默认 8k。
+    fallback_size = (data.get("fallback_size") or "8k").strip().lower()
+    if fallback_size not in _FALLBACK_SIZES:
+        fallback_size = "8k"
+    fallback_tokens = _FALLBACK_SIZES[fallback_size]
+
+    # 1) 去模型数据库查这个模型声称的上下文长度
+    declared_limit = await PostgresClient.get_model_max_context_tokens(upstream_model_id)
+    # 兜底：metadata 没有记录时，用 256000（覆盖 200K 级模型）
+    base_limit = declared_limit if declared_limit and declared_limit > 0 else 256000
+    # 2) 探测目标 = 声称值 + 一个保证超限的 buffer（额外 50% 或至少 +64000）
+    probe_tokens = int(base_limit * 1.5) + 64000
+
+    # 3) 从历史请求数据库拼接自然的大消息体，避免单行重复字符像探测流量
+    probe_messages = await _build_context_probe_messages(probe_tokens)
+    probe_request_body = {
+        "model": upstream_model_id,
+        "messages": probe_messages,
+        "max_tokens": 64000,
+        "stream": stream,
+    }
+
+    results = []
+    for c in pool.clients:
+        if c.username not in usernames:
+            continue
+        start_time = time.time()
+        log_data = {
+            "request_id": f"req_{uuid.uuid4().hex[:12]}",
+            "api_key_name": "admin-detect-model",
+            "provider_name": name,
+            "account_username": c.username,
+            "model": upstream_model_id,
+            "actual_model": upstream_model_id,
+            "endpoint": f"/admin/providers/{name}/accounts/detect-model",
+            "success": False,
+            "status": "error",
+            "stream": stream,
+            "request_body": probe_request_body,
+        }
+        upstream_headers: dict = {}
+        upstream_request_headers: dict = {}
+        router_request_body: dict | None = None
+        router_response_body = None
+
+        def _response_headers_callback(headers):
+            upstream_headers.clear()
+            if isinstance(headers, dict):
+                upstream_headers.update(headers)
+            status = (headers or {}).get(":status") if isinstance(headers, dict) else None
+            if status:
+                log_data["upstream_status"] = str(status)
+
+        def _router_request_headers_callback(headers):
+            upstream_request_headers.clear()
+            if isinstance(headers, dict):
+                sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
+                upstream_request_headers.update({
+                    str(k): "***" if any(part in str(k).lower() for part in sensitive_parts) else str(v)
+                    for k, v in headers.items()
+                })
+
+        def _router_request_body_callback(payload):
+            nonlocal router_request_body
+            router_request_body = payload
+
+        def _router_response_body_callback(payload):
+            nonlocal router_response_body
+            if router_response_body is None:
+                router_response_body = []
+            if isinstance(router_response_body, list):
+                router_response_body.append(payload)
+            else:
+                router_response_body = [router_response_body, payload]
+
+        chat_kwargs = {
+            "response_headers_callback": _response_headers_callback,
+            "router_request_headers_callback": _router_request_headers_callback,
+            "router_request_body_callback": _router_request_body_callback,
+            "router_response_body_callback": _router_response_body_callback,
+        }
+
+        raw_error = ""
+        detected = False
+        actual_limit: int | None = None
+        matched_models: list[str] = []
+        try:
+            async for chunk in c.provider.chat(upstream_model_id, probe_messages, stream=stream, **chat_kwargs):
+                # 对于超大请求，正常情况不应该成功（应触发超限错误）；
+                # 若真的成功返回了，收集 response body 以便排查。
+                if isinstance(chunk, dict):
+                    router_response_body = chunk
+                elif isinstance(chunk, str):
+                    raw_error += chunk[:2000]
+            # 循环正常结束（没抛异常）：上游没有拦截，可能实际上下文比探测量还大
+            raw_error = raw_error or f"上游未报错：请求体（约 {probe_tokens} tokens）未触发上下文长度限制，实际模型可能支持更大上下文"
+        except HTTPException as e:
+            raw_error = _format_admin_error(getattr(e, "detail", str(e)) or str(e))
+            actual_limit = _extract_context_limit(raw_error)
+            detected = actual_limit is not None
+        except Exception as e:
+            raw_error = _format_admin_error(getattr(e, "message", str(e)) or str(e))
+            actual_limit = _extract_context_limit(raw_error)
+            detected = actual_limit is not None
+
+        if detected and actual_limit:
+            matched_models = await PostgresClient.find_models_by_context_length(actual_limit, tolerance=0.02)
+
+        # 降级探测：超大探测未拿到上下文上限时，用「确定能处理」的正常大小再发一次，验证模型连通性。
+        fallback_result = None
+        if not detected:
+            fallback_result, fb_log = await _run_fallback_probe(c, upstream_model_id, fallback_tokens, fallback_size)
+            # 降级探测单独记一条 request_log，与主探测区分（渠道请求逐条记录）
+            fb_log_data = {
+                "request_id": f"req_{uuid.uuid4().hex[:12]}",
+                "api_key_name": "admin-detect-model-fallback",
+                "provider_name": name,
+                "account_username": c.username,
+                "model": upstream_model_id,
+                "actual_model": upstream_model_id,
+                "endpoint": f"/admin/providers/{name}/accounts/detect-model",
+                "success": bool(fb_log["ok"]),
+                "status": "ok" if fb_log["ok"] else "error",
+                "stream": False,
+                "request_body": fb_log["request_body"],
+                "duration_ms": fb_log["duration_ms"],
+            }
+            if fb_log["ok"]:
+                fb_log_data["response_body"] = {"fallback": True, "size": fallback_size, "target_tokens": fallback_tokens, "sample": fallback_result.get("sample")}
+            else:
+                fb_log_data["error"] = fb_log["error"]
+                fb_log_data["response_body"] = {"fallback": True, "size": fallback_size, "target_tokens": fallback_tokens, "error": fb_log["error"]}
+            if fb_log["upstream_headers"]:
+                fb_log_data["response_headers"] = fb_log["upstream_headers"]
+            if fb_log["router_request_headers"]:
+                fb_log_data["router_request_headers"] = fb_log["router_request_headers"]
+            if fb_log["router_request_body"] is not None:
+                fb_log_data["router_request_body"] = fb_log["router_request_body"]
+            if fb_log["router_response_body"] is not None:
+                fb_log_data["router_response_body"] = fb_log["router_response_body"]
+            await PostgresClient.insert_request_log(fb_log_data)
+
+        duration_ms = int((time.time() - start_time) * 1000)
+        result: dict = {
+            "username": c.username,
+            "ok": detected,
+            "detected": detected,
+            "declared_limit": declared_limit,
+            "probe_tokens": probe_tokens,
+            "duration_ms": duration_ms,
+        }
+        if actual_limit is not None:
+            result["actual_limit"] = actual_limit
+        if matched_models:
+            result["matched_models"] = matched_models
+        if raw_error:
+            result["error_message"] = raw_error
+        if fallback_result is not None:
+            result["fallback"] = fallback_result
+        if detected:
+            log_data["status"] = "ok"
+            log_data["success"] = True
+            log_data["response_body"] = {"detected": True, "actual_limit": actual_limit, "matched_models": matched_models, "declared_limit": declared_limit, "probe_tokens": probe_tokens}
+        else:
+            log_data["error"] = raw_error
+            log_data["response_body"] = {"detected": False, "error": raw_error, "declared_limit": declared_limit, "probe_tokens": probe_tokens}
+        if upstream_headers:
+            log_data["response_headers"] = dict(upstream_headers)
+        if upstream_request_headers:
+            log_data["router_request_headers"] = dict(upstream_request_headers)
+        if router_request_body is not None:
+            log_data["router_request_body"] = router_request_body
+        if router_response_body is not None:
+            log_data["router_response_body"] = router_response_body
+        log_data["duration_ms"] = duration_ms
+        await PostgresClient.insert_request_log(log_data)
+        results.append(result)
     return {"ok": True, "results": results}
 
 
@@ -3699,6 +5132,8 @@ async def get_account_daily_usage(username: str, provider_name: str = "", token:
 async def init_account(name: str, username: str, authorization: Optional[str] = Header(None)):
     """手动初始化/重新认证单个账号"""
     await _require_admin(authorization)
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -3786,74 +5221,29 @@ async def batch_set_account_switch(name: str, data: dict, token: str = Header(No
     return {"ok": True, "changed": len(changed)}
 
 
-# ==================== OAuth Device Flow ====================
+# ==================== OAuth Device Flow (已废弃) ====================
+# 旧的基于运行池实例 + provider._pending_device_auth 的 device flow 已移除，
+# 统一走 /providers/{name}/accounts/auth/{start,status,cancel}（Redis + 中央扫描器）。
+
+_OAUTH_DEPRECATED_DETAIL = "该接口已废弃，请使用 /providers/{name}/accounts/auth/start|status|cancel"
+
 
 @router.post("/providers/{name}/oauth/start")
 async def start_oauth_device_flow(name: str, token: str = Header(None, alias="Authorization")):
-    """启动 OAuth Device Flow（Copilot / Codex）"""
     await _require_admin(token)
-    pool = ModelClientPool.get_provider_pool(name)
-    if not pool:
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    provider = pool.get_initialized_provider()
-    if not provider:
-        # 从客户端列表中取第一个
-        if pool.clients:
-            provider = pool.clients[0].provider
-        else:
-            raise HTTPException(status_code=400, detail=f"渠道 '{name}' 无可用账号，请先添加一个空账号")
-
-    start_fn = getattr(provider, "start_device_flow", None)
-    if not start_fn:
-        raise HTTPException(status_code=400, detail=f"渠道 '{name}' 不支持 OAuth Device Flow")
-
-    result = await start_fn()
-    await _log_operation(token, "oauth_start", "provider", name, {}, None)
-    return result
+    raise HTTPException(status_code=410, detail=_OAUTH_DEPRECATED_DETAIL)
 
 
 @router.get("/providers/{name}/oauth/status")
 async def get_oauth_status(name: str, token: str = Header(None, alias="Authorization")):
-    """查询 OAuth Device Flow 状态"""
     await _require_admin(token)
-    pool = ModelClientPool.get_provider_pool(name)
-    if not pool:
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    provider = None
-    if pool.clients:
-        provider = pool.clients[0].provider
-
-    pending = getattr(provider, "_pending_device_auth", {}) if provider else {}
-    status = pending.get("status", "idle")
-
-    result = {"status": status}
-    if status == "pending":
-        result["user_code"] = pending.get("user_code", "")
-        result["verification_uri"] = pending.get("verification_uri", "")
-        result["expires_in"] = pending.get("expires_in", 0)
-        result["elapsed"] = int(time.time() - pending.get("started_at", time.time()))
-    elif status == "authorized":
-        result["account_id"] = pending.get("account_id", "")
-        result["email"] = pending.get("email", "")
-        if name == "copilot":
-            result["user_info"] = pending.get("user_info", {})
-    elif status == "error":
-        result["error"] = pending.get("error", "unknown")
-    return result
+    raise HTTPException(status_code=410, detail=_OAUTH_DEPRECATED_DETAIL)
 
 
 @router.post("/providers/{name}/oauth/cancel")
 async def cancel_oauth_device_flow(name: str, token: str = Header(None, alias="Authorization")):
-    """取消进行中的 OAuth Device Flow"""
     await _require_admin(token)
-    pool = ModelClientPool.get_provider_pool(name)
-    if not pool:
-        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    provider = pool.clients[0].provider if pool.clients else None
-    if provider and hasattr(provider, "_pending_device_auth"):
-        provider._pending_device_auth.clear()
-        provider._pending_device_auth["status"] = "cancelled"
-    return {"ok": True}
+    raise HTTPException(status_code=410, detail=_OAUTH_DEPRECATED_DETAIL)
 
 
 # ==================== 代理池管理 ====================
@@ -3951,6 +5341,8 @@ async def query_request_logs(
     success: Optional[bool] = None,
     status: str = "",
     stream: Optional[bool] = None,
+    client_type: str = "",
+    session_id: str = "",
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
     limit: int = 100,
@@ -3966,6 +5358,8 @@ async def query_request_logs(
         "success": success,
         "status": status,
         "stream": stream,
+        "client_type": client_type,
+        "session_id": session_id,
         "start_time": start_time,
         "end_time": end_time,
     }
@@ -4351,6 +5745,26 @@ async def update_security_config(data: dict, token: str = Header(None, alias="Au
     return {"ok": True, "security": security}
 
 
+def _serialize_security_event(row: dict) -> dict:
+    """统一序列化 security_events 行：event_time 转 ISO 字符串、detail jsonb 解析为对象。
+
+    asyncpg 读 jsonb 列默认返回 JSON 字符串而非对象，若不解析，前端
+    row.detail.prefix 会恒为 undefined，安全事件表格的“详情”列将永远空白。
+    """
+    item = dict(row)
+    if item.get("event_time"):
+        item["event_time"] = item["event_time"].isoformat()
+    detail = item.get("detail")
+    if isinstance(detail, str):
+        try:
+            item["detail"] = json.loads(detail) if detail else {}
+        except (ValueError, TypeError):
+            item["detail"] = {}
+    elif detail is None:
+        item["detail"] = {}
+    return item
+
+
 @router.get("/security/events")
 async def get_security_events(
     token: str = Header(None, alias="Authorization"),
@@ -4400,10 +5814,7 @@ async def get_security_events(
             *params, page_size, offset,
         )
 
-    items = [dict(r) for r in rows]
-    for item in items:
-        if item.get("event_time"):
-            item["event_time"] = item["event_time"].isoformat()
+    items = [_serialize_security_event(r) for r in rows]
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -4442,12 +5853,7 @@ async def get_security_stats(
             "SELECT * FROM security_events WHERE event_time >= NOW() - make_interval(hours => $1) ORDER BY event_time DESC LIMIT 10",
             hours,
         )
-        recent = []
-        for r in recent_rows:
-            item = dict(r)
-            if item.get("event_time"):
-                item["event_time"] = item["event_time"].isoformat()
-            recent.append(item)
+        recent = [_serialize_security_event(r) for r in recent_rows]
 
     return {
         "total": total,
@@ -4456,3 +5862,133 @@ async def get_security_stats(
         "recent": recent,
         "hours": hours,
     }
+
+
+# ==================== 敏感数据规则管理 ====================
+
+async def _read_main_cfg() -> dict:
+    if hasattr(config.CONFIG_STORE, "read_main_async"):
+        main_cfg = await config.CONFIG_STORE.read_main_async()
+    else:
+        main_cfg = config.Config._load()
+    return main_cfg if isinstance(main_cfg, dict) else {}
+
+
+async def _write_main_cfg(main_cfg: dict) -> None:
+    if hasattr(config.CONFIG_STORE, "write_main_async"):
+        await config.CONFIG_STORE.write_main_async(main_cfg)
+    else:
+        config.CONFIG_STORE.write_main(main_cfg)
+
+
+@router.get("/security/rules")
+async def get_security_rules(token: str = Header(None, alias="Authorization")):
+    """获取敏感数据规则（首次访问时播种内置规则）"""
+    await _require_admin(token)
+    from security.sensitive_rules import seed_sensitive_rules, normalize_rules_for_storage, refresh_cache
+
+    main_cfg = await _read_main_cfg()
+    security = main_cfg.get("security", {})
+    if not isinstance(security, dict):
+        security = {}
+    rules = security.get("sensitive_rules")
+    if not isinstance(rules, list) or not rules:
+        # 首次访问：播种内置规则并落盘
+        rules = normalize_rules_for_storage(seed_sensitive_rules())
+        security["sensitive_rules"] = rules
+        main_cfg["security"] = security
+        await _write_main_cfg(main_cfg)
+        refresh_cache()
+    else:
+        rules = normalize_rules_for_storage([r for r in rules if isinstance(r, dict)])
+
+    return {"rules": rules}
+
+
+@router.put("/security/rules")
+async def update_security_rules(data: dict, token: str = Header(None, alias="Authorization")):
+    """全量替换敏感数据规则（处理增删改 + 调序）"""
+    await _require_admin(token)
+    from security.sensitive_rules import normalize_rules_for_storage, validate_rule, refresh_cache
+
+    raw_rules = data.get("rules")
+    if not isinstance(raw_rules, list):
+        raise HTTPException(status_code=400, detail="rules 必须是数组")
+
+    # 逐条校验，任一不合法则整体拒绝
+    errors = []
+    normalized = []
+    for idx, raw in enumerate(raw_rules):
+        if not isinstance(raw, dict):
+            errors.append({"index": idx, "error": "规则必须是对象"})
+            continue
+        err = validate_rule(raw)
+        if err:
+            errors.append({"index": idx, "id": raw.get("id"), "error": err})
+            continue
+        normalized.append(normalize_rules_for_storage([raw])[0])
+    if errors:
+        return JSONResponse(status_code=400, content={"ok": False, "errors": errors})
+
+    # id 唯一性检查
+    ids = [r["id"] for r in normalized]
+    dup = {x for x in ids if ids.count(x) > 1}
+    if dup:
+        return JSONResponse(status_code=400, content={"ok": False, "errors": [{"error": f"id 重复: {','.join(sorted(dup))}"}]})
+
+    main_cfg = await _read_main_cfg()
+    security = main_cfg.get("security", {})
+    if not isinstance(security, dict):
+        security = {}
+    old_rules = security.get("sensitive_rules")
+    security["sensitive_rules"] = normalized
+    main_cfg["security"] = security
+    await _write_main_cfg(main_cfg)
+    refresh_cache()
+
+    await _log_operation(token, "update_security_rules", "security", "sensitive_rules", old_rules, normalized)
+    return {"ok": True, "rules": normalized}
+
+
+@router.post("/security/rules/test")
+async def test_security_rules(data: dict, token: str = Header(None, alias="Authorization")):
+    """测试正则规则：输入示例文本，返回命中的规则与片段"""
+    await _require_admin(token)
+    from security.sensitive_rules import (
+        get_sensitive_rules,
+        normalize_rule,
+        validate_rule,
+        _compile_one,
+    )
+
+    text = str(data.get("text") or "")
+    raw_rule = data.get("rule")
+
+    matches: list[dict] = []
+
+    if isinstance(raw_rule, dict) and raw_rule:
+        # 测试单条候选规则（不落盘）
+        err = validate_rule(raw_rule)
+        if err:
+            return JSONResponse(status_code=400, content={"ok": False, "error": err})
+        try:
+            rule = _compile_one(normalize_rule(raw_rule))
+        except Exception as e:
+            return JSONResponse(status_code=400, content={"ok": False, "error": f"正则无效: {e}"})
+        rules = [rule]
+    else:
+        rules = get_sensitive_rules()
+
+    for rule in rules:
+        fragments = []
+        for m in rule.pattern.finditer(text):
+            fragments.append({"match": m.group(0), "start": m.start(), "end": m.end()})
+        if fragments:
+            matches.append({
+                "rule_id": rule.id,
+                "label": rule.label,
+                "severity": rule.severity,
+                "fragments": fragments,
+            })
+
+    return {"ok": True, "matches": matches}

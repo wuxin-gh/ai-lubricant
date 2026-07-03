@@ -43,9 +43,12 @@ def test_model_group_row_reads_selection_strategy():
         "api_key_ids": [],
         "api_key_names": [],
         "selection_strategy": "random_member",
+        "backup_group": "",
+        "response_model": "public-g1",
     }
     out = PostgresClient._model_group_row(row)
     assert out["selection_strategy"] == "random_member"
+    assert out["response_model"] == "public-g1"
 
 
 import config
@@ -209,6 +212,10 @@ class _StubAccountClient:
         self.rpm_limit = 0
         self.tpm_limit = 0
         self.reserved_for = []
+        # 智能选路新增的统计字段（贴合真实 AccountClient 契约）
+        self._recent_picks = []
+        self._recent_success = []
+        self._recent_failure = []
         self.provider = type("P", (), {"PROVIDER_NAME": "p1"})()
         self.last_route_info = {}
 

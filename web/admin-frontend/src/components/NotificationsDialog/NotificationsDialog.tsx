@@ -1,36 +1,52 @@
-import { useState, useEffect, useCallback } from 'react'
-import type { CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  getNotifications,
+  Badge,
+  Button,
+  Empty,
+  Modal,
+  Select,
+  Space,
+  Spin,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
+import {
   getNotificationSummary,
+  getNotifications,
   markAllNotificationsRead,
   markNotificationRead,
 } from '../../api/dashboard'
 import type { Notification, NotificationSummary } from '../../api/dashboard'
-import styles from './NotificationsDialog.module.css'
 
-const severityOptions = [
+const SEVERITY_OPTIONS = [
   { value: '', label: '全部级别' },
   { value: 'critical', label: '严重' },
   { value: 'warning', label: '警告' },
   { value: 'info', label: '信息' },
 ]
 
-const statusOptions = [
+const STATUS_OPTIONS = [
   { value: '', label: '全部状态' },
   { value: 'unread', label: '未读' },
   { value: 'read', label: '已读' },
 ]
 
-function severityTag(s: string): { label: string; style: CSSProperties } {
+function severityColor(s: string) {
   switch (s) {
     case 'critical':
-      return { label: '严重', style: { background: 'rgba(251,113,133,0.15)', color: 'var(--red)' } }
+      return 'red'
     case 'warning':
-      return { label: '警告', style: { background: 'rgba(251,191,36,0.15)', color: 'var(--yellow)' } }
+      return 'gold'
     default:
-      return { label: s || '信息', style: { background: 'var(--tint)', color: 'var(--blue)' } }
+      return 'blue'
   }
+}
+
+function severityLabel(s: string) {
+  if (s === 'critical') return '严重'
+  if (s === 'warning') return '警告'
+  return s || '信息'
 }
 
 function timeAgo(dateStr: string): string {
@@ -59,25 +75,28 @@ export function NotificationsDialog({ open, onClose }: Props) {
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const pageSize = 15
 
-  const fetchData = useCallback(async (p: number) => {
-    setLoading(true)
-    setError(null)
-    try {
-      const res = await getNotifications({
-        page: p,
-        page_size: pageSize,
-        severity: severity || undefined,
-        status: status || undefined,
-      })
-      setItems(res.items || [])
-      setTotal(res.total || 0)
-      setUnreadCount(res.unread_count || 0)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载通知失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [severity, status])
+  const fetchData = useCallback(
+    async (p: number) => {
+      setLoading(true)
+      setError(null)
+      try {
+        const res = await getNotifications({
+          page: p,
+          page_size: pageSize,
+          severity: severity || undefined,
+          status: status || undefined,
+        })
+        setItems(res.items || [])
+        setTotal(res.total || 0)
+        setUnreadCount(res.unread_count || 0)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载通知失败')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [severity, status],
+  )
 
   useEffect(() => {
     if (open) {
@@ -86,12 +105,18 @@ export function NotificationsDialog({ open, onClose }: Props) {
     }
   }, [open, fetchData])
 
+  useEffect(() => {
+    if (!open) return
+    void fetchData(page)
+  }, [page, open, fetchData])
+
   const handleMarkAllRead = async () => {
     try {
       await markAllNotificationsRead()
       void fetchData(page)
+      message.success('已标记全部为已读')
     } catch {
-      // ignore
+      message.error('操作失败')
     }
   }
 
@@ -99,100 +124,145 @@ export function NotificationsDialog({ open, onClose }: Props) {
     try {
       await markNotificationRead(id)
       setItems((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, status: 'read' } : item))
+        prev.map((item) => (item.id === id ? { ...item, status: 'read' as const } : item)),
       )
       setUnreadCount((prev) => Math.max(0, prev - 1))
     } catch {
-      // ignore
+      message.error('标已读失败')
     }
   }
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
-  if (!open) return null
+  const body = useMemo(() => {
+    if (loading) {
+      return (
+        <div style={{ textAlign: 'center', padding: '40px 0' }}>
+          <Spin />
+        </div>
+      )
+    }
+    if (error) return <Empty description={error} />
+    if (items.length === 0) return <Empty description="暂无通知" />
+
+    return (
+      <Space direction="vertical" size={6} style={{ width: '100%' }}>
+        {items.map((item) => {
+          const isUnread = item.status === 'unread'
+          const isExpanded = expandedId === item.id
+          return (
+            <div
+              key={item.id}
+              style={{
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                padding: '10px 12px',
+                background: isUnread ? 'rgba(96,165,250,0.06)' : 'transparent',
+                cursor: 'pointer',
+              }}
+              onClick={() => setExpandedId(isExpanded ? null : item.id)}
+            >
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Space size={6}>
+                  {isUnread ? <Badge status="processing" /> : null}
+                  <Tag color={severityColor(item.severity)}>{severityLabel(item.severity)}</Tag>
+                  <Typography.Text strong={isUnread}>{item.title}</Typography.Text>
+                </Space>
+                <Space size={8}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {timeAgo(item.created_at)}
+                  </Typography.Text>
+                  {isUnread ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleMarkRead(item.id)
+                      }}
+                    >
+                      标已读
+                    </Button>
+                  ) : null}
+                </Space>
+              </Space>
+              {isExpanded && item.body ? (
+                <div style={{ marginTop: 8, color: 'var(--text2)', fontSize: 13 }}>
+                  {item.body}
+                </div>
+              ) : null}
+            </div>
+          )
+        })}
+      </Space>
+    )
+  }, [error, items, expandedId, loading])
 
   return (
-    <div className={styles.overlay} onClick={(e) => { if (e.target === e.currentTarget) onClose() }}>
-      <div className={styles.dialog} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
-        {/* Header */}
-        <div className={styles.header}>
-          <div className={styles.headerLeft}>
-            <h2 className={styles.title}>通知中心</h2>
-            {unreadCount > 0 && <span className={styles.badge}>{unreadCount}</span>}
-          </div>
-          <div className={styles.headerRight}>
-            {unreadCount > 0 && (
-              <button type="button" className={styles.markAllBtn} onClick={handleMarkAllRead}>
-                全部已读
-              </button>
-            )}
-            <button type="button" className={styles.closeBtn} onClick={onClose}>关闭</button>
-          </div>
-        </div>
+    <Modal
+      title={
+        <Space>
+          <span>通知中心</span>
+          {unreadCount > 0 ? <Badge count={unreadCount} /> : null}
+        </Space>
+      }
+      open={open}
+      onCancel={onClose}
+      footer={null}
+      destroyOnClose
+      width={620}
+    >
+      <Space style={{ marginBottom: 12, width: '100%', justifyContent: 'space-between' }} wrap>
+        <Space wrap>
+          <Select
+            value={severity}
+            options={SEVERITY_OPTIONS}
+            onChange={(v) => {
+              setSeverity(v)
+              setPage(1)
+            }}
+            style={{ width: 130 }}
+          />
+          <Select
+            value={status}
+            options={STATUS_OPTIONS}
+            onChange={(v) => {
+              setStatus(v)
+              setPage(1)
+            }}
+            style={{ width: 130 }}
+          />
+          <Typography.Text type="secondary">共 {total} 条</Typography.Text>
+        </Space>
+        {unreadCount > 0 ? (
+          <Button size="small" onClick={handleMarkAllRead}>
+            全部已读
+          </Button>
+        ) : null}
+      </Space>
 
-        {/* Filters */}
-        <div className={styles.filters}>
-          <select value={severity} onChange={(e) => { setSeverity(e.target.value); setPage(1) }} className={styles.filterSelect}>
-            {severityOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-          </select>
-          <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1) }} className={styles.filterSelect}>
-            {statusOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-          </select>
-          <span className={styles.totalText}>共 {total} 条</span>
-        </div>
+      <div style={{ maxHeight: '52vh', overflowY: 'auto', paddingRight: 4 }}>{body}</div>
 
-        {/* Content */}
-        <div className={styles.content}>
-          {loading && <div className={styles.empty}>加载中...</div>}
-          {error && <div className={styles.error}>{error}</div>}
-          {!loading && !error && items.length === 0 && <div className={styles.empty}>暂无通知</div>}
-          {items.map((item) => {
-            const sev = severityTag(item.severity)
-            const isUnread = item.status === 'unread'
-            const isExpanded = expandedId === item.id
-            return (
-              <div
-                key={item.id}
-                className={`${styles.item} ${isUnread ? styles.itemUnread : ''}`}
-                onClick={() => setExpandedId(isExpanded ? null : item.id)}
-              >
-                <div className={styles.itemHeader}>
-                  <div className={styles.itemLeft}>
-                    {isUnread && <span className={styles.unreadDot} />}
-                    <span className={styles.severityTag} style={sev.style}>{sev.label}</span>
-                    <span className={styles.itemTitle}>{item.title}</span>
-                  </div>
-                  <div className={styles.itemRight}>
-                    <span className={styles.itemTime}>{timeAgo(item.created_at)}</span>
-                    {isUnread && (
-                      <button
-                        type="button"
-                        className={styles.readBtn}
-                        onClick={(e) => { e.stopPropagation(); void handleMarkRead(item.id) }}
-                      >
-                        标已读
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {isExpanded && item.body && (
-                  <div className={styles.itemBody}>{item.body}</div>
-                )}
-              </div>
-            )
-          })}
-        </div>
-
-        {/* Pagination */}
-        {totalPages > 1 && (
-          <div className={styles.pagination}>
-            <button disabled={page <= 1} onClick={() => { setPage(page - 1); void fetchData(page - 1) }} className={styles.pageBtn}>上一页</button>
-            <span className={styles.pageInfo}>{page} / {totalPages}</span>
-            <button disabled={page >= totalPages} onClick={() => { setPage(page + 1); void fetchData(page + 1) }} className={styles.pageBtn}>下一页</button>
-          </div>
-        )}
-      </div>
-    </div>
+      {totalPages > 1 ? (
+        <Space
+          style={{ width: '100%', justifyContent: 'center', marginTop: 14 }}
+        >
+          <Button size="small" disabled={page <= 1} onClick={() => setPage(page - 1)}>
+            上一页
+          </Button>
+          <Typography.Text type="secondary">
+            {page} / {totalPages}
+          </Typography.Text>
+          <Button
+            size="small"
+            disabled={page >= totalPages}
+            onClick={() => setPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </Space>
+      ) : null}
+    </Modal>
   )
 }
 

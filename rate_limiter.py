@@ -1,6 +1,7 @@
 """速率限制和账号池管理"""
 import asyncio
 import hashlib
+import json
 import random
 import time
 import traceback
@@ -20,6 +21,7 @@ from limits.backend import RedisLimitBackend
 from model_metadata import FALLBACK_DEFAULT_MODEL_METADATA, apply_model_metadata, get_model_metadata, has_explicit_metadata
 from notice import NoticeUtil
 from providers.base import BaseProvider
+from usage_utils import estimate_request_part_tokens
 
 
 _MEDIA_OPERATION_CONFIG = {
@@ -27,6 +29,62 @@ _MEDIA_OPERATION_CONFIG = {
     "video_generation": {"method": "generate_video", "modality": "video"},
     "tts_generation": {"method": "generate_speech", "modality": "audio"},
 }
+
+# 冻结/冷却原因在下游（Redis 冷却记录、内存 cooldown_reason、日志、管理端展示）展示时的最大长度。
+# 数据库请求日志仍记录完整错误，这里只截取关键字段，避免整段上游响应体到处透传。
+_FREEZE_REASON_MAX_LENGTH = 200
+
+
+def _pick_reason_message(value) -> str:
+    """从 JSON 解析后的错误体里递归抽取 message/detail 文本。"""
+    if isinstance(value, dict):
+        for key in ("message", "detail", "error"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner.strip()
+            if isinstance(inner, (dict, list)):
+                picked = _pick_reason_message(inner)
+                if picked:
+                    return picked
+        return ""
+    if isinstance(value, list):
+        for item in value:
+            picked = _pick_reason_message(item)
+            if picked:
+                return picked
+    return ""
+
+
+def summarize_freeze_reason(reason) -> str:
+    """从上游错误文本中提取简短原因，供冻结/冷却记录与下游展示使用。
+
+    数据库请求日志仍记录完整错误；本函数只抽取 message/detail 等关键字段并截断，
+    避免 Redis 冷却记录、日志打印和管理端页面携带整段上游响应体。
+    """
+    if reason is None:
+        return ""
+    if isinstance(reason, (dict, list)):
+        try:
+            reason = json.dumps(reason, ensure_ascii=False)
+        except Exception:
+            reason = str(reason)
+    text = str(reason).strip()
+    if not text:
+        return ""
+    # 上游错误体常以 JSON 形式出现，尝试抽出其中的 message/detail 字段
+    if text[0] in "{[":
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            extracted = _pick_reason_message(parsed)
+            if extracted:
+                text = extracted
+    text = " ".join(text.split())
+    if len(text) > _FREEZE_REASON_MAX_LENGTH:
+        text = text[:_FREEZE_REASON_MAX_LENGTH].rstrip() + "…"
+    return text
 
 
 class NoAvailableAccountError(HTTPException):
@@ -235,9 +293,9 @@ class RateLimiter:
     async def _limits(cls, api_key: str) -> dict:
         rate_config = await config.Config.get_api_key_rate_limit(api_key)
         return {
-            "requests_per_minute": int(rate_config.get("requests_per_minute", rate_config.get("rpm", 60)) or 0),
+            "requests_per_minute": int(rate_config.get("requests_per_minute", rate_config.get("rpm", 0)) or 0),
             "requests_per_5h": int(rate_config.get("requests_per_5h", rate_config.get("requests_per_5_hours", 0)) or 0),
-            "requests_per_day": int(rate_config.get("requests_per_day", rate_config.get("rpd", 1000)) or 0),
+            "requests_per_day": int(rate_config.get("requests_per_day", rate_config.get("rpd", 0)) or 0),
             "requests_per_week": int(rate_config.get("requests_per_week", rate_config.get("rpw", 0)) or 0),
             "tokens_per_minute": int(rate_config.get("tokens_per_minute", rate_config.get("tpm", 0)) or 0),
             "tokens_per_day": int(rate_config.get("tokens_per_day", rate_config.get("tpd", 0)) or 0),
@@ -434,6 +492,13 @@ class AccountClient:
         self.balance = balance
         self.balance_threshold = float(balance_threshold or 0)
         self.is_frozen = bool(is_frozen)
+        # Intelligent routing: short-window frequency penalty & account-level error rate
+        self._recent_picks: list[float] = []    # timestamps of successful reserve (被选中)
+        self._recent_success: list[float] = []  # timestamps of successful requests (any non-stream/stream)
+        self._recent_failure: list[float] = []  # timestamps of failed requests
+        # Consecutive-failure penalty: 成功清零；连续账号级失败指数降权 + 秒级熔断
+        self._consecutive_failures: int = 0
+        self._failure_cooldown_until: float = 0  # 连续失败熔断到期时间戳；>now 则评分短路为 0
 
     async def _generic_available_locked(self, now: float) -> bool:
         decision = await self.provider.check_limits(context={"account_client": self})
@@ -680,6 +745,7 @@ class ProviderPool:
         seconds = max(0, int(seconds or 0))
         if seconds <= 0:
             return
+        reason = summarize_freeze_reason(reason)
         for client in self.clients:
             if client.username == username:
                 client.set_cooldown(seconds, reason)
@@ -692,9 +758,9 @@ class ProviderPool:
         """标记账号遇到限频状态码，按 freeze_policy 设置冻结。"""
         return self.apply_freeze_policy(username, status_code=429, reason=reason or "rate_limit")
 
-    def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = "") -> str:
+    def mark_account_exception(self, username: str, cooldown_seconds: int | None = None, reason: str = "", error_code: str | None = None, model_id: str | None = None) -> str:
         """标记账号遇到异常，按 freeze_policy 设置冻结；未命中时按全局配置兜底。"""
-        result = self.apply_freeze_policy(username, exception=True, reason=reason or "exception")
+        result = self.apply_freeze_policy(username, exception=True, reason=reason or "exception", error_code=error_code, model_id=model_id)
         if not result:
             try:
                 raw = config.Config._load().get("rate_limit", {}).get("exception_cooldown_seconds")
@@ -729,7 +795,7 @@ class ProviderPool:
         asyncio.create_task(RedisLimitBackend.clear_all_provider_cooldowns(self.provider_name))
         return cleared
 
-    def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None, exception: bool = False) -> str:
+    def apply_freeze_policy(self, username: str, status_code: int | None = None, headers: dict | None = None, model_id: str | None = None, reason: str | None = None, exception: bool = False, error_code: str | None = None) -> str:
         """根据 freeze_policy 规则评估是否冻结该账号。
 
         返回值:
@@ -742,13 +808,13 @@ class ProviderPool:
             policy = get_effective_provider_policy_sync(self.provider_name)
         except Exception:
             return ""
-        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception)
+        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code)
         if not matched:
             return ""
         scope = matched["scope"]
         seconds = matched["seconds"]
         freeze_mode = matched["freeze_mode"]
-        freeze_reason = reason or f"freeze_policy:{freeze_mode}"
+        freeze_reason = summarize_freeze_reason(reason) or f"freeze_policy:{freeze_mode}"
         # 若是 model scope 但 model_id 缺失，降级为 account scope
         if scope == "account_model" and not model_id:
             scope = "account"
@@ -870,6 +936,25 @@ class ModelClientPool:
     _provider_billing_mode: dict[str, str] = {}  # provider_name -> "token" | "request"
     # Per-model per-provider daily quota remaining (from upstream response headers)
     _model_provider_quota: dict[str, dict[str, int]] = {}  # model_id -> {provider_name: remaining}
+    # Intelligent routing tuning constants
+    PICK_WINDOW_SECONDS = 20   # 频率惩罚滑窗长度
+    PICK_SOFT_CAP = 3          # 窗口内选中次数达到此值开始降权
+    ERROR_WINDOW_SECONDS = 60  # 账号级错误率滑窗长度
+    # Consecutive-failure circuit breaker
+    CONSECUTIVE_CIRCUIT_THRESHOLD = 5  # 连续失败达到此值触发秒级熔断
+    CONSECUTIVE_CIRCUIT_BASE = 30      # 熔断基础冷却秒数
+    CONSECUTIVE_CIRCUIT_STEP = 15      # 每多 1 次失败递增的冷却秒数
+    CONSECUTIVE_CIRCUIT_MAX = 120      # 熔断冷却上限
+    CONSECUTIVE_DECAY_INTELLIGENT = 0.8   # intelligent: error_score *= 0.8^n
+    CONSECUTIVE_DECAY_FAST = 0.7          # fast_intelligent: 对失败更不宽容
+    # Session affinity / anti-affinity
+    SESSION_AFFINITY_TTL = 600   # session 成功亲和 10 分钟内有效
+    SESSION_FAILURE_TTL = 300    # session 失败反亲和 5 分钟内有效
+    SESSION_FAILURE_EXCLUDE = 4  # session 内某账号连续失败达此值，该 session 直接排除该账号
+    # session_id -> {account_key, last_success_ts, model}
+    _session_affinity: dict[str, dict] = {}
+    # session_id -> {account_key -> {count, last_ts}}
+    _session_failures: dict[str, dict[str, dict]] = {}
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -968,10 +1053,12 @@ class ModelClientPool:
                     if not pool:
                         continue
                     try:
-                        logger.info(f"定时刷新账号状态: {provider_name} (interval={interval_minutes}min)")
+                        # logger.info(f"定时刷新账号状态: {provider_name} (interval={interval_minutes}min)")
                         await pool.check_account()
                     except Exception as e:
                         logger.error(f"刷新 {provider_name} 失败: {e}")
+                # 顺手清理过期的 session 亲和/反亲和记录，避免内存泄漏
+                cls.cleanup_session_state()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1386,7 +1473,7 @@ class ModelClientPool:
 
                 any_provider = pool.clients[0].provider
                 if not getattr(any_provider, "auto_update_models", True):
-                    logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
+                    # logger.debug(f"{provider_name} auto_update_models=False，跳过上游拉取")
                     continue
 
                 try:
@@ -1600,6 +1687,7 @@ class ModelClientPool:
     def record_channel_failure(cls, provider_name: str | None, username: str | None, reason: str = "") -> None:
         if not provider_name or not cls._score_enabled(provider_name):
             return
+        reason = summarize_freeze_reason(reason)
         current = cls._channel_scores.get(provider_name, {})
         score = max(0.1, float(current.get("score", 1.0)) * 0.9)
         # Track error rate: failure count
@@ -1622,7 +1710,138 @@ class ModelClientPool:
         }
 
     @classmethod
-    def _quota_factor(cls, account_client: AccountClient, model_id: str) -> float:
+    def _find_account_client(cls, provider_name: str | None, username: str | None) -> AccountClient | None:
+        """按 provider_name -> pool -> username 定位 AccountClient。"""
+        if not provider_name or not username:
+            return None
+        pool = cls._provider_pools.get(provider_name)
+        if not pool:
+            return None
+        for client in pool.clients:
+            if client.username == username:
+                return client
+        return None
+
+    @classmethod
+    def _is_account_level_failure(cls, reason: str) -> bool:
+        """判断失败是否归因于账号本身（应计入连续失败惩罚）。
+
+        参数错误 / 请求体非法等 4xx body 不是账号问题，不计入；
+        429/超时/5xx/认证/余额/限流类才累加 _consecutive_failures。
+        """
+        if not reason:
+            return True  # 未知原因默认计入，保守降权
+        text = summarize_freeze_reason(reason).lower()
+        # 明确非账号问题：4xx 客户端参数类
+        non_account_markers = (
+            "invalid_request", "bad_request", "parameter", "param",
+            "context_length", "too long", "model_not_found", "not found",
+            "unsupported", "invalid_api", "invalid model",
+        )
+        if any(m in text for m in non_account_markers):
+            return False
+        return True
+
+    @classmethod
+    def record_account_success(cls, provider_name: str | None, username: str | None, model_id: str | None = None, session_id: str | None = None) -> None:
+        """记录一次账号级成功（流式/非流式均计），用于账号级错误率分母。
+        与 record_channel_ttft 职责分离：TTFT 仍只在首 token 记，本方法记全量成功。
+        成功清零连续失败计数，并记录 session 亲和。"""
+        if cls._score_enabled(provider_name):
+            client = cls._find_account_client(provider_name, username)
+            if client is not None:
+                client._recent_success.append(time.time())
+                client._consecutive_failures = 0
+        cls.record_session_success(session_id, provider_name, username, model_id)
+
+    @classmethod
+    def record_account_failure(cls, provider_name: str | None, username: str | None, reason: str = "", session_id: str | None = None) -> None:
+        """记录一次账号级失败，用于账号级错误率分子。渠道级冻结逻辑仍由 record_channel_failure 处理。
+        账号级失败累加连续计数并触发秒级熔断；session 级记录反亲和。"""
+        if cls._score_enabled(provider_name):
+            client = cls._find_account_client(provider_name, username)
+            if client is not None:
+                client._recent_failure.append(time.time())
+                if cls._is_account_level_failure(reason):
+                    client._consecutive_failures += 1
+                    n = client._consecutive_failures
+                    if n >= cls.CONSECUTIVE_CIRCUIT_THRESHOLD:
+                        seconds = min(
+                            cls.CONSECUTIVE_CIRCUIT_MAX,
+                            cls.CONSECUTIVE_CIRCUIT_BASE + (n - cls.CONSECUTIVE_CIRCUIT_THRESHOLD) * cls.CONSECUTIVE_CIRCUIT_STEP,
+                        )
+                        client._failure_cooldown_until = time.time() + seconds
+                        client.set_cooldown(seconds, reason=f"consecutive_failures={n}")
+        cls.record_session_failure(session_id, provider_name, username)
+
+    @classmethod
+    def _account_key(cls, provider_name: str | None, username: str | None) -> str:
+        return f"{provider_name or ''}:{username or ''}"
+
+    @classmethod
+    def record_session_success(cls, session_id: str | None, provider_name: str | None, username: str | None, model_id: str | None = None) -> None:
+        """记录 session → 账号亲和（成功后该 session 倾向复用同一账号），并清除该 session 对该账号的失败记录。"""
+        if not session_id:
+            return
+        key = cls._account_key(provider_name, username)
+        cls._session_affinity[session_id] = {
+            "account_key": key,
+            "last_success_ts": time.time(),
+            "model": model_id or "",
+        }
+        cls._session_failures.get(session_id, {}).pop(key, None)
+
+    @classmethod
+    def record_session_failure(cls, session_id: str | None, provider_name: str | None, username: str | None) -> None:
+        """记录 session → 账号反亲和（同一 session 在某账号连续失败，下次降权/排除）。"""
+        if not session_id:
+            return
+        key = cls._account_key(provider_name, username)
+        sess = cls._session_failures.setdefault(session_id, {})
+        rec = sess.get(key, {"count": 0, "last_ts": 0})
+        rec["count"] += 1
+        rec["last_ts"] = time.time()
+        sess[key] = rec
+
+    @classmethod
+    def _session_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient) -> float:
+        """session 维度系数：反亲和（连续失败降权/排除）× 亲和（成功复用升权）。无 session 或无记录返回 1.0。"""
+        if not session_id:
+            return 1.0
+        factor = 1.0
+        now = time.time()
+        account_key = cls._account_key(provider_name, account_client.username)
+        # 反亲和
+        fail_rec = cls._session_failures.get(session_id, {}).get(account_key)
+        if fail_rec and now - fail_rec["last_ts"] < cls.SESSION_FAILURE_TTL:
+            if fail_rec["count"] >= cls.SESSION_FAILURE_EXCLUDE:
+                return 0.0  # 该 session 直接排除此账号
+            factor *= 0.3 ** fail_rec["count"]
+        # 亲和
+        aff = cls._session_affinity.get(session_id)
+        if aff and now - aff["last_success_ts"] < cls.SESSION_AFFINITY_TTL and aff["account_key"] == account_key:
+            factor *= 1.3
+        return factor
+
+    @classmethod
+    def cleanup_session_state(cls) -> None:
+        """周期性清理过期的 session 亲和/反亲和记录，避免内存泄漏。"""
+        now = time.time()
+        # 亲和：TTL 外删除
+        expired_aff = [sid for sid, rec in cls._session_affinity.items() if now - rec.get("last_success_ts", 0) > cls.SESSION_AFFINITY_TTL]
+        for sid in expired_aff:
+            cls._session_affinity.pop(sid, None)
+        # 反亲和：整 session 最近一次失败超过 TTL 则清空
+        for sid in list(cls._session_failures.keys()):
+            recs = cls._session_failures[sid]
+            for key in list(recs.keys()):
+                if now - recs[key].get("last_ts", 0) > cls.SESSION_FAILURE_TTL:
+                    recs.pop(key, None)
+            if not recs:
+                cls._session_failures.pop(sid, None)
+
+    @classmethod
+    def _quota_factor(cls, account_client: AccountClient, model_id: str, provider_name: str | None = None) -> float:
         factors = []
         daily_remaining = account_client.daily_requests_remaining
         daily_limit = account_client.daily_requests_limit
@@ -1640,7 +1859,15 @@ class ModelClientPool:
                 return 0.0
             factors.append(1.0 + min(1.0, model_remaining / 1000))
 
-        return sum(factors) / len(factors) if factors else 1.0
+        result = sum(factors) / len(factors) if factors else 1.0
+
+        # 余量联动保护：按次计费账号日额度快耗尽（<20%）时强制让出，避免被大请求打爆。
+        if provider_name and daily_limit and daily_limit > 0 and daily_remaining is not None:
+            billing_mode = cls._provider_billing_mode.get(provider_name, "token")
+            if billing_mode == "request" and daily_remaining / daily_limit < 0.2:
+                result *= 0.3
+
+        return result
 
     @classmethod
     def _headroom_factor(cls, account_client: AccountClient) -> float:
@@ -1666,10 +1893,34 @@ class ModelClientPool:
         return sum(factors) / len(factors) if factors else 1.0
 
     @classmethod
+    def _frequency_factor(cls, account_client: AccountClient) -> float:
+        """短期滑窗频率惩罚：窗口内被选中次数越多分越低。
+        0~SOFT_CAP 次为 1.0（不惩罚）；之后线性衰减到 0.3 封底，避免饿死。"""
+        now = time.time()
+        picks = [t for t in account_client._recent_picks if now - t < cls.PICK_WINDOW_SECONDS]
+        account_client._recent_picks = picks  # 顺手清理过期时间戳
+        n = len(picks)
+        if n <= cls.PICK_SOFT_CAP:
+            return 1.0
+        excess = n - cls.PICK_SOFT_CAP
+        return max(0.3, 1.0 - excess * 0.15)
+
+    @classmethod
+    def _account_error_rate(cls, account_client: AccountClient) -> float:
+        """账号级错误率：ERROR_WINDOW_SECONDS 滑窗内 failure / (success + failure)。"""
+        now = time.time()
+        s = [t for t in account_client._recent_success if now - t < cls.ERROR_WINDOW_SECONDS]
+        f = [t for t in account_client._recent_failure if now - t < cls.ERROR_WINDOW_SECONDS]
+        account_client._recent_success = s
+        account_client._recent_failure = f
+        total = len(s) + len(f)
+        return len(f) / total if total > 0 else 0.0
+
+    @classmethod
     def _candidate_weight(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
         channel_score = cls.get_channel_score(provider_name)
         priority_factor = 1 / (1 + max(0, account_client.priority))
-        quota_factor = cls._quota_factor(account_client, model_id)
+        quota_factor = cls._quota_factor(account_client, model_id, provider_name)
         headroom_factor = cls._headroom_factor(account_client)
         score = account_client.weight * priority_factor * channel_score * quota_factor * headroom_factor
         return {
@@ -1695,11 +1946,14 @@ class ModelClientPool:
         return candidates[-1]
 
     @classmethod
-    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
+    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None) -> dict:
         """智能评分：多维度加权（速度、错误率、余额、优先级、权重）。"""
         # Check frozen
         if account_client.is_frozen:
             return {"score": 0, "frozen": True}
+        # 连续失败秒级熔断：熔断期内不参与选择
+        if account_client._failure_cooldown_until > time.time():
+            return {"score": 0, "consecutive_cooldown": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
             if account_client.balance < account_client.balance_threshold:
@@ -1711,9 +1965,11 @@ class ModelClientPool:
             speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
         else:
             speed_score = 0.5
-        # Error score (0-1)
-        error_rate = channel_data.get("error_rate", 0)
-        error_score = max(0.0, 1.0 - error_rate)
+        # Error score (0-1) — 账号级错误率，修复分母不对称 + 时间窗口过期
+        error_rate = cls._account_error_rate(account_client)
+        # 连续失败指数降权：连续报错比间隔报错惩罚更重
+        consecutive_factor = cls.CONSECUTIVE_DECAY_INTELLIGENT ** account_client._consecutive_failures
+        error_score = max(0.0, 1.0 - error_rate) * consecutive_factor
         # Balance score (0-1)
         if account_client.balance is not None and account_client.balance_threshold > 0:
             balance_score = min(1.0, max(0.0, account_client.balance / max(account_client.balance_threshold, 1)))
@@ -1724,16 +1980,20 @@ class ModelClientPool:
         # Weight score (0-1)
         weight_score = min(1.0, account_client.weight / 100)
         # Quota and headroom
-        quota_score = cls._quota_factor(account_client, model_id)
+        quota_score = cls._quota_factor(account_client, model_id, provider_name)
         headroom_score = cls._headroom_factor(account_client)
-        # Total score
+        # Frequency penalty — 用多了降权（短期滑窗），打破粘性
+        frequency_score = cls._frequency_factor(account_client)
+        # Session 维度：亲和（成功复用升权）/ 反亲和（连续失败降权/排除）
+        session_score = cls._session_factor(session_id, provider_name, account_client)
+        # Total score — priority 提到 25%，用多了/接近限流的账号被乘性因子压低
         total_score = (
-            speed_score * 0.25 +
+            speed_score * 0.20 +
             error_score * 0.25 +
-            balance_score * 0.20 +
-            priority_score * 0.15 +
+            balance_score * 0.15 +
+            priority_score * 0.25 +
             weight_score * 0.15
-        ) * quota_score * headroom_score
+        ) * quota_score * headroom_score * frequency_score * session_score
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -1743,15 +2003,22 @@ class ModelClientPool:
             "weight_score": weight_score,
             "quota_score": quota_score,
             "headroom_score": headroom_score,
+            "frequency_score": frequency_score,
+            "consecutive_failures": account_client._consecutive_failures,
+            "consecutive_factor": consecutive_factor,
+            "session_score": session_score,
             "frozen": False,
         }
 
     @classmethod
-    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
+    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None) -> dict:
         """快速智能评分：速度权重 0.7，其他维度 0.3。"""
         # Check frozen
         if account_client.is_frozen:
             return {"score": 0, "frozen": True}
+        # 连续失败秒级熔断：熔断期内不参与选择
+        if account_client._failure_cooldown_until > time.time():
+            return {"score": 0, "consecutive_cooldown": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
             if account_client.balance < account_client.balance_threshold:
@@ -1763,9 +2030,11 @@ class ModelClientPool:
             speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
         else:
             speed_score = 0.5
-        # Error score (0-1)
-        error_rate = channel_data.get("error_rate", 0)
-        error_score = max(0.0, 1.0 - error_rate)
+        # Error score (0-1) — 账号级错误率
+        error_rate = cls._account_error_rate(account_client)
+        # 连续失败指数降权：速度优先策略对失败更不宽容，衰减更激进
+        consecutive_factor = cls.CONSECUTIVE_DECAY_FAST ** account_client._consecutive_failures
+        error_score = max(0.0, 1.0 - error_rate) * consecutive_factor
         # Balance score (0-1)
         if account_client.balance is not None and account_client.balance_threshold > 0:
             balance_score = min(1.0, max(0.0, account_client.balance / max(account_client.balance_threshold, 1)))
@@ -1776,16 +2045,20 @@ class ModelClientPool:
         # Weight score (0-1)
         weight_score = min(1.0, account_client.weight / 100)
         # Quota and headroom
-        quota_score = cls._quota_factor(account_client, model_id)
+        quota_score = cls._quota_factor(account_client, model_id, provider_name)
         headroom_score = cls._headroom_factor(account_client)
-        # Total score: speed 0.7, others 0.3
+        # Frequency penalty
+        frequency_score = cls._frequency_factor(account_client)
+        # Session 维度：亲和 / 反亲和
+        session_score = cls._session_factor(session_id, provider_name, account_client)
+        # Total score: speed 主导（0.67），priority 微调到 0.08
         total_score = (
-            speed_score * 0.7 +
-            error_score * 0.1 +
-            balance_score * 0.1 +
-            priority_score * 0.05 +
+            speed_score * 0.67 +
+            error_score * 0.10 +
+            balance_score * 0.10 +
+            priority_score * 0.08 +
             weight_score * 0.05
-        ) * quota_score * headroom_score
+        ) * quota_score * headroom_score * frequency_score * session_score
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -1795,6 +2068,10 @@ class ModelClientPool:
             "weight_score": weight_score,
             "quota_score": quota_score,
             "headroom_score": headroom_score,
+            "frequency_score": frequency_score,
+            "consecutive_failures": account_client._consecutive_failures,
+            "consecutive_factor": consecutive_factor,
+            "session_score": session_score,
             "frozen": False,
         }
 
@@ -2086,7 +2363,7 @@ class ModelClientPool:
     # ── 6 种选择策略（每种一个独立方法）──────────────────────
 
     @classmethod
-    async def _select_sequential(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_sequential(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """顺序：按优先级从小到大，同优先级按权重从大到小，取第一个。"""
         if not candidates:
             return None
@@ -2097,7 +2374,7 @@ class ModelClientPool:
         return sorted_candidates[0]
 
     @classmethod
-    async def _select_channel_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_channel_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """渠道随机：先随机一个渠道（provider），取该渠道第一个候选。"""
         if not candidates:
             return None
@@ -2113,7 +2390,7 @@ class ModelClientPool:
         return None
 
     @classmethod
-    async def _select_model_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_model_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """模型随机：先随机一个模型，在该模型内走渠道随机。"""
         if not candidates:
             return None
@@ -2123,43 +2400,59 @@ class ModelClientPool:
         model_names = list(by_model.keys())
         random.shuffle(model_names)
         for mname in model_names:
-            result = await cls._select_channel_random(by_model[mname], messages)
+            result = await cls._select_channel_random(by_model[mname], messages, session_id)
             if result:
                 return result
         return None
 
     @classmethod
-    async def _select_all_random(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_all_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """全部随机：随机选一个。"""
         if not candidates:
             return None
         return random.choice(candidates)
 
     @classmethod
-    def _billing_preference(cls, provider_name: str, messages: list[dict] | None) -> float:
-        """计费偏好系数：token 数少时偏好按 token 计费，token 数多时偏好按次计费。"""
+    def _estimate_prompt_tokens(cls, messages: list[dict] | None, model_id: str = "") -> int:
+        """估算 prompt token：复用主流程 tokenizer（按模型规则选 tiktoken），短请求退化为字符粗估避免开销。"""
+        if not messages:
+            return 0
+        total_chars = sum(len(str(m.get("content", ""))) for m in messages if isinstance(m, dict))
+        if total_chars < 500:
+            # 短请求走快速路径，字符粗估即可
+            return total_chars // 3
+        total = 0
+        for m in messages:
+            if isinstance(m, dict):
+                total += estimate_request_part_tokens(model_id, m.get("content"))
+        return total
+
+    @classmethod
+    def _billing_preference(cls, provider_name: str, messages: list[dict] | None, model_id: str = "") -> float:
+        """计费偏好系数：连续平滑曲线，2000 token 为 token/request 计费的交叉点。
+
+        token 计费账号：请求越大越不划算 → 偏好随 token 上升而下降（1.2 → 0.3）
+        request 计费账号：请求越大越划算 → 偏好随 token 上升而上升（0.8 → 2.0）
+        取代旧的硬编码阈值分档（<1000 / >4000 / 中间 1.0 死区）。
+        """
         billing_mode = cls._provider_billing_mode.get(provider_name, "token")
         if not messages:
             return 1.0
-        # 粗略估算 token 数：中文约 2 字符/token，英文约 4 字符/token，取折中 3
-        total_chars = sum(len(str(m.get("content", ""))) for m in messages if isinstance(m, dict))
-        estimated_tokens = total_chars // 3
-        if estimated_tokens < 1000:
-            # 短请求：偏好按 token 计费
-            return 1.2 if billing_mode == "token" else 0.8
-        elif estimated_tokens > 4000:
-            # 长请求：偏好按次计费
-            return 0.8 if billing_mode == "token" else 1.2
-        return 1.0
+        estimated_tokens = cls._estimate_prompt_tokens(messages, model_id)
+        # 2000 token 为交叉点；ratio 钳制在 [0, 3]
+        ratio = max(0.0, min(3.0, estimated_tokens / 2000.0))
+        if billing_mode == "token":
+            return 1.2 - 0.3 * ratio          # 1.2 → 0.3
+        return 0.8 + 0.4 * ratio              # 0.8 → 2.0（request 计费）
 
     @classmethod
-    async def _select_intelligent(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """智能选择：多维度评分，速度 25% + 错误率 25% + 余额 20% + 优先级 15% + 权重 15%。"""
         if not candidates:
             return None
         for c in candidates:
-            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"])
-            billing_factor = cls._billing_preference(c["provider_name"], messages)
+            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id)
+            billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
         if not valid:
@@ -2167,13 +2460,13 @@ class ModelClientPool:
         return cls._close_score_random_pick(valid)
 
     @classmethod
-    async def _select_fast_intelligent(cls, candidates: list[dict], messages: list[dict] | None) -> dict | None:
+    async def _select_fast_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
         """智能快速选择：速度优先（70%），没有速度数据的也有机会。"""
         if not candidates:
             return None
         for c in candidates:
-            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"])
-            billing_factor = cls._billing_preference(c["provider_name"], messages)
+            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id)
+            billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
         if not valid:
@@ -2185,6 +2478,7 @@ class ModelClientPool:
         """尝试占位，成功返回 (provider, provider_name, account_client)。"""
         if await candidate["account_client"].reserve(candidate["routed_model"], messages):
             candidate["account_client"].last_route_info = candidate["route_info"]
+            candidate["account_client"]._recent_picks.append(time.time())  # 频率惩罚：记录被选中
             return candidate["account_client"].provider, candidate["provider_name"], candidate["account_client"]
         return None
 
@@ -2199,6 +2493,7 @@ class ModelClientPool:
         route: dict | None = None,
         api_key: str | None = None,
         operation: str | None = None,
+        session_id: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
@@ -2252,7 +2547,7 @@ class ModelClientPool:
                 tpm_limited_all.extend(tpm_limited)
                 if not candidates:
                     continue
-                selected = await select_fn(candidates, messages)
+                selected = await select_fn(candidates, messages, session_id)
                 if selected:
                     reserved = await cls._try_reserve(selected, messages)
                     if reserved:
@@ -2302,7 +2597,7 @@ class ModelClientPool:
                     raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
                 raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
 
-            selected = await select_fn(all_candidates, messages)
+            selected = await select_fn(all_candidates, messages, session_id)
             if selected:
                 reserved = await cls._try_reserve(selected, messages)
                 if reserved:
@@ -2319,7 +2614,7 @@ class ModelClientPool:
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
 
-        selected = await select_fn(candidates, messages)
+        selected = await select_fn(candidates, messages, session_id)
         if selected:
             reserved = await cls._try_reserve(selected, messages)
             if reserved:
@@ -2349,9 +2644,10 @@ class ModelClientPool:
         route: dict | None = None,
         api_key: str | None = None,
         operation: str | None = None,
+        session_id: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型客户端并保留账号并发占用，调用方需 release"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id)
 
     @classmethod
     async def get_model_group_available_members(cls, model_id: str) -> list[str]:

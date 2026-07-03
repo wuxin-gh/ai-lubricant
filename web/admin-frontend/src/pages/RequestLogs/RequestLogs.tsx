@@ -1,15 +1,48 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { CSSProperties, ReactNode } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Collapse,
+  DatePicker,
+  Descriptions,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Spin,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import {
+  CopyOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+} from '@ant-design/icons'
+import dayjs, { type Dayjs } from 'dayjs'
 import { AdminPage } from '../shared/AdminPage'
 import { getRequestLogDetail, getRequestLogs } from '../../api/logs'
 import type { RequestLogQuery } from '../../api/logs'
 import { getProviders } from '../../api/providers'
+import { getApiKeys } from '../../api/apiKeys'
 import { UnifiedProviderModal } from '../Channels/Channels'
-import type { ProviderSummary, RequestLog, RequestLogAttempt, RequestLogDetail, RequestLogSecurityEvent } from '../../types/admin'
+import type {
+  ApiKey,
+  ProviderSummary,
+  RequestLog,
+  RequestLogAttempt,
+  RequestLogDetail,
+  RequestLogSecurityEvent,
+} from '../../types/admin'
+
+// ==================== 常量 ====================
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 
-// 状态筛选枚举：value 对齐后端 request_logs.status 字段；'' 表示不筛
 const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: '', label: '全部' },
   { value: 'success', label: '成功' },
@@ -21,23 +54,33 @@ const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'empty_non_stream', label: '空响应' },
 ]
 
-function toDateTimeLocal(ts: number): string {
-  const d = new Date(ts * 1000)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+const CLIENT_TYPE_OPTIONS = ['Claude', 'Codex', 'Cursor', 'Cline', 'Roo', 'Gemini']
+
+// 结束时间统一为「当前 + 2 小时」，覆盖时钟漂移与短时未来日志
+function presetEnd(): Dayjs {
+  return dayjs().add(2, 'hour')
 }
 
-function toDateTimeLocalMillis(ts: number): string {
-  const d = new Date(ts)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
+const RANGE_PRESETS: {
+  label: string
+  value: () => [Dayjs, Dayjs]
+}[] = [
+  { label: '1h', value: () => [dayjs().subtract(1, 'hour'), presetEnd()] },
+  { label: '6h', value: () => [dayjs().subtract(6, 'hour'), presetEnd()] },
+  { label: '24h', value: () => [dayjs().subtract(24, 'hour'), presetEnd()] },
+  {
+    label: '今天',
+    value: () => [dayjs().startOf('day'), presetEnd()],
+  },
+]
 
-function fromDateTimeLocal(value: string): number | null {
-  if (!value) return null
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return null
-  return Math.floor(d.getTime() / 1000)
+const DATE_FORMAT = 'YYYY-MM-DD HH:mm'
+
+// ==================== 工具函数 ====================
+
+function fromDayjs(d: Dayjs | null): number | null {
+  if (!d || !d.isValid()) return null
+  return d.unix()
 }
 
 function clientTypeLabel(type: string | null): string {
@@ -81,7 +124,10 @@ function formatLogError(raw: unknown): string {
     if (depth > 6) return value
     if (typeof value === 'string') {
       const trimmed = value.trim()
-      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      if (
+        (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']'))
+      ) {
         try {
           return unwrap(JSON.parse(trimmed), depth + 1)
         } catch {
@@ -125,8 +171,8 @@ function formatLogError(raw: unknown): string {
     return ''
   }
 
-  const message = pickMessage(parsed)
-  if (message) return statusPrefix + message
+  const resultMessage = pickMessage(parsed)
+  if (resultMessage) return statusPrefix + resultMessage
   if (typeof parsed === 'string') return statusPrefix + parsed
   try {
     return statusPrefix + JSON.stringify(parsed)
@@ -140,12 +186,16 @@ function parseJsonObject(value: unknown): Record<string, unknown> {
   if (typeof value === 'string') {
     try {
       const parsed = JSON.parse(value)
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {}
     } catch {
       return {}
     }
   }
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
 }
 
 function parseJsonRaw(value: unknown): unknown {
@@ -158,392 +208,6 @@ function parseJsonRaw(value: unknown): unknown {
     }
   }
   return value
-}
-
-const fieldStyle: CSSProperties = {
-  padding: '6px 10px',
-  fontSize: '15px',
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  background: 'var(--bg3)',
-  color: 'var(--textH)',
-  outline: 'none',
-  minWidth: 0,
-}
-
-const selectStyle: CSSProperties = {
-  ...fieldStyle,
-  cursor: 'pointer',
-}
-
-const quickButtonStyle: CSSProperties = {
-  padding: '8px 14px',
-  fontSize: '14px',
-  fontWeight: 650,
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  background: 'var(--bg3)',
-  color: 'var(--text2)',
-  cursor: 'pointer',
-  whiteSpace: 'nowrap',
-  minHeight: '38px',
-}
-
-const quickGroupStyle: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  background: 'var(--bg2)',
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  padding: '2px',
-  gap: '2px',
-  height: '38px',
-}
-
-const smallButtonStyle: CSSProperties = {
-  padding: '3px 10px',
-  fontSize: '14px',
-  fontWeight: 650,
-  border: '1px solid var(--border)',
-  borderRadius: 'var(--radius)',
-  background: 'var(--bg3)',
-  color: 'var(--text)',
-  cursor: 'pointer',
-}
-
-function Tag({ children, tone }: { children: ReactNode; tone?: 'on' | 'err' | 'warn' }) {
-  const background = tone === 'on'
-    ? 'var(--tint)'
-    : tone === 'err'
-      ? 'rgba(251, 113, 133, 0.12)'
-      : tone === 'warn'
-        ? 'rgba(251, 191, 36, 0.12)'
-        : 'rgba(105, 113, 128, 0.12)'
-  const color = tone === 'on'
-    ? 'var(--blue)'
-    : tone === 'err'
-      ? 'var(--red)'
-      : tone === 'warn'
-        ? 'var(--yellow)'
-        : 'var(--text2)'
-
-  return (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: '4px',
-        padding: '1px 6px',
-        fontSize: '12px',
-        borderRadius: 'var(--radius)',
-        background,
-        color,
-        whiteSpace: 'nowrap',
-      }}
-    >
-      {children}
-    </span>
-  )
-}
-
-function StatusBadge({ log }: { log: RequestLog }) {
-  let label = '失败'
-  let tone: 'on' | 'err' | 'warn' = 'err'
-  let dot = 'var(--red)'
-
-  if (log.success) {
-    label = '成功'
-    tone = 'on'
-    dot = 'var(--green)'
-  } else if (log.status === 'security_blocked') {
-    label = '安全拦截'
-    tone = 'warn'
-    dot = 'var(--yellow)'
-  } else if (log.status === 'cancelled') {
-    label = '已取消'
-    tone = 'warn'
-    dot = 'var(--yellow)'
-  } else if (log.status === 'empty_non_stream') {
-    label = '空响应'
-    tone = 'warn'
-    dot = 'var(--yellow)'
-  } else if (log.status === 'requesting') {
-    label = '请求中'
-    tone = 'warn'
-    dot = 'var(--yellow)'
-  }
-
-  return (
-    <Tag tone={tone}>
-      <span style={{ width: '6px', height: '6px', borderRadius: '999px', background: dot }} />
-      {label}
-    </Tag>
-  )
-}
-
-function severityTone(severity?: string): 'err' | 'warn' | 'on' | undefined {
-  if (severity === 'high') return 'err'
-  if (severity === 'warn') return 'warn'
-  if (severity === 'info') return 'on'
-  return undefined
-}
-
-function SecurityEventsView({ events }: { events: RequestLogSecurityEvent[] }) {
-  if (!events.length) {
-    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无安全事件</span>
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-      {events.map((event) => {
-        const detail = (event.detail && typeof event.detail === 'object') ? event.detail : {}
-        const matchPreview = typeof detail.match_preview === 'string' ? detail.match_preview : ''
-        const role = typeof detail.role === 'string' ? detail.role : ''
-        const sourceIp = event.source_ip || '-'
-        const time = event.event_time ? new Date(event.event_time * 1000).toLocaleString() : '-'
-        return (
-          <div
-            key={event.id}
-            style={{
-              padding: '12px 14px',
-              border: '1px solid var(--border)',
-              borderRadius: 'var(--radius)',
-              background: 'var(--surface2)',
-            }}
-          >
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px', alignItems: 'center' }}>
-              <Tag tone={severityTone(event.severity)}>{event.severity || 'info'}</Tag>
-              <Tag tone="on">{event.tag || '-'}</Tag>
-              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>事件 ID #{event.id}</span>
-              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· {time}</span>
-              {event.request_id && (
-                <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 请求 {event.request_id}</span>
-              )}
-              {event.model && (
-                <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 模型 {event.model}</span>
-              )}
-              <span style={{ fontSize: '12px', color: 'var(--text2)' }}>· 来源 IP {sourceIp}</span>
-              {role && <Tag>{role}</Tag>}
-            </div>
-            {matchPreview && (
-              <div style={{ fontSize: '13px', color: 'var(--text)', marginTop: '4px', marginBottom: '4px' }}>
-                <span style={{ color: 'var(--text2)', marginRight: '6px' }}>触发片段：</span>
-                <code
-                  style={{
-                    fontFamily: 'var(--fontM)',
-                    background: 'var(--bg)',
-                    padding: '2px 6px',
-                    borderRadius: 'var(--radius)',
-                    color: 'var(--red)',
-                    wordBreak: 'break-all',
-                  }}
-                >
-                  {matchPreview}
-                </code>
-              </div>
-            )}
-            {Object.keys(detail).length > 0 && (
-              <details style={{ marginTop: '4px' }}>
-                <summary style={{ fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', userSelect: 'none' }}>完整 detail</summary>
-                <pre
-                  style={{
-                    fontFamily: 'var(--fontM)',
-                    fontSize: '13px',
-                    background: 'var(--bg)',
-                    padding: '10px',
-                    borderRadius: 'var(--radius)',
-                    border: '1px solid var(--border)',
-                    margin: '6px 0 0 0',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                    color: 'var(--text)',
-                  }}
-                >
-                  {JSON.stringify(detail, null, 2)}
-                </pre>
-              </details>
-            )}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-function KVRow({ label, value, mono, title }: { label: string; value: ReactNode; mono?: boolean; title?: string }) {
-  return (
-    <div style={{ display: 'flex', gap: '8px', alignItems: 'baseline', minWidth: 0 }}>
-      <span style={{ fontSize: '14px', color: 'var(--text2)', fontWeight: 700, flexShrink: 0 }}>{label}</span>
-      <span
-        title={title}
-        style={{
-          minWidth: 0,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          fontSize: '15px',
-          color: 'var(--text)',
-          fontFamily: mono ? 'var(--fontM)' : undefined,
-        }}
-      >
-        {value}
-      </span>
-    </div>
-  )
-}
-
-function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false)
-  const handleClick = async (event: React.MouseEvent<HTMLButtonElement>) => {
-    event.preventDefault()
-    event.stopPropagation()
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text)
-      } else {
-        const ta = document.createElement('textarea')
-        ta.value = text
-        ta.style.position = 'fixed'
-        ta.style.opacity = '0'
-        document.body.appendChild(ta)
-        ta.select()
-        document.execCommand('copy')
-        document.body.removeChild(ta)
-      }
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      // 复制失败时静默忽略
-    }
-  }
-  return (
-    <button
-      onClick={handleClick}
-      title="复制全部内容"
-      style={{
-        padding: '3px 10px',
-        fontSize: '14px',
-        fontWeight: 650,
-        border: '1px solid var(--border)',
-        borderRadius: 'var(--radius)',
-        background: copied ? 'var(--green, #2ea043)' : 'var(--bg3)',
-        color: copied ? '#fff' : 'var(--textH)',
-        cursor: 'pointer',
-        transition: 'background 0.15s, color 0.15s',
-      }}
-    >
-      {copied ? '已复制' : label}
-    </button>
-  )
-}
-
-function CollapsibleSection({ title, children, open = false, copyText }: { title: string; children: ReactNode; open?: boolean; copyText?: string }) {
-  return (
-    <details
-      open={open}
-      style={{
-        marginBottom: '12px',
-        border: '1px solid var(--border)',
-        borderRadius: 'var(--radius)',
-        background: 'var(--bg3)',
-        overflow: 'hidden',
-      }}
-    >
-      <summary
-        style={{
-          padding: '10px 14px',
-          fontSize: '15px',
-          fontWeight: 750,
-          color: 'var(--textH)',
-          cursor: 'pointer',
-          userSelect: 'none',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '8px',
-        }}
-      >
-        <span>{title}</span>
-        {copyText !== undefined && copyText !== '' && <CopyButton text={copyText} />}
-      </summary>
-      <div style={{ padding: '12px 14px', borderTop: '1px solid var(--border)', background: 'var(--surface)', maxHeight: '420px', overflowY: 'auto' }}>{children}</div>
-    </details>
-  )
-}
-
-function JsonView({ data }: { data: unknown }) {
-  if (data === null || data === undefined) {
-    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
-  }
-
-  let text: string
-  try {
-    text = JSON.stringify(data, null, 2)
-  } catch {
-    text = String(data)
-  }
-
-  if (!text || text === '{}') return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
-  return (
-    <pre
-      style={{
-        whiteSpace: 'pre-wrap',
-        margin: 0,
-        fontFamily: 'var(--fontM)',
-        fontSize: '14px',
-        color: 'var(--text)',
-        background: 'var(--bg)',
-        padding: '12px',
-        border: '1px solid var(--border)',
-        borderRadius: 'var(--radius)',
-        overflow: 'auto',
-      }}
-    >
-      {text}
-    </pre>
-  )
-}
-
-function RawValueView({ value }: { value: unknown }) {
-  if (value === null || value === undefined) {
-    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
-  }
-
-  let text: string
-  if (typeof value === 'string') {
-    text = value
-  } else if (Array.isArray(value)) {
-    text = value.map((item) => (typeof item === 'string' ? item : JSON.stringify(item, null, 2))).join('')
-  } else if (typeof value === 'object' && Array.isArray((value as Record<string, unknown>).events)) {
-    const events = (value as Record<string, unknown>).events as unknown[]
-    text = events.map((item) => (typeof item === 'string' ? item : JSON.stringify(item, null, 2))).join('')
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2)
-    } catch {
-      text = String(value)
-    }
-  }
-
-  if (!text.trim()) return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>空</span>
-  return (
-    <pre
-      style={{
-        whiteSpace: 'pre-wrap',
-        margin: 0,
-        fontFamily: 'var(--fontM)',
-        fontSize: '14px',
-        color: 'var(--text)',
-        background: 'var(--bg)',
-        padding: '12px',
-        border: '1px solid var(--border)',
-        borderRadius: 'var(--radius)',
-        overflow: 'auto',
-      }}
-    >
-      {text}
-    </pre>
-  )
 }
 
 function jsonToCopyText(data: unknown): string {
@@ -559,75 +223,366 @@ function rawToCopyText(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'string') return value
   if (Array.isArray(value)) {
-    return value.map((item) => (typeof item === 'string' ? item : jsonToCopyText(item))).join('')
+    return value
+      .map((item) => (typeof item === 'string' ? item : jsonToCopyText(item)))
+      .join('')
   }
-  if (typeof value === 'object' && Array.isArray((value as Record<string, unknown>).events)) {
+  if (
+    typeof value === 'object' &&
+    Array.isArray((value as Record<string, unknown>).events)
+  ) {
     const events = (value as Record<string, unknown>).events as unknown[]
-    return events.map((item) => (typeof item === 'string' ? item : jsonToCopyText(item))).join('')
+    return events
+      .map((item) => (typeof item === 'string' ? item : jsonToCopyText(item)))
+      .join('')
   }
   return jsonToCopyText(value)
 }
 
-function ContentBlockView({ block, index }: { block: unknown; index: number }) {
+// ==================== 状态 / Tag 工具 ====================
+
+function statusTag(log: RequestLog) {
+  if (log.success) return <Tag color="success">成功</Tag>
+  if (log.status === 'security_blocked') return <Tag color="warning">安全拦截</Tag>
+  if (log.status === 'cancelled') return <Tag color="warning">已取消</Tag>
+  if (log.status === 'empty_non_stream') return <Tag color="warning">空响应</Tag>
+  if (log.status === 'requesting') return <Tag color="processing">请求中</Tag>
+  return <Tag color="error">失败</Tag>
+}
+
+function severityColor(severity?: string): string | undefined {
+  if (severity === 'high') return 'error'
+  if (severity === 'warn') return 'warning'
+  if (severity === 'info') return 'processing'
+  return undefined
+}
+
+// ==================== JSON / 原始值展示 ====================
+
+const JSON_SYNTAX_COLORS = {
+  key: 'var(--blue)',
+  string: 'var(--green)',
+  number: 'var(--green)',
+  boolean: 'var(--yellow)',
+  nullish: 'var(--text2)',
+  brace: 'var(--text2)',
+}
+
+function JsonPrimitive({
+  name,
+  value,
+  color,
+}: {
+  name?: string
+  value: string
+  color: string
+}) {
+  return (
+    <div style={{ fontFamily: 'var(--fontM)', fontSize: 13, lineHeight: 1.6 }}>
+      {name !== undefined && (
+        <span style={{ color: JSON_SYNTAX_COLORS.key }}>"{name}": </span>
+      )}
+      <span style={{ color }}>{value}</span>
+    </div>
+  )
+}
+
+function JsonNode({
+  data,
+  name,
+  depth = 0,
+}: {
+  data: unknown
+  name?: string
+  depth?: number
+}) {
+  const [open, setOpen] = useState(depth < 1)
+
+  if (data === null) {
+    return (
+      <JsonPrimitive name={name} value="null" color={JSON_SYNTAX_COLORS.nullish} />
+    )
+  }
+  if (typeof data === 'boolean') {
+    return (
+      <JsonPrimitive
+        name={name}
+        value={String(data)}
+        color={JSON_SYNTAX_COLORS.boolean}
+      />
+    )
+  }
+  if (typeof data === 'number') {
+    return (
+      <JsonPrimitive
+        name={name}
+        value={String(data)}
+        color={JSON_SYNTAX_COLORS.number}
+      />
+    )
+  }
+  if (typeof data === 'string') {
+    return (
+      <JsonPrimitive
+        name={name}
+        value={`"${data}"`}
+        color={JSON_SYNTAX_COLORS.string}
+      />
+    )
+  }
+
+  const isArray = Array.isArray(data)
+  const entries = isArray
+    ? (data as unknown[]).map((v, i) => [String(i), v] as const)
+    : Object.entries(data as Record<string, unknown>)
+
+  const openBrace = isArray ? '[' : '{'
+  const closeBrace = isArray ? ']' : '}'
+
+  if (entries.length === 0) {
+    return (
+      <div style={{ fontFamily: 'var(--fontM)', fontSize: 13, lineHeight: 1.6 }}>
+        {name !== undefined && (
+          <span style={{ color: JSON_SYNTAX_COLORS.key }}>"{name}": </span>
+        )}
+        <span style={{ color: JSON_SYNTAX_COLORS.brace }}>
+          {openBrace}
+          {closeBrace}
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <div style={{ fontFamily: 'var(--fontM)', fontSize: 13, lineHeight: 1.6 }}>
+      <span
+        onClick={() => setOpen((v) => !v)}
+        style={{ cursor: 'pointer', userSelect: 'none' }}
+      >
+        {name !== undefined && (
+          <span style={{ color: JSON_SYNTAX_COLORS.key }}>"{name}": </span>
+        )}
+        <span
+          style={{ color: JSON_SYNTAX_COLORS.brace, marginRight: 4, fontSize: 10 }}
+        >
+          {open ? '▼' : '▶'}
+        </span>
+        <span style={{ color: JSON_SYNTAX_COLORS.brace }}>
+          {open ? openBrace : `${openBrace}${entries.length}${closeBrace}`}
+        </span>
+      </span>
+      {open && (
+        <div
+          style={{
+            marginLeft: 16,
+            borderLeft: '1px solid var(--border)',
+            paddingLeft: 8,
+          }}
+        >
+          {entries.map(([k, v]) => (
+            <JsonNode
+              key={k}
+              data={v}
+              name={isArray ? undefined : k}
+              depth={depth + 1}
+            />
+          ))}
+          <div style={{ color: JSON_SYNTAX_COLORS.brace }}>{closeBrace}</div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function JsonView({ data }: { data: unknown }) {
+  if (data === null || data === undefined) {
+    return <Typography.Text type="secondary">无</Typography.Text>
+  }
+  if (typeof data !== 'object') {
+    return (
+      <div style={{ maxHeight: 400, overflow: 'auto' }}>
+        <JsonNode data={data} />
+      </div>
+    )
+  }
+  const text = JSON.stringify(data)
+  if (!text || text === '{}') {
+    return <Typography.Text type="secondary">无</Typography.Text>
+  }
+  return (
+    <div style={{ maxHeight: 400, overflow: 'auto' }}>
+      <JsonNode data={data} depth={0} />
+    </div>
+  )
+}
+
+function RawStringValueView({ text }: { text: string }) {
+  if (!text.trim()) return <Typography.Text type="secondary">空</Typography.Text>
+  return (
+    <Typography.Text
+      code
+      style={{
+        display: 'block',
+        whiteSpace: 'pre-wrap',
+        maxHeight: 400,
+        overflow: 'auto',
+        fontSize: 13,
+      }}
+    >
+      {text}
+    </Typography.Text>
+  )
+}
+
+function RawValueView({ value }: { value: unknown }) {
+  if (value === null || value === undefined) {
+    return <Typography.Text type="secondary">无</Typography.Text>
+  }
+  if (typeof value === 'string') {
+    return <RawStringValueView text={value} />
+  }
+  if (Array.isArray(value)) {
+    if (value.every((item) => typeof item === 'string')) {
+      return <RawStringValueView text={value.join('')} />
+    }
+    return (
+      <div style={{ maxHeight: 400, overflow: 'auto' }}>
+        <JsonNode data={value} depth={0} />
+      </div>
+    )
+  }
+  if (
+    typeof value === 'object' &&
+    Array.isArray((value as Record<string, unknown>).events)
+  ) {
+    const events = (value as Record<string, unknown>).events as unknown[]
+    if (events.every((item) => typeof item === 'string')) {
+      return <RawStringValueView text={events.join('')} />
+    }
+  }
+  return (
+    <div style={{ maxHeight: 400, overflow: 'auto' }}>
+      <JsonNode data={value} depth={0} />
+    </div>
+  )
+}
+
+// ==================== 消息体 / 内容块展示 ====================
+
+function ContentBlockView({
+  block,
+  index,
+}: {
+  block: unknown
+  index: number
+}) {
   if (typeof block === 'string') {
     return (
-      <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag tone="on">text</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{block}</pre>
+      <div style={{ marginBottom: 8 }}>
+        <Space size={4} style={{ marginBottom: 4 }}>
+          <Tag>{index + 1}</Tag>
+          <Tag color="processing">text</Tag>
+        </Space>
+        <Typography.Text
+          code
+          style={{ display: 'block', whiteSpace: 'pre-wrap', fontSize: 13 }}
+        >
+          {block}
+        </Typography.Text>
       </div>
     )
   }
 
   if (!block || typeof block !== 'object') {
     return (
-      <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag>value</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{String(block)}</pre>
+      <div style={{ marginBottom: 8 }}>
+        <Space size={4} style={{ marginBottom: 4 }}>
+          <Tag>{index + 1}</Tag>
+          <Tag>value</Tag>
+        </Space>
+        <Typography.Text
+          code
+          style={{ display: 'block', whiteSpace: 'pre-wrap', fontSize: 13 }}
+        >
+          {String(block)}
+        </Typography.Text>
       </div>
     )
   }
 
   const record = block as Record<string, unknown>
+
   if (record.type === 'text') {
-    const text = typeof record.text === 'string' ? record.text : typeof record.content === 'string' ? record.content : ''
+    const text =
+      typeof record.text === 'string'
+        ? record.text
+        : typeof record.content === 'string'
+          ? record.content
+          : ''
     return (
-      <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag tone="on">text</Tag></div>
-        <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'var(--fontM)', fontSize: '14px', color: 'var(--text)' }}>{text}</pre>
+      <div style={{ marginBottom: 8 }}>
+        <Space size={4} style={{ marginBottom: 4 }}>
+          <Tag>{index + 1}</Tag>
+          <Tag color="processing">text</Tag>
+        </Space>
+        <Typography.Text
+          code
+          style={{ display: 'block', whiteSpace: 'pre-wrap', fontSize: 13 }}
+        >
+          {text}
+        </Typography.Text>
       </div>
     )
   }
 
   if (record.type === 'tool_use') {
     return (
-      <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px', flexWrap: 'wrap' }}>
-          <Tag>{index + 1}</Tag><Tag tone="on">tool_use</Tag><Tag>{String(record.name || 'tool')}</Tag>
+      <div style={{ marginBottom: 8 }}>
+        <Space size={4} style={{ marginBottom: 4 }} wrap>
+          <Tag>{index + 1}</Tag>
+          <Tag color="processing">tool_use</Tag>
+          <Tag>{String(record.name || 'tool')}</Tag>
           {record.id !== undefined && <Tag>{String(record.id)}</Tag>}
-        </div>
+        </Space>
         <JsonView data={record.input ?? record} />
       </div>
     )
   }
 
   if (record.type === 'tool_result') {
-    const content = Array.isArray(record.content) ? record.content : [record.content]
+    const content = Array.isArray(record.content)
+      ? record.content
+      : [record.content]
     return (
-      <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px', flexWrap: 'wrap' }}>
-          <Tag>{index + 1}</Tag><Tag tone={record.is_error ? 'err' : 'on'}>tool_result</Tag>
-          {record.tool_use_id !== undefined && <Tag>{String(record.tool_use_id)}</Tag>}
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          {content.map((item, itemIndex) => <ContentBlockView key={itemIndex} block={item} index={itemIndex} />)}
+      <div style={{ marginBottom: 8 }}>
+        <Space size={4} style={{ marginBottom: 4 }} wrap>
+          <Tag>{index + 1}</Tag>
+          <Tag color={record.is_error ? 'error' : 'processing'}>
+            tool_result
+          </Tag>
+          {record.tool_use_id !== undefined && (
+            <Tag>{String(record.tool_use_id)}</Tag>
+          )}
+        </Space>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {content.map((item, itemIndex) => (
+            <ContentBlockView
+              key={itemIndex}
+              block={item}
+              index={itemIndex}
+            />
+          ))}
         </div>
       </div>
     )
   }
 
   return (
-    <div style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-      <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}><Tag>{index + 1}</Tag><Tag>{String(record.type || 'object')}</Tag></div>
+    <div style={{ marginBottom: 8 }}>
+      <Space size={4} style={{ marginBottom: 4 }}>
+        <Tag>{index + 1}</Tag>
+        <Tag>{String(record.type || 'object')}</Tag>
+      </Space>
       <JsonView data={record} />
     </div>
   )
@@ -635,219 +590,295 @@ function ContentBlockView({ block, index }: { block: unknown; index: number }) {
 
 function MessagesView({ messages }: { messages: unknown }) {
   if (!Array.isArray(messages) || messages.length === 0) {
-    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无</span>
+    return <Typography.Text type="secondary">无</Typography.Text>
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-      {messages.map((message, index) => {
-        const record = message && typeof message === 'object' ? (message as Record<string, unknown>) : {}
-        const parts = Array.isArray(record.content) ? record.content : [record.content]
+    <Collapse
+      ghost
+      size="small"
+      items={messages.map((message, index) => {
+        const record =
+          message && typeof message === 'object'
+            ? (message as Record<string, unknown>)
+            : {}
+        const parts = Array.isArray(record.content)
+          ? record.content
+          : [record.content]
         const preview = parts
           .map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))
           .join(' ')
           .replace(/\s+/g, ' ')
           .slice(0, 120)
 
-        return (
-          <details
-            key={index}
-            style={{
-              border: '1px solid var(--border)',
-              borderRadius: 'var(--radius)',
-              background: 'var(--bg3)',
-              overflow: 'hidden',
-            }}
-          >
-            <summary style={{ padding: '8px 12px', fontSize: '14px', cursor: 'pointer', userSelect: 'none' }}>
-              <span style={{ color: 'var(--blue)', fontWeight: 750 }}>#{index + 1}</span>
-              <span style={{ marginLeft: '8px', color: 'var(--text)', fontWeight: 700 }}>{String(record.role || 'unknown')}</span>
-              <span style={{ marginLeft: '8px', color: 'var(--text2)' }}>{parts.length} 段</span>
-              {preview && <span style={{ marginLeft: '12px', color: 'var(--text2)' }}>{preview}</span>}
-            </summary>
-            <div style={{ padding: '10px 12px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              {parts.map((part, partIndex) => <ContentBlockView key={partIndex} block={part} index={partIndex} />)}
-            </div>
-          </details>
-        )
-      })}
-    </div>
-  )
-}
-
-function AttemptsView({ attempts, currentLogId, onNavigate }: { attempts: RequestLogAttempt[]; currentLogId: number; onNavigate: (id: number) => void }) {
-  if (!attempts.length) {
-    return <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无重试记录</span>
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-      {[...attempts].sort((a, b) => (a.time || 0) - (b.time || 0)).map((attempt, index) => {
-        const ok = !!attempt.success
-        const status = ok ? '成功' : attempt.status || '失败'
-        return (
-          <div key={attempt.id || index} style={{ padding: '12px', borderRadius: '12px', background: 'var(--bg3)' }}>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '6px' }}>
-              {index > 0 && <span style={{ color: 'var(--text2)', marginRight: '2px' }}>→</span>}
-              {attempt.id === currentLogId ? (
-                <Tag>DB #{attempt.id}</Tag>
-              ) : (
-                <button onClick={() => onNavigate(attempt.id)} style={{ ...smallButtonStyle, padding: '1px 6px', fontFamily: 'var(--fontM)', fontSize: '13px' }}>
-                  DB #{attempt.id}
-                </button>
+        return {
+          key: String(index),
+          label: (
+            <Space size={8}>
+              <Typography.Text strong style={{ color: 'var(--blue)' }}>
+                #{index + 1}
+              </Typography.Text>
+              <Typography.Text strong>
+                {String(record.role || 'unknown')}
+              </Typography.Text>
+              <Typography.Text type="secondary">
+                {parts.length} 段
+              </Typography.Text>
+              {preview && (
+                <Typography.Text type="secondary">{preview}</Typography.Text>
               )}
-              <Tag tone={ok ? 'on' : 'err'}>{status}</Tag>
-              <Tag>{attempt.provider_name || '-'} / {attempt.account_username || '-'} / {attempt.model || '-'}</Tag>
+            </Space>
+          ),
+          children: (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {parts.map((part, partIndex) => (
+                <ContentBlockView
+                  key={partIndex}
+                  block={part}
+                  index={partIndex}
+                />
+              ))}
             </div>
-            <div style={{ fontSize: '14px', color: 'var(--text2)', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
-              <span>用时 {formatSeconds(attempt.duration_ms)}</span>
-              <span>· TTFT {formatSeconds(attempt.first_token_ms)}</span>
-              <span>· Token {(attempt.prompt_tokens || 0) + (attempt.completion_tokens || 0)}（入 {attempt.prompt_tokens || 0} / 出 {attempt.completion_tokens || 0}）</span>
-              {(attempt.cached_tokens || 0) > 0 && <Tag>缓存读 {attempt.cached_tokens}</Tag>}
-              {(attempt.cache_creation_tokens || 0) > 0 && <Tag tone="warn">缓存写 {attempt.cache_creation_tokens}</Tag>}
-            </div>
-            {!ok && attempt.error_preview && (
-              <div style={{ fontSize: '14px', color: 'var(--red)', marginTop: '6px', wordBreak: 'break-word' }}>{formatLogError(attempt.error_preview)}</div>
+          ),
+        }
+      })}
+    />
+  )
+}
+
+// ==================== 安全事件 / 重试记录展示 ====================
+
+function securityReasonText(detail: Record<string, unknown>): string {
+  if (!detail) return ''
+  if (typeof detail.prefix === 'string' && detail.prefix) return `命中的凭据前缀: ${detail.prefix}***`
+  if (typeof detail.match_preview === 'string' && detail.match_preview) return `触发片段: ${detail.match_preview}`
+  if (typeof detail.reason === 'string' && detail.reason) return detail.reason
+  if (typeof detail.role === 'string' && detail.role) return `命中角色: ${detail.role}`
+  // 兜底：扁平化剩余键值，覆盖 {count,limit} / {index,size_bytes} 等明细
+  const flat = Object.entries(detail)
+    .map(([k, v]) => `${k}: ${String(v)}`)
+    .join(', ')
+  return flat
+}
+
+function SecurityEventsView({
+  events,
+}: {
+  events: RequestLogSecurityEvent[]
+}) {
+  if (!events.length) {
+    return <Typography.Text type="secondary">无安全事件</Typography.Text>
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {events.map((event) => {
+        const detail =
+          event.detail && typeof event.detail === 'object'
+            ? (event.detail as Record<string, unknown>)
+            : {}
+        const matchPreview =
+          typeof detail.match_preview === 'string'
+            ? detail.match_preview
+            : ''
+        const role = typeof detail.role === 'string' ? detail.role : ''
+        const sourceIp = event.source_ip || '-'
+        const time = event.event_time
+          ? new Date(event.event_time * 1000).toLocaleString()
+          : '-'
+        const reasonText = securityReasonText(detail)
+
+        return (
+          <Card key={event.id} size="small">
+            <Space size={6} wrap style={{ marginBottom: 8 }}>
+              <Tag color={severityColor(event.severity)}>
+                {event.severity || 'info'}
+              </Tag>
+              <Tag color="processing">{event.tag || '-'}</Tag>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                事件 ID #{event.id}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                · {time}
+              </Typography.Text>
+              {event.request_id && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  · 请求 {event.request_id}
+                </Typography.Text>
+              )}
+              {event.model && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  · 模型 {event.model}
+                </Typography.Text>
+              )}
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                · 来源 IP {sourceIp}
+              </Typography.Text>
+              {role && <Tag>{role}</Tag>}
+            </Space>
+            {reasonText && !matchPreview && (
+              <div style={{ marginBottom: 6 }}>
+                <Typography.Text type="secondary" style={{ marginRight: 6 }}>
+                  拦截原因：
+                </Typography.Text>
+                <Typography.Text type="warning">{reasonText}</Typography.Text>
+              </div>
             )}
-          </div>
+            {matchPreview && (
+              <div style={{ marginBottom: 6 }}>
+                <Typography.Text type="secondary" style={{ marginRight: 6 }}>
+                  触发片段：
+                </Typography.Text>
+                <Typography.Text code type="danger">
+                  {matchPreview}
+                </Typography.Text>
+              </div>
+            )}
+            {Object.keys(detail).length > 0 && (
+              <Collapse
+                ghost
+                size="small"
+                items={[
+                  {
+                    key: 'detail',
+                    label: (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        完整 detail
+                      </Typography.Text>
+                    ),
+                    children: <JsonView data={detail} />,
+                  },
+                ]}
+              />
+            )}
+          </Card>
         )
       })}
     </div>
   )
 }
 
-function Pagination({ page, totalPages, onPageChange }: { page: number; totalPages: number; onPageChange: (page: number) => void }) {
-  const pageItems: (number | 'ellipsis')[] = []
-  for (let i = 1; i <= totalPages; i += 1) {
-    if (i === 1 || i === totalPages || (i >= page - 1 && i <= page + 1)) {
-      pageItems.push(i)
-    } else if (pageItems[pageItems.length - 1] !== 'ellipsis') {
-      pageItems.push('ellipsis')
-    }
+function AttemptsView({
+  attempts,
+  currentLogId,
+  onNavigate,
+}: {
+  attempts: RequestLogAttempt[]
+  currentLogId: number
+  onNavigate: (id: number) => void
+}) {
+  if (!attempts.length) {
+    return <Typography.Text type="secondary">无重试记录</Typography.Text>
   }
 
-  const pageButtonStyle = (active = false, disabled = false): CSSProperties => ({
-    padding: '4px 10px',
-    fontSize: '14px',
-    fontWeight: active ? 750 : 650,
-    border: '1px solid var(--border)',
-    borderRadius: 'var(--radius)',
-    background: active ? 'var(--blue)' : 'var(--bg3)',
-    color: active ? '#fff' : 'var(--text)',
-    cursor: disabled ? 'not-allowed' : 'pointer',
-    opacity: disabled ? 0.5 : 1,
-  })
-
   return (
-    <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' }}>
-      <button disabled={page <= 1} onClick={() => onPageChange(page - 1)} style={pageButtonStyle(false, page <= 1)}>上一页</button>
-      {pageItems.map((item, index) => item === 'ellipsis' ? (
-        <span key={`ellipsis-${index}`} style={{ padding: '0 4px', color: 'var(--text2)' }}>...</span>
-      ) : (
-        <button key={item} onClick={() => onPageChange(item)} style={pageButtonStyle(item === page)}>{item}</button>
-      ))}
-      <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)} style={pageButtonStyle(false, page >= totalPages)}>下一页</button>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {[...attempts]
+        .sort((a, b) => (a.time || 0) - (b.time || 0))
+        .map((attempt, index) => {
+          const ok = !!attempt.success
+          const status = ok ? '成功' : attempt.status || '失败'
+          const totalTokens =
+            (attempt.prompt_tokens || 0) + (attempt.completion_tokens || 0)
+
+          return (
+            <Card key={attempt.id || index} size="small">
+              <Space size={8} wrap style={{ marginBottom: 6 }}>
+                {index > 0 && (
+                  <Typography.Text type="secondary">→</Typography.Text>
+                )}
+                {attempt.id === currentLogId ? (
+                  <Tag>DB #{attempt.id}</Tag>
+                ) : (
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0 }}
+                    onClick={() => onNavigate(attempt.id)}
+                  >
+                    DB #{attempt.id}
+                  </Button>
+                )}
+                <Tag color={ok ? 'success' : 'error'}>{status}</Tag>
+                <Tag>
+                  {attempt.provider_name || '-'} /{' '}
+                  {attempt.account_username || '-'} / {attempt.model || '-'}
+                </Tag>
+              </Space>
+              <Space size={6} wrap>
+                <Typography.Text type="secondary">
+                  用时 {formatSeconds(attempt.duration_ms)}
+                </Typography.Text>
+                <Typography.Text type="secondary">
+                  · TTFT {formatSeconds(attempt.first_token_ms)}
+                </Typography.Text>
+                <Typography.Text type="secondary">
+                  · Token {totalTokens}（入 {attempt.prompt_tokens || 0} / 出{' '}
+                  {attempt.completion_tokens || 0}）
+                </Typography.Text>
+                {(attempt.cached_tokens || 0) > 0 && (
+                  <Tag>缓存读 {attempt.cached_tokens}</Tag>
+                )}
+                {(attempt.cache_creation_tokens || 0) > 0 && (
+                  <Tag color="warning">
+                    缓存写 {attempt.cache_creation_tokens}
+                  </Tag>
+                )}
+              </Space>
+              {!ok && attempt.error_preview && (
+                <Typography.Text
+                  type="danger"
+                  style={{
+                    display: 'block',
+                    marginTop: 6,
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {formatLogError(attempt.error_preview)}
+                </Typography.Text>
+              )}
+            </Card>
+          )
+        })}
     </div>
   )
 }
 
-function RequestLogRow({ log, onDetail, onChannelClick, providerNameMap }: { log: RequestLog; onDetail: () => void; onChannelClick?: (providerName: string) => void; providerNameMap?: Map<string, string> }) {
-  const requestedModel = log.requested_model || log.model || '-'
-  const actualModel = log.actual_model || log.model || ''
-  const hasModelDiff = !!actualModel && actualModel !== requestedModel
-  const ttft = log.stream && log.success && log.first_token_ms != null ? formatSeconds(log.first_token_ms) : '-'
-  const totalTokens = (log.prompt_tokens || 0) + (log.completion_tokens || 0) + (log.cached_tokens || 0) + (log.cache_creation_tokens || 0)
-  const errorText = formatLogError(log.error_preview)
-  const requestPath = log.endpoint || log.request_id || '-'
-  const providerId = log.provider_name || ''
-  const providerDisplay = (providerNameMap?.get(providerId) || providerId) || '-'
+// ==================== 详情弹窗 ====================
 
+function CopyButton({
+  text,
+  label = '复制',
+}: {
+  text: string
+  label?: string
+}) {
+  if (!text) return null
   return (
-    <tr style={{ fontSize: '15px', borderBottom: '1px solid var(--border)' }}>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle', fontFamily: 'var(--fontM)', color: 'var(--text2)' }}>{log.id}</td>
-      <td style={{ padding: '6px 8px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>{new Date(log.time * 1000).toLocaleString()}</td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><Tag>{clientTypeLabel(log.client_type)}</Tag></td>
-      <td
-        style={{ padding: '6px 8px', verticalAlign: 'middle', cursor: 'pointer' }}
-        onClick={() => onChannelClick?.(log.provider_name)}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-          <span title={providerId} style={{ fontSize: '14px', fontWeight: 700, color: 'var(--blue)', textDecoration: 'underline' }}>{providerDisplay}</span>
-          <span style={{ fontSize: '13px', color: 'var(--text2)' }}>{log.account_username || '-'}</span>
-        </div>
-      </td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>{log.api_key_name || '-'}</td>
-      <td style={{ padding: '6px 8px', fontFamily: 'var(--fontM)', verticalAlign: 'middle' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-          <span style={{ color: hasModelDiff ? 'var(--text2)' : 'var(--blue)', fontWeight: hasModelDiff ? 500 : 500, wordBreak: 'break-word', textDecoration: hasModelDiff ? 'line-through' : 'none', opacity: hasModelDiff ? 0.7 : 1 }}>{requestedModel}</span>
-          {hasModelDiff && (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--blue)', fontSize: '13px', fontWeight: 700, flexWrap: 'wrap' }}>
-              <span>→</span>
-              <span style={{ wordBreak: 'break-word' }}>{actualModel}</span>
-            </div>
-          )}
-        </div>
-      </td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
-        <div>
-          <span style={{ fontWeight: 650 }}>{formatSeconds(log.duration_ms)}</span>
-          <span style={{ color: 'var(--text2)', fontSize: '13px', marginLeft: '4px' }}>/ {ttft}</span>
-          {log.stream && <span style={{ marginLeft: '4px' }}><Tag tone="on">流</Tag></span>}
-        </div>
-      </td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}>
-        {!totalTokens ? <span style={{ color: 'var(--text2)', fontSize: '13px' }}>-</span> : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'center' }}>
-            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'center' }}>
-              <Tag tone="on">入 {log.prompt_tokens || 0}</Tag>
-              <Tag tone="on">出 {log.completion_tokens || 0}</Tag>
-            </div>
-            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'center' }}>
-              {(log.cached_tokens || 0) > 0 && <Tag>缓存读 {log.cached_tokens}</Tag>}
-              {(log.cache_creation_tokens || 0) > 0 && <Tag tone="warn">写 {log.cache_creation_tokens}</Tag>}
-            </div>
-          </div>
-        )}
-      </td>
-      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-          <span title={requestPath} style={{ fontFamily: 'var(--fontM)', fontSize: '12px', color: 'var(--text2)', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{requestPath}</span>
-          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <span title={log.request_id || '-'} style={{ fontFamily: 'var(--fontM)', fontSize: '12px', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{log.request_id || '-'}</span>
-            {log.parent_log_id != null && <Tag tone="on">父 #{log.parent_log_id}</Tag>}
-          </div>
-        </div>
-      </td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><StatusBadge log={log} /></td>
-      <td style={{ padding: '6px 8px', verticalAlign: 'middle' }}>
-        {errorText ? (
-          <div
-            title={errorText}
-            style={{
-              fontSize: '13px',
-              lineHeight: 1.45,
-              color: log.status === 'security_blocked' ? 'var(--yellow)' : 'var(--red)',
-              width: '196px',
-              maxWidth: '196px',
-              display: '-webkit-box',
-              WebkitLineClamp: 3,
-              WebkitBoxOrient: 'vertical',
-              overflow: 'hidden',
-              whiteSpace: 'normal',
-              wordBreak: 'break-word',
-              textAlign: 'left',
-            }}
-          >
-            {errorText}
-          </div>
-        ) : <span style={{ color: 'var(--text2)', fontSize: '13px' }}>-</span>}
-      </td>
-      <td style={{ padding: '6px 8px', textAlign: 'center', verticalAlign: 'middle' }}><button onClick={onDetail} style={smallButtonStyle}>详情</button></td>
-    </tr>
+    <Button
+      size="small"
+      icon={<CopyOutlined />}
+      onClick={(e) => {
+        e.stopPropagation()
+        void navigator.clipboard.writeText(text).then(() => {
+          message.success('已复制')
+        })
+      }}
+    >
+      {label}
+    </Button>
   )
 }
 
-function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: () => void; onNavigate: (id: number) => void }) {
+function DetailModal({
+  logId,
+  onClose,
+  onNavigate,
+}: {
+  logId: number
+  onClose: () => void
+  onNavigate: (id: number) => void
+}) {
   const [detail, setDetail] = useState<RequestLogDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -863,7 +894,8 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
         if (!cancelled) setDetail(value)
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '加载详情失败')
+        if (!cancelled)
+          setError(err instanceof Error ? err.message : '加载详情失败')
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -875,179 +907,331 @@ function DetailModal({ logId, onClose, onNavigate }: { logId: number; onClose: (
 
   const requestBody = detail ? parseJsonObject(detail.request_body) : {}
   const requestHeaders = detail ? parseJsonObject(detail.request_headers) : {}
-  const routerRequestBody = detail ? parseJsonObject(detail.router_request_body) : {}
-  const routerRequestHeaders = detail ? parseJsonObject(detail.router_request_headers) : {}
-  const routerResponseBody = detail ? parseJsonRaw(detail.router_response_body) : null
+  const routerRequestBody = detail
+    ? parseJsonObject(detail.router_request_body)
+    : {}
+  const routerRequestHeaders = detail
+    ? parseJsonObject(detail.router_request_headers)
+    : {}
+  const routerResponseBody = detail
+    ? parseJsonRaw(detail.router_response_body)
+    : null
   const responseBody = detail ? parseJsonRaw(detail.response_body) : null
-  const responseHeaders = detail ? parseJsonObject(detail.response_headers) : {}
+  const responseHeaders = detail
+    ? parseJsonObject(detail.response_headers)
+    : {}
+
+  // Descriptions 基础信息项
+  const baseInfoItems = detail
+    ? [
+        { key: 'id', label: '日志 ID', children: `#${detail.id ?? logId}` },
+        {
+          key: 'request_id',
+          label: '请求 ID',
+          children: (
+            <Typography.Text code>{detail.request_id || '-'}</Typography.Text>
+          ),
+        },
+        {
+          key: 'parent',
+          label: '父日志 ID',
+          children:
+            detail.parent_log_id != null ? (
+              <Button
+                size="small"
+                type="link"
+                style={{ padding: 0 }}
+                onClick={() => onNavigate(detail.parent_log_id as number)}
+              >
+                #{detail.parent_log_id}
+              </Button>
+            ) : (
+              <Typography.Text type="secondary">顶层</Typography.Text>
+            ),
+        },
+        {
+          key: 'provider',
+          label: '渠道',
+          children: <Tag color="processing">{detail.provider_name || '-'}</Tag>,
+        },
+        {
+          key: 'account',
+          label: '账号',
+          children: <Tag>{detail.account_username || '-'}</Tag>,
+        },
+        {
+          key: 'client',
+          label: '客户端',
+          children: <Tag>{clientTypeLabel(detail.client_type)}</Tag>,
+        },
+        {
+          key: 'session',
+          label: '会话 ID',
+          children: (
+            <Typography.Text code>
+              {detail.session_id || '-'}
+            </Typography.Text>
+          ),
+        },
+        {
+          key: 'model',
+          label: '模型',
+          children:
+            detail.actual_model &&
+            detail.actual_model !== (detail.requested_model || detail.model) ? (
+              <span>
+                <Typography.Text
+                  type="secondary"
+                  delete
+                  style={{ display: 'block' }}
+                >
+                  {detail.requested_model || detail.model || '-'}
+                </Typography.Text>
+                <Typography.Text style={{ color: 'var(--blue)' }}>
+                  → {detail.actual_model}
+                </Typography.Text>
+              </span>
+            ) : (
+              <Typography.Text style={{ color: 'var(--blue)' }}>
+                {detail.requested_model || detail.model || '-'}
+              </Typography.Text>
+            ),
+        },
+        {
+          key: 'upstream_model',
+          label: '上游返回模型',
+          children: detail.upstream_returned_model ? (
+            <Typography.Text code style={{ color: 'var(--blue)' }}>
+              {detail.upstream_returned_model}
+            </Typography.Text>
+          ) : (
+            '-'
+          ),
+        },
+        {
+          key: 'endpoint',
+          label: '请求路径',
+          children: (
+            <Typography.Text code>{detail.endpoint || '-'}</Typography.Text>
+          ),
+        },
+        { key: 'api_key', label: 'API Key', children: detail.api_key_name || '-' },
+        {
+          key: 'duration',
+          label: '耗时 / 首字',
+          children: `${formatSeconds(detail.duration_ms)} / ${formatSeconds(detail.first_token_ms)}`,
+        },
+        {
+          key: 'stream',
+          label: '流式',
+          children: detail.stream ? (
+            <Tag color="processing">是</Tag>
+          ) : (
+            <Tag>否</Tag>
+          ),
+        },
+        {
+          key: 'tokens',
+          label: 'Token',
+          children: (
+            <Space size={4} wrap>
+              <Tag color="processing">输入 {detail.prompt_tokens || 0}</Tag>
+              <Tag color="processing">
+                输出 {detail.completion_tokens || 0}
+              </Tag>
+              {(detail.cached_tokens || 0) > 0 && (
+                <Tag>缓存读 {detail.cached_tokens}</Tag>
+              )}
+              {(detail.cache_creation_tokens || 0) > 0 && (
+                <Tag color="warning">
+                  缓存写入 {detail.cache_creation_tokens}
+                </Tag>
+              )}
+            </Space>
+          ),
+        },
+        { key: 'status', label: '结果', children: statusTag(detail) },
+        {
+          key: 'upstream_status',
+          label: '上游状态',
+          children: (
+            <Typography.Text code>
+              {detail.upstream_status || '-'}
+            </Typography.Text>
+          ),
+        },
+      ]
+    : []
+
+  // Collapse 面板项
+  const panelItems = detail
+    ? [
+        {
+          key: 'request',
+          label: '请求参数',
+          extra: <CopyButton text={jsonToCopyText(requestBody)} />,
+          children: <JsonView data={requestBody} />,
+        },
+        {
+          key: 'messages',
+          label: `消息体${Array.isArray(requestBody.messages) ? ` (${requestBody.messages.length})` : ''}`,
+          extra: (
+            <CopyButton text={jsonToCopyText(requestBody.messages)} />
+          ),
+          children: <MessagesView messages={requestBody.messages} />,
+        },
+        {
+          key: 'router_req',
+          label: '渠道请求体',
+          extra: <CopyButton text={jsonToCopyText(routerRequestBody)} />,
+          children: <JsonView data={routerRequestBody} />,
+        },
+        {
+          key: 'router_resp',
+          label: '渠道响应体',
+          extra: <CopyButton text={rawToCopyText(routerResponseBody)} />,
+          children: <RawValueView value={routerResponseBody} />,
+        },
+        {
+          key: 'response',
+          label: '响应体',
+          extra: <CopyButton text={rawToCopyText(responseBody)} />,
+          children: <RawValueView value={responseBody} />,
+        },
+        {
+          key: 'req_headers',
+          label: '请求头',
+          extra: <CopyButton text={jsonToCopyText(requestHeaders)} />,
+          children: <JsonView data={requestHeaders} />,
+        },
+        {
+          key: 'router_req_headers',
+          label: '渠道请求头',
+          extra: <CopyButton text={jsonToCopyText(routerRequestHeaders)} />,
+          children: <JsonView data={routerRequestHeaders} />,
+        },
+        {
+          key: 'resp_headers',
+          label: '响应头',
+          extra: <CopyButton text={jsonToCopyText(responseHeaders)} />,
+          children: <JsonView data={responseHeaders} />,
+        },
+        {
+          key: 'attempts',
+          label: `重试记录${detail.attempts.length ? ` (${detail.attempts.length})` : ''}`,
+          children: (
+            <AttemptsView
+              attempts={detail.attempts}
+              currentLogId={logId}
+              onNavigate={onNavigate}
+            />
+          ),
+        },
+        {
+          key: 'security',
+          label: `安全事件${detail.security_events?.length ? ` (${detail.security_events.length})` : ''}`,
+          children:
+            detail.security_events && detail.security_events.length > 0 ? (
+              <SecurityEventsView events={detail.security_events} />
+            ) : (
+              <Typography.Text type="secondary">无安全事件</Typography.Text>
+            ),
+        },
+      ]
+    : []
 
   return (
-    <div
-      onClick={onClose}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 9999,
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'center',
-        overflowY: 'auto',
-        padding: '24px',
-        background: 'rgba(0,0,0,0.5)',
-        backdropFilter: 'blur(4px)',
-        WebkitBackdropFilter: 'blur(4px)',
-      }}
+    <Modal
+      title={`请求详情 #${logId}`}
+      open
+      onCancel={onClose}
+      footer={null}
+      width={920}
+      destroyOnClose
+      styles={{ body: { maxHeight: 'calc(90vh - 120px)', overflowY: 'auto' } }}
     >
-      <div
-        onClick={(event) => event.stopPropagation()}
-        style={{
-          width: '100%',
-          maxWidth: '920px',
-          maxHeight: '90vh',
-          margin: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          background: 'var(--surface)',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radiusL)',
-          boxShadow: 'var(--shadow)',
-          overflow: 'hidden',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '16px 20px', borderBottom: '1px solid var(--border)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 1, flexShrink: 0 }}>
-          <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 800, color: 'var(--textH)' }}>请求详情 #{logId}</h3>
-          <button
-            onClick={onClose}
-            aria-label="关闭"
-            style={{
-              width: '32px',
-              height: '32px',
-              border: '1px solid var(--border)',
-              borderRadius: 'var(--radius)',
-              background: 'var(--bg3)',
-              color: 'var(--text2)',
-              fontSize: '20px',
-              lineHeight: 1,
-              cursor: 'pointer',
-            }}
-          >
-            ×
-          </button>
+      {loading && (
+        <div style={{ textAlign: 'center', padding: 40 }}>
+          <Spin />
         </div>
-
-        <div style={{ overflowY: 'auto', padding: '20px' }}>
-          {loading && <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text2)' }}>加载中...</div>}
-          {error && (
-            <div style={{ padding: '20px', color: 'var(--red)', textAlign: 'center' }}>
-              {error}
-              <button onClick={() => setReloadKey((key) => key + 1)} style={{ ...smallButtonStyle, marginLeft: '12px' }}>重试</button>
-            </div>
-          )}
-          {detail && (
-            <>
-              <div style={{ marginBottom: '18px', padding: '14px 16px', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', background: 'var(--bg3)' }}>
-                <div style={{ fontSize: '13px', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text2)', marginBottom: '12px' }}>基础信息</div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px' }}>
-                  <KVRow label="ID" value={`#${detail.id ?? logId}`} mono />
-                  <KVRow label="request_id" value={detail.request_id || '-'} mono title={detail.request_id || undefined} />
-                  <KVRow
-                    label="parent_log_id"
-                    value={detail.parent_log_id != null ? (
-                      <button onClick={() => onNavigate(detail.parent_log_id as number)} style={{ ...smallButtonStyle, padding: '1px 8px', fontFamily: 'var(--fontM)' }}>#{detail.parent_log_id}</button>
-                    ) : <span style={{ color: 'var(--text2)' }}>顶层</span>}
-                  />
-                  <KVRow label="provider" value={<Tag tone="on">{detail.provider_name || '-'}</Tag>} />
-                  <KVRow label="account" value={<Tag>{detail.account_username || '-'}</Tag>} />
-                  <KVRow label="client_type" value={<Tag>{clientTypeLabel(detail.client_type)}</Tag>} />
-                  <KVRow
-                    label="model"
-                    value={detail.actual_model && detail.actual_model !== (detail.requested_model || detail.model) ? (
-                      <span style={{ display: 'inline-flex', flexDirection: 'column', gap: '1px' }}>
-                        <span style={{ color: 'var(--text2)', textDecoration: 'line-through', opacity: 0.7 }}>{detail.requested_model || detail.model || '-'}</span>
-                        <span style={{ color: 'var(--blue)' }}>→ {detail.actual_model}</span>
-                      </span>
-                    ) : (
-                      <span style={{ color: 'var(--blue)' }}>{detail.requested_model || detail.model || '-'}</span>
-                    )}
-                  />
-                  <KVRow label="upstream_returned_model" value={detail.upstream_returned_model ? <span style={{ color: 'var(--blue)' }}>{detail.upstream_returned_model}</span> : '-'} mono />
-                  <KVRow label="endpoint" value={detail.endpoint || '-'} mono title={detail.endpoint || undefined} />
-                  <KVRow label="api_key" value={detail.api_key_name || '-'} />
-                  <KVRow label="duration/TTFT" value={`${formatSeconds(detail.duration_ms)} / ${formatSeconds(detail.first_token_ms)}`} />
-                  <KVRow label="stream" value={detail.stream ? <Tag tone="on">是</Tag> : <Tag>否</Tag>} />
-                  <KVRow
-                    label="tokens"
-                    value={(
-                      <span style={{ display: 'inline-flex', gap: '4px', flexWrap: 'wrap' }}>
-                        <Tag tone="on">输入 {detail.prompt_tokens || 0}</Tag>
-                        <Tag tone="on">输出 {detail.completion_tokens || 0}</Tag>
-                        {(detail.cached_tokens || 0) > 0 && <Tag>缓存读 {detail.cached_tokens}</Tag>}
-                        {(detail.cache_creation_tokens || 0) > 0 && <Tag tone="warn">缓存写入 {detail.cache_creation_tokens}</Tag>}
-                      </span>
-                    )}
-                  />
-                  <KVRow label="status" value={<StatusBadge log={detail} />} />
-                  <KVRow label="upstream_status" value={detail.upstream_status || '-'} mono />
-                </div>
-              </div>
-
-              <CollapsibleSection title="请求参数" copyText={jsonToCopyText(requestBody)}><JsonView data={requestBody} /></CollapsibleSection>
-              <CollapsibleSection title={`消息体${Array.isArray(requestBody.messages) ? ` (${requestBody.messages.length})` : ''}`} copyText={jsonToCopyText(requestBody.messages)}><MessagesView messages={requestBody.messages} /></CollapsibleSection>
-              <CollapsibleSection title="渠道请求体" copyText={jsonToCopyText(routerRequestBody)}><JsonView data={routerRequestBody} /></CollapsibleSection>
-              <CollapsibleSection title="渠道响应体" copyText={rawToCopyText(routerResponseBody)}><RawValueView value={routerResponseBody} /></CollapsibleSection>
-              <CollapsibleSection title="响应体" copyText={rawToCopyText(responseBody)}><RawValueView value={responseBody} /></CollapsibleSection>
-              <CollapsibleSection title="请求头" copyText={jsonToCopyText(requestHeaders)}><JsonView data={requestHeaders} /></CollapsibleSection>
-              <CollapsibleSection title="渠道请求头" copyText={jsonToCopyText(routerRequestHeaders)}><JsonView data={routerRequestHeaders} /></CollapsibleSection>
-              <CollapsibleSection title="响应头" copyText={jsonToCopyText(responseHeaders)}><JsonView data={responseHeaders} /></CollapsibleSection>
-              <CollapsibleSection title={`重试记录${detail.attempts.length ? ` (${detail.attempts.length})` : ''}`}><AttemptsView attempts={detail.attempts} currentLogId={logId} onNavigate={onNavigate} /></CollapsibleSection>
-              <CollapsibleSection
-                title={`安全事件${detail.security_events?.length ? ` (${detail.security_events.length})` : ''}`}
-                open={(detail.security_events?.length ?? 0) > 0 || detail.status === 'security_blocked'}
-              >
-                {detail.security_events && detail.security_events.length > 0 ? (
-                  <SecurityEventsView events={detail.security_events} />
-                ) : (
-                  <span style={{ color: 'var(--text2)', fontSize: '14px' }}>无安全事件</span>
-                )}
-              </CollapsibleSection>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
+      )}
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          title="加载详情失败"
+          description={error}
+          action={
+            <Button onClick={() => setReloadKey((k) => k + 1)}>重试</Button>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+      {detail && (
+        <>
+          <Descriptions
+            bordered
+            column={3}
+            size="small"
+            items={baseInfoItems}
+            style={{ marginBottom: 16 }}
+          />
+          <Collapse
+            items={panelItems}
+            defaultActiveKey={
+              (detail.security_events?.length ?? 0) > 0 ||
+              detail.status === 'security_blocked'
+                ? ['security']
+                : undefined
+            }
+          />
+        </>
+      )}
+    </Modal>
   )
 }
 
+// ==================== 主组件 ====================
+
 export function RequestLogs() {
-  const initialNow = useMemo(() => Math.floor(Date.now() / 1000), [])
-  const [startInput, setStartInput] = useState(() => toDateTimeLocal(initialNow - 86400))
-  // 默认结束时间比当前时间晚 2 小时，便于覆盖时钟漂移和短时未来日志
-  const [endInput, setEndInput] = useState(() => toDateTimeLocalMillis(Date.now() + 2 * 3600 * 1000))
-  const [providerFilter, setProviderFilter] = useState('')
-  const [modelFilter, setModelFilter] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
-  const [appliedFilters, setAppliedFilters] = useState<{
-    start_time: number
-    end_time: number
-    provider_name: string
-    model: string
-    status: string
-  }>(() => ({
-    start_time: initialNow - 86400,
-    end_time: initialNow,
+  const initialNow = useMemo(() => dayjs(), [])
+
+  const [range, setRange] = useState<[Dayjs, Dayjs]>([
+    initialNow.subtract(24, 'hour'),
+    initialNow.add(2, 'hour'),
+  ])
+  const [providerFilter, setProviderFilter] = useState<string>('')
+  const [modelFilter, setModelFilter] = useState<string>('')
+  const [clientTypeFilter, setClientTypeFilter] = useState<string>('')
+  const [sessionIdFilter, setSessionIdFilter] = useState<string>('')
+  const [apiKeyFilter, setApiKeyFilter] = useState<string>('')
+  const [statusFilter, setStatusFilter] = useState<string>('')
+  const [appliedFilters, setAppliedFilters] = useState({
+    start_time: initialNow.subtract(24, 'hour').unix(),
+    end_time: initialNow.add(2, 'hour').unix(),
     provider_name: '',
     model: '',
+    client_type: '',
+    session_id: '',
+    api_key_name: '',
     status: '',
-  }))
+  })
+
   const [providers, setProviders] = useState<ProviderSummary[]>([])
+  const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [data, setData] = useState<{ total: number; rows: RequestLog[] } | null>(null)
+  const [data, setData] = useState<{
+    total: number
+    rows: RequestLog[]
+  } | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
-  const [editingProvider, setEditingProvider] = useState<ProviderSummary | null>(null)
+  const [editingProvider, setEditingProvider] =
+    useState<ProviderSummary | null>(null)
 
+  // 加载渠道列表
   useEffect(() => {
     let cancelled = false
     getProviders()
@@ -1060,15 +1244,33 @@ export function RequestLogs() {
     }
   }, [])
 
+  // 加载 API Key 列表
+  useEffect(() => {
+    let cancelled = false
+    getApiKeys()
+      .then((value) => {
+        if (!cancelled) setApiKeys(value.keys || [])
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 渠道名映射
   const providerNameMap = useMemo(() => {
     const map = new Map<string, string>()
     providers.forEach((p) => {
-      const label = (p.remark && p.remark.trim()) || (p as { name?: string }).name || p.id
+      const label =
+        (p.remark && p.remark.trim()) ||
+        (p as { name?: string }).name ||
+        p.id
       if (p.id) map.set(p.id, label)
     })
     return map
   }, [providers])
 
+  // 所有模型列表
   const allModels = useMemo(() => {
     const modelSet = new Set<string>()
     providers.forEach((provider) => {
@@ -1077,59 +1279,71 @@ export function RequestLogs() {
     return Array.from(modelSet).sort()
   }, [providers])
 
-  const buildQuery = useCallback((targetPage: number, targetPageSize: number): RequestLogQuery => {
-    const query: RequestLogQuery = {
-      limit: targetPageSize,
-      offset: (targetPage - 1) * targetPageSize,
-      start_time: appliedFilters.start_time,
-      end_time: appliedFilters.end_time,
-    }
-    if (appliedFilters.provider_name) query.provider_name = appliedFilters.provider_name
-    if (appliedFilters.model) query.model = appliedFilters.model
-    if (appliedFilters.status) query.status = appliedFilters.status
-    return query
-  }, [appliedFilters])
+  // 查询函数
+  const buildQuery = useCallback(
+    (targetPage: number, targetPageSize: number): RequestLogQuery => {
+      const query: RequestLogQuery = {
+        limit: targetPageSize,
+        offset: (targetPage - 1) * targetPageSize,
+        start_time: appliedFilters.start_time,
+        end_time: appliedFilters.end_time,
+      }
+      if (appliedFilters.provider_name)
+        query.provider_name = appliedFilters.provider_name
+      if (appliedFilters.model) query.model = appliedFilters.model
+      if (appliedFilters.client_type) query.client_type = appliedFilters.client_type
+      if (appliedFilters.session_id) query.session_id = appliedFilters.session_id
+      if (appliedFilters.api_key_name)
+        query.api_key_name = appliedFilters.api_key_name
+      // 状态筛选语义映射：成功/失败走布尔列 success，其余具体类型走 status 字段
+      // 后端库里成功行 status='ok'、失败多为 status='error'，不存在 'success'/'failed' 这两个值
+      const statusValue = appliedFilters.status
+      if (statusValue === 'success') {
+        query.success = true
+      } else if (statusValue === 'failed') {
+        query.success = false
+      } else if (statusValue) {
+        query.status = statusValue
+      }
+      return query
+    },
+    [appliedFilters],
+  )
 
-  const fetchData = useCallback(async (targetPage: number, targetPageSize: number) => {
-    setLoading(true)
-    setError(null)
-    try {
-      const result = await getRequestLogs(buildQuery(targetPage, targetPageSize))
-      const raw = result as unknown as { total?: number; rows?: RequestLog[]; items?: RequestLog[] }
-      const rows = raw.rows ?? raw.items ?? []
-      setData({ total: raw.total ?? rows.length, rows })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载数据失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [buildQuery])
+  const fetchData = useCallback(
+    async (targetPage: number, targetPageSize: number) => {
+      setLoading(true)
+      setError(null)
+      try {
+        const result = await getRequestLogs(
+          buildQuery(targetPage, targetPageSize),
+        )
+        const raw = result as unknown as {
+          total?: number
+          rows?: RequestLog[]
+          items?: RequestLog[]
+        }
+        const rows = raw.rows ?? raw.items ?? []
+        setData({ total: raw.total ?? rows.length, rows })
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载数据失败')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [buildQuery],
+  )
 
   useEffect(() => {
-    fetchData(page, pageSize)
+    void fetchData(page, pageSize)
   }, [fetchData, page, pageSize])
 
-  const applyQuickRange = (shortcut: '1h' | '6h' | '24h' | 'today') => {
-    const now = Math.floor(Date.now() / 1000)
-    let start = now - 86400
-    // 结束时间统一为「当前+2小时」，便于覆盖时钟漂移和短时未来日志
-    const end = now + 2 * 3600
-    if (shortcut === '1h') start = now - 3600
-    if (shortcut === '6h') start = now - 6 * 3600
-    if (shortcut === '24h') start = now - 86400
-    if (shortcut === 'today') {
-      const d = new Date()
-      start = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0).getTime() / 1000)
-    }
-    setStartInput(toDateTimeLocal(start))
-    setEndInput(toDateTimeLocal(end))
-  }
-
+  // 执行查询
   const handleQuery = () => {
-    const start = fromDateTimeLocal(startInput)
-    const end = fromDateTimeLocal(endInput)
+    const start = fromDayjs(range[0])
+    const end = fromDayjs(range[1])
     if (start === null || end === null || start > end) {
-      setError('请选择有效时间范围')
+      message.warning('请选择有效时间范围')
       return
     }
     setAppliedFilters({
@@ -1137,6 +1351,9 @@ export function RequestLogs() {
       end_time: end,
       provider_name: providerFilter,
       model: modelFilter,
+      client_type: clientTypeFilter,
+      session_id: sessionIdFilter,
+      api_key_name: apiKeyFilter,
       status: statusFilter,
     })
     setPage(1)
@@ -1144,165 +1361,572 @@ export function RequestLogs() {
 
   const total = data?.total ?? 0
   const rows = data?.rows ?? []
-  const totalPages = Math.max(1, Math.ceil(total / pageSize))
-  const startIdx = total > 0 ? (page - 1) * pageSize + 1 : 0
-  const endIdx = Math.min(page * pageSize, total)
 
-  return (
-    <AdminPage title="请求日志" description="查看所有 API 请求的详细记录和状态">
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: '8px',
-          padding: '12px',
-          background: 'var(--surface)',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radiusL)',
-          alignItems: 'flex-end',
-        }}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>开始时间</label>
-          <input type="datetime-local" value={startInput} onChange={(event) => setStartInput(event.target.value)} style={fieldStyle} />
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>结束时间</label>
-          <input type="datetime-local" value={endInput} onChange={(event) => setEndInput(event.target.value)} style={fieldStyle} />
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>快捷</label>
-          <div style={quickGroupStyle}>
-            <button onClick={() => applyQuickRange('1h')} style={quickButtonStyle}>1h</button>
-            <button onClick={() => applyQuickRange('6h')} style={quickButtonStyle}>6h</button>
-            <button onClick={() => applyQuickRange('24h')} style={quickButtonStyle}>24h</button>
-            <button onClick={() => applyQuickRange('today')} style={quickButtonStyle}>今天</button>
-          </div>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>渠道</label>
-          <input
-            list="rl-provider-options"
-            value={providerFilter}
-            placeholder="输入或选择渠道"
-            onChange={(event) => setProviderFilter(event.target.value)}
-            style={fieldStyle}
-          />
-          <datalist id="rl-provider-options">
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>{provider.remark || '未命名渠道'}</option>
-            ))}
-          </datalist>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '180px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>模型</label>
-          <input
-            list="rl-model-options"
-            value={modelFilter}
-            placeholder="输入或选择模型"
-            onChange={(event) => setModelFilter(event.target.value)}
-            style={fieldStyle}
-          />
-          <datalist id="rl-model-options">
-            {allModels.map((model) => <option key={model} value={model} />)}
-          </datalist>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '120px' }}>
-          <label style={{ fontSize: '13px', color: 'var(--text2)', fontWeight: 700 }}>状态</label>
-          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} style={selectStyle}>
-            {STATUS_OPTIONS.map((option) => (
-              <option key={option.value || 'all'} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-        </div>
-        <button
-          onClick={handleQuery}
-          disabled={loading}
+  // antd Table 列定义
+  const columns: ColumnsType<RequestLog> = [
+    {
+      title: 'ID',
+      dataIndex: 'id',
+      width: 60,
+      align: 'center',
+      render: (id: number) => (
+        <Typography.Text code type="secondary">
+          {id}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: '时间',
+      dataIndex: 'time',
+      width: 150,
+      align: 'center',
+      render: (time: number) => new Date(time * 1000).toLocaleString(),
+    },
+    {
+      title: '客户端 / 会话ID',
+      dataIndex: 'client_type',
+      width: 110,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => (
+        <div
           style={{
-            padding: '7px 22px',
-            fontSize: '15px',
-            fontWeight: 750,
-            border: 'none',
-            borderRadius: 'var(--radius)',
-            background: 'var(--blue)',
-            color: '#fff',
-            cursor: loading ? 'not-allowed' : 'pointer',
-            opacity: loading ? 0.6 : 1,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 3,
+            alignItems: 'center',
           }}
         >
-          {loading ? '查询中...' : '查询'}
-        </button>
-      </div>
-
-      {error && (
-        <div style={{ padding: '12px 16px', background: 'rgba(251, 113, 133, 0.10)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', color: 'var(--red)', fontSize: '15px' }}>
-          {error}
-          <button onClick={() => fetchData(page, pageSize)} style={{ ...smallButtonStyle, marginLeft: '12px', color: 'var(--red)', borderColor: 'var(--red)' }}>重试</button>
+          <Tag>{clientTypeLabel(record.client_type)}</Tag>
+          {record.session_id && (
+            <Tooltip title={record.session_id}>
+              <Typography.Text
+                code
+                type="secondary"
+                style={{
+                  fontSize: 11,
+                  maxWidth: 90,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  display: 'block',
+                }}
+              >
+                {record.session_id}
+              </Typography.Text>
+            </Tooltip>
+          )}
         </div>
+      ),
+    },
+    {
+      title: '渠道 / 账号',
+      dataIndex: 'provider_name',
+      width: 105,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const providerId = record.provider_name || ''
+        const display = providerNameMap.get(providerId) || providerId || '-'
+        return (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              alignItems: 'center',
+              cursor: 'pointer',
+            }}
+            onClick={() => {
+              const p = providers.find((it) => it.id === record.provider_name)
+              if (p) setEditingProvider(p)
+            }}
+          >
+            <Typography.Text
+              style={{
+                color: 'var(--blue)',
+                textDecoration: 'underline',
+                fontWeight: 700,
+              }}
+            >
+              {display}
+            </Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+              {record.account_username || '-'}
+            </Typography.Text>
+          </div>
+        )
+      },
+    },
+    {
+      title: 'API Key',
+      dataIndex: 'api_key_name',
+      width: 110,
+      align: 'center',
+      render: (name: string) => name || '-',
+    },
+    {
+      title: '模型',
+      dataIndex: 'requested_model',
+      width: 180,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const requestedModel =
+          record.requested_model || record.model || '-'
+        const actualModel = record.actual_model || record.model || ''
+        const hasDiff = !!actualModel && actualModel !== requestedModel
+        return (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              alignItems: 'center',
+            }}
+          >
+            <Typography.Text
+              code
+              delete={hasDiff}
+              type={hasDiff ? 'secondary' : undefined}
+              style={{
+                color: hasDiff ? undefined : 'var(--blue)',
+                wordBreak: 'break-word',
+                opacity: hasDiff ? 0.7 : 1,
+              }}
+            >
+              {requestedModel}
+            </Typography.Text>
+            {hasDiff && (
+              <Typography.Text
+                code
+                strong
+                style={{ color: 'var(--blue)', wordBreak: 'break-word' }}
+              >
+                {actualModel}
+              </Typography.Text>
+            )}
+          </div>
+        )
+      },
+    },
+    {
+      title: '用时 / 首字',
+      width: 105,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const ttft =
+          record.stream && record.success && record.first_token_ms != null
+            ? formatSeconds(record.first_token_ms)
+            : '-'
+        return (
+          <div>
+            <Typography.Text strong>
+              {formatSeconds(record.duration_ms)}
+            </Typography.Text>
+            <Typography.Text type="secondary" style={{ marginLeft: 4 }}>
+              / {ttft}
+            </Typography.Text>
+            {record.stream && (
+              <Tag color="processing" style={{ marginLeft: 4 }}>
+                流
+              </Tag>
+            )}
+          </div>
+        )
+      },
+    },
+    {
+      title: '输入 / 输出',
+      width: 135,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const totalTokens =
+          (record.prompt_tokens || 0) +
+          (record.completion_tokens || 0) +
+          (record.cached_tokens || 0) +
+          (record.cache_creation_tokens || 0)
+        if (!totalTokens)
+          return <Typography.Text type="secondary">-</Typography.Text>
+        return (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              alignItems: 'center',
+            }}
+          >
+            <Space size={4} wrap>
+              <Tag color="processing">入 {record.prompt_tokens || 0}</Tag>
+              <Tag color="processing">
+                出 {record.completion_tokens || 0}
+              </Tag>
+            </Space>
+            <Space size={4} wrap>
+              {(record.cached_tokens || 0) > 0 && (
+                <Tag>缓存读 {record.cached_tokens}</Tag>
+              )}
+              {(record.cache_creation_tokens || 0) > 0 && (
+                <Tag color="warning">
+                  写 {record.cache_creation_tokens}
+                </Tag>
+              )}
+            </Space>
+          </div>
+        )
+      },
+    },
+    {
+      title: '请求路径',
+      dataIndex: 'endpoint',
+      width: 120,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const requestPath = record.endpoint || record.request_id || '-'
+        return (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              alignItems: 'center',
+            }}
+          >
+            <Tooltip title={requestPath}>
+              <Typography.Text
+                code
+                type="secondary"
+                style={{
+                  fontSize: 11,
+                  maxWidth: 115,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  display: 'block',
+                }}
+              >
+                {requestPath}
+              </Typography.Text>
+            </Tooltip>
+            <Space size={4} wrap>
+              <Tooltip title={record.request_id || '-'}>
+                <Typography.Text
+                  code
+                  style={{
+                    fontSize: 11,
+                    maxWidth: 110,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'block',
+                  }}
+                >
+                  {record.request_id || '-'}
+                </Typography.Text>
+              </Tooltip>
+              {record.parent_log_id != null && (
+                <Tag color="processing">父 #{record.parent_log_id}</Tag>
+              )}
+            </Space>
+          </div>
+        )
+      },
+    },
+    {
+      title: '结果',
+      width: 82,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => statusTag(record),
+    },
+    {
+      title: '异常内容',
+      width: 196,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => {
+        const errorText = formatLogError(record.error_preview)
+        if (!errorText)
+          return <Typography.Text type="secondary">-</Typography.Text>
+        return (
+          <Tooltip title={errorText}>
+            <Typography.Text
+              type={
+                record.status === 'security_blocked' ? 'warning' : 'danger'
+              }
+              style={{
+                display: '-webkit-box',
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+                wordBreak: 'break-word',
+                whiteSpace: 'normal',
+                fontSize: 13,
+              }}
+            >
+              {errorText}
+            </Typography.Text>
+          </Tooltip>
+        )
+      },
+    },
+    {
+      title: '操作',
+      width: 70,
+      align: 'center',
+      render: (_: unknown, record: RequestLog) => (
+        <Button size="small" onClick={() => setDetailId(record.id)}>
+          详情
+        </Button>
+      ),
+    },
+  ]
+
+  return (
+    <AdminPage
+      title="请求日志"
+      description="查看所有 API 请求的详细记录和状态"
+    >
+      {/* 筛选栏 */}
+      <Card size="small">
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 12,
+            alignItems: 'flex-end',
+          }}
+        >
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              时间范围
+            </Typography.Text>
+            <DatePicker.RangePicker
+              showTime={{ format: 'HH:mm' }}
+              format={DATE_FORMAT}
+              value={range}
+              onChange={(dates) => {
+                if (dates && dates[0] && dates[1]) {
+                  setRange([dates[0], dates[1]])
+                }
+              }}
+              presets={RANGE_PRESETS}
+              style={{ width: 380 }}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              渠道
+            </Typography.Text>
+            <Select
+              allowClear
+              showSearch
+              placeholder="输入或选择渠道"
+              value={providerFilter || undefined}
+              onChange={(val) => setProviderFilter(val || '')}
+              style={{ width: 160 }}
+              optionFilterProp="label"
+              options={providers.map((p) => ({
+                label: p.remark || p.name || p.id,
+                value: p.id,
+              }))}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              模型
+            </Typography.Text>
+            <Select
+              allowClear
+              showSearch
+              placeholder="输入或选择模型"
+              value={modelFilter || undefined}
+              onChange={(val) => setModelFilter(val || '')}
+              style={{ width: 180 }}
+              optionFilterProp="label"
+              options={allModels.map((m) => ({ label: m, value: m }))}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              客户端
+            </Typography.Text>
+            <Select
+              allowClear
+              showSearch
+              placeholder="全部"
+              value={clientTypeFilter || undefined}
+              onChange={(val) => setClientTypeFilter(val || '')}
+              style={{ width: 130 }}
+              optionFilterProp="label"
+              options={CLIENT_TYPE_OPTIONS.map((c) => ({ label: c, value: c }))}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              API Key
+            </Typography.Text>
+            <Select
+              allowClear
+              showSearch
+              placeholder="输入或选择 Key"
+              value={apiKeyFilter || undefined}
+              onChange={(val) => setApiKeyFilter(val || '')}
+              style={{ width: 150 }}
+              optionFilterProp="label"
+              options={apiKeys.map((k) => ({ label: k.name, value: k.name }))}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              会话 ID
+            </Typography.Text>
+            <Input
+              allowClear
+              placeholder="模糊匹配"
+              value={sessionIdFilter}
+              onChange={(e) => setSessionIdFilter(e.target.value)}
+              onPressEnter={handleQuery}
+              style={{ width: 180 }}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              状态
+            </Typography.Text>
+            <Select
+              allowClear
+              placeholder="全部"
+              value={statusFilter || undefined}
+              onChange={(val) => setStatusFilter(val || '')}
+              style={{ width: 120 }}
+              options={STATUS_OPTIONS.filter((opt) => opt.value).map((opt) => ({
+                label: opt.label,
+                value: opt.value,
+              }))}
+            />
+          </div>
+
+          <Button
+            type="primary"
+            icon={<SearchOutlined />}
+            loading={loading}
+            onClick={handleQuery}
+          >
+            查询
+          </Button>
+        </div>
+      </Card>
+
+      {/* 错误提示 */}
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          title="加载失败"
+          description={error}
+          action={
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => void fetchData(page, pageSize)}
+            >
+              重试
+            </Button>
+          }
+        />
       )}
 
-      <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--radiusL)', overflow: 'hidden' }}>
-        <div style={{ overflowX: 'auto', maxHeight: 'calc(100vh - 340px)' }}>
-          <table style={{ width: '100%', minWidth: '1410px', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
-            <colgroup>
-              <col style={{ width: '60px' }} />
-              <col style={{ width: '150px' }} />
-              <col style={{ width: '82px' }} />
-              <col style={{ width: '130px' }} />
-              <col style={{ width: '110px' }} />
-              <col style={{ width: '145px' }} />
-              <col style={{ width: '105px' }} />
-              <col style={{ width: '135px' }} />
-              <col style={{ width: '150px' }} />
-              <col style={{ width: '82px' }} />
-              <col style={{ width: '196px' }} />
-              <col style={{ width: '70px' }} />
-            </colgroup>
-            <thead>
-              <tr style={{ fontSize: '14px', color: 'var(--text2)', textAlign: 'center', background: 'var(--bg3)' }}>
-                <th style={{ padding: '7px 8px' }}>ID</th>
-                <th style={{ padding: '7px 8px' }}>时间</th>
-                <th style={{ padding: '7px 8px' }}>客户端</th>
-                <th style={{ padding: '7px 8px' }}>渠道/账号</th>
-                <th style={{ padding: '7px 8px' }}>API Key</th>
-                <th style={{ padding: '7px 8px' }}>模型</th>
-                <th style={{ padding: '7px 8px' }}>用时/首字</th>
-                <th style={{ padding: '7px 8px' }}>输入/输出</th>
-                <th style={{ padding: '7px 8px' }}>请求路径</th>
-                <th style={{ padding: '7px 8px' }}>结果</th>
-                <th style={{ padding: '7px 8px' }}>异常内容</th>
-                <th style={{ padding: '7px 8px' }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.length === 0 ? (
-                <tr>
-                  <td colSpan={12} style={{ padding: '32px', textAlign: 'center', color: 'var(--text2)' }}>{loading ? '加载中...' : '暂无日志'}</td>
-                </tr>
-              ) : rows.map((row) => <RequestLogRow key={row.id} log={row} onDetail={() => setDetailId(row.id)} onChannelClick={(name) => { const p = providers.find((it) => it.id === name); if (p) setEditingProvider(p) }} providerNameMap={providerNameMap} />)}
-            </tbody>
-          </table>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', padding: '10px 16px', borderTop: '1px solid var(--border)', background: 'var(--bg3)' }}>
-          <span style={{ fontSize: '14px', color: 'var(--text2)' }}>显示 {startIdx}-{endIdx} / {total} 条</span>
-          <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ fontSize: '14px', color: 'var(--text2)' }}>每页</span>
-            <select
-              value={pageSize}
-              onChange={(event) => {
-                setPageSize(Number(event.target.value))
-                setPage(1)
-              }}
-              style={{ padding: '3px 6px', fontSize: '14px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg3)', color: 'var(--textH)', cursor: 'pointer' }}
-            >
-              {PAGE_SIZE_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}
-            </select>
-          </div>
-        </div>
-      </div>
+      {/* 数据表格 */}
+      <Table<RequestLog>
+        rowKey="id"
+        columns={columns}
+        dataSource={rows}
+        loading={loading}
+        scroll={{ x: 1600 }}
+        size="small"
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          showTotal: (t) => `共 ${t} 条`,
+          pageSizeOptions: PAGE_SIZE_OPTIONS,
+          onChange: (p, ps) => {
+            setPage(p)
+            setPageSize(ps)
+          },
+        }}
+        locale={{ emptyText: loading ? '加载中...' : '暂无日志' }}
+      />
 
-      {detailId !== null && <DetailModal logId={detailId} onClose={() => setDetailId(null)} onNavigate={setDetailId} />}
+      {/* 详情弹窗 */}
+      {detailId !== null && (
+        <DetailModal
+          logId={detailId}
+          onClose={() => setDetailId(null)}
+          onNavigate={setDetailId}
+        />
+      )}
+
+      {/* 渠道编辑弹窗 */}
       {editingProvider && (
         <UnifiedProviderModal
           open={!!editingProvider}

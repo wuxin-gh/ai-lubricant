@@ -15,8 +15,21 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from loguru import logger
+
 from agent.context_manager import compress_history, trim_messages
 from agent.hooks import hooks
+
+
+# 工具执行后若未显式给出 next_prompt，用此默认提示把工具结果喂回 LLM，
+# 让其在下一轮基于结果继续或给出最终回答。通用 ToolRegistry 工具不会主动
+# 设置 next_prompt，因此「无 next_prompt」不能被当作任务完成（否则会在第一次
+# 工具调用后就提前结束，看不到最终回答）。任务结束由以下三种情况决定：
+# 模型返回纯文本（无 tool_calls）、should_exit、或达到 max_turns。
+_DEFAULT_CONTINUE_PROMPT = (
+    "请根据上面的工具结果继续完成用户的任务；"
+    "如果任务已经完成，请直接给出最终回答（不要再调用工具）。"
+)
 
 
 @dataclass
@@ -196,6 +209,23 @@ async def agent_runner_loop(
         messages = [{"role": "system", "content": system_prompt}]
         messages.append({"role": "user", "content": initial_user_content or user_input})
     last_data = None
+    # 跨 turn 累计 token 用量，done 事件带回前端展示
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
+
+    def _accumulate_usage(u: dict | None) -> None:
+        if not isinstance(u, dict):
+            return
+        try:
+            from usage_utils import normalize_usage
+            norm = normalize_usage(u)
+        except Exception:
+            norm = u
+        for key in total_usage:
+            if key in norm:
+                try:
+                    total_usage[key] = int(total_usage[key]) + int(norm[key])
+                except (TypeError, ValueError):
+                    pass
 
     for turn in range(1, max_turns + 1):
         handler.current_turn = turn
@@ -221,18 +251,86 @@ async def agent_runner_loop(
                 "turn": turn, "messages": messages,
             })
 
-        response = await client.chat(messages=messages, tools=tools_schema)
-        content = getattr(response, "content", "") or ""
-        tool_calls = getattr(response, "tool_calls", None) or []
+        content_parts: list[str] = []
+        tool_calls: list[dict] = []
+        usage: dict | None = None
+        finish_reason: str | None = None
+        streamed = False
+        did_fallback = False
+
+        def _absorb_non_stream(resp) -> None:
+            """把非流式整段响应并入本轮状态，正文按统一格式发一次 content 事件。"""
+            nonlocal usage, finish_reason
+            delta = getattr(resp, "content", "") or ""
+            if delta:
+                content_parts.append(delta)
+            tc = getattr(resp, "tool_calls", None)
+            if tc:
+                tool_calls[:] = tc
+            u = getattr(resp, "usage", None)
+            if u:
+                usage = u
+            fr = getattr(resp, "finish_reason", None)
+            if not fr:
+                raw = getattr(resp, "raw", None)
+                if isinstance(raw, dict):
+                    choices = raw.get("choices") or []
+                    fr = (choices[0] if choices else {}).get("finish_reason")
+            finish_reason = fr
+
+        # 先尝试流式；上游不支持 stream（报错或无 chunk）则 fallback 非流式，
+        # 但事件格式保持统一：正文只走 content，done 只带 usage。
+        try:
+            async for chunk in client.stream_chat(messages=messages, tools=tools_schema):
+                streamed = True
+                if getattr(chunk, "content", ""):
+                    delta = chunk.content or ""
+                    content_parts.append(delta)
+                    if on_event:
+                        await on_event({"type": "content", "text": delta})
+                if getattr(chunk, "tool_calls", None):
+                    tool_calls = chunk.tool_calls or tool_calls
+                if getattr(chunk, "usage", None):
+                    usage = chunk.usage
+                if getattr(chunk, "finish_reason", None):
+                    finish_reason = chunk.finish_reason
+        except Exception as stream_err:
+            if content_parts or tool_calls:
+                # 已吐过部分内容才失败，不重试，直接抛给上层（避免重复回答）
+                raise
+            # 还没产出任何内容 → 退回非流式整段拉取
+            resp = await client.chat(messages=messages, tools=tools_schema)
+            _absorb_non_stream(resp)
+            did_fallback = True
+            if content_parts and on_event:
+                await on_event({"type": "content", "text": content_parts[-1]})
+            logger.debug(f"[agent_loop] stream fallback to non-stream: {stream_err}")
+
+        # 流式没报错但一个 chunk 都没解析出（上游把响应当整段 JSON 返回，非 SSE）→ 同样 fallback
+        if not did_fallback and not content_parts and not tool_calls:
+            resp = await client.chat(messages=messages, tools=tools_schema)
+            _absorb_non_stream(resp)
+            if content_parts and on_event:
+                await on_event({"type": "content", "text": content_parts[-1]})
+            logger.debug("[agent_loop] stream produced no output, fell back to non-stream")
+
+        content = "".join(content_parts)
+        _accumulate_usage(usage)
+
+        class _StreamResponse:
+            __slots__ = ("content", "tool_calls", "usage", "finish_reason")
+            def __init__(self):
+                self.content = content
+                self.tool_calls = tool_calls
+                self.usage = usage
+                self.finish_reason = finish_reason
+        response = _StreamResponse()
 
         # Hook: llm_after
         if hooks.has_hooks("llm_after"):
             await hooks.trigger("llm_after", {
                 "turn": turn, "response": response, "content": content,
             })
-
-        if on_event and content:
-            await on_event({"type": "content", "text": content})
 
         # --- no_tool handling ---
         if not tool_calls:
@@ -264,7 +362,7 @@ async def agent_runner_loop(
             handler.history_info.append(f"[Agent] {summary}")
 
             if on_event:
-                await on_event({"type": "done", "data": content})
+                await on_event({"type": "done", "usage": dict(total_usage)})
             yield {"result": "CURRENT_TASK_DONE", "data": content}
             return
 
@@ -308,6 +406,12 @@ async def agent_runner_loop(
             if outcome.next_prompt:
                 next_prompt = outcome.next_prompt
 
+        # 走到这里说明本轮 LLM 返回了 tool_calls 且工具已执行（无 tool_calls 的情况
+        # 已在上方 no_tool 分支处理并 return）。若工具未显式给出 next_prompt，
+        # 用默认续跑提示把结果喂回 LLM，避免第一次工具调用后就误判任务完成而提前结束。
+        if not should_exit and not next_prompt:
+            next_prompt = _DEFAULT_CONTINUE_PROMPT
+
         # --- turn_end_callback ---
         summary = _extract_summary(content, tool_calls)
         handler.history_info.append(f"[Agent] {summary}")
@@ -327,7 +431,7 @@ async def agent_runner_loop(
         # Force exit at 75 turns
         if turn >= 75:
             if on_event:
-                await on_event({"type": "done", "data": last_data})
+                await on_event({"type": "done", "usage": dict(total_usage)})
             yield {"result": "MAX_TURNS_EXCEEDED", "data": "75 turn limit reached"}
             return
 
@@ -355,14 +459,8 @@ async def agent_runner_loop(
             if on_event:
                 if is_question:
                     await on_event({"type": "question", "data": last_data})
-                await on_event({"type": "done", "data": last_data})
+                await on_event({"type": "done", "usage": dict(total_usage)})
             yield {"result": "EXITED", "data": last_data}
-            return
-
-        if not next_prompt:
-            if on_event:
-                await on_event({"type": "done", "data": last_data})
-            yield {"result": "CURRENT_TASK_DONE", "data": last_data}
             return
 
         # Append anchor to next_prompt
@@ -392,5 +490,5 @@ async def agent_runner_loop(
         })
 
     if on_event:
-        await on_event({"type": "done", "data": last_data})
+        await on_event({"type": "done", "usage": dict(total_usage)})
     yield {"result": "MAX_TURNS_EXCEEDED", "data": last_data}

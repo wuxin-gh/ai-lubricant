@@ -14,7 +14,7 @@ import copy
 import logging
 from typing import Any
 
-from security.masking_rules import BUILTIN_RULES
+from security.sensitive_rules import get_masking_rules
 from security.types import MaskingRule, MaskResult
 
 logger = logging.getLogger("security.masking")
@@ -87,7 +87,7 @@ def mask_credentials(body: dict) -> MaskResult:
     """
     restore_map: dict[str, str] = {}
     masked_body = copy.deepcopy(body)
-    rules = BUILTIN_RULES
+    rules = get_masking_rules()
 
     messages = masked_body.get("messages")
     if not isinstance(messages, list):

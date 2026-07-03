@@ -1,0 +1,113 @@
+- generic [ref=e3]:
+  - generic [ref=e4]:
+    - generic [ref=e5]: Model API Admin
+    - navigation [ref=e7]:
+      - link "仪表盘" [ref=e8] [cursor=pointer]:
+        - /url: /dashboard
+        - img [ref=e9]
+        - text: 仪表盘
+      - link "全局配置" [ref=e14] [cursor=pointer]:
+        - /url: /main-config
+        - img [ref=e15]
+        - text: 全局配置
+      - link "API Keys" [ref=e18] [cursor=pointer]:
+        - /url: /api-keys
+        - img [ref=e19]
+        - text: API Keys
+      - link "代理池" [ref=e21] [cursor=pointer]:
+        - /url: /proxy-pool
+        - img [ref=e22]
+        - text: 代理池
+      - link "渠道" [ref=e25] [cursor=pointer]:
+        - /url: /channels
+        - img [ref=e26]
+        - text: 渠道
+      - link "中转站" [ref=e29] [cursor=pointer]:
+        - /url: /relay-sites
+        - img [ref=e30]
+        - text: 中转站
+      - link "模型路由/分组" [ref=e35] [cursor=pointer]:
+        - /url: /model-routing
+        - img [ref=e36]
+        - text: 模型路由/分组
+      - link "模型广场" [ref=e41] [cursor=pointer]:
+        - /url: /model-metadata
+        - img [ref=e42]
+        - text: 模型广场
+      - link "请求日志" [ref=e45] [cursor=pointer]:
+        - /url: /request-logs
+        - img [ref=e46]
+        - text: 请求日志
+      - link "数据看板" [ref=e50] [cursor=pointer]:
+        - /url: /data-dashboard
+        - img [ref=e51]
+        - text: 数据看板
+      - link "测试模型" [ref=e56] [cursor=pointer]:
+        - /url: /test-model
+        - img [ref=e57]
+        - text: 测试模型
+      - link "使用方法" [ref=e59] [cursor=pointer]:
+        - /url: /usage-guide
+        - img [ref=e60]
+        - text: 使用方法
+    - button "A 管理员 文档、通知与账户 ⌃" [ref=e66] [cursor=pointer]:
+      - generic [ref=e67]: A
+      - generic [ref=e68]:
+        - generic [ref=e69]: 管理员
+        - generic [ref=e70]: 文档、通知与账户
+      - generic [ref=e71]: ⌃
+  - generic [ref=e72]:
+    - heading "仪表盘" [level=1] [ref=e75]
+    - generic [ref=e78]:
+      - generic [ref=e79]:
+        - generic [ref=e80]:
+          - heading "渠道管理" [level=1] [ref=e81]
+          - paragraph [ref=e82]: 配置和管理模型服务渠道
+        - generic [ref=e84]:
+          - button "新增自定义渠道" [ref=e85] [cursor=pointer]
+          - button "刷新中..." [disabled] [ref=e86]
+      - generic [ref=e87]:
+        - generic [ref=e88]:
+          - generic [ref=e89]:
+            - generic [ref=e91]: 渠道总数
+            - generic [ref=e92]: "0"
+          - generic [ref=e93]:
+            - generic [ref=e95]: 启用
+            - generic [ref=e96]: "0"
+          - generic [ref=e97]:
+            - generic [ref=e99]: 禁用
+            - generic [ref=e100]: "0"
+          - generic [ref=e101]:
+            - generic [ref=e103]: 已认证账号
+            - generic [ref=e104]: "0"
+          - generic [ref=e105]:
+            - generic [ref=e107]: 冷却账号
+            - generic [ref=e108]: "0"
+        - generic [ref=e109]:
+          - generic [ref=e110]:
+            - generic [ref=e111]:
+              - heading "渠道列表" [level=2] [ref=e112]
+              - paragraph [ref=e113]: 当前已配置的所有服务渠道
+            - generic [ref=e115]: 模型 0 · 显示 0 / 0
+          - generic [ref=e116]:
+            - generic [ref=e117]:
+              - textbox "搜索名称 / 备注 / 上游地址 / 协议" [ref=e118]
+              - textbox "模型包含..." [ref=e119]
+              - combobox [ref=e120] [cursor=pointer]:
+                - option "全部状态" [selected]
+                - option "已启用"
+                - option "已禁用"
+              - combobox [ref=e121] [cursor=pointer]:
+                - option "全部类型" [selected]
+                - option "自定义"
+                - option "内置"
+              - combobox [ref=e122] [cursor=pointer]:
+                - option "全部视图" [selected]
+                - option "只看自定义"
+                - option "只看内置"
+                - option "OpenAI"
+                - option "Qwen"
+                - option "HHHL"
+                - option "Cloudflare"
+                - option "其他协议"
+            - generic [ref=e123]: 正在加载渠道数据...

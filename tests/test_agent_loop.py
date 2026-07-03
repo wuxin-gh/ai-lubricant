@@ -12,8 +12,33 @@ if _proj not in sys.path:
 from agent.agent_loop import BaseHandler, StepOutcome, agent_runner_loop
 
 
-def _response(content="", tool_calls=None):
-    return SimpleNamespace(content=content, tool_calls=tool_calls or [])
+def _response(content="", tool_calls=None, usage=None, finish_reason=None):
+    return SimpleNamespace(content=content, tool_calls=tool_calls or [], usage=usage, finish_reason=finish_reason)
+
+
+def _stream_client(*responses):
+    """构造一个以 stream_chat 逐个 yield response 的假 client（agent_loop 现走流式）。"""
+    responses = list(responses)
+    index = 0
+
+    class _Client:
+        pass
+
+    client = _Client()
+    # 便于旧断言读取调用参数：记录最后一次 messages/tools
+    client.calls = []
+
+    async def _stream(messages, tools=None):
+        nonlocal index
+        client.calls.append({"messages": messages, "tools": tools})
+        if index >= len(responses):
+            return
+        r = responses[index]
+        index += 1
+        yield r
+
+    client.stream_chat = _stream
+    return client
 
 
 def _tool_call(name="lookup", arguments='{"q":"x"}'):
@@ -41,7 +66,7 @@ class ScriptedHandler(BaseHandler):
 
 @pytest.mark.asyncio
 async def test_agent_loop_no_tool_terminates():
-    client = SimpleNamespace(chat=AsyncMock(return_value=_response("done")))
+    client = _stream_client(_response("done"))
     handler = ScriptedHandler([])
 
     outputs = await _collect_loop(
@@ -54,21 +79,20 @@ async def test_agent_loop_no_tool_terminates():
     )
 
     assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "done"}
-    client.chat.assert_awaited_once_with(
-        messages=[
-            {"role": "system", "content": "system"},
-            {"role": "user", "content": "do work"},
-        ],
-        tools=[],
-    )
+    assert client.calls[0]["messages"] == [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "do work"},
+    ]
+    assert client.calls[0]["tools"] == []
     assert handler.calls == []
 
 
 @pytest.mark.asyncio
 async def test_agent_loop_single_tool_then_done():
-    first = _response("calling tool", [_tool_call("lookup", '{"q":"x"}')])
-    second = _response("final answer")
-    client = SimpleNamespace(chat=AsyncMock(side_effect=[first, second]))
+    client = _stream_client(
+        _response("calling tool", [_tool_call("lookup", '{"q":"x"}')]),
+        _response("final answer"),
+    )
     handler = ScriptedHandler([
         StepOutcome(data={"answer": 42}, next_prompt="continue after lookup"),
     ])
@@ -86,19 +110,46 @@ async def test_agent_loop_single_tool_then_done():
     assert handler.calls[0][0] == "lookup"
     assert handler.calls[0][1] == {"q": "x"}
     assert handler.calls[0][3:] == (0, 1)
-    second_messages = client.chat.await_args_list[1].kwargs["messages"]
-    assert second_messages[-1] == {
-        "role": "user",
-        "content": "continue after lookup",
-        "tool_results": [
-            {"tool_name": "lookup", "args": {"q": "x"}, "data": {"answer": 42}}
-        ],
-    }
+    second_messages = client.calls[1]["messages"]
+    assert second_messages[-1]["role"] == "user"
+    assert "Tool results:" in second_messages[-1]["content"]
+    assert '"answer": 42' in second_messages[-1]["content"]
+    assert "continue after lookup" in second_messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tool_without_next_prompt_continues_with_result():
+    client = _stream_client(
+        _response("calling tool", [_tool_call("lookup", '{"q":"x"}')]),
+        _response("final answer"),
+    )
+    handler = ScriptedHandler([
+        StepOutcome(data={"answer": 42}),
+    ])
+
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "question",
+        handler,
+        tools_schema=[{"type": "function", "function": {"name": "lookup"}}],
+        verbose=False,
+    )
+
+    assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "final answer"}
+    assert len(client.calls) == 2
+    second_messages = client.calls[1]["messages"]
+    assert "Tool results:" in second_messages[-1]["content"]
+    assert '"answer": 42' in second_messages[-1]["content"]
+    assert "如果任务已经完成，请直接给出最终回答" in second_messages[-1]["content"]
 
 
 @pytest.mark.asyncio
 async def test_agent_loop_max_turns_exceeded():
-    client = SimpleNamespace(chat=AsyncMock(return_value=_response("tool", [_tool_call()])))
+    client = _stream_client(
+        _response("tool", [_tool_call()]),
+        _response("tool", [_tool_call()]),
+    )
     handler = ScriptedHandler([
         StepOutcome(data={"n": 1}, next_prompt="again"),
         StepOutcome(data={"n": 2}, next_prompt="again"),
@@ -115,12 +166,12 @@ async def test_agent_loop_max_turns_exceeded():
     )
 
     assert outputs[-1] == {"result": "MAX_TURNS_EXCEEDED", "data": {"n": 2}}
-    assert client.chat.await_count == 2
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio
 async def test_agent_loop_exits_on_should_exit():
-    client = SimpleNamespace(chat=AsyncMock(return_value=_response("tool", [_tool_call()])))
+    client = _stream_client(_response("tool", [_tool_call()]))
     handler = ScriptedHandler([
         StepOutcome(data={"status": "stopped"}, next_prompt="ignored", should_exit=True),
     ])
@@ -136,16 +187,14 @@ async def test_agent_loop_exits_on_should_exit():
     )
 
     assert outputs[-1] == {"result": "EXITED", "data": {"status": "stopped"}}
-    assert client.chat.await_count == 1
+    assert len(client.calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_agent_loop_yields_turn_markers():
-    client = SimpleNamespace(
-        chat=AsyncMock(side_effect=[
-            _response("tool", [_tool_call()]),
-            _response("done"),
-        ])
+    client = _stream_client(
+        _response("tool", [_tool_call()]),
+        _response("done"),
     )
     handler = ScriptedHandler([
         StepOutcome(data="tool data", next_prompt="next"),
@@ -164,3 +213,171 @@ async def test_agent_loop_yields_turn_markers():
     assert outputs[0] == {"turn": 1}
     assert outputs[1] == {"turn": 2}
     assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "done"}
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_done_event_carries_accumulated_usage():
+    """流式：done 事件应返回累计 token 用量，而非正文。"""
+    client = _stream_client(
+        _response("first", [_tool_call("lookup", '{"q":"x"}')], usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+        _response("final answer", usage={"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}),
+    )
+    handler = ScriptedHandler([StepOutcome(data={"answer": 42})])
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "question",
+        handler,
+        tools_schema=[{"type": "function", "function": {"name": "lookup"}}],
+        verbose=False,
+        on_event=on_event,
+    )
+
+    assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "final answer"}
+    done_events = [e for e in events if e.get("type") == "done"]
+    assert len(done_events) == 1
+    usage = done_events[0].get("usage") or {}
+    assert usage.get("prompt_tokens") == 30  # 10 + 20
+    assert usage.get("completion_tokens") == 13  # 5 + 8
+    assert usage.get("total_tokens") == 43  # 15 + 28
+    # done 不再回传正文
+    assert "data" not in done_events[0]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_content_event_streams_deltas():
+    """流式：content 事件逐 delta 推送，不再一次性带全文。"""
+    chunks = [
+        _response("Hel"),
+        _response("lo"),
+        _response(" world"),
+    ]
+
+    class _MultiChunkClient:
+        async def stream_chat(self, messages, tools=None):
+            for c in chunks:
+                yield c
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    await _collect_loop(
+        _MultiChunkClient(),
+        "system",
+        "hi",
+        ScriptedHandler([]),
+        tools_schema=[],
+        verbose=False,
+        on_event=on_event,
+    )
+
+    content_events = [e for e in events if e.get("type") == "content"]
+    assert "".join(e["text"] for e in content_events) == "Hello world"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_stream_error_falls_back_to_chat():
+    """stream_chat 报错（且未产出内容）→ 退回 chat()，事件格式仍统一。"""
+    non_stream_resp = _response(
+        "fallback answer",
+        usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+    )
+
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        async def stream_chat(self, messages, tools=None):
+            self.calls.append({"stream": True, "messages": messages, "tools": tools})
+            raise RuntimeError("upstream does not support stream")
+            yield  # pragma: no cover - 让函数成为 async generator
+
+        async def chat(self, messages, tools=None):
+            self.calls.append({"stream": False, "messages": messages, "tools": tools})
+            return non_stream_resp
+
+    client = _Client()
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "hi",
+        ScriptedHandler([]),
+        tools_schema=[],
+        verbose=False,
+        on_event=on_event,
+    )
+
+    assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "fallback answer"}
+    content_events = [e for e in events if e.get("type") == "content"]
+    assert "".join(e["text"] for e in content_events) == "fallback answer"
+    done_events = [e for e in events if e.get("type") == "done"]
+    assert len(done_events) == 1
+    assert done_events[0].get("usage", {}).get("total_tokens") == 10
+    # done 不带正文
+    assert "data" not in done_events[0]
+    # 调用过 stream_chat 和 chat 两个路径
+    assert any(c["stream"] for c in client.calls)
+    assert any(not c["stream"] for c in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_stream_empty_chunks_falls_back_to_chat():
+    """stream_chat 连上但没解析出任何 chunk（非 SSE 整段响应）→ 退回 chat()。"""
+    non_stream_resp = _response("from chat", usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})
+
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        async def stream_chat(self, messages, tools=None):
+            self.calls.append({"stream": True, "messages": messages, "tools": tools})
+            if False:
+                yield  # pragma: no cover
+
+        async def chat(self, messages, tools=None):
+            self.calls.append({"stream": False, "messages": messages, "tools": tools})
+            return non_stream_resp
+
+    client = _Client()
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "hi",
+        ScriptedHandler([]),
+        tools_schema=[],
+        verbose=False,
+    )
+
+    assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "from chat"}
+    assert any(not c["stream"] for c in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_stream_partial_error_does_not_fallback():
+    """已吐过部分内容才失败 → 不重试，直接抛给上层（避免重复回答）。"""
+    class _Client:
+        async def stream_chat(self, messages, tools=None):
+            yield _response("partial")
+            raise RuntimeError("stream broke mid-way")
+
+    with pytest.raises(RuntimeError, match="stream broke mid-way"):
+        await _collect_loop(
+            _Client(),
+            "system",
+            "hi",
+            ScriptedHandler([]),
+            tools_schema=[],
+            verbose=False,
+        )

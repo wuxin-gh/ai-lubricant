@@ -6,6 +6,7 @@ import uuid
 from typing import Any, AsyncGenerator, Optional
 
 from loguru import logger
+from usage_utils import estimate_tokens_from_text, normalize_usage
 
 
 MESSAGE_TAG_GUIDE = """<message_format>
@@ -1418,6 +1419,8 @@ async def convert_stream_to_anthropic(
     finish_reason = None
     total_input_tokens = 0
     total_output_tokens = 0
+    output_text = ""
+    reasoning_text = ""
 
     # message_start
     yield make_anthropic_sse_event("message_start", {
@@ -1442,7 +1445,7 @@ async def convert_stream_to_anthropic(
         if not chunk_str or not chunk_str.strip():
             continue
 
-        logger.debug(f"Anthropic stream received chunk: {chunk_str[:200]}")
+        # logger.debug(f"Anthropic stream received chunk: {chunk_str[:200]}")
 
         for line in chunk_str.strip().split('\n'):
             if not line.startswith("data:"):
@@ -1469,12 +1472,14 @@ async def convert_stream_to_anthropic(
             # 收集 usage 信息
             usage = chunk_data.get("usage")
             if usage:
+                usage = normalize_usage(usage)
                 total_input_tokens = usage.get("prompt_tokens", total_input_tokens)
                 total_output_tokens = usage.get("completion_tokens", total_output_tokens)
 
             # reasoning_content → thinking block
             reasoning = delta.get("reasoning_content", "")
             if reasoning:
+                reasoning_text += reasoning
                 if not thinking_block_open:
                     thinking_block_open = True
                     yield make_anthropic_sse_event("content_block_start", {
@@ -1491,6 +1496,7 @@ async def convert_stream_to_anthropic(
             # content → text block
             content = delta.get("content", "")
             if content:
+                output_text += content
                 if thinking_block_open:
                     thinking_block_open = False
                     yield make_anthropic_sse_event("content_block_stop", {
@@ -1577,9 +1583,15 @@ async def convert_stream_to_anthropic(
 
     logger.debug(f"convert_stream_to_anthropic - finish_reason={finish_reason}, stop_reason={stop_reason}, block_count={block_index}")
 
+    # 与 usage_utils.estimate_usage 口径保持一致：fallback 估算时把 reasoning、
+    # 文本内容、工具调用参数 JSON 一并计入，避免纯工具调用/纯思考场景 fallback=0 低估。
+    fallback_text = (reasoning_text or "") + (output_text or "")
+    if merged_tc:
+        fallback_text += "\n" + json.dumps(merged_tc, ensure_ascii=False)
+
     yield make_anthropic_sse_event("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": total_output_tokens}
+        "usage": {"output_tokens": max(total_output_tokens, estimate_tokens_from_text(fallback_text))}
     })
     yield make_anthropic_sse_event("message_stop", {"type": "message_stop"})

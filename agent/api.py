@@ -191,6 +191,9 @@ class CreateAgentRequest(BaseModel):
     guardian_enabled: bool = False
     guardian_interval: int = 300
     autonomous_enabled: bool = False
+    llm_config_id: int | None = None
+    main_llm_model_id: int | None = None
+    subagent_llm_model_id: int | None = None
 
 
 class UpdateAgentRequest(BaseModel):
@@ -211,6 +214,42 @@ class UpdateAgentRequest(BaseModel):
     guardian_enabled: bool | None = None
     guardian_interval: int | None = None
     autonomous_enabled: bool | None = None
+    llm_config_id: int | None = None
+    main_llm_model_id: int | None = None
+    subagent_llm_model_id: int | None = None
+
+
+async def _resolve_llm_model_with_config(model_id: int) -> dict:
+    """校验模型库存行并返回模型名和 LLM 配置。"""
+    from db import PostgresClient
+    row = await PostgresClient.get_agent_llm_model_with_config(model_id)
+    if not row:
+        raise HTTPException(404, f"LLM model {model_id} not found")
+    if not row.get("model_enabled") or not row.get("config_enabled"):
+        raise HTTPException(400, f"LLM model {model_id} 或其 LLM 配置已停用")
+    return row
+
+
+async def _sync_agent_main_model(agent_id: int, llm_model_id: int) -> None:
+    """写主 Agent 角色映射，并同步旧字段 agents.model/llm_config_id。"""
+    from db import PostgresClient
+    row = await _resolve_llm_model_with_config(llm_model_id)
+    await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", llm_model_id)
+    async with PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE agents SET model=$1, llm_config_id=$2, updated_at=now() WHERE id=$3",
+            row["model_name"], row["llm_config_id"], agent_id,
+        )
+
+
+async def _sync_agent_subagent_model(agent_id: int, llm_model_id: int | None) -> None:
+    """写子 Agent 角色映射；None 表示跟随主 Agent。"""
+    from db import PostgresClient
+    if llm_model_id is None:
+        await PostgresClient.delete_agent_llm_role_mapping(agent_id, "subagent")
+        return
+    await _resolve_llm_model_with_config(llm_model_id)
+    await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "subagent", llm_model_id)
 
 
 @router.post("/agents")
@@ -218,6 +257,11 @@ async def create_agent(request: CreateAgentRequest) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
+    main_model_row = None
+    if request.main_llm_model_id is not None:
+        main_model_row = await _resolve_llm_model_with_config(request.main_llm_model_id)
+    model = main_model_row["model_name"] if main_model_row else request.model
+    llm_config_id = main_model_row["llm_config_id"] if main_model_row else request.llm_config_id
     async with PostgresClient.pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
@@ -226,26 +270,32 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                     name, display_name, description, api_key, model, system_prompt, max_turns,
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled
-                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18)
+                    guardian_enabled, guardian_interval, autonomous_enabled, llm_config_id
+                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19)
                 RETURNING id, name, display_name, description, api_key, model, system_prompt, max_turns,
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled,
+                    guardian_enabled, guardian_interval, autonomous_enabled, llm_config_id,
                     created_at, updated_at
                 """,
                 request.name, request.display_name or request.name, request.description,
-                request.api_key, request.model, request.system_prompt, request.max_turns,
+                request.api_key, model, request.system_prompt, request.max_turns,
                 request.enabled, request.memory_enabled, request.skill_auto_learn,
                 request.scheduler_enabled, json.dumps(request.mcp_servers, ensure_ascii=False),
                 request.workspace_root, request.allowed_roots, request.denied_patterns,
                 request.guardian_enabled, request.guardian_interval, request.autonomous_enabled,
+                llm_config_id,
             )
-            return _agent_row_to_dict(row)
         except Exception as e:
             if "unique" in str(e).lower() or "duplicate" in str(e).lower():
                 raise HTTPException(409, f"Agent name '{request.name}' already exists")
             raise HTTPException(500, str(e))
+    agent_id = row["id"]
+    if request.main_llm_model_id is not None:
+        await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", request.main_llm_model_id)
+    if request.subagent_llm_model_id is not None:
+        await _sync_agent_subagent_model(agent_id, request.subagent_llm_model_id)
+    return await _agent_row_to_dict(row)
 
 
 @router.get("/agents")
@@ -257,7 +307,7 @@ async def list_agents() -> list[dict]:
         rows = await conn.fetch(
             "SELECT * FROM agents ORDER BY id ASC"
         )
-    return [_agent_row_to_dict(row) for row in rows]
+    return [await _agent_row_to_dict(row) for row in rows]
 
 
 @router.get("/agents/{agent_id}")
@@ -269,7 +319,7 @@ async def get_agent(agent_id: int) -> dict:
         row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
-    result = _agent_row_to_dict(row)
+    result = await _agent_row_to_dict(row)
     # Add stats
     async with PostgresClient.pool.acquire() as conn:
         result["stats"] = {
@@ -303,12 +353,18 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
     params: list[Any] = [agent_id]
     param_idx = 2
 
+    # main_llm_model_id 是新主路径：同步角色映射和旧字段 model/llm_config_id
+    if request.main_llm_model_id is not None:
+        main_model_row = await _resolve_llm_model_with_config(request.main_llm_model_id)
+        request.model = main_model_row["model_name"]
+        request.llm_config_id = main_model_row["llm_config_id"]
+
     field_map = {
         "display_name": str, "description": str, "api_key": str, "model": str,
         "system_prompt": str, "max_turns": int, "enabled": bool, "memory_enabled": bool,
         "skill_auto_learn": bool, "scheduler_enabled": bool, "workspace_root": str,
         "allowed_roots": list, "denied_patterns": list, "guardian_enabled": bool,
-        "guardian_interval": int, "autonomous_enabled": bool,
+        "guardian_interval": int, "autonomous_enabled": bool, "llm_config_id": int,
     }
     for field_name, field_type in field_map.items():
         value = getattr(request, field_name, None)
@@ -323,19 +379,33 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
         params.append(json.dumps(request.mcp_servers, ensure_ascii=False))
         param_idx += 1
 
-    if not updates:
+    # 允许仅更新角色映射（main_llm_model_id / subagent_llm_model_id）而无其他字段
+    has_role_update = (
+        request.main_llm_model_id is not None
+        or "subagent_llm_model_id" in request.model_fields_set
+    )
+    if not updates and not has_role_update:
         raise HTTPException(400, "No fields to update")
 
-    updates.append("updated_at=now()")
-    set_clause = ", ".join(updates)
+    if updates:
+        updates.append("updated_at=now()")
+        set_clause = ", ".join(updates)
+        async with PostgresClient.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"UPDATE agents SET {set_clause} WHERE id=$1 RETURNING *", *params
+            )
+        if not row:
+            raise HTTPException(404, f"Agent {agent_id} not found")
+    else:
+        row = await PostgresClient.get_agent(agent_id)
+        if not row:
+            raise HTTPException(404, f"Agent {agent_id} not found")
 
-    async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            f"UPDATE agents SET {set_clause} WHERE id=$1 RETURNING *", *params
-        )
-    if not row:
-        raise HTTPException(404, f"Agent {agent_id} not found")
-    return _agent_row_to_dict(row)
+    if request.main_llm_model_id is not None:
+        await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", request.main_llm_model_id)
+    if "subagent_llm_model_id" in request.model_fields_set:
+        await _sync_agent_subagent_model(agent_id, request.subagent_llm_model_id)
+    return await _agent_row_to_dict(row)
 
 
 @router.delete("/agents/{agent_id}")
@@ -378,13 +448,22 @@ async def get_agent_memory(agent_id: int, limit: int = 50) -> MemoryResponse:
     return MemoryResponse(l1_insights=l1, l2_facts=l2, l4_archive=l4)
 
 
-def _agent_row_to_dict(row) -> dict:
+async def _agent_row_to_dict(row) -> dict:
     """Convert an agent DB row to a JSON-serializable dict."""
     d = dict(row)
     # Serialize datetime fields
     for key in ("created_at", "updated_at"):
         if key in d and d[key] is not None:
             d[key] = d[key].isoformat()
+    # mcp_servers 来自 JSONB，某些驱动会返回字符串，统一反序列化为列表
+    mcp = d.get("mcp_servers")
+    if isinstance(mcp, str):
+        try:
+            d["mcp_servers"] = json.loads(mcp)
+        except (json.JSONDecodeError, TypeError):
+            d["mcp_servers"] = []
+    elif mcp is None:
+        d["mcp_servers"] = []
     # Mask API key in responses
     if "api_key" in d and d["api_key"]:
         key = d["api_key"]
@@ -392,7 +471,39 @@ def _agent_row_to_dict(row) -> dict:
             d["api_key_masked"] = key[:4] + "****" + key[-4:]
         else:
             d["api_key_masked"] = "****"
+        # 不向前端回传明文 key
+        d.pop("api_key", None)
+    # 附加 LLM 角色映射（main_agent / subagent），供前端回显
+    agent_id = d.get("id")
+    main_model_id: int | None = None
+    subagent_model_id: int | None = None
+    role_mappings: dict[str, Any] = {}
+    try:
+        from db import PostgresClient
+        if PostgresClient.pool and agent_id is not None:
+            mappings = await PostgresClient.list_agent_llm_role_mappings(agent_id)
+            for m in mappings:
+                role = m.get("role")
+                entry = {
+                    "llm_model_id": m.get("llm_model_id"),
+                    "model_name": m.get("model_name"),
+                    "llm_config_id": m.get("llm_config_id"),
+                    "config_name": m.get("config_name"),
+                    "model_enabled": m.get("model_enabled"),
+                    "config_enabled": m.get("config_enabled"),
+                }
+                role_mappings[role] = entry
+                if role == "main_agent":
+                    main_model_id = m.get("llm_model_id")
+                elif role == "subagent":
+                    subagent_model_id = m.get("llm_model_id")
+    except Exception:
+        pass
+    d["main_llm_model_id"] = main_model_id
+    d["subagent_llm_model_id"] = subagent_model_id
+    d["llm_role_mappings"] = role_mappings
     return d
+
 
 
 async def _run_agent_task(task_id: str, request: AgentTaskRequest) -> None:
@@ -430,12 +541,15 @@ class CreateConversationRequest(BaseModel):
     title: str = "新对话"
     system_prompt: str = ""
     model: str = ""
+    llm_model_id: int | None = None
+    agent_id: int | None = None
 
 
 class UpdateConversationRequest(BaseModel):
     title: str | None = None
     system_prompt: str | None = None
     model: str | None = None
+    llm_model_id: int | None = None
 
 
 class SendMessageRequest(BaseModel):
@@ -471,10 +585,34 @@ def _stream_headers() -> dict[str, str]:
 @router.post("/conversations")
 async def create_conversation(request: CreateConversationRequest) -> dict:
     from db import PostgresClient
+
+    title = request.title
+    system_prompt = request.system_prompt
+    model = request.model
+    llm_model_id = request.llm_model_id
+
+    if llm_model_id is not None:
+        model_row = await _resolve_llm_model_with_config(llm_model_id)
+        model = model_row["model_name"]
+    elif request.agent_id:
+        role_row = await PostgresClient.resolve_agent_llm_role(request.agent_id, "main_agent")
+        if role_row:
+            llm_model_id = role_row.get("llm_model_id")
+            model = role_row.get("model_name") or model
+
+    if request.agent_id and (not system_prompt or not model):
+        agent = await PostgresClient.get_agent(request.agent_id)
+        if agent:
+            system_prompt = system_prompt or agent.get("system_prompt") or ""
+            model = model or agent.get("model") or ""
+            title = title or agent.get("display_name") or agent.get("name") or "新对话"
+
     conv = await PostgresClient.create_conversation(
-        title=request.title,
-        system_prompt=request.system_prompt,
-        model=request.model,
+        title=title,
+        system_prompt=system_prompt,
+        model=model,
+        agent_id=request.agent_id,
+        llm_model_id=llm_model_id,
     )
     return conv
 
@@ -557,12 +695,34 @@ async def send_message(conv_id: str, request: SendMessageRequest):
         try:
             from agent.agent_main import GenericAgent
             from agent.agent_loop import agent_runner_loop, BaseHandler as _BH
+            from agent.llm_bridge import LLMBridge
+
+            config = AgentConfig()
+            # 从关联 Agent 加载 api_key / model / system_prompt / max_turns，始终以 Agent 当前配置为准
+            # 注意：AgentConfig 没有 system_prompt 字段，用局部变量承接，避免 AttributeError
+            agent_id = conv.get("agent_id")
+            agent_system_prompt = ""
+            if agent_id:
+                agent_row = await PostgresClient.get_agent(agent_id)
+                if agent_row:
+                    if agent_row.get("api_key"):
+                        config.api_key = agent_row["api_key"]
+                    if agent_row.get("model"):
+                        config.model = agent_row["model"]
+                    if agent_row.get("llm_config_id"):
+                        config.llm_config_id = agent_row["llm_config_id"]
+                    if agent_row.get("system_prompt"):
+                        agent_system_prompt = agent_row["system_prompt"]
+                    if agent_row.get("max_turns"):
+                        config.max_turns = agent_row["max_turns"]
+            # system_prompt：对话级覆盖优先，否则用 Agent 当前配置
+            effective_system_prompt = conv.get("system_prompt") or agent_system_prompt or ""
 
             # 构建历史消息上下文
             history = await PostgresClient.get_messages(conv_id)
             initial_messages: list[dict] = []
-            if conv.get("system_prompt"):
-                initial_messages.append({"role": "system", "content": conv["system_prompt"]})
+            if effective_system_prompt:
+                initial_messages.append({"role": "system", "content": effective_system_prompt})
             # 加载除最后一条 streaming assistant 之外的历史
             for msg in history:
                 if msg["id"] == assistant_msg_id:
@@ -574,19 +734,35 @@ async def send_message(conv_id: str, request: SendMessageRequest):
                     entry["tool_results"] = msg["tool_results"]
                 initial_messages.append(entry)
 
-            config = AgentConfig()
-            if conv.get("model"):
-                config.model = conv["model"]
-            agent = GenericAgent(config, tools=_build_tool_registry())
-            handler = _BH(tools_registry=agent.tools, max_turns=request.max_turns or config.max_turns)
+            llm_override = None
+            conv_llm_model_id = conv.get("llm_model_id")
+            if conv_llm_model_id:
+                model_row = await _resolve_llm_model_with_config(conv_llm_model_id)
+                llm_override = LLMBridge(
+                    {
+                        "id": model_row.get("llm_config_id"),
+                        "name": model_row.get("name"),
+                        "base_url": model_row.get("base_url"),
+                        "chat_path": model_row.get("chat_path"),
+                        "api_key": model_row.get("api_key"),
+                        "protocol": model_row.get("protocol"),
+                        "enabled": model_row.get("config_enabled"),
+                    },
+                    model_row["model_name"],
+                )
+
+            agent = GenericAgent(config, agent_id=agent_id, llm=llm_override, tools=_build_tool_registry())
+            llm = await agent._ensure_llm()
+            tools = await agent._ensure_tools()
+            handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns)
 
             final_content = ""
             async for item in agent_runner_loop(
-                agent.llm,
-                system_prompt=conv.get("system_prompt", ""),
+                llm,
+                system_prompt=effective_system_prompt,
                 user_input=request.content,
                 handler=handler,
-                tools_schema=agent.tools.get_schema(),
+                tools_schema=tools.get_schema(),
                 max_turns=request.max_turns or config.max_turns,
                 on_event=on_event,
                 initial_messages=initial_messages if initial_messages else None,

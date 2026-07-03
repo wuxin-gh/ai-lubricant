@@ -168,14 +168,6 @@ def build_gemini_generation_config(kwargs: dict | None) -> dict:
         config["stopSequences"] = [stop]
     elif isinstance(stop, list) and stop:
         config["stopSequences"] = stop
-    if kwargs.get("thinking_enabled") is not None or kwargs.get("thinking_budget") is not None:
-        thinking: dict = {}
-        if kwargs.get("thinking_budget") is not None:
-            thinking["thinkingBudget"] = kwargs.get("thinking_budget")
-        elif kwargs.get("thinking_enabled") is False:
-            thinking["thinkingBudget"] = 0
-        if thinking:
-            config["thinkingConfig"] = thinking
     return config
 
 

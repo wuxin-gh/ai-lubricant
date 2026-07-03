@@ -294,7 +294,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
         try:
             chunk_count = 0
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
@@ -419,7 +419,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
 
         try:
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 if not message.strip():
                     continue
 

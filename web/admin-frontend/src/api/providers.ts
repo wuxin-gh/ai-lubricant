@@ -5,6 +5,10 @@ import type {
   OkResponse,
   ProviderAccount,
   ProviderAccountPayload,
+  ProviderAccountStatusResponse,
+  ProviderAccountAuthStartResponse,
+  ProviderAccountAuthStatusResponse,
+  ProviderAccountSchema,
   ProviderAccountsActionResponse,
   ProviderAccountsTestResponse,
   ProviderBaseConfig,
@@ -15,6 +19,7 @@ import type {
   ProviderModelsSaveResponse,
   ProviderSummary,
   ProviderUpstreamModelsResponse,
+  DetectModelResponse,
 } from "../types/admin";
 
 // ==================== 渠道 API ====================
@@ -50,6 +55,19 @@ export async function getProviderAccounts(
 ): Promise<ProviderAccount[]> {
   const response = await request.get<ProviderAccount[]>(
     `/admin/providers/${encodeURIComponent(id)}/accounts`,
+  );
+  return response.data;
+}
+
+/**
+ * 获取渠道账号冻结状态（账号级 + 账号-模型级）
+ * GET /admin/providers/{id}/accounts/status
+ */
+export async function getProviderAccountStatus(
+  id: string,
+): Promise<ProviderAccountStatusResponse> {
+  const response = await request.get<ProviderAccountStatusResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/status`,
   );
   return response.data;
 }
@@ -247,6 +265,79 @@ export async function updateProviderEnabled(
 }
 
 /**
+ * 获取渠道账号表单 schema
+ * GET /admin/providers/{id}/account-schema
+ */
+export async function getProviderAccountSchema(
+  id: string,
+): Promise<ProviderAccountSchema> {
+  const response = await request.get<ProviderAccountSchema>(
+    `/admin/providers/${encodeURIComponent(id)}/account-schema`,
+  );
+  return response.data;
+}
+
+/**
+ * 启动账号网页登录/设备码授权
+ * POST /admin/providers/{id}/accounts/auth/start
+ */
+export async function startProviderAccountAuth(
+  id: string,
+  payload: Record<string, unknown>,
+): Promise<ProviderAccountAuthStartResponse> {
+  const response = await request.post<ProviderAccountAuthStartResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/auth/start`,
+    payload,
+  );
+  return response.data;
+}
+
+/**
+ * 查询账号授权状态（统一 callback 和 device-code 轮询）
+ * GET /admin/providers/{id}/accounts/auth/status
+ */
+export async function getProviderAccountAuthStatus(
+  id: string,
+  state: string,
+): Promise<ProviderAccountAuthStatusResponse> {
+  const response = await request.get<ProviderAccountAuthStatusResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/auth/status`,
+    { params: { state } },
+  );
+  return response.data;
+}
+
+/**
+ * 取消进行中的账号授权
+ * POST /admin/providers/{id}/accounts/auth/cancel
+ */
+export async function cancelProviderAccountAuth(
+  id: string,
+  state: string,
+): Promise<OkResponse> {
+  const response = await request.post<OkResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/auth/cancel`,
+    null,
+    { params: { state } },
+  );
+  return response.data;
+}
+
+/**
+ * 刷新账号授权信息
+ * POST /admin/providers/{id}/accounts/{username}/refresh-auth
+ */
+export async function refreshProviderAccountAuth(
+  id: string,
+  username: string,
+): Promise<ProviderAccountsActionResponse> {
+  const response = await request.post<ProviderAccountsActionResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/${encodeURIComponent(username)}/refresh-auth`,
+  );
+  return response.data;
+}
+
+/**
  * 添加渠道账号
  * PUT /admin/providers/{id}/accounts/add
  */
@@ -427,11 +518,10 @@ export async function createCustomProvider(payload: {
   client_preset?: string;
   upstream_stream?: boolean;
   auto_update_models?: boolean;
-  minimal_model_params?: boolean;
   account_priority?: number;
   account_weight?: number;
   accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
-  models?: string[];
+  models?: Array<string | ProviderModelEntry>;
 }): Promise<OkResponse> {
   const response = await request.post<OkResponse>(
     "/admin/custom-providers",
@@ -480,4 +570,26 @@ export async function getBuiltinProviders(): Promise<BuiltinProviderInfo[]> {
     "/admin/builtin-providers",
   );
   return response.data;
+}
+
+/**
+ * 检测渠道实际模型
+ * POST /admin/providers/{id}/accounts/detect-model
+ *
+ * 只需提供渠道名 + 渠道模型 id，后端会自动查模型声称的上下文长度并构造探测请求。
+ */
+export async function detectModel(
+  id: string,
+  payload: {
+    upstream_model_id: string
+    username?: string
+    stream?: boolean
+    fallback_size?: string
+  },
+): Promise<DetectModelResponse> {
+  const response = await request.post<DetectModelResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/detect-model`,
+    payload,
+  )
+  return response.data
 }

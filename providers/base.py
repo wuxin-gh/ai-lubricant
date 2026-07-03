@@ -25,7 +25,7 @@ from message_utils import (
     iter_sse_payloads,
     openai_content_to_text,
 )
-from usage_utils import normalize_usage
+from usage_utils import merge_usage, normalize_usage, estimate_usage
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
 from limits import ProviderLimitState
 
@@ -48,6 +48,35 @@ def make_insecure_connector() -> aiohttp.TCPConnector:
     except ssl.SSLError:
         pass
     return aiohttp.TCPConnector(ssl=ssl_context)
+
+
+def _normalize_openai_sse_usage(chunk: str) -> str:
+    lines = []
+    changed = False
+    for line in chunk.splitlines(keepends=True):
+        prefix = line[:len(line) - len(line.lstrip())]
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            lines.append(line)
+            continue
+        data_text = stripped[5:].strip()
+        if not data_text or data_text == "[DONE]":
+            lines.append(line)
+            continue
+        try:
+            payload = json.loads(data_text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            lines.append(line)
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+            payload = dict(payload)
+            payload["usage"] = normalize_usage(payload["usage"])
+            newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            lines.append(f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}{newline}")
+            changed = True
+        else:
+            lines.append(line)
+    return "".join(lines) if changed else chunk
 
 
 def format_aiohttp_error(e: Exception, url: str = "") -> str:
@@ -96,11 +125,29 @@ class BaseProvider(ABC):
         self.proxy = proxy
         self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
         self._session: aiohttp.ClientSession | None = None
+        try:
+            self.timeout_seconds = int(kwargs.get("timeout") or 0)
+        except (TypeError, ValueError):
+            self.timeout_seconds = 0
+        if self.timeout_seconds <= 0:
+            self.timeout_seconds = 0
         self.limits = ProviderLimitState(
             self,
             config=kwargs.get("rate_limit") or {},
             account_config=kwargs,
         )
+
+    def _stream_request_timeout(self) -> aiohttp.ClientTimeout | None:
+        """流式请求的读超时：仅用 sock_read_timeout 约束两次数据之间的最大间隔，
+        不设 total 上限，避免长输出 / 思考型模型被误杀。timeout_seconds<=0 表示不限。"""
+        if self.timeout_seconds and self.timeout_seconds > 0:
+            return aiohttp.ClientTimeout(total=None, sock_read=self.timeout_seconds)
+        return None
+
+    def _stream_client_timeout(self) -> aiohttp.ClientTimeout:
+        """复用的长连接 session 默认超时；具体单请求超时以 _stream_request_timeout 为准。"""
+        t = self._stream_request_timeout()
+        return t if t is not None else aiohttp.ClientTimeout(total=None)
 
     async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
         return True
@@ -265,6 +312,43 @@ class BaseProvider(ABC):
     def is_init(self) -> bool:
         return False
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        """返回管理后台账号表单 schema，子类可覆盖以声明专属字段和添加说明。"""
+        provider_name = getattr(cls, "PROVIDER_NAME", "") or cls.__name__
+        return {
+            "provider_name": provider_name,
+            "add_methods": ["manual_form"],
+            "fields": [
+                {
+                    "key": "password",
+                    "label": "API Key / 密码",
+                    "type": "password",
+                    "secret": True,
+                    "required": False,
+                    "placeholder": "sk-...",
+                    "section": "基础信息",
+                },
+            ],
+            "auth_start": {"enabled": False},
+            "add_guidance": "",
+            "metadata_badges": [],
+        }
+
+    @classmethod
+    async def build_account_auth_start(cls, provider_name: str, account: dict, redirect_uri: str, state: str, cfg: dict | None = None) -> dict:
+        """构建账号网页登录/设备码授权入口。未支持的渠道保持默认错误。"""
+        raise HTTPException(status_code=501, detail=f"渠道 {provider_name} 暂未实现账号回调添加")
+
+    @classmethod
+    async def handle_account_auth_callback(cls, provider_name: str, params: dict, state_data: dict, cfg: dict | None = None) -> dict:
+        """处理网页登录回调并返回要写入配置的账号 dict。"""
+        raise HTTPException(status_code=501, detail=f"渠道 {provider_name} 暂未实现账号回调处理")
+
+    async def refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
+        """刷新账号授权信息，返回需要合并回账号配置的字段。"""
+        raise HTTPException(status_code=501, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 暂未实现刷新授权")
+
     async def clear_conversations(self, max_age_hours: int = 2):
         """清除过期对话，子类可覆盖实现
 
@@ -338,7 +422,9 @@ class BaseProvider(ABC):
             upstream_finish_reason = None  # 保留上游明确返回的结束原因
             seen_finish_output = False
             seen_usage_output = False
+            seen_nonzero_usage_output = False
             seen_done_output = False
+            pending_done_output = False
             chunk_count = 0  # 统计从渠道收到的 chunk 数
             role_sent = False
             # 是否从上游收到过真实可见输出（content / reasoning / tool_calls）。
@@ -380,27 +466,42 @@ class BaseProvider(ABC):
                         # finish_reason / 仅 usage）不触发 role_chunk，从而空流时不会泄漏 role。
                         chunk_has_real_content = False
                         chunk_has_usage = False
+                        chunk_has_nonzero_usage = False
+                        chunk_has_done = False
+                        chunk_has_finish = False
                         parsed_payload_count = 0
                         for payload in iter_sse_payloads(chunk):
                             parsed_payload_count += 1
                             if payload == "[DONE]":
                                 seen_done_output = True
+                                pending_done_output = True
                             elif isinstance(payload, dict):
                                 if isinstance(payload.get("usage"), dict):
-                                    full_usage = payload["usage"]
+                                    full_usage = merge_usage(full_usage, payload["usage"])
                                     seen_usage_output = True
+                                    normalized_payload_usage = normalize_usage(payload["usage"])
+                                    if normalized_payload_usage["prompt_tokens"] + normalized_payload_usage["completion_tokens"] + normalized_payload_usage["cached_tokens"] + normalized_payload_usage["cache_creation_tokens"] + normalized_payload_usage["reasoning_tokens"] > 0:
+                                        seen_nonzero_usage_output = True
+                                        chunk_has_nonzero_usage = True
                                     chunk_has_usage = True
                                 for choice in payload.get("choices", []) or []:
                                     reason = choice.get("finish_reason")
                                     if reason:
                                         upstream_finish_reason = str(reason)
                                         seen_finish_output = True
+                                        chunk_has_finish = True
                                     delta = choice.get("delta") or {}
                                     if isinstance(delta, dict) and (
                                         delta.get("content")
                                         or delta.get("reasoning_content")
                                         or delta.get("tool_calls")
                                     ):
+                                        if delta.get("content"):
+                                            full_content += str(delta.get("content") or "")
+                                        if delta.get("reasoning_content"):
+                                            full_thinking += str(delta.get("reasoning_content") or "")
+                                        if delta.get("tool_calls"):
+                                            full_tool_calls.extend(delta.get("tool_calls") or [])
                                         has_real_output = True
                                         chunk_has_real_content = True
                         # 在首个真实内容块之前发送 role_chunk（兜底）。
@@ -430,8 +531,13 @@ class BaseProvider(ABC):
                             and kwargs.get("stream_incomplete_error_enabled", True)
                         )
                         if not suppress_terminal_before_role:
-                            # 字符串块本身按上游顺序透传（含 pure terminator / usage 块），保持历史行为不变。
-                            yield chunk
+                            # 字符串块本身按上游顺序透传；纯零 usage 或纯 [DONE] 会在末尾补齐后再发。
+                            should_yield_chunk = not (
+                                (chunk_has_done and not chunk_has_usage and not chunk_has_real_content and not chunk_has_finish)
+                                or (chunk_has_usage and not chunk_has_nonzero_usage and not chunk_has_real_content and not chunk_has_finish)
+                            )
+                            if should_yield_chunk:
+                                yield _normalize_openai_sse_usage(chunk)
                         continue
 
                     chunk = self.format_channel_stream_chunk(chunk)
@@ -451,9 +557,11 @@ class BaseProvider(ABC):
 
                         full_thinking += thinking
 
-                        # 收集并立即输出 usage 信息；收集用于日志/兜底，输出不等到流结束。
                         if usage:
-                            full_usage = usage
+                            full_usage = merge_usage(full_usage, usage)
+                            normalized_chunk_usage = normalize_usage(usage)
+                            if normalized_chunk_usage["prompt_tokens"] + normalized_chunk_usage["completion_tokens"] + normalized_chunk_usage["cached_tokens"] + normalized_chunk_usage["cache_creation_tokens"] + normalized_chunk_usage["reasoning_tokens"] > 0:
+                                seen_nonzero_usage_output = True
 
                         # 在第一个真实输出（thinking / tool_calls / content）之前发送 role_chunk（兜底）
                         if (thinking or tool_calls or content) and not role_sent:
@@ -485,20 +593,24 @@ class BaseProvider(ABC):
                         if chunk_finish_reason and not seen_finish_output:
                             finish_str = str(chunk_finish_reason)
                             if usage and not seen_usage_output:
-                                finish_payload = {
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": int(time.time()),
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": {},
-                                        "finish_reason": finish_str,
-                                    }],
-                                    "usage": usage,
-                                }
-                                finish_chunk = f"data: {json.dumps(finish_payload, ensure_ascii=False)}\n\n"
-                                seen_usage_output = True
+                                normalized_usage = normalize_usage(usage)
+                                if normalized_usage["prompt_tokens"] + normalized_usage["completion_tokens"] + normalized_usage["cached_tokens"] + normalized_usage["cache_creation_tokens"] + normalized_usage["reasoning_tokens"] > 0:
+                                    finish_payload = {
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": int(time.time()),
+                                        "model": model_id,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": finish_str,
+                                        }],
+                                        "usage": normalize_usage(usage),
+                                    }
+                                    finish_chunk = f"data: {json.dumps(finish_payload, ensure_ascii=False)}\n\n"
+                                    seen_usage_output = True
+                                else:
+                                    finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
                             else:
                                 finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
                             seen_finish_output = True
@@ -506,18 +618,20 @@ class BaseProvider(ABC):
                             yield finish_chunk
 
                         if usage and not seen_usage_output:
-                            usage_chunk = {
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": int(time.time()),
-                                "model": model_id,
-                                "choices": [],
-                                "usage": usage
-                            }
-                            usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
-                            seen_usage_output = True
-                            # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
-                            yield usage_str
+                            normalized_usage = normalize_usage(usage)
+                            if normalized_usage["prompt_tokens"] + normalized_usage["completion_tokens"] + normalized_usage["cached_tokens"] + normalized_usage["cache_creation_tokens"] + normalized_usage["reasoning_tokens"] > 0:
+                                usage_chunk = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": int(time.time()),
+                                    "model": model_id,
+                                    "choices": [],
+                                    "usage": normalize_usage(usage)
+                                }
+                                usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                                seen_usage_output = True
+                                # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
+                                yield usage_str
 
                         if chunk_done and not seen_done_output:
                             seen_done_output = True
@@ -575,21 +689,34 @@ class BaseProvider(ABC):
                 yield finish_chunk
                 seen_finish_output = True
 
-            if full_usage and not seen_usage_output:
-                usage_chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_id,
-                    "choices": [],
-                    "usage": full_usage
-                }
-                usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
-                # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage_fallback, usage={full_usage}")
-                yield usage_str
-                seen_usage_output = True
+            usage_to_emit = full_usage
+            if not seen_nonzero_usage_output:
+                normalized_usage = normalize_usage(full_usage)
+                if normalized_usage["completion_tokens"] <= 0:
+                    estimated_usage = estimate_usage(
+                        {"messages": messages, "tools": kwargs.get("tools")},
+                        {"choices": [{"message": {
+                            "content": full_content,
+                            "reasoning_content": full_thinking,
+                            "tool_calls": full_tool_calls,
+                        }}]},
+                    )
+                    usage_to_emit = merge_usage(full_usage, estimated_usage)
+                if usage_to_emit:
+                    usage_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_id,
+                        "choices": [],
+                        "usage": normalize_usage(usage_to_emit)
+                    }
+                    usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                    # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage_fallback, usage={usage_to_emit}")
+                    yield usage_str
+                    seen_usage_output = True
 
-            if not seen_done_output:
+            if pending_done_output or not seen_done_output:
                 yield "data: [DONE]\n\n"
 
         else:
@@ -687,7 +814,7 @@ class BaseProvider(ABC):
                                 obj = json.loads(line_data)
                                 if isinstance(obj, dict):
                                     if obj.get("usage"):
-                                        usage_capture["value"] = obj["usage"]
+                                        usage_capture["value"] = merge_usage(usage_capture["value"], obj["usage"])
                                     if obj.get("id") and not message_id_capture["value"]:
                                         message_id_capture["value"] = obj["id"]
                         except Exception:
@@ -758,7 +885,7 @@ class BaseProvider(ABC):
                                 obj = json.loads(line_data)
                                 if isinstance(obj, dict):
                                     if obj.get("usage"):
-                                        usage_capture["value"] = obj["usage"]
+                                        usage_capture["value"] = merge_usage(usage_capture["value"], obj["usage"])
                                     if obj.get("id") and not response_id_capture["value"]:
                                         response_id_capture["value"] = obj["id"]
                         except Exception:
@@ -822,7 +949,10 @@ class BaseProvider(ABC):
 
         session = self._session
         if session is None or session.closed:
-            session = aiohttp.ClientSession(connector=make_insecure_connector())
+            session = aiohttp.ClientSession(
+                timeout=self._stream_client_timeout(),
+                connector=make_insecure_connector(),
+            )
             self._session = session
         try:
             request_context = session.request(
@@ -831,6 +961,7 @@ class BaseProvider(ABC):
                 chunked=True,
                 proxy=self.proxy,
                 ssl=False,
+                timeout=self._stream_request_timeout(),
                 **kwargs
             )
             async with request_context as response:

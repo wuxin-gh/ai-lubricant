@@ -1,11 +1,12 @@
 """Safe browser adapter boundary for GenericAgent.
 
-The real cdp-bridge-mcp integration is intentionally deferred until the
-external dependency becomes available and configured in this environment.
+Browser automation is provided by the vendored CDP Bridge built-in MCP plugin
+loaded by ``mcp_runtime``. This adapter remains a small direct-use boundary for
+agent code that wants to initialize the bridge without spawning an external
+stdio MCP process.
 """
 from __future__ import annotations
 
-import importlib
 from typing import Any
 
 from agent.config import AgentConfig
@@ -25,23 +26,18 @@ class BrowserAdapter:
     def connect(self) -> None:
         if not self.config.browser_enabled:
             raise BrowserUnavailableError(
-                "Browser automation is disabled by config (browser_enabled=False); "
-                "cdp-bridge-mcp is unavailable or not configured."
+                "Browser automation is disabled by config (browser_enabled=False)."
             )
 
         try:
-            importlib.import_module("cdp_bridge_mcp")
-        except ModuleNotFoundError as exc:
+            from mcp_builtin.cdp_bridge.server import configure_driver
+        except Exception as exc:
             raise BrowserUnavailableError(
-                "Browser automation is unavailable: cdp-bridge-mcp dependency "
-                "is not installed or not published in the current registry, so "
-                "browser support cannot be configured yet."
+                "Browser automation is unavailable: built-in cdp-bridge failed to import."
             ) from exc
 
-        raise BrowserUnavailableError(
-            "Browser automation is unavailable: cdp-bridge-mcp integration "
-            "has not been wired in this build yet."
-        )
+        self._client = configure_driver()
+        return None
 
     def navigate(self, url: str) -> dict[str, Any]:
         _ = url
@@ -64,7 +60,7 @@ class BrowserAdapter:
     def _operation_error(self, operation: str) -> BrowserUnavailableError:
         prefix = "Browser automation is disabled by config" if not self.config.browser_enabled else "Browser automation is unavailable"
         return BrowserUnavailableError(
-            f"{prefix}; cannot {operation} because cdp-bridge-mcp dependency/setup is unavailable or not configured."
+            f"{prefix}; cannot {operation} through the direct adapter. Use the MCP runtime cdp-bridge service."
         )
 
 
