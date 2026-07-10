@@ -30,6 +30,10 @@ class AgentConfig:
     subagent_enabled: bool = True
     scheduler_enabled: bool = False
 
+    # 思考模式（agent 级策略；注入 agent LLM 请求体，独立于主系统）
+    thinking_enabled: bool = False
+    reasoning_effort: str = ""
+
     # 浏览器（可选）
     cdp_bridge_mode: str = "stdio"
     cdp_bridge_token: str = ""
@@ -48,6 +52,11 @@ class AgentConfig:
             r"node_modules/",
         ]
     )
+
+    # MCP 服务选择（运行时解析为有效服务集）。每项形如：
+    #   {"name": <service>, "builtin": bool, "enabled": bool, "transport": ..., "command": ..., "args": ..., "url": ...}
+    # 内置服务默认挂载，除非此处显式 enabled=False；非内置服务按命中且已启用挂载。
+    mcp_servers: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentConfig":
@@ -73,9 +82,12 @@ class AgentConfig:
             "browser_enabled": self.browser_enabled,
             "subagent_enabled": self.subagent_enabled,
             "scheduler_enabled": self.scheduler_enabled,
+            "thinking_enabled": self.thinking_enabled,
+            "reasoning_effort": self.reasoning_effort,
             "cdp_bridge_mode": self.cdp_bridge_mode,
             "cdp_bridge_token": self.cdp_bridge_token,
             "workspace_root": self.workspace_root,
             "allowed_roots": self.allowed_roots,
             "denied_patterns": self.denied_patterns,
+            "mcp_servers": self.mcp_servers,
         }

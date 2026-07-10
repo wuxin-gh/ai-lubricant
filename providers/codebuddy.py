@@ -39,6 +39,8 @@ CODEBUDDY_INTL_BASE_URL = "https://www.codebuddy.ai"
 CODEBUDDY_BASE_URL = CODEBUDDY_CN_BASE_URL
 CODEBUDDY_CHAT_PATH = "/v2/chat/completions"
 CODEBUDDY_MODELS_PATH = "/plugin/v1/models"
+# 云端产品配置（含模型目录），个人版/企业版共用，对齐 CLI CloudProductProvider。
+CODEBUDDY_CONFIG_MODELS_PATH = "/v3/config"
 CODEBUDDY_MODELS_FALLBACK_PATHS = ("/v2/plugin/models", "/v2/models", "/plugin/models", "/v1/models")
 # 鉴权端点（prefixPath=/plugin，v2 API 走 /v2/plugin/...）。
 CODEBUDDY_AUTH_STATE_URL = f"{CODEBUDDY_BASE_URL}/v2/plugin/auth/state"
@@ -46,32 +48,16 @@ CODEBUDDY_AUTH_TOKEN_URL = f"{CODEBUDDY_BASE_URL}/v2/plugin/auth/token"
 CODEBUDDY_LOGIN_ACCOUNT_URL = f"{CODEBUDDY_BASE_URL}/v2/plugin/login/account"
 CODEBUDDY_AUTH_REFRESH_URL = f"{CODEBUDDY_BASE_URL}/v2/plugin/auth/token/refresh"
 CODEBUDDY_ACCOUNTS_URL = f"{CODEBUDDY_BASE_URL}/v2/plugin/accounts"
-CODEBUDDY_USER_AGENT = "codebuddy"
+CODEBUDDY_USER_AGENT = "CLI/2.116.0 WorkBuddy/2.116.0"
 # product.json 里 authentication.attributes.platform，决定 SSO 登录渠道。
 CODEBUDDY_AUTH_PLATFORM = "codebuddy"
 
 TOKEN_REFRESH_BUFFER_MS = 60000  # 60 秒
 DEFAULT_EXPIRES_IN = 3600  # 1 小时
 
-# 内置模型表（从 CLI product.json 提炼），作为动态拉取失败时的兜底。
-# (id, max_input, max_output, supports_images)
-_BUILTIN_MODELS = [
-    ("default-model", 176000, 24000, True),
-    ("gpt-5.5", 1000000, 72000, True),
-    ("gpt-5.4", 272000, 128000, True),
-    ("gpt-5.3-codex", 272000, 128000, True),
-    ("gpt-5.1-codex", 272000, 128000, True),
-    ("gpt-5.1-codex-mini", 272000, 128000, True),
-    ("gemini-3.1-pro", 400000, 64000, True),
-    ("gemini-3.0-flash", 400000, 64000, True),
-    ("gemini-3.5-flash", 1000000, 65536, True),
-    ("gemini-2.5-pro", 400000, 64000, True),
-    ("gemini-2.5-flash", 400000, 64000, True),
-    ("gemini-3.1-flash-lite", 200000, 65536, True),
-    ("deepseek-v3-2-volc", 96000, 32000, False),
-    ("glm-5.0", 200000, 48000, False),
-    ("kimi-k2.5", 164000, 32000, True),
-]
+# 渠道模型列表不内置兜底表：模型来源 = 上游 /console/enterprises/{eid}/config/models。
+# 无 enterprise_id 或上游不可达时返回空列表并写 _last_fetch_models_error，由管理端
+# “拉取上游模型列表”展示原因，不再用一份过时的硬编码表把渠道“伪装”成支持一堆模型。
 
 
 # ──────────────────────────── 默认配置 ────────────────────────────
@@ -127,23 +113,10 @@ class CodeBuddyProvider(CustomProvider):
         }
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        kwargs.setdefault("protocol", "openai")
-        # 区域：cn(默认) → codebuddy.cn；intl → codebuddy.ai。显式 base_url 优先。
-        self.region = str(kwargs.get("region") or "cn").lower()
-        region_base = CODEBUDDY_INTL_BASE_URL if self.region == "intl" else CODEBUDDY_CN_BASE_URL
-        base_url = (kwargs.get("base_url") or region_base).rstrip("/")
-        kwargs["base_url"] = base_url
-        if str(kwargs.get("chat_path") or "").rstrip("/") in ("/plugin/chat/completions", "/chat/completions"):
-            # 旧配置兼容：/plugin 只用于 v2/auth/accounts；聊天端点实测为 /v2/chat/completions。
-            kwargs["chat_path"] = CODEBUDDY_CHAT_PATH
-        kwargs.setdefault("chat_path", CODEBUDDY_CHAT_PATH)
-        kwargs.setdefault("models_path", CODEBUDDY_MODELS_PATH)
-        kwargs.setdefault("upstream_stream", True)
-        kwargs.setdefault("auto_update_models", True)
-        kwargs.setdefault("timeout", 600)
-        kwargs.setdefault("client_preset", "none")
         super().__init__(username, password, proxy, **kwargs)
 
+        self.region = str(self._channel.get("region", "cn") if self._channel else kwargs.get("region") or "cn").lower()
+        base_url = self.base_url.rstrip("/")
         # 鉴权端点随 base_url 走（prefixPath=/plugin，v2 API 走 /v2/plugin/...）。
         self.auth_state_url = f"{base_url}/v2/plugin/auth/state"
         self.auth_token_url = f"{base_url}/v2/plugin/auth/token"
@@ -297,12 +270,18 @@ class CodeBuddyProvider(CustomProvider):
             return
 
         data = self._unwrap(result)
-        # 兼容多种字段名：account.nickname/uid/username、或顶层 user 对象。
-        self.account_id = str(data.get("uid") or data.get("id") or data.get("accountId") or self.account_id or "")
-        self.enterprise_id = str(data.get("enterpriseId") or data.get("enterprise_id") or data.get("eid") or self.enterprise_id or "")
-        self.user_email = str(data.get("email") or data.get("mail") or self.user_email or "")
-        self.user_name = str(data.get("nickname") or data.get("name") or self.user_name or "")
-        self.user_login = str(data.get("username") or data.get("login") or data.get("nickname") or self.user_login or "")
+        # 兼容多种字段名：account.nickname/uid/username、或顶层 user 对象；
+        # 也兼容账号信息嵌在 account/user 子对象里的情况（CLI 取 account.enterpriseId）。
+        nested = data.get("account") if isinstance(data.get("account"), dict) else None
+        user = data.get("user") if isinstance(data.get("user"), dict) else None
+        src = data
+        self.account_id = str(src.get("uid") or src.get("id") or src.get("accountId") or (nested and (nested.get("uid") or nested.get("id"))) or self.account_id or "")
+        self.enterprise_id = str(src.get("enterpriseId") or src.get("enterprise_id") or src.get("eid") or (nested and (nested.get("enterpriseId") or nested.get("enterprise_id") or nested.get("eid"))) or (user and (user.get("enterpriseId") or user.get("enterprise_id") or user.get("eid"))) or self.enterprise_id or "")
+        if not self.enterprise_id:
+            logger.warning(f"[codebuddy] login/account 响应未含 enterprise_id，模型列表接口将不可用: {str(result)[:200]}")
+        self.user_email = str(src.get("email") or src.get("mail") or (user and user.get("email")) or self.user_email or "")
+        self.user_name = str(src.get("nickname") or src.get("name") or (user and (user.get("nickname") or user.get("name"))) or self.user_name or "")
+        self.user_login = str(src.get("username") or src.get("login") or src.get("nickname") or (nested and nested.get("username")) or (user and user.get("username")) or self.user_login or "")
 
 
     # ────────────── Token 刷新 ──────────────
@@ -475,31 +454,22 @@ class CodeBuddyProvider(CustomProvider):
         if user_id:
             base["X-User-Id"] = quote(str(user_id), safe="")
         base["User-Agent"] = self.user_agent
+        if str(self.user_agent).startswith("CLI/"):
+            # 对齐 CLI 的 UserAgentHttpInterceptor / ClientInfoProvider。
+            # /v3/config 会校验 UA 里的 CodeBuddy/Coding Copilot 版本。
+            base.setdefault("X-IDE-Type", "CLI")
+            base.setdefault("X-IDE-Name", "CLI")
+            base.setdefault("X-IDE-Version", "2.116.0")
+            base.setdefault("X-Product", "WorkBuddy")
+            base.setdefault("X-Product-Version", "2.116.0")
         return base
 
-    def _chat_url(self) -> str:
+    def _chat_url(self, kwargs: dict | None = None) -> str:
         if self.chat_path:
             return self._url(self.chat_path)
         return f"{self.base_url.rstrip('/')}{CODEBUDDY_CHAT_PATH}"
 
     # ────────────── 模型列表 ──────────────
-
-    def _builtin_model_list(self) -> list[dict]:
-        now = int(time.time())
-        models = []
-        for model_id, max_in, max_out, images in _BUILTIN_MODELS:
-            models.append({
-                "id": model_id,
-                "name": model_id,
-                "object": "model",
-                "owned_by": "codebuddy",
-                "created": now,
-                "max_input_tokens": max_in,
-                "max_output_tokens": max_out,
-                "supports_images": images,
-                "supports_tool_call": True,
-            })
-        return models
 
     def _map_upstream_model(self, item: dict) -> dict | None:
         """把 CodeBuddy /config/models 的模型项映射成内部模型格式。"""
@@ -529,49 +499,103 @@ class CodeBuddyProvider(CustomProvider):
             model["tags"] = media_tags
         return model
 
-    async def fetch_upstream_model_list(self) -> list[dict]:
-        """从 CodeBuddy 云端配置接口动态拉取模型列表。
-
-        真实接口（对齐 CLI bundle ModelsProductProvider）：
-            GET {base_url}/console/enterprises/{enterpriseId}/config/models
-            → { data: { data: [ {id,name,maxInputTokens,...}, ... ] } }
-        需要 enterpriseId + Bearer accessToken。缺 enterpriseId 或接口失败时退回内置表。
-        """
-        if not self.enterprise_id:
-            logger.info("[codebuddy] fetch_models: 无 enterprise_id，使用内置模型表")
-            return self._builtin_model_list()
-        try:
-            await self._ensure_access_token()
-        except Exception as e:
-            logger.warning(f"[codebuddy] fetch_models: ensure token failed, use builtin: {e}")
-            return self._builtin_model_list()
-
-        url = f"{self.base_url.rstrip('/')}/console/enterprises/{quote(str(self.enterprise_id), safe='')}/config/models"
+    async def _fetch_models_json(self, url: str) -> dict | None:
+        headers = self._headers()
+        # Authorization / X-User-Id 含 token，只报长度；其余头原样打出便于排查。
+        safe_header_summary = {
+            k: (f"<len={len(v)}>" if k.lower() in ("authorization", "x-user-id", "x-refresh-token") else v)
+            for k, v in headers.items()
+        }
+        logger.info(f"[codebuddy] fetch_models GET {url} headers={safe_header_summary} proxy={self.proxy!r}")
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=self._headers(), proxy=self.proxy, ssl=False,
+                async with session.get(url, headers=headers, proxy=self.proxy, ssl=False,
                                        timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     text = await resp.text()
+                    logger.info(f"[codebuddy] fetch_models {url} → HTTP {resp.status} body={text!r}")
                     if resp.status != 200:
-                        logger.warning(f"[codebuddy] fetch_models {url} → HTTP {resp.status}, body={text[:200]}；使用内置表")
-                        return self._builtin_model_list()
-                    result = json.loads(text)
+                        self._last_fetch_models_error = f"GET {url} → HTTP {resp.status} {text}"
+                        return None
+                    return json.loads(text)
         except Exception as e:
-            logger.warning(f"[codebuddy] fetch_models error: {format_aiohttp_error(e, url)}；使用内置表")
-            return self._builtin_model_list()
+            self._last_fetch_models_error = format_aiohttp_error(e, url)
+            logger.warning(f"[codebuddy] fetch_models {self._last_fetch_models_error}")
+            return None
 
-        # 信封 {code,msg,data:{data:[...]}}；也兼容 data 直接是数组。
+    @staticmethod
+    def _extract_config_models(result) -> list:
+        """提取 /v3/config 返回的 product config models[]。"""
+        if not isinstance(result, dict):
+            return []
+        raw = result.get("data")
+        if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+            raw = raw["data"]
+        if isinstance(raw, dict):
+            models = raw.get("models")
+            return models if isinstance(models, list) else []
+        return []
+
+    @staticmethod
+    def _extract_enterprise_models(result) -> list:
+        """提取 /console/enterprises/{eid}/config/models 返回的模型数组。"""
         raw = result.get("data") if isinstance(result, dict) else None
         if isinstance(raw, dict):
             raw = raw.get("data")
-        if not isinstance(raw, list) or not raw:
-            logger.warning("[codebuddy] fetch_models: 上游返回空/非数组，使用内置表")
-            return self._builtin_model_list()
+        return raw if isinstance(raw, list) else []
 
-        models = [m for m in (self._map_upstream_model(x) for x in raw) if m]
+    async def fetch_upstream_model_list(self) -> list[dict]:
+        """从 CodeBuddy 云端配置动态拉取模型列表。
+
+        对齐 CLI：
+        1. 基础目录走 GET /v3/config，个人版和企业版都使用这里的 models[]。
+        2. 若账号带 enterprise_id，再走 GET /console/enterprises/{id}/config/models
+           取企业覆盖项，按模型 id 合并。
+        不再使用硬编码兜底表；接口失败则返回空列表并写 _last_fetch_models_error。
+        """
+        try:
+            await self._ensure_access_token()
+        except Exception as e:
+            self._last_fetch_models_error = f"access_token 刷新失败: {e}"
+            logger.warning(f"[codebuddy] fetch_models: {self._last_fetch_models_error}")
+            return []
+
+        base_url = self.base_url.rstrip("/")
+        logger.info(f"[codebuddy] fetch_models start base_url={base_url} enterprise_id={'<set>' if self.enterprise_id else '<none>'} user_login={'<set>' if self.user_login else '<none>'}")
+        models_by_id: dict[str, dict] = {}
+        errors: list[str] = []
+
+        config_url = f"{base_url}/v3/config"
+        config_result = await self._fetch_models_json(config_url)
+        if config_result is not None:
+            for item in self._extract_config_models(config_result):
+                model = self._map_upstream_model(item)
+                if model:
+                    models_by_id[model["id"]] = model
+        if not models_by_id and self._last_fetch_models_error:
+            errors.append(self._last_fetch_models_error)
+
+        if self.enterprise_id:
+            enterprise_url = f"{base_url}/console/enterprises/{quote(str(self.enterprise_id), safe='')}/config/models"
+            enterprise_result = await self._fetch_models_json(enterprise_url)
+            if enterprise_result is not None:
+                enterprise_models = 0
+                for item in self._extract_enterprise_models(enterprise_result):
+                    model = self._map_upstream_model(item)
+                    if model:
+                        enterprise_models += 1
+                        models_by_id[model["id"]] = {**models_by_id.get(model["id"], {}), **model}
+                logger.info(f"[codebuddy] fetch enterprise models: {enterprise_models} models from {enterprise_url}")
+            elif self._last_fetch_models_error:
+                errors.append(self._last_fetch_models_error)
+
+        models = list(models_by_id.values())
         if not models:
-            return self._builtin_model_list()
-        logger.info(f"[codebuddy] fetch_models ok: {len(models)} models from {url}")
+            self._last_fetch_models_error = "; ".join(errors) or "CodeBuddy 云端配置未返回可识别模型列表"
+            logger.warning(f"[codebuddy] fetch_models empty: {self._last_fetch_models_error}")
+            return []
+
+        self._last_fetch_models_error = ""
+        logger.info(f"[codebuddy] fetch_models ok: {len(models)} models from {config_url}")
         return models
 
     # ────────────── 聊天（复用父类 openai 分支 + token 刷新/401 重试） ──────────────

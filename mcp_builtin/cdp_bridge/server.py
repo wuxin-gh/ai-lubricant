@@ -31,10 +31,28 @@ from .TMWebDriver import TMWebDriver
 driver: TMWebDriver | None = None
 
 
-def configure_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None) -> TMWebDriver:
+def configure_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> TMWebDriver:
     global driver
     if driver is None:
         driver = TMWebDriver(port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens)
+        if session_grants:
+            driver.set_session_grants(session_grants)
+    else:
+        # Runtime 可在服务重启时切换 auth_enabled / allowed_tokens；driver 进程内
+        # 只启动一次 WebSocket/HTTP server，因此这里需要热更新鉴权状态。
+        if multi_user and not driver.multi_user:
+            from .TMWebDriver import TokenManager
+            driver.multi_user = True
+            driver.token_manager = TokenManager(allowed_tokens=allowed_tokens)
+        elif multi_user and driver.multi_user:
+            driver.token_manager.allowed_tokens = set(allowed_tokens) if allowed_tokens else None
+        elif not multi_user and driver.multi_user:
+            from .TMWebDriver import UserContext
+            driver.multi_user = False
+            driver._default_ctx = UserContext("__default__")
+        # 每次热更新都同步 session_grants 快照
+        if session_grants is not None:
+            driver.set_session_grants(session_grants)
     return driver
 
 def get_driver():
@@ -285,6 +303,69 @@ async def browser_navigate(url: str) -> str:
             return json.dumps({"status": "error", "msg": "No browser tabs connected."}, ensure_ascii=False)
         d.jump(url, timeout=10, token=token)
         return json.dumps({"status": "success", "msg": f"Navigating to {url}"}, ensure_ascii=False)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
+async def browser_network_start(tab_id: str = "", url_pattern: str = "") -> str:
+    """Start capturing network requests on a tab (persistent CDP Network listener).
+
+    Attaches the debugger and keeps it attached, streaming requests/responses
+    (including response bodies) into an in-browser buffer until stopped. While
+    capturing, a red "正在监听网络请求" banner is pinned to the top of the page;
+    the user can stop it from there too.
+
+    Args:
+        tab_id: Tab ID to capture (from browser_get_tabs). Uses active tab if empty.
+        url_pattern: Optional substring filter; only requests whose URL contains
+            this string are captured. Empty captures all requests.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        ctx = d.get_context(token)
+        if len(d.get_all_sessions(token=token)) == 0:
+            return json.dumps({"status": "error", "msg": "No browser tabs connected."}, ensure_ascii=False)
+        target = tab_id or ctx.default_session_id
+        cmd = {"cmd": "net_start", "urlPattern": url_pattern}
+        result = _extension_command(d, cmd, tab_id=target, timeout=15, token=token)
+        return json.dumps({"status": "success", "capture": result}, ensure_ascii=False, default=str)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
+async def browser_network_get(tab_id: str = "") -> str:
+    """Fetch requests captured so far on a tab. Capture keeps running.
+
+    Args:
+        tab_id: Tab ID to read (from browser_get_tabs). Uses active tab if empty.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        ctx = d.get_context(token)
+        _ensure_sessions(d, token=token)
+        target = tab_id or ctx.default_session_id
+        result = _extension_command(d, {"cmd": "net_get"}, tab_id=target, timeout=15, token=token)
+        return json.dumps({"status": "success", "capture": result}, ensure_ascii=False, default=str)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
+async def browser_network_stop(tab_id: str = "") -> str:
+    """Stop capturing on a tab, detach the debugger, and return all captured requests.
+
+    Args:
+        tab_id: Tab ID to stop (from browser_get_tabs). Uses active tab if empty.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        ctx = d.get_context(token)
+        _ensure_sessions(d, token=token)
+        target = tab_id or ctx.default_session_id
+        result = _extension_command(d, {"cmd": "net_stop"}, tab_id=target, timeout=15, token=token)
+        return json.dumps({"status": "success", "capture": result}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 
 

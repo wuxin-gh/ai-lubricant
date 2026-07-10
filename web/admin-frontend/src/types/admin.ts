@@ -138,6 +138,24 @@ export interface ProviderSummary extends Record<string, unknown> {
   models: string[];
 }
 
+export interface ChatProtocolConfig {
+  id?: string;
+  enabled?: boolean;
+  protocol: string;
+  path: string;
+  upstream_stream?: boolean;
+  client_preset?: string;
+  header_template?: string;
+  system_type?: string;
+  models?: string[];
+}
+
+export interface HeaderTemplate {
+  id: string;
+  name: string;
+  headers: Record<string, string>;
+}
+
 export interface ProviderBaseConfig {
   id: string;
   name: string;
@@ -155,20 +173,20 @@ export interface ProviderBaseConfig {
   image_path: string | null;
   video_path: string | null;
   speech_path?: string | null;
+  chat_protocols?: ChatProtocolConfig[];
+  chat_protocols_error?: string; // 后端标注：为空表示未配置对话协议行，需在页面提示且禁止保存
+  endpoint_configs?: ChatProtocolConfig[]; // 兼容旧字段，由后端镜像 chat_protocols
   supports_image_generation: boolean;
   supports_video_generation: boolean;
   supports_tts?: boolean;
   account_priority: number;
   account_weight: number;
-  upstream_stream: boolean;
   auto_update_models: boolean;
   timeout: number;
   health_check: HealthCheckConfig;
-  client_preset: string;
   billing_mode?: "token" | "request" | string;
   balance?: Record<string, unknown>;
   models: string[];
-  hhhl_key_refresh?: Record<string, unknown>;
 }
 
 export interface ProviderModelEntry extends Record<string, unknown> {
@@ -198,9 +216,9 @@ export interface ProviderModelsSaveResponse extends OkResponse {
 export interface ProviderLimitFreezeRule {
   condition: "status_code" | "headers" | "exception" | "error_type";
   key: string;
-  operator: "==" | "!=" | "<=" | ">=" | "<" | ">" | "exists" | "";
+  operator: "in" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "exists" | "";
   value: string;
-  freeze_mode: "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration" | "account_model_fixed" | "account_model_weekly" | "account_model_monthly";
+  freeze_mode: "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration" | "account_model_fixed" | "account_model_weekly" | "account_model_monthly" | "channel_fixed" | "channel_model_fixed";
   freeze_seconds: number;
 }
 
@@ -468,6 +486,9 @@ export interface ApiKey {
   rate_limit: Record<string, unknown>;
   provider_whitelist: string[];
   provider_blacklist: string[];
+  model_whitelist: string[];
+  model_blacklist: string[];
+  selection_strategy: string;
   thinking_config: Record<string, unknown>;
   disabled: boolean;
   created_at: number;
@@ -539,6 +560,7 @@ export interface RequestLogDetail extends RequestLog {
   request_headers: Record<string, unknown>;
   router_request_body: Record<string, unknown>;
   router_request_headers: Record<string, unknown>;
+  router_request_path: string | null;
   router_response_body: unknown;
   response_body: Record<string, unknown>;
   response_headers: Record<string, unknown>;
@@ -586,6 +608,7 @@ export interface RequestLogAttempt {
   error_preview: string;
   request_body: Record<string, unknown>;
   router_request_body: Record<string, unknown>;
+  router_request_path: string | null;
   router_response_body: unknown;
   response_body: Record<string, unknown>;
   router_request_headers: Record<string, unknown>;
@@ -632,6 +655,34 @@ export interface TokenStatsEntry {
   requests: number;
 }
 
+export interface DashboardRankingItem {
+  name: string;
+  requests: number;
+  tokens: number;
+  token_share?: number;
+  request_share?: number;
+  success_rate?: number;
+  failure_rate?: number;
+  avg_duration_ms?: number;
+  cache_hit_rate?: number;
+  cached_tokens?: number;
+  prompt_tokens?: number;
+}
+
+export interface DashboardRankings {
+  model_usage_top?: DashboardRankingItem[];
+  provider_usage_top?: DashboardRankingItem[];
+  model_requests_top?: DashboardRankingItem[];
+  provider_requests_top?: DashboardRankingItem[];
+  provider_success_rate_top?: DashboardRankingItem[];
+  model_failure_rate_top?: DashboardRankingItem[];
+  provider_failure_rate_top?: DashboardRankingItem[];
+  model_speed_top?: DashboardRankingItem[];
+  provider_speed_top?: DashboardRankingItem[];
+  model_cache_hit_top?: DashboardRankingItem[];
+  provider_cache_hit_top?: DashboardRankingItem[];
+}
+
 export interface DashboardStats {
   grain: string;
   summary?: {
@@ -641,6 +692,9 @@ export interface DashboardStats {
     completion_tokens: number;
     cached_tokens: number;
     cache_creation_tokens: number;
+    reasoning_tokens?: number;
+    reasoning_requests?: number;
+    reasoning_request_rate?: number;
     avg_duration_ms: number;
     error_count: number;
     retry_count: number;
@@ -657,6 +711,7 @@ export interface DashboardStats {
     requests: number;
     tokens: number;
   }>;
+  rankings?: DashboardRankings;
   series?: Record<string, DashboardSeriesItem[]>;
 }
 
@@ -677,15 +732,9 @@ export interface ModelRouteProvider extends Record<string, unknown> {
   models: string[];
 }
 
-export interface ModelRouteApiKey {
-  id: number;
-  name: string;
-  label: string;
-  disabled: boolean;
-}
-
 export interface ModelRoutingResponse {
-  model_routes: {
+  /** 专线已废弃；保留为可选以兼容旧响应或降级数据 */
+  model_routes?: {
     routes: Array<Record<string, unknown>>;
   };
   model_groups: {
@@ -693,7 +742,7 @@ export interface ModelRoutingResponse {
   };
   providers: ModelRouteProvider[];
   models: Array<Record<string, unknown>>;
-  api_keys: ModelRouteApiKey[];
+  api_keys?: Array<Record<string, unknown>>;
 }
 
 // ==================== 中转站（Relay） ====================
@@ -838,6 +887,14 @@ export interface AccountDailyUsageResponse {
 
 export interface OkResponse {
   ok: boolean;
+}
+
+/**
+ * 创建渠道响应：后端 POST /admin/custom-providers 返回 { ok, name }
+ * name 为服务端自动生成/去重后的渠道名，用于后续按名保存 limit policy 等二级资源。
+ */
+export interface CreateProviderResponse extends OkResponse {
+  name: string;
 }
 
 // ==================== 安全模块 ====================

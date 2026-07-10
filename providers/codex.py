@@ -18,7 +18,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import IncompleteStreamError
+from providers.base import IncompleteStreamError, normalize_upstream_http_error
 from providers.custom import CustomProvider
 
 # ──────────────────────────── 常量 ────────────────────────────
@@ -118,9 +118,6 @@ class CodexProvider(CustomProvider):
         }
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        kwargs.setdefault("protocol", "responses")
-        kwargs.setdefault("base_url", CODEX_BASE_URL)
-        kwargs.setdefault("chat_path", "/responses")
         super().__init__(username, password, proxy, **kwargs)
 
         # OAuth tokens
@@ -162,9 +159,11 @@ class CodexProvider(CustomProvider):
                             or "Country, region" in raw_text
                         ):
                             detail += "。该账号未配置代理，OpenAI 不支持当前地区直连，请在渠道账号页为该账号选择代理后重试。"
-                        raise HTTPException(
-                            status_code=502,
-                            detail=detail,
+                        raise normalize_upstream_http_error(
+                            resp.status,
+                            detail,
+                            url=DEVICE_AUTH_USERCODE_URL,
+                            provider=self.PROVIDER_NAME,
                         )
                     result = await resp.json()
         except HTTPException:
@@ -314,7 +313,7 @@ class CodexProvider(CustomProvider):
     async def _refresh_access_token(self):
         """用 refresh_token 刷新 access_token。"""
         if not self.refresh_token:
-            raise HTTPException(status_code=401, detail="Codex 未授权：请先完成 OAuth 授权")
+            raise HTTPException(status_code=404, detail="Codex 未授权：请先完成 OAuth 授权")
 
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -331,8 +330,14 @@ class CodexProvider(CustomProvider):
             async with aiohttp.ClientSession() as session:
                 async with session.post(OAUTH_TOKEN_URL, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status in (401, 403):
-                        logger.error("[codex] refresh token invalid")
-                        raise HTTPException(status_code=401, detail="Codex refresh token 已失效，请重新授权")
+                        text = await resp.text()
+                        logger.error(f"[codex] refresh token invalid: HTTP {resp.status} {text[:200]}")
+                        raise normalize_upstream_http_error(
+                            resp.status,
+                            f"Codex refresh token 已失效，请重新授权: {text[:200]}",
+                            url=OAUTH_TOKEN_URL,
+                            provider=self.PROVIDER_NAME,
+                        )
                     if resp.status != 200:
                         text = await resp.text()
                         logger.error(f"[codex] refresh failed: HTTP {resp.status} {text[:200]}")
@@ -511,6 +516,7 @@ class CodexProvider(CustomProvider):
                 on_headers=_on_headers,
                 response_headers_callback=kwargs.get("response_headers_callback"),
                 router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+                router_request_path_callback=kwargs.get("router_request_path_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if self.is_sse_comment_only(event):
@@ -542,6 +548,7 @@ class CodexProvider(CustomProvider):
         data = self._build_protocol_payload("responses", model_id, messages, False, **kwargs)
         self._validate_final_payload_context(model_id, data, kwargs)
         await self.record_router_request_body(data, kwargs)
+        await self.record_router_request_path(self._chat_url(), kwargs)
 
         async with self._make_session() as session:
             async with session.post(
@@ -553,14 +560,13 @@ class CodexProvider(CustomProvider):
                 text = await response.text()
                 await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
+                    raise normalize_upstream_http_error(response.status, text, url=self._chat_url(), provider=self.PROVIDER_NAME)
                 try:
                     await self.on_response_headers(dict(response.headers), model_id, kwargs)
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
                 body = self._parse_json_response(text)
-                if isinstance(body, dict) and body.get("error"):
-                    self._raise_upstream_error(body["error"])
+                self._raise_upstream_error_from_body(body)
                 return body
 
     # ────────────── Responses SSE 解析辅助 ──────────────

@@ -4,6 +4,7 @@ import {
   Button,
   Input,
   InputNumber,
+  Modal,
   Segmented,
   Select,
   Slider,
@@ -13,12 +14,13 @@ import {
 } from 'antd'
 import {
   ClearOutlined,
-  PauseCircleOutlined,
+  HistoryOutlined,
+  MessageOutlined,
   PictureOutlined,
   SendOutlined,
+  SettingOutlined,
   SoundOutlined,
   VideoCameraOutlined,
-  MessageOutlined,
 } from '@ant-design/icons'
 import { AdminPage } from '../shared/AdminPage'
 import { getProviders } from '../../api/providers'
@@ -26,12 +28,24 @@ import { getApiKeys } from '../../api/apiKeys'
 import { getModelMetadata } from '../../api/modelMetadata'
 import { getToken } from '../../api/client'
 import type { ApiKey } from '../../types/admin'
+import {
+  appendChatMessage,
+  createChatConversation,
+  deleteChatConversation,
+  getChatConversation,
+  listChatConversations,
+  updateChatConversation,
+  type ChatConversation,
+  type ChatMediaItem,
+  type ChatMode,
+  type ChatSettings,
+} from '../../api/chat'
 
 // ── 类型 ──────────────────────────────────────────────────────────────────
 
 type MessageRole = 'user' | 'assistant' | 'system'
 type MessageStatus = 'pending' | 'streaming' | 'done' | 'error'
-type TestMode = 'chat' | 'image' | 'video' | 'tts'
+type TestMode = ChatMode
 
 interface TokenUsage {
   prompt_tokens: number
@@ -88,6 +102,23 @@ const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer', 'ash', 
 const TTS_FORMATS = ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm']
 const MODALITY_MAP: Record<TestMode, string> = { chat: 'text', image: 'image', video: 'video', tts: 'audio' }
 
+const DEFAULT_SETTINGS: ChatSettings = {
+  mode: 'chat',
+  model: '',
+  apiKey: '',
+  temperature: 0.7,
+  maxTokens: 4096,
+  stream: true,
+  systemPrompt: '',
+  imageSize: '1024x1024',
+  imageN: 1,
+  videoSize: '1280x720',
+  videoSeconds: 8,
+  ttsVoice: 'alloy',
+  ttsFormat: 'mp3',
+  ttsSpeed: 1.0,
+}
+
 // ── 工具函数 ──────────────────────────────────────────────────────────────
 
 const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -95,6 +126,17 @@ const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`
 const maskApiKey = (key: string) => {
   if (key.length <= 10) return key
   return `${key.slice(0, 6)}…${key.slice(-4)}`
+}
+
+const formatTime = (value?: string) => {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const sameDay = d.toDateString() === now.toDateString()
+  return sameDay
+    ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
 }
 
 const renderMarkdownLite = (content: string): ReactNode[] => {
@@ -120,6 +162,20 @@ const renderMarkdownLite = (content: string): ReactNode[] => {
   })
 }
 
+const toPersistableMedia = (items?: MediaItem[] | null): ChatMediaItem[] | null => {
+  if (!items || items.length === 0) return null
+  // blob: URL 是会话内临时对象，落库无意义；只存可回放的 url/b64
+  const keep = items
+    .map((item) => ({
+      type: item.type,
+      url: item.url && !item.url.startsWith('blob:') ? item.url : undefined,
+      b64: item.b64,
+      mimeType: item.mimeType,
+    }))
+    .filter((item) => item.url || item.b64)
+  return keep.length > 0 ? keep : null
+}
+
 // ── 子组件 ────────────────────────────────────────────────────────────────
 
 function StatusDot({ status }: { status: MessageStatus }) {
@@ -140,7 +196,7 @@ function MediaGallery({ items }: { items: MediaItem[] }) {
         if (item.type === 'image') {
           const src = item.url || (item.b64 ? `data:${item.mimeType || 'image/png'};base64,${item.b64}` : '')
           return src ? (
-            <a key={i} href={item.url || '#'} target="_blank" rel="noopener noreferrer" className="tm-mediaLink">
+            <a key={i} href={item.url || src} target="_blank" rel="noopener noreferrer" className="tm-mediaLink">
               <img src={src} alt={`生成图片 ${i + 1}`} className="tm-mediaImage" />
             </a>
           ) : null
@@ -153,9 +209,10 @@ function MediaGallery({ items }: { items: MediaItem[] }) {
           ) : null
         }
         if (item.type === 'audio') {
-          return item.url ? (
+          const src = item.url || (item.b64 ? `data:${item.mimeType || 'audio/mpeg'};base64,${item.b64}` : '')
+          return src ? (
             <audio key={i} controls className="tm-mediaAudio" style={{ width: '100%' }}>
-              <source src={item.url} />
+              <source src={src} />
             </audio>
           ) : null
         }
@@ -217,6 +274,228 @@ function MessageBubble({ message }: { message: ChatMessage }) {
   )
 }
 
+function ConversationItem({
+  conv, isActive, onSelect, onDelete,
+}: {
+  conv: ChatConversation
+  isActive: boolean
+  onSelect: () => void
+  onDelete: () => void
+}) {
+  return (
+    <div className={`tm-convItem ${isActive ? 'tm-convItemActive' : ''}`} onClick={onSelect}>
+      <div className="tm-convTitle">{conv.title || '新对话'}</div>
+      <div className="tm-convTime">{formatTime(conv.updated_at)}</div>
+      <button
+        className="tm-convDelete"
+        title="删除对话"
+        onClick={(e) => { e.stopPropagation(); onDelete() }}
+      >×</button>
+    </div>
+  )
+}
+
+interface ChatSettingsModalProps {
+  open: boolean
+  onClose: () => void
+  loadError: string | null
+  mode: TestMode
+  setMode: (value: TestMode) => void
+  modelSearch: string
+  setModelSearch: (value: string) => void
+  filteredModels: string[]
+  modelOptions: Array<{ label: string; value: string }>
+  listLoading: boolean
+  model: string
+  setModel: (value: string) => void
+  apiKey: string
+  apiKeyOptions: Array<{ label: string; value: string; disabled?: boolean }>
+  setApiKey: (value: string) => void
+  temperature: number
+  setTemperature: (value: number) => void
+  maxTokens: number
+  setMaxTokens: (value: number) => void
+  stream: boolean
+  setStream: (value: boolean) => void
+  systemPrompt: string
+  setSystemPrompt: (value: string) => void
+  imageSize: string
+  setImageSize: (value: string) => void
+  imageN: number
+  setImageN: (value: number) => void
+  videoSize: string
+  setVideoSize: (value: string) => void
+  videoSeconds: number
+  setVideoSeconds: (value: number) => void
+  ttsVoice: string
+  setTtsVoice: (value: string) => void
+  ttsFormat: string
+  setTtsFormat: (value: string) => void
+  ttsSpeed: number
+  setTtsSpeed: (value: number) => void
+  onNewConversation: () => void
+}
+
+function ChatSettingsModal(props: ChatSettingsModalProps) {
+  const {
+    open, onClose, loadError, mode, setMode, modelSearch, setModelSearch,
+    filteredModels, modelOptions, listLoading, model, setModel,
+    apiKey, apiKeyOptions, setApiKey,
+    temperature, setTemperature, maxTokens, setMaxTokens, stream, setStream, systemPrompt, setSystemPrompt,
+    imageSize, setImageSize, imageN, setImageN,
+    videoSize, setVideoSize, videoSeconds, setVideoSeconds,
+    ttsVoice, setTtsVoice, ttsFormat, setTtsFormat, ttsSpeed, setTtsSpeed,
+    onNewConversation,
+  } = props
+
+  return (
+    <Modal
+      title="聊天设置"
+      open={open}
+      onCancel={onClose}
+      footer={null}
+      width={560}
+      destroyOnClose={false}
+      className="tm-settingsModal"
+    >
+      <div className="tm-settingsPanel tm-settingsPanelModal">
+        {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 8 }} />}
+
+        <Segmented
+          block
+          value={mode}
+          onChange={(v) => setMode(v as TestMode)}
+          options={MODE_OPTIONS.map((o) => ({
+            label: <Space size={2}><span style={{ display: 'inline-flex' }}>{o.icon}</span>{o.label}</Space>,
+            value: o.value,
+          }))}
+        />
+
+        <div className="tm-field">
+          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型搜索</Typography.Text>
+          <Input
+            value={modelSearch}
+            onChange={(e) => setModelSearch(e.target.value)}
+            placeholder="输入模型名过滤..."
+            allowClear
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            {listLoading
+              ? '加载中…'
+              : `${MODE_OPTIONS.find((o) => o.value === mode)?.label}模式可用 ${filteredModels.length} 个模型`}
+          </Typography.Text>
+        </div>
+
+        <div className="tm-field">
+          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型</Typography.Text>
+          <Select
+            showSearch
+            value={model || undefined}
+            options={modelOptions}
+            loading={listLoading}
+            disabled={listLoading || filteredModels.length === 0}
+            placeholder={listLoading ? '加载中...' : filteredModels.length === 0 ? '暂无可用模型' : '选择模型'}
+            onChange={(v: string) => setModel(v)}
+            style={{ width: '100%' }}
+          />
+        </div>
+
+        <div className="tm-field">
+          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>API Key</Typography.Text>
+          <Select
+            value={apiKey}
+            options={apiKeyOptions}
+            onChange={(v: string) => setApiKey(v)}
+            style={{ width: '100%' }}
+          />
+        </div>
+
+        {mode === 'chat' && (
+          <>
+            <div className="tm-fieldGrid">
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Temperature</Typography.Text>
+                <InputNumber min={0} max={2} step={0.1} value={temperature} onChange={(v) => setTemperature(Number(v ?? 0))} style={{ width: '100%' }} />
+              </div>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Max Tokens</Typography.Text>
+                <InputNumber min={1} step={1} value={maxTokens} onChange={(v) => setMaxTokens(Number(v ?? 1))} style={{ width: '100%' }} />
+              </div>
+            </div>
+            <div className="tm-toggle">
+              <Switch checked={stream} onChange={setStream} />
+              <span className="tm-toggleText">
+                <span className="tm-toggleLabel">流式输出</span>
+                <small className="tm-fieldHint">SSE 实时返回 vs 一次性 JSON</small>
+              </span>
+            </div>
+            <details className="tm-systemBox">
+              <summary>系统提示词（可选）</summary>
+              <Input.TextArea
+                className="tm-systemTextarea"
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                placeholder="例如：你是一个严谨、简洁的助手。"
+                rows={4}
+                autoSize={{ minRows: 4 }}
+              />
+            </details>
+          </>
+        )}
+
+        {mode === 'image' && (
+          <div className="tm-fieldGrid">
+            <div className="tm-field">
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
+              <Select value={imageSize} onChange={setImageSize} options={IMAGE_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
+            </div>
+            <div className="tm-field">
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>数量</Typography.Text>
+              <InputNumber min={1} max={10} value={imageN} onChange={(v) => setImageN(Number(v ?? 1))} style={{ width: '100%' }} />
+            </div>
+          </div>
+        )}
+
+        {mode === 'video' && (
+          <div className="tm-fieldGrid">
+            <div className="tm-field">
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
+              <Select value={videoSize} onChange={setVideoSize} options={VIDEO_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
+            </div>
+            <div className="tm-field">
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>时长（秒）</Typography.Text>
+              <InputNumber min={1} max={60} value={videoSeconds} onChange={(v) => setVideoSeconds(Number(v ?? 1))} style={{ width: '100%' }} />
+            </div>
+          </div>
+        )}
+
+        {mode === 'tts' && (
+          <>
+            <div className="tm-fieldGrid">
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>声音</Typography.Text>
+                <Select value={ttsVoice} onChange={setTtsVoice} options={TTS_VOICES.map((v) => ({ label: v, value: v }))} style={{ width: '100%' }} />
+              </div>
+              <div className="tm-field">
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>格式</Typography.Text>
+                <Select value={ttsFormat} onChange={setTtsFormat} options={TTS_FORMATS.map((f) => ({ label: f, value: f }))} style={{ width: '100%' }} />
+              </div>
+            </div>
+            <div className="tm-field">
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>语速: {ttsSpeed.toFixed(1)}x</Typography.Text>
+              <Slider min={0.25} max={4.0} step={0.25} value={ttsSpeed} onChange={(v) => setTtsSpeed(Number(v))} />
+            </div>
+          </>
+        )}
+
+        <Button icon={<ClearOutlined />} block onClick={onNewConversation}>
+          新建对话
+        </Button>
+      </div>
+    </Modal>
+  )
+}
+
 // ── 主组件 ────────────────────────────────────────────────────────────────
 
 export function TestModel() {
@@ -227,32 +506,29 @@ export function TestModel() {
   const [listLoading, setListLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
-  // 模式
+  // 模式与参数
   const [mode, setMode] = useState<TestMode>('chat')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [modelSearch, setModelSearch] = useState('')
-
-  // Chat 参数
   const [temperature, setTemperature] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState(4096)
   const [stream, setStream] = useState(true)
   const [systemPrompt, setSystemPrompt] = useState('')
-
-  // Image 参数
   const [imageSize, setImageSize] = useState('1024x1024')
   const [imageN, setImageN] = useState(1)
-
-  // Video 参数
   const [videoSize, setVideoSize] = useState('1280x720')
   const [videoSeconds, setVideoSeconds] = useState(8)
-
-  // TTS 参数
   const [ttsVoice, setTtsVoice] = useState('alloy')
   const [ttsFormat, setTtsFormat] = useState('mp3')
   const [ttsSpeed, setTtsSpeed] = useState(1.0)
 
-  // 对话状态
+  // 对话历史
+  const [conversations, setConversations] = useState<ChatConversation[]>([])
+  const [activeConvId, setActiveConvId] = useState<string | null>(null)
+  const [isDraft, setIsDraft] = useState(true)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -260,6 +536,57 @@ export function TestModel() {
   const abortRef = useRef<AbortController | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const messagesRef = useRef<ChatMessage[]>([])
+  const settingsSaveTimerRef = useRef<number | null>(null)
+  const settingsRef = useRef<ChatSettings>({ ...DEFAULT_SETTINGS })
+
+  const setLiveMessages = (updater: ChatMessage[] | ((cur: ChatMessage[]) => ChatMessage[])) => {
+    const next = typeof updater === 'function'
+      ? (updater as (cur: ChatMessage[]) => ChatMessage[])(messagesRef.current)
+      : updater
+    messagesRef.current = next
+    setMessages(next)
+  }
+
+  const settingsSnapshot = (): ChatSettings => ({ ...settingsRef.current })
+
+  const applySettings = (next: ChatSettings) => {
+    settingsRef.current = next
+    setMode(next.mode || 'chat')
+    setModel(next.model || '')
+    setApiKey(next.apiKey || '')
+    setTemperature(Number(next.temperature ?? 0.7))
+    setMaxTokens(Number(next.maxTokens ?? 4096))
+    setStream(Boolean(next.stream ?? true))
+    setSystemPrompt(next.systemPrompt || '')
+    setImageSize(next.imageSize || '1024x1024')
+    setImageN(Number(next.imageN ?? 1))
+    setVideoSize(next.videoSize || '1280x720')
+    setVideoSeconds(Number(next.videoSeconds ?? 8))
+    setTtsVoice(next.ttsVoice || 'alloy')
+    setTtsFormat(next.ttsFormat || 'mp3')
+    setTtsSpeed(Number(next.ttsSpeed ?? 1.0))
+  }
+
+  const persistSettings = (next: ChatSettings) => {
+    if (!activeConvId || isDraft) return
+    if (settingsSaveTimerRef.current) window.clearTimeout(settingsSaveTimerRef.current)
+    settingsSaveTimerRef.current = window.setTimeout(() => {
+      void updateChatConversation(activeConvId, {
+        model: next.model,
+        system_prompt: next.systemPrompt,
+        chat_settings: next,
+      }).then((conv) => {
+        setConversations((prev) => prev.map((c) => (c.id === conv.id ? conv : c)))
+      }).catch(() => {})
+    }, 350)
+  }
+
+  const updateSettings = (patch: Partial<ChatSettings>) => {
+    const next = { ...settingsRef.current, ...patch }
+    applySettings(next)
+    persistSettings(next)
+  }
 
   // 按 modality 过滤模型
   const filteredModels = useMemo(() => {
@@ -294,7 +621,31 @@ export function TestModel() {
     [apiKeys],
   )
 
-  // 加载模型和 API Keys
+  // 汇总当前对话的 Token 使用量（口径：total=输入+输出）
+  const usageTotals = useMemo(() => {
+    return messages.reduce(
+      (acc, m) => {
+        if (m.usage) {
+          acc.prompt += m.usage.prompt_tokens || 0
+          acc.completion += m.usage.completion_tokens || 0
+          acc.total += m.usage.total_tokens || 0
+        }
+        return acc
+      },
+      { prompt: 0, completion: 0, total: 0 },
+    )
+  }, [messages])
+
+  const loadConversations = async () => {
+    try {
+      const list = await listChatConversations()
+      setConversations(Array.isArray(list) ? list : [])
+    } catch {
+      setConversations([])
+    }
+  }
+
+  // 加载模型、元数据、API Keys
   useEffect(() => {
     let cancelled = false
     setListLoading(true)
@@ -310,7 +661,7 @@ export function TestModel() {
         for (const entry of metadata.models ?? []) {
           const id = entry.model_id || entry.id || entry.name
           if (id && entry.output_modalities) {
-            metaMap.set(id, entry.output_modalities)
+            metaMap.set(String(id), entry.output_modalities)
           }
         }
         setModelMetadata(metaMap)
@@ -333,6 +684,15 @@ export function TestModel() {
     return () => { cancelled = true }
   }, [])
 
+  useEffect(() => { void loadConversations() }, [])
+
+  useEffect(() => {
+    settingsRef.current = {
+      mode, model, apiKey, temperature, maxTokens, stream, systemPrompt,
+      imageSize, imageN, videoSize, videoSeconds, ttsVoice, ttsFormat, ttsSpeed,
+    }
+  }, [mode, model, apiKey, temperature, maxTokens, stream, systemPrompt, imageSize, imageN, videoSize, videoSeconds, ttsVoice, ttsFormat, ttsSpeed])
+
   useEffect(() => {
     if (filteredModels.length > 0 && !filteredModels.includes(model)) {
       setModel(filteredModels[0])
@@ -344,17 +704,106 @@ export function TestModel() {
   }, [messages])
 
   useEffect(() => {
-    return () => { abortRef.current?.abort() }
+    return () => {
+      abortRef.current?.abort()
+      if (settingsSaveTimerRef.current) window.clearTimeout(settingsSaveTimerRef.current)
+    }
   }, [])
 
   const updateMessage = (id: string, updater: (m: ChatMessage) => ChatMessage) => {
-    setMessages((cur) => cur.map((m) => (m.id === id ? updater(m) : m)))
+    setLiveMessages((cur) => cur.map((m) => (m.id === id ? updater(m) : m)))
+  }
+
+  const restoreSettings = (settings?: ChatSettings | null) => {
+    if (!settings) return
+    applySettings({
+      ...DEFAULT_SETTINGS,
+      ...settings,
+      mode: settings.mode || 'chat',
+      model: settings.model || '',
+      apiKey: settings.apiKey || '',
+      temperature: Number(settings.temperature ?? 0.7),
+      maxTokens: Number(settings.maxTokens ?? 4096),
+      stream: Boolean(settings.stream ?? true),
+      systemPrompt: settings.systemPrompt || '',
+      imageSize: settings.imageSize || '1024x1024',
+      imageN: Number(settings.imageN ?? 1),
+      videoSize: settings.videoSize || '1280x720',
+      videoSeconds: Number(settings.videoSeconds ?? 8),
+      ttsVoice: settings.ttsVoice || 'alloy',
+      ttsFormat: settings.ttsFormat || 'mp3',
+      ttsSpeed: Number(settings.ttsSpeed ?? 1.0),
+    })
+  }
+
+  const toDisplayMessages = (rows: Array<{
+    id: number
+    role: string
+    content: string
+    status?: string
+    error?: string | null
+    media?: MediaItem[] | null
+  }>): ChatMessage[] => (
+    rows
+      .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
+      .map((m) => ({
+        id: String(m.id),
+        role: m.role as MessageRole,
+        content: m.content || '',
+        status: (m.status as MessageStatus) || 'done',
+        error: m.error || undefined,
+        media: Array.isArray(m.media) ? m.media : undefined,
+      }))
+  )
+
+  const loadConversation = async (convId: string) => {
+    abortRef.current?.abort()
+    try {
+      const { conversation, messages: rows } = await getChatConversation(convId)
+      setActiveConvId(convId)
+      setIsDraft(false)
+      setConversations((prev) => prev.map((c) => (c.id === conversation.id ? conversation : c)))
+      restoreSettings(conversation.chat_settings)
+      setLiveMessages(toDisplayMessages(rows))
+      setInput('')
+    } catch {
+      setActiveConvId(null)
+      setIsDraft(true)
+      setLiveMessages([])
+    }
+  }
+
+  const handleNewConversation = () => {
+    abortRef.current?.abort()
+    setActiveConvId(null)
+    setIsDraft(true)
+    setLiveMessages([])
+    setInput('')
+  }
+
+  const handleDeleteConversation = async (id: string) => {
+    if (!confirm('确认删除该对话？')) return
+    try {
+      await deleteChatConversation(id)
+      setConversations((prev) => prev.filter((c) => c.id !== id))
+      if (activeConvId === id) handleNewConversation()
+    } catch {
+      // ignore
+    }
+  }
+
+  const getAuthHeaders = (): HeadersInit => {
+    const token = getToken()
+    const headers: HeadersInit = { 'Content-Type': 'application/json' }
+    if (token) headers['Authorization'] = `Bearer ${token}`
+    if (apiKey) headers['x-api-key'] = apiKey
+    return headers
   }
 
   const buildRequestMessages = (userText: string): RequestMessage[] => {
     const req: RequestMessage[] = []
     if (systemPrompt.trim()) req.push({ role: 'system', content: systemPrompt.trim() })
-    messages
+    messagesRef.current
       .filter((m) => m.role !== 'system' && m.status !== 'error')
       .forEach((m) => req.push({ role: m.role, content: m.content }))
     req.push({ role: 'user', content: userText })
@@ -400,12 +849,43 @@ export function TestModel() {
     if (buffer.trim()) handleSseLine(buffer, assistantId)
   }
 
-  const getAuthHeaders = (): HeadersInit => {
-    const token = getToken()
-    const headers: HeadersInit = { 'Content-Type': 'application/json' }
-    if (token) headers['Authorization'] = `Bearer ${token}`
-    if (apiKey) headers['x-api-key'] = apiKey
-    return headers
+  const ensureConversation = async (): Promise<string> => {
+    if (activeConvId && !isDraft) return activeConvId
+    const settings = settingsSnapshot()
+    const conv = await createChatConversation({
+      title: '新对话',
+      system_prompt: systemPrompt,
+      model,
+      chat_settings: settings,
+    })
+    setActiveConvId(conv.id)
+    setIsDraft(false)
+    setConversations((prev) => [conv, ...prev])
+    return conv.id
+  }
+
+  const persistRound = async (
+    convId: string,
+    userText: string,
+    assistantId: string,
+  ) => {
+    await appendChatMessage(convId, { role: 'user', content: userText, status: 'done' }).catch(() => {})
+    const finalAssistant = messagesRef.current.find((m) => m.id === assistantId)
+    if (finalAssistant) {
+      await appendChatMessage(convId, {
+        role: 'assistant',
+        content: finalAssistant.content,
+        status: finalAssistant.status,
+        error: finalAssistant.error || null,
+        media: toPersistableMedia(finalAssistant.media),
+      }).catch(() => {})
+    }
+    await updateChatConversation(convId, {
+      model,
+      system_prompt: systemPrompt,
+      chat_settings: settingsSnapshot(),
+    }).catch(() => {})
+    await loadConversations()
   }
 
   const sendChat = async (userText: string) => {
@@ -413,7 +893,9 @@ export function TestModel() {
     const assistantId = makeId()
     const userMsg: ChatMessage = { id: makeId(), role: 'user', content: userText, status: 'done' }
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', status: 'pending' }
-    setMessages((cur) => [...cur, userMsg, assistantMsg])
+    const convId = await ensureConversation()
+
+    setLiveMessages((cur) => [...cur, userMsg, assistantMsg])
     setInput('')
     setLoading(true)
 
@@ -447,6 +929,7 @@ export function TestModel() {
         error: isAbort ? '已中止' : err instanceof Error ? err.message : '发送失败',
       }))
     } finally {
+      await persistRound(convId, userText, assistantId)
       abortRef.current = null
       setLoading(false)
     }
@@ -456,7 +939,8 @@ export function TestModel() {
     const userMsg: ChatMessage = { id: makeId(), role: 'user', content: prompt, status: 'done' }
     const assistantId = makeId()
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', status: 'pending', media: [] }
-    setMessages((cur) => [...cur, userMsg, assistantMsg])
+    const convId = await ensureConversation()
+    setLiveMessages((cur) => [...cur, userMsg, assistantMsg])
     setInput('')
     setLoading(true)
 
@@ -484,6 +968,7 @@ export function TestModel() {
         error: err instanceof Error ? err.message : '图片生成失败',
       }))
     } finally {
+      await persistRound(convId, prompt, assistantId)
       setLoading(false)
     }
   }
@@ -492,7 +977,8 @@ export function TestModel() {
     const userMsg: ChatMessage = { id: makeId(), role: 'user', content: prompt, status: 'done' }
     const assistantId = makeId()
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', status: 'pending', media: [] }
-    setMessages((cur) => [...cur, userMsg, assistantMsg])
+    const convId = await ensureConversation()
+    setLiveMessages((cur) => [...cur, userMsg, assistantMsg])
     setInput('')
     setLoading(true)
 
@@ -518,6 +1004,7 @@ export function TestModel() {
         error: err instanceof Error ? err.message : '视频生成失败',
       }))
     } finally {
+      await persistRound(convId, prompt, assistantId)
       setLoading(false)
     }
   }
@@ -526,7 +1013,8 @@ export function TestModel() {
     const userMsg: ChatMessage = { id: makeId(), role: 'user', content: text, status: 'done' }
     const assistantId = makeId()
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', status: 'pending', media: [] }
-    setMessages((cur) => [...cur, userMsg, assistantMsg])
+    const convId = await ensureConversation()
+    setLiveMessages((cur) => [...cur, userMsg, assistantMsg])
     setInput('')
     setLoading(true)
 
@@ -542,12 +1030,21 @@ export function TestModel() {
       }
 
       const blob = await response.blob()
-      const url = URL.createObjectURL(blob)
+      // 同步把音频转 base64 以便落库；同时用 blob URL 立刻播放
+      const arrayBuffer = await blob.arrayBuffer()
+      const bytes = new Uint8Array(arrayBuffer)
+      let binary = ''
+      const chunk = 0x8000
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+      }
+      const b64 = btoa(binary)
       const mime = `audio/${ttsFormat}`
+      const url = URL.createObjectURL(blob)
       updateMessage(assistantId, (m) => ({
         ...m,
         status: 'done',
-        media: [{ type: 'audio', url, mimeType: mime }],
+        media: [{ type: 'audio', url, b64, mimeType: mime }],
         content: `语音生成完成 (${ttsVoice}, ${ttsFormat})`,
       }))
     } catch (err: unknown) {
@@ -557,6 +1054,7 @@ export function TestModel() {
         error: err instanceof Error ? err.message : '语音生成失败',
       }))
     } finally {
+      await persistRound(convId, text, assistantId)
       setLoading(false)
     }
   }
@@ -567,7 +1065,7 @@ export function TestModel() {
 
     const token = getToken()
     if (!token) {
-      setMessages((cur) => [...cur, {
+      setLiveMessages((cur) => [...cur, {
         id: makeId(), role: 'system', content: '未找到管理员登录凭据，请重新登录后再测试。',
         status: 'error', error: 'Authorization token missing',
       }])
@@ -581,11 +1079,6 @@ export function TestModel() {
   }
 
   const abortStreaming = () => { abortRef.current?.abort() }
-
-  const clearConversation = () => {
-    abortRef.current?.abort()
-    setMessages([])
-  }
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -601,190 +1094,70 @@ export function TestModel() {
     tts: '输入要转为语音的文本…',
   }
 
-  const inputLabel: Record<TestMode, string> = {
-    chat: '消息',
-    image: 'Prompt',
-    video: 'Prompt',
-    tts: '文本',
-  }
-
   const systemPreviewMessage: ChatMessage | null = mode === 'chat' && systemPrompt.trim()
     ? { id: 'system-preview', role: 'system', content: systemPrompt.trim(), status: 'done' }
     : null
 
   return (
-    <AdminPage title="操练场" description="测试对话、图片生成、视频生成与语音合成">
+    <AdminPage contentStyle={{}}>
       <style>{testModelStyles}</style>
       <div className="tm-shell">
-        <aside className="tm-settingsPanel">
-          <div className="tm-panelHeader">
-            <span className="tm-kicker">Playground</span>
-            <h2>测试设置</h2>
-          </div>
-
-          {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 8 }} />}
-
-          {/* 模式切换 */}
-          <Segmented
-            block
-            value={mode}
-            onChange={(v) => setMode(v as TestMode)}
-            options={MODE_OPTIONS.map((o) => ({ label: <Space size={2}><span style={{ display: 'inline-flex' }}>{o.icon}</span>{o.label}</Space>, value: o.value }))}
-          />
-
-          {/* 模型搜索 */}
-          <div className="tm-field">
-            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型搜索</Typography.Text>
-            <Input
-              value={modelSearch}
-              onChange={(e) => setModelSearch(e.target.value)}
-              placeholder="输入模型名过滤..."
-              allowClear
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-              {listLoading ? '加载中…' : `${MODE_OPTIONS.find((o) => o.value === mode)?.label}模式可用 ${filteredModels.length} 个模型`}
-            </Typography.Text>
-          </div>
-
-          {/* 模型选择 */}
-          <div className="tm-field">
-            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型</Typography.Text>
-            <Select
-              showSearch
-              value={model || undefined}
-              options={modelOptions}
-              loading={listLoading}
-              disabled={listLoading || filteredModels.length === 0}
-              placeholder={listLoading ? '加载中...' : filteredModels.length === 0 ? '暂无可用模型' : '选择模型'}
-              onChange={(v: string) => setModel(v)}
-              style={{ width: '100%' }}
-            />
-          </div>
-
-          {/* API Key */}
-          <div className="tm-field">
-            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>API Key</Typography.Text>
-            <Select
-              value={apiKey}
-              options={apiKeyOptions}
-              onChange={(v: string) => setApiKey(v)}
-              style={{ width: '100%' }}
-            />
-          </div>
-
-          {/* Chat 参数 */}
-          {mode === 'chat' && (
-            <>
-              <div className="tm-fieldGrid">
-                <div className="tm-field">
-                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Temperature</Typography.Text>
-                  <InputNumber min={0} max={2} step={0.1} value={temperature} onChange={(v) => setTemperature(Number(v ?? 0))} style={{ width: '100%' }} />
-                </div>
-                <div className="tm-field">
-                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>Max Tokens</Typography.Text>
-                  <InputNumber min={1} step={1} value={maxTokens} onChange={(v) => setMaxTokens(Number(v ?? 1))} style={{ width: '100%' }} />
-                </div>
-              </div>
-              <div className="tm-toggle">
-                <Switch checked={stream} onChange={setStream} />
-                <span className="tm-toggleText">
-                  <span className="tm-toggleLabel">流式输出</span>
-                  <small className="tm-fieldHint">SSE 实时返回 vs 一次性 JSON</small>
-                </span>
-              </div>
-              <details className="tm-systemBox">
-                <summary>系统提示词（可选）</summary>
-                <Input.TextArea
-                  className="tm-systemTextarea"
-                  value={systemPrompt}
-                  onChange={(e) => setSystemPrompt(e.target.value)}
-                  placeholder="例如：你是一个严谨、简洁的助手。"
-                  rows={4}
-                  autoSize={{ minRows: 4 }}
-                />
-              </details>
-            </>
-          )}
-
-          {/* Image 参数 */}
-          {mode === 'image' && (
-            <div className="tm-fieldGrid">
-              <div className="tm-field">
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
-                <Select value={imageSize} onChange={setImageSize} options={IMAGE_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
-              </div>
-              <div className="tm-field">
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>数量</Typography.Text>
-                <InputNumber min={1} max={10} value={imageN} onChange={(v) => setImageN(Number(v ?? 1))} style={{ width: '100%' }} />
-              </div>
+        <div className="tm-cardHead">
+          <div className="tm-cardHeadMain">
+            <MessageOutlined className="tm-cardHeadIcon" />
+            <div className="tm-cardHeadText">
+              <h2>聊天</h2>
+              <p>基于真实接口的多模态测试台，历史自动持久化到后端。</p>
             </div>
-          )}
+          </div>
+          <div className="tm-cardHeadMeta">
+            <span className="tm-kicker">{MODE_OPTIONS.find((o) => o.value === mode)?.label}模式</span>
+            <span className="tm-cardHeadModel">{model || '请选择模型'}</span>
+            {mode === 'chat' && (
+              <span className={`tm-statPill ${stream ? 'tm-modeStream' : 'tm-modeJson'}`}>
+                {stream ? '流式 SSE' : '一次性 JSON'}
+              </span>
+            )}
+            {loading && (
+              <span className="tm-statPill tm-modeActive">
+                <span className="tm-liveDot" /> 请求中
+              </span>
+            )}
+          </div>
+        </div>
 
-          {/* Video 参数 */}
-          {mode === 'video' && (
-            <div className="tm-fieldGrid">
-              <div className="tm-field">
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>尺寸</Typography.Text>
-                <Select value={videoSize} onChange={setVideoSize} options={VIDEO_SIZES.map((s) => ({ label: s, value: s }))} style={{ width: '100%' }} />
-              </div>
-              <div className="tm-field">
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>时长（秒）</Typography.Text>
-                <InputNumber min={1} max={60} value={videoSeconds} onChange={(v) => setVideoSeconds(Number(v ?? 1))} style={{ width: '100%' }} />
-              </div>
-            </div>
-          )}
-
-          {/* TTS 参数 */}
-          {mode === 'tts' && (
+        <div className="tm-shellBody">
+        <aside className={`tm-convSidebar${sidebarCollapsed ? ' tm-convSidebarCollapsed' : ''}`}>
+          {!sidebarCollapsed && (
             <>
-              <div className="tm-fieldGrid">
-                <div className="tm-field">
-                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>声音</Typography.Text>
-                  <Select value={ttsVoice} onChange={setTtsVoice} options={TTS_VOICES.map((v) => ({ label: v, value: v }))} style={{ width: '100%' }} />
-                </div>
-                <div className="tm-field">
-                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>格式</Typography.Text>
-                  <Select value={ttsFormat} onChange={setTtsFormat} options={TTS_FORMATS.map((f) => ({ label: f, value: f }))} style={{ width: '100%' }} />
-                </div>
+              <div className="tm-sidebarHead">
+                <button className="tm-newConvBtn" onClick={handleNewConversation}>+ 新建对话</button>
               </div>
-              <div className="tm-field">
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>语速: {ttsSpeed.toFixed(1)}x</Typography.Text>
-                <Slider min={0.25} max={4.0} step={0.25} value={ttsSpeed} onChange={(v) => setTtsSpeed(Number(v))} />
+              <div className="tm-convList">
+                {conversations.length === 0 ? (
+                  <div className="tm-convEmpty">暂无对话</div>
+                ) : (
+                  conversations.map((c) => (
+                    <ConversationItem
+                      key={c.id}
+                      conv={c}
+                      isActive={c.id === activeConvId}
+                      onSelect={() => void loadConversation(c.id)}
+                      onDelete={() => void handleDeleteConversation(c.id)}
+                    />
+                  ))
+                )}
               </div>
             </>
           )}
-
-          <Button icon={<ClearOutlined />} block onClick={clearConversation}>
-            清空对话
-          </Button>
         </aside>
 
         <section className="tm-chatPanel">
-          <div className="tm-chatHeader">
-            <div className="tm-chatHeaderMain">
-              <span className="tm-kicker">{MODE_OPTIONS.find((o) => o.value === mode)?.label}模式</span>
-              <h2>{model || '请选择模型'}</h2>
-            </div>
-            <div className="tm-chatStats">
-              <span className="tm-statPill">{messages.length} 条消息</span>
-              {mode === 'chat' && (
-                <span className={`tm-statPill ${stream ? 'tm-modeStream' : 'tm-modeJson'}`}>
-                  {stream ? '流式 SSE' : '一次性 JSON'}
-                </span>
-              )}
-              {loading && (
-                <span className="tm-statPill tm-modeActive">
-                  <span className="tm-liveDot" /> 请求中
-                </span>
-              )}
-            </div>
-          </div>
-
           <div className="tm-messageList">
             {systemPreviewMessage && <MessageBubble message={systemPreviewMessage} />}
             {messages.length === 0 && !systemPreviewMessage && (
               <div className="tm-emptyState">
-                <div className="tm-emptyBadge">Playground</div>
+                <div className="tm-emptyBadge">Chat</div>
                 <strong>
                   {mode === 'chat' && '从一条真实提问开始，验证模型表现'}
                   {mode === 'image' && '描述你想生成的图片'}
@@ -792,7 +1165,7 @@ export function TestModel() {
                   {mode === 'tts' && '输入文本，转换为语音'}
                 </strong>
                 <p>
-                  {mode === 'chat' && '支持流式输出、中途停止、Token 统计，以及 API Key / 参数切换后的快速复测。'}
+                  {mode === 'chat' && '支持流式输出、中途停止、Token 统计、后端对话历史，以及 API Key / 参数切换后的快速复测。'}
                   {mode === 'image' && '选择支持图片生成的模型，输入 prompt 即可生成图片。'}
                   {mode === 'video' && '选择支持视频生成的模型，输入 prompt 即可生成视频片段。'}
                   {mode === 'tts' && '选择支持语音合成的模型，输入文本即可生成语音。'}
@@ -809,7 +1182,6 @@ export function TestModel() {
 
           <div className="tm-inputBar">
             <div className="tm-composer">
-              <div className="tm-inputLabel">{inputLabel[mode]}</div>
               <textarea
                 ref={inputRef}
                 className="tm-inputTextarea"
@@ -821,23 +1193,93 @@ export function TestModel() {
                 rows={1}
               />
             </div>
-            {loading ? (
-              <Button danger type="primary" icon={<PauseCircleOutlined />} onClick={abortStreaming}>
-                停止
-              </Button>
-            ) : (
-              <Button
-                type="primary"
-                icon={<SendOutlined />}
-                disabled={!input.trim() || !model}
-                onClick={() => void sendMessage()}
-              >
-                {mode === 'chat' ? '发送' : '生成'}
-              </Button>
-            )}
+            <div className="tm-inputToolbar">
+              <div className="tm-toolbarLeft">
+                <button
+                  className={`tm-actionBtn${sidebarCollapsed ? '' : ' tm-actionBtnActive'}`}
+                  onClick={() => setSidebarCollapsed((v) => !v)}
+                  title={sidebarCollapsed ? '显示对话历史' : '隐藏对话历史'}
+                >
+                  <HistoryOutlined /> {sidebarCollapsed ? '显示历史' : '隐藏历史'}
+                </button>
+              </div>
+              <div className="tm-toolbarRight">
+                <span className="tm-usageMeter" title="本对话累计 Token 使用量（total=输入+输出）">
+                  <span className="tm-usageSeg">输入 {usageTotals.prompt}</span>
+                  <span className="tm-usageSeg">输出 {usageTotals.completion}</span>
+                  <span className="tm-usageSeg tm-usageSegTotal">总计 {usageTotals.total}</span>
+                </span>
+                <button className="tm-actionBtn" onClick={() => setSettingsOpen(true)}>
+                  <SettingOutlined /> 设置
+                </button>
+                {loading ? (
+                  <button
+                    type="button"
+                    className="tm-actionBtn tm-actionBtnStop"
+                    onClick={abortStreaming}
+                    title="停止"
+                  >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                    停止
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="tm-actionBtn tm-actionBtnSend"
+                    disabled={!input.trim() || !model}
+                    onClick={() => void sendMessage()}
+                    title={mode === 'chat' ? '发送' : '生成'}
+                  >
+                    <SendOutlined /> {mode === 'chat' ? '发送' : '生成'}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </section>
+        </div>
       </div>
+
+      <ChatSettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        loadError={loadError}
+        mode={mode}
+        setMode={(v) => updateSettings({ mode: v })}
+        modelSearch={modelSearch}
+        setModelSearch={setModelSearch}
+        filteredModels={filteredModels}
+        modelOptions={modelOptions}
+        listLoading={listLoading}
+        model={model}
+        setModel={(v) => updateSettings({ model: v })}
+        apiKey={apiKey}
+        apiKeyOptions={apiKeyOptions}
+        setApiKey={(v) => updateSettings({ apiKey: v })}
+        temperature={temperature}
+        setTemperature={(v) => updateSettings({ temperature: v })}
+        maxTokens={maxTokens}
+        setMaxTokens={(v) => updateSettings({ maxTokens: v })}
+        stream={stream}
+        setStream={(v) => updateSettings({ stream: v })}
+        systemPrompt={systemPrompt}
+        setSystemPrompt={(v) => updateSettings({ systemPrompt: v })}
+        imageSize={imageSize}
+        setImageSize={(v) => updateSettings({ imageSize: v })}
+        imageN={imageN}
+        setImageN={(v) => updateSettings({ imageN: v })}
+        videoSize={videoSize}
+        setVideoSize={(v) => updateSettings({ videoSize: v })}
+        videoSeconds={videoSeconds}
+        setVideoSeconds={(v) => updateSettings({ videoSeconds: v })}
+        ttsVoice={ttsVoice}
+        setTtsVoice={(v) => updateSettings({ ttsVoice: v })}
+        ttsFormat={ttsFormat}
+        setTtsFormat={(v) => updateSettings({ ttsFormat: v })}
+        ttsSpeed={ttsSpeed}
+        setTtsSpeed={(v) => updateSettings({ ttsSpeed: v })}
+        onNewConversation={handleNewConversation}
+      />
     </AdminPage>
   )
 }
@@ -847,7 +1289,10 @@ export function TestModel() {
 const testModelStyles = `
 .tm-shell {
   display: flex;
-  height: calc(100vh - 180px);
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
   background: var(--bg2);
   border: 1px solid var(--border);
@@ -855,34 +1300,187 @@ const testModelStyles = `
   box-shadow: var(--shadow);
 }
 
-.tm-settingsPanel {
-  width: 320px;
-  flex: 0 0 320px;
+.tm-cardHead {
   display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding: 22px;
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--surface) 92%, white 8%), var(--surface)),
-    var(--surface);
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
 }
 
-.tm-panelHeader h2,
-.tm-chatHeader h2 {
-  margin: 4px 0 6px;
+.tm-cardHeadMain {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.tm-cardHeadIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  color: var(--blue);
+  font-size: 18px;
+  background: color-mix(in srgb, var(--blue) 12%, var(--surface2));
+  border: 1px solid color-mix(in srgb, var(--blue) 24%, var(--border));
+  border-radius: 12px;
+}
+
+.tm-cardHeadText { min-width: 0; }
+
+.tm-cardHeadText h2 {
+  margin: 0;
   color: var(--textH);
-  font-size: 20px;
+  font-size: 18px;
   line-height: 1.2;
 }
 
-.tm-panelHeader p {
-  margin: 0;
+.tm-cardHeadText p {
+  margin: 3px 0 0;
   color: var(--text2);
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.4;
 }
+
+.tm-cardHeadMeta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tm-cardHeadModel {
+  color: var(--textH);
+  font-size: 13px;
+  font-weight: 800;
+  font-family: var(--fontM);
+}
+
+.tm-shellBody {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tm-settingsPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tm-settingsPanelModal {
+  width: auto;
+  padding: 4px 0 0;
+  overflow: visible;
+}
+
+.tm-convSidebar {
+  width: 280px;
+  flex: 0 0 280px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--surface) 94%, white 6%), var(--surface)),
+    var(--surface);
+  border-right: 1px solid var(--border);
+}
+
+.tm-convSidebarCollapsed {
+  width: 0;
+  flex-basis: 0;
+  border-right: 0;
+  overflow: hidden;
+}
+
+.tm-sidebarHead {
+  padding: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tm-newConvBtn {
+  width: 100%;
+  height: 38px;
+  color: #fff;
+  background: var(--blue);
+  border: 1px solid var(--blue);
+  border-radius: 999px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 12px 22px color-mix(in srgb, var(--blue) 22%, transparent);
+}
+
+.tm-convList {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.tm-convEmpty {
+  padding: 18px 12px;
+  color: var(--text2);
+  text-align: center;
+  font-size: 13px;
+}
+
+.tm-convItem {
+  position: relative;
+  padding: 12px 34px 12px 12px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.tm-convItem:hover,
+.tm-convItemActive {
+  background: color-mix(in srgb, var(--blue) 8%, var(--surface2));
+  border-color: color-mix(in srgb, var(--blue) 24%, var(--border));
+}
+
+.tm-convTitle {
+  color: var(--textH);
+  font-size: 13px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tm-convTime {
+  margin-top: 4px;
+  color: var(--text2);
+  font-size: 11px;
+}
+
+.tm-convDelete {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text2);
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.tm-convItem:hover .tm-convDelete { opacity: 1; }
+.tm-convDelete:hover { color: var(--red); background: color-mix(in srgb, var(--red) 10%, transparent); }
 
 .tm-kicker {
   color: var(--blue);
@@ -891,17 +1489,6 @@ const testModelStyles = `
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
-
-.tm-loadError {
-  padding: 10px 12px;
-  color: var(--red);
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--border));
-  border-radius: var(--radius);
-  font-size: 13px;
-}
-
-/* ── 通用字段 ── */
 
 .tm-field {
   display: flex;
@@ -946,8 +1533,6 @@ const testModelStyles = `
   border-radius: var(--radius);
 }
 
-.tm-toggle input { margin-top: 2px; }
-
 .tm-toggleText {
   display: flex;
   flex-direction: column;
@@ -975,8 +1560,6 @@ const testModelStyles = `
   font-weight: 750;
 }
 
-/* ── 聊天面板 ── */
-
 .tm-chatPanel {
   flex: 1;
   min-width: 0;
@@ -988,23 +1571,59 @@ const testModelStyles = `
     linear-gradient(180deg, var(--bg2), var(--bg));
 }
 
-.tm-chatHeader {
-  display: flex;
+.tm-actionBtn {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 18px 20px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  gap: 6px;
+  min-height: 34px;
+  padding: 7px 14px;
+  color: var(--text);
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
 }
 
-.tm-chatHeaderMain { min-width: 0; }
+.tm-actionBtn:hover:not(:disabled) {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 35%, var(--border));
+}
 
-.tm-chatStats {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+.tm-actionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tm-actionBtnActive {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 10%, var(--surface2));
+  border-color: color-mix(in srgb, var(--blue) 35%, var(--border));
+}
+
+.tm-actionBtnSend {
+  color: #fff;
+  background: var(--blue);
+  border-color: var(--blue);
+  box-shadow: 0 8px 18px color-mix(in srgb, var(--blue) 22%, transparent);
+}
+
+.tm-actionBtnSend:hover:not(:disabled) {
+  color: #fff;
+  filter: brightness(1.05);
+}
+
+.tm-actionBtnStop {
+  color: #fff;
+  background: var(--red);
+  border-color: var(--red);
+}
+
+.tm-actionBtnStop:hover:not(:disabled) {
+  color: #fff;
+  filter: brightness(1.05);
 }
 
 .tm-statPill {
@@ -1111,8 +1730,6 @@ const testModelStyles = `
   font-size: 12px;
   font-weight: 700;
 }
-
-/* ── 消息气泡 ── */
 
 .tm-messageRow { display: flex; }
 .tm-messageRow-user { justify-content: flex-end; }
@@ -1248,8 +1865,6 @@ const testModelStyles = `
   border-color: color-mix(in srgb, var(--blue) 25%, var(--border));
 }
 
-/* ── 媒体展示 ── */
-
 .tm-mediaGallery {
   display: flex;
   flex-wrap: wrap;
@@ -1283,27 +1898,57 @@ const testModelStyles = `
   min-width: 280px;
 }
 
-/* ── 输入区 ── */
-
 .tm-inputBar {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 12px;
   padding: 16px;
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   border-top: 1px solid var(--border);
 }
 
-.tm-composer { flex: 1; min-width: 0; }
+.tm-composer { min-width: 0; }
 
-.tm-inputLabel {
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text2);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  margin-bottom: 6px;
+.tm-inputToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
+
+.tm-toolbarLeft,
+.tm-toolbarRight {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tm-usageMeter {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 4px;
+  color: var(--text2);
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: var(--fontM);
+}
+
+.tm-usageSeg {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-right: 1px solid var(--border);
+}
+
+.tm-usageSeg:last-child { border-right: 0; }
+
+.tm-usageSegTotal { color: var(--textH); font-weight: 800; }
 
 .tm-inputTextarea {
   min-height: 48px;
@@ -1325,8 +1970,6 @@ const testModelStyles = `
   border-color: var(--blue);
   box-shadow: 0 0 0 3px var(--tint);
 }
-
-/* ── 代码块 ── */
 
 .tm-codeBlock {
   position: relative;
@@ -1353,8 +1996,6 @@ const testModelStyles = `
   font-weight: 800;
 }
 
-/* ── 动画 ── */
-
 @keyframes tm-pulse {
   0%, 100% { box-shadow: 0 0 0 0 var(--tint); opacity: 1; }
   50% { box-shadow: 0 0 0 6px var(--tint); opacity: 0.72; }
@@ -1366,12 +2007,9 @@ const testModelStyles = `
 }
 
 @media (max-width: 840px) {
-  .tm-shell {
-    flex-direction: column;
-    min-height: auto;
-  }
+  .tm-shellBody { flex-direction: column; }
 
-  .tm-settingsPanel {
+  .tm-convSidebar {
     width: auto;
     flex-basis: auto;
     border-right: 0;
@@ -1380,13 +2018,7 @@ const testModelStyles = `
 
   .tm-chatPanel { min-height: 640px; }
 
-  .tm-chatHeader,
-  .tm-inputBar {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .tm-chatStats { justify-content: flex-start; }
+  .tm-cardHeadMeta { justify-content: flex-start; }
   .tm-messageBubble { max-width: 94%; }
 }
 `

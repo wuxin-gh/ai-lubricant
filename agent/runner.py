@@ -38,6 +38,9 @@ class AgentTaskRunner:
         if not cls._started:
             return
         if hasattr(cls, "_scheduler"):
-            cls._scheduler.shutdown(wait=True)
+            # wait=False：关闭时不阻塞等待正在执行的定时任务跑完。wait=True 是
+            # 同步阻塞，会占住事件循环，连 lifespan 里的超时兜底都无法中断，
+            # 导致 Ctrl+C 挂死。
+            cls._scheduler.shutdown(wait=False)
         cls._started = False
         logger.info("定时任务调度器已停止")

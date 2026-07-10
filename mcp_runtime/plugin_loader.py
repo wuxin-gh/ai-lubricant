@@ -17,6 +17,7 @@ Runtime 进程内不做静态沙箱（Python 无法真正沙箱）。
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Awaitable
 
@@ -25,6 +26,11 @@ from loguru import logger
 
 class PluginLoadError(Exception):
     """插件加载失败（编译/契约/执行）。"""
+
+
+# SSE Gateway 每请求注入的 token，供插件 handler 读取。
+# 对 cdp-bridge，cdp_bridge_plugin 的 _wrap 会把它桥接到 cdp 的 current_token。
+current_request_token: ContextVar[str] = ContextVar("current_request_token", default="")
 
 
 @dataclass
@@ -41,6 +47,11 @@ class PluginContext:
     plugin_name: str
     env: dict = field(default_factory=dict)
     log = logger  # loguru logger，类属性即可
+    # 鉴权快照：服务 activate 时从 DB 快照，SSE Gateway 校验。
+    auth_enabled: bool = False
+    allowed_tokens: set[str] = field(default_factory=set)
+    # 浏览器会话分配快照：{requester_token: {session_id, ...}}，仅 cdp-bridge 使用。
+    session_grants: dict[str, set[str]] = field(default_factory=dict)
 
     def http_session(self):
         """共享的 aiohttp session 工厂，避免每个插件各自管理连接池。"""
@@ -55,9 +66,12 @@ class PluginContext:
 class PluginRegistrar:
     """register(reg) 执行期间收集工具定义。"""
 
-    def __init__(self, plugin_name: str, env: dict | None = None):
+    def __init__(self, plugin_name: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None):
         self.plugin_name = plugin_name
         self.env = env or {}
+        self.auth_enabled = auth_enabled
+        self.allowed_tokens = set(allowed_tokens or set())
+        self.session_grants = {k: set(v) for k, v in (session_grants or {}).items()}
         self.tools: list[ToolDef] = []
         self._names: set[str] = set()
 

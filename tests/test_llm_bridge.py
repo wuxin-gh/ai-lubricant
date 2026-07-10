@@ -93,12 +93,6 @@ def test_chat_returns_content_and_tool_calls(monkeypatch):
         "choices": [{"message": {"role": "assistant", "content": "hi", "tool_calls": tool_calls}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
     }
-    # 让 _record_log 不依赖 DB
-    monkeypatch.setattr(
-        "agent.llm_bridge.PostgresClient",
-        MagicMock(pool=None),
-        raising=False,
-    )
     _patch_aiohttp_post(monkeypatch, _make_response(200, payload))
 
     bridge = LLMBridge(_llm_config(), "public-model")
@@ -113,11 +107,6 @@ def test_chat_returns_content_and_tool_calls(monkeypatch):
 
 def test_chat_propagates_upstream_error(monkeypatch):
     err_body = {"error": {"message": "Token locked due to a potential leak"}}
-    monkeypatch.setattr(
-        "agent.llm_bridge.PostgresClient",
-        MagicMock(pool=None),
-        raising=False,
-    )
     _patch_aiohttp_post(monkeypatch, _make_response(403, err_body))
 
     bridge = LLMBridge(_llm_config(), "m")
@@ -131,14 +120,301 @@ def test_chat_propagates_upstream_error(monkeypatch):
 def test_chat_handles_tool_calls_with_empty_content(monkeypatch):
     tool_calls = [{"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{}"}}]
     payload = {"choices": [{"message": {"content": None, "tool_calls": tool_calls}}], "usage": None}
-    monkeypatch.setattr(
-        "agent.llm_bridge.PostgresClient",
-        MagicMock(pool=None),
-        raising=False,
-    )
     _patch_aiohttp_post(monkeypatch, _make_response(200, payload))
 
     result = _run(LLMBridge(_llm_config(), "m").chat([{"role": "user", "content": "x"}]))
     assert result.content == ""
     assert result.tool_calls == tool_calls
     assert result.usage is None
+
+
+def test_reads_timeout_and_retry_config():
+    bridge = LLMBridge(_llm_config(timeout_seconds=30, max_retries=4), "m")
+    assert bridge.timeout_seconds == 30
+    assert bridge.max_retries == 4
+
+
+def test_defaults_timeout_and_retry_when_unset():
+    bridge = LLMBridge(_llm_config(), "m")
+    assert bridge.timeout_seconds == 600
+    assert bridge.max_retries == 2  # 列默认值
+
+
+def _make_session_closing_on_first_call_then_success(monkeypatch, responses):
+    """前 N 次 post 抛网络异常，之后返回最终响应。responses=[exc1, exc2, ..., final_resp]。"""
+    post_index = {"i": 0}
+
+    post_ctx_ok = MagicMock()
+    post_ctx_ok.__aenter__ = AsyncMock(return_value=responses[-1])
+    post_ctx_ok.__aexit__ = AsyncMock(return_value=None)
+
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+
+    def _post(*a, **kw):
+        i = post_index["i"]
+        post_index["i"] += 1
+        if i < len(responses) - 1:
+            exc = responses[i]
+            ctx = MagicMock()
+            # __aenter__ 抛异常，模拟建连/请求阶段网络错误
+            ctx.__aenter__ = AsyncMock(side_effect=exc)
+            ctx.__aexit__ = AsyncMock(return_value=None)
+            return ctx
+        return post_ctx_ok
+
+    session.post = MagicMock(side_effect=_post)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+    return session
+
+
+def test_chat_retries_network_exception_then_succeeds(monkeypatch):
+    import asyncio as _asyncio
+    post_index = {"i": 0}
+    final = _make_response(200, {"choices": [{"message": {"content": "ok"}}], "usage": None})
+    post_ctx_ok = MagicMock()
+    post_ctx_ok.__aenter__ = AsyncMock(return_value=final)
+    post_ctx_ok.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+
+    def _post(*a, **kw):
+        i = post_index["i"]
+        post_index["i"] += 1
+        if i < 2:
+            return MagicMock(__aenter__=AsyncMock(side_effect=_asyncio.TimeoutError()),
+                             __aexit__=AsyncMock(return_value=None))
+        return post_ctx_ok
+
+    session.post = MagicMock(side_effect=_post)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+
+    retried: list[dict] = []
+
+    async def on_retry(info: dict):
+        retried.append(info)
+
+    # 退避 sleep 太慢，patch 成即时
+    monkeypatch.setattr(llm_bridge.asyncio, "sleep", AsyncMock(return_value=None))
+
+    bridge = LLMBridge(_llm_config(max_retries=2), "m")
+    result = _run(bridge.chat([{"role": "user", "content": "x"}], on_retry=on_retry))
+
+    assert result.content == "ok"
+    assert len(retried) == 2
+    assert retried[0]["attempt"] == 1
+    assert retried[0]["max"] == 2
+    assert retried[0]["scope"] == "network"
+    assert "TimeoutError" in retried[0]["reason"]
+
+
+def test_chat_exhausted_retries_raises(monkeypatch):
+    import asyncio as _asyncio
+    post_index = {"i": 0}
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+
+    def _post(*a, **kw):
+        post_index["i"] += 1
+        return MagicMock(__aenter__=AsyncMock(side_effect=_asyncio.TimeoutError()),
+                         __aexit__=AsyncMock(return_value=None))
+
+    session.post = MagicMock(side_effect=_post)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+    monkeypatch.setattr(llm_bridge.asyncio, "sleep", AsyncMock(return_value=None))
+
+    retried: list[dict] = []
+
+    async def on_retry(info: dict):
+        retried.append(info)
+
+    bridge = LLMBridge(_llm_config(max_retries=1), "m")
+    with pytest.raises(_asyncio.TimeoutError):
+        _run(bridge.chat([{"role": "user", "content": "x"}], on_retry=on_retry))
+    assert len(retried) == 1  # 失败一次后发出一次 retry 事件，之后到上限再失败直接抛
+
+
+def test_chat_max_retries_zero_no_retry(monkeypatch):
+    import asyncio as _asyncio
+    calls = {"n": 0}
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+
+    def _post(*a, **kw):
+        calls["n"] += 1
+        return MagicMock(__aenter__=AsyncMock(side_effect=_asyncio.TimeoutError()),
+                         __aexit__=AsyncMock(return_value=None))
+
+    session.post = MagicMock(side_effect=_post)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+
+    bridge = LLMBridge(_llm_config(max_retries=0), "m")
+    with pytest.raises(_asyncio.TimeoutError):
+        _run(bridge.chat([{"role": "user", "content": "x"}]))
+    assert calls["n"] == 1  # 只调用一次，不重试
+
+
+def test_chat_non_200_not_retried_at_bridge(monkeypatch):
+    """_LLMHttpError 属「其他异常」，bridge 层不重试，直接抛交由 loop 处理。"""
+    calls = {"n": 0}
+    resp = _make_response(500, {"error": {"message": "boom"}})
+    post_ctx = MagicMock()
+    post_ctx.__aenter__ = AsyncMock(return_value=resp)
+    post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+
+    def _post(*a, **kw):
+        calls["n"] += 1
+        return post_ctx
+
+    session.post = MagicMock(side_effect=_post)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+
+    bridge = LLMBridge(_llm_config(max_retries=3), "m")
+    with pytest.raises(_LLMHttpError):
+        _run(bridge.chat([{"role": "user", "content": "x"}]))
+    assert calls["n"] == 1  # HTTP 错误不重试
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_does_not_retry_after_first_yield(monkeypatch):
+    """首 chunk 已 yield 后再断流 → 不重试，直接抛（避免重复内容）。"""
+    import asyncio as _asyncio
+    from message_utils import iter_sse_payloads  # noqa: F401
+
+    payloads = [
+        {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]},
+    ]
+    lines = [f"data: {__import__('json').dumps(p)}\n\n".encode() for p in payloads]
+
+    class _Content:
+        def __init__(self, lines):
+            self._lines = lines
+            self._i = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._i < len(self._lines):
+                v = self._lines[self._i]
+                self._i += 1
+                return v
+            # 模拟读完首行后断连
+            raise _asyncio.TimeoutError()
+
+    resp = MagicMock()
+    resp.status = 200
+    resp.text = AsyncMock(return_value="")
+    resp.content = _Content(lines)
+    post_ctx = MagicMock()
+    post_ctx.__aenter__ = AsyncMock(return_value=resp)
+    post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.close = AsyncMock(return_value=None)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    session.post = MagicMock(return_value=post_ctx)
+    import agent.llm_bridge as llm_bridge
+    monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
+    monkeypatch.setattr(llm_bridge.asyncio, "sleep", AsyncMock(return_value=None))
+
+    retried: list[dict] = []
+
+    async def on_retry(info: dict):
+        retried.append(info)
+
+    bridge = LLMBridge(_llm_config(max_retries=3), "m")
+    chunks = []
+    with pytest.raises(_asyncio.TimeoutError):
+        async for c in bridge.stream_chat([{"role": "user", "content": "x"}], on_retry=on_retry):
+            chunks.append(c)
+    assert len(chunks) == 1
+    assert chunks[0].content == "partial"
+    assert retried == []  # 已吐内容，不重试
+
+
+# ── 思考模式（agent 级 reasoning_effort 注入）──────────────────────────────
+
+def test_build_body_no_reasoning_when_thinking_disabled():
+    bridge = LLMBridge(_llm_config(), "m")
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert "reasoning_effort" not in body
+    assert "reasoning" not in body
+
+
+def test_build_body_openai_injects_reasoning_effort():
+    bridge = LLMBridge(
+        _llm_config(protocol="openai", thinking_enabled=True, reasoning_effort="medium"),
+        "m",
+    )
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert body["reasoning_effort"] == "medium"
+
+
+def test_build_body_chat_protocol_injects_reasoning_effort():
+    bridge = LLMBridge(
+        _llm_config(protocol="chat", thinking_enabled=True, reasoning_effort="high"),
+        "m",
+    )
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert body["reasoning_effort"] == "high"
+
+
+def test_build_body_responses_protocol_injects_reasoning_object():
+    bridge = LLMBridge(
+        _llm_config(protocol="responses", thinking_enabled=True, reasoning_effort="low"),
+        "m",
+    )
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert body["reasoning"] == {"effort": "low"}
+    assert "reasoning_effort" not in body
+
+
+def test_build_body_thinking_enabled_but_empty_effort_does_not_inject():
+    # 开了开关但 effort 为空 → 不注入，避免发送空值
+    bridge = LLMBridge(
+        _llm_config(protocol="openai", thinking_enabled=True, reasoning_effort=""),
+        "m",
+    )
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert "reasoning_effort" not in body
+    assert "reasoning" not in body
+
+
+def test_build_body_anthropic_protocol_skips_injection():
+    bridge = LLMBridge(
+        _llm_config(protocol="anthropic", thinking_enabled=True, reasoning_effort="medium"),
+        "m",
+    )
+    body = bridge._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert "reasoning_effort" not in body
+    assert "reasoning" not in body
+
+
+def test_fork_inherits_thinking_config():
+    bridge = LLMBridge(
+        _llm_config(protocol="openai", thinking_enabled=True, reasoning_effort="xhigh"),
+        "m",
+    )
+    child = bridge.fork(model="child")
+    assert child.thinking_enabled is True
+    assert child.reasoning_effort == "xhigh"
+    body = child._build_body([{"role": "user", "content": "x"}], None, stream=False)
+    assert body["reasoning_effort"] == "xhigh"

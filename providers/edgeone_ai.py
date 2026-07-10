@@ -48,17 +48,18 @@ class EdgeOneAIProvider(CustomProvider):
         model_name = (kwargs.get("model_name") or "").strip()
         if edgeone_name:
             kwargs["base_url"] = f"https://{edgeone_name}.edgeone.dev"
-        kwargs.setdefault("protocol", "openai")
-        kwargs.setdefault("chat_path", "/v1/chat/completions")
-        kwargs.setdefault("models_path", "")
-        kwargs.setdefault("supports_stream", True)
-        kwargs.setdefault("auto_update_models", False)
         super().__init__(username, password or "", proxy, **kwargs)
         self.PROVIDER_NAME = "edgeone-ai"
         self.channel_provider_name = kwargs.get("provider_name") or "edgeone-ai"
         self.edgeone_name = edgeone_name
         self.model_name = model_name
         self.api_key = ""
+
+    @property
+    def base_url(self):
+        if self.edgeone_name:
+            return f"https://{self.edgeone_name}.edgeone.dev"
+        return super().base_url
 
     def is_init(self) -> bool:
         return bool(self.edgeone_name and self.model_name)

@@ -8,7 +8,7 @@ export default function Layout() {
   return (
     <AntLayout style={{ height: '100vh' }}>
       <Sider
-        width={232}
+        width={196}
         theme="dark"
         style={{
           background: 'var(--surface)',

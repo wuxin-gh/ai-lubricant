@@ -3,27 +3,41 @@
 基于「LLM 管理」配置（agent_llm_configs：base_url / chat_path / api_key / models）
 直接通过 HTTP 调用上游 LLM，**不走主系统 providers/渠道体系**。
 
-每次调用写一条 request_logs 记录（provider_name 记 LLM 配置名），使前端请求日志
-能查阅 agent 对话的每一轮 LLM 调用（成功/失败均记录，含上游 status、error、usage）。
+不在 agent 侧写 request_logs：上游 LLM 服务本身会记录，这里再记会重复。
 """
 from __future__ import annotations
 
 import asyncio
-import time
-import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
+from typing import AsyncGenerator, Awaitable, Callable
 
 import aiohttp
-from loguru import logger
 
 from message_utils import iter_sse_payloads
 from providers.base import make_insecure_connector
 from usage_utils import merge_usage
 
+# 可重试的网络异常：连接失败/断流/超时。asyncio.TimeoutError 在 3.11+ 即内置
+# TimeoutError，覆盖 ClientTimeout 触发的那类超时。非 200（_LLMHttpError）不在
+# 此列——那属于「其他异常」，由 agent_runner_loop 层决定是否重试。
+NETWORK_EXCEPTIONS = (aiohttp.ClientError, asyncio.TimeoutError)
+_NETWORK_EXC = NETWORK_EXCEPTIONS  # 内部别名
 
-def _new_request_id() -> str:
-    return f"req_{uuid.uuid4().hex[:12]}"
+# 指数退避（内部常量，不暴露为配置）：delay = min(base * 2**attempt, cap)
+_RETRY_BACKOFF_BASE_MS = 1000
+_RETRY_BACKOFF_CAP_MS = 8000
+
+
+def backoff_delay_ms(attempt: int) -> int:
+    """第 attempt 次重试前的退避毫秒数（attempt 从 0 开始）。"""
+    return min(_RETRY_BACKOFF_BASE_MS * (2 ** attempt), _RETRY_BACKOFF_CAP_MS)
+
+
+_backoff_delay_ms = backoff_delay_ms  # 内部别名
+
+
+# on_retry 回调类型：桥本身不持有 on_event，靠此回调把重试信息冒泡给上层。
+OnRetry = Callable[[dict], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -50,6 +64,13 @@ class LLMBridge:
         self.api_key = self.llm_config.get("api_key") or ""
         self.name = self.llm_config.get("name") or "llm"
         self.protocol = (self.llm_config.get("protocol") or "openai").lower()
+        # 连接级超时/重试（可在「LLM 管理」配置），独立于主系统 retry 体系。
+        # 缺省走 DB 列默认值（600 / 2）；显式 0 是有效值（关闭重试），故用 _DEFAULT 兜底而非 `or`。
+        self.timeout_seconds = int(self.llm_config.get("timeout_seconds") if self.llm_config.get("timeout_seconds") is not None else 600)
+        self.max_retries = max(0, int(self.llm_config.get("max_retries") if self.llm_config.get("max_retries") is not None else 2))
+        # agent 级思考模式（随 Agent 走，注入 LLM 请求体；fork 会逐字拷贝 self.llm_config 自动继承）
+        self.thinking_enabled = bool(self.llm_config.get("thinking_enabled"))
+        self.reasoning_effort = (str(self.llm_config.get("reasoning_effort") or "")).strip()
 
     def fork(self, model: str | None = None, *, session_id: str | None = None) -> "LLMBridge":
         return LLMBridge(
@@ -64,7 +85,7 @@ class LLMBridge:
 
     def _make_session(self) -> aiohttp.ClientSession:
         return aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=600),
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
             connector=make_insecure_connector(),
         )
 
@@ -78,169 +99,138 @@ class LLMBridge:
         body: dict = {"model": self.model, "messages": messages, "stream": stream}
         if tools:
             body["tools"] = tools
+        # agent 级思考模式：openai/chat 走 reasoning_effort；responses 走 reasoning.effort。
+        # 其他协议（含 anthropic）本次不注入，避免误伤 OpenAI 兼容端点。
+        if self.thinking_enabled and self.reasoning_effort:
+            if self.protocol in ("openai", "chat"):
+                body["reasoning_effort"] = self.reasoning_effort
+            elif self.protocol == "responses":
+                body["reasoning"] = {"effort": self.reasoning_effort}
         return body
 
-    async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
-        """非流式调用上游 LLM，返回 LLMResponse。失败抛异常（保真上游错误信息）。"""
-        body = self._build_body(messages, tools, stream=False)
-        request_id = _new_request_id()
-        start_time = time.time()
-        payload: dict | None = None
-        upstream_status: str | None = None
-        error_text = ""
-        try:
-            async with self._make_session() as session:
-                async with session.post(self._endpoint(), headers=self._headers(), json=body) as resp:
-                    upstream_status = str(resp.status)
-                    text = await resp.text()
-                    if resp.status != 200:
-                        error_text = self._extract_error_message(text) or f"HTTP {resp.status}"
-                        raise _LLMHttpError(resp.status, error_text, upstream_status)
-                    try:
-                        payload = await resp.json()
-                    except Exception:
-                        error_text = f"invalid JSON response: {text[:200]}"
-                        raise _LLMHttpError(502, error_text, upstream_status)
-            response = self._response_from_dict(payload or {})
-        except _LLMHttpError:
-            await self._record_log(
-                request_id, messages, body, stream=False, start_time=start_time,
-                success=False, status="error", upstream_status=upstream_status,
-                error=error_text, response_body=None, usage=None,
-            )
-            raise
-        except Exception as e:
-            error_text = str(e)
-            await self._record_log(
-                request_id, messages, body, stream=False, start_time=start_time,
-                success=False, status="error", upstream_status=upstream_status,
-                error=error_text, response_body=None, usage=None,
-            )
-            raise
-
-        usage = self._usage_for_stats(payload)
-        await self._record_log(
-            request_id, messages, body, stream=False, start_time=start_time,
-            success=True, status="ok", upstream_status=upstream_status,
-            error="", response_body=payload, usage=usage,
-        )
-        return response
-
-    async def stream_chat(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncGenerator[LLMResponse, None]:
-        """流式调用上游 LLM，逐 chunk yield LLMResponse。"""
-        body = self._build_body(messages, tools, stream=True)
-        request_id = _new_request_id()
-        start_time = time.time()
-        tool_call_state: dict[int, dict] = {}
-        upstream_status: str | None = None
-        status = "ok"
-        error_text = ""
-        usage: dict | None = None
-        try:
-            async with self._make_session() as session:
-                async with session.post(self._endpoint(), headers=self._headers(), json=body) as resp:
-                    upstream_status = str(resp.status)
-                    if resp.status != 200:
-                        text = await resp.text()
-                        error_text = self._extract_error_message(text) or f"HTTP {resp.status}"
-                        status = "error"
-                        raise _LLMHttpError(resp.status, error_text, upstream_status)
-                    async for raw_line in resp.content:
-                        if not raw_line:
-                            continue
-                        line = raw_line.decode("utf-8", errors="replace")
-                        for payload in iter_sse_payloads(line):
-                            if payload == "[DONE]":
-                                continue
-                            if not isinstance(payload, dict):
-                                continue
-                            if isinstance(payload.get("usage"), dict):
-                                usage = merge_usage(usage, payload["usage"]) if usage else payload["usage"]
-                                yield LLMResponse(usage=usage, raw=payload)
-                            for choice in payload.get("choices", []) or []:
-                                delta = choice.get("delta") or {}
-                                content = delta.get("content") or ""
-                                tool_calls = self._merge_stream_tool_calls(tool_call_state, delta.get("tool_calls") or [])
-                                finish_reason = choice.get("finish_reason") or ""
-                                if content or tool_calls or finish_reason:
-                                    yield LLMResponse(content=content, tool_calls=tool_calls, finish_reason=finish_reason or None, raw=payload)
-        except _LLMHttpError:
-            status = "error"
-            await self._record_log(
-                request_id, messages, body, stream=True, start_time=start_time,
-                success=False, status=status, upstream_status=upstream_status,
-                error=error_text, response_body=None, usage=usage,
-            )
-            raise
-        except Exception as e:
-            status = "error"
-            error_text = str(e)
-            await self._record_log(
-                request_id, messages, body, stream=True, start_time=start_time,
-                success=False, status=status, upstream_status=upstream_status,
-                error=error_text, response_body=None, usage=usage,
-            )
-            raise
-
-        await self._record_log(
-            request_id, messages, body, stream=True, start_time=start_time,
-            success=True, status=status, upstream_status=upstream_status,
-            error="", response_body=None, usage=usage,
-        )
-
-    # ── 日志记录 ──────────────────────────────────────────────
-    async def _record_log(
+    async def _emit_retry(
         self,
-        request_id: str,
-        messages: list[dict],
-        body: dict,
+        on_retry: OnRetry | None,
         *,
-        stream: bool,
-        start_time: float,
-        success: bool,
-        status: str,
-        upstream_status: str | None,
-        error: str,
-        response_body: dict | None,
-        usage: dict | None,
+        attempt: int,
+        error: Exception,
+        scope: str,
+        delay_ms: int,
     ) -> None:
-        try:
-            from db import PostgresClient
-            if not PostgresClient.pool:
+        if not on_retry:
+            return
+        await on_retry({
+            "attempt": attempt,
+            "max": self.max_retries,
+            "reason": self._format_exception(error),
+            "scope": scope,
+            "delay_ms": delay_ms,
+        })
+
+    async def chat(self, messages: list[dict], tools: list[dict] | None = None, on_retry: OnRetry | None = None) -> LLMResponse:
+        """非流式调用上游 LLM，返回 LLMResponse。失败抛异常（保真上游错误信息）。
+
+        不在此记录 request_log：LLM 上游服务本身会记录，agent 侧再记会重复。
+        """
+        body = self._build_body(messages, tools, stream=False)
+        for retry_index in range(self.max_retries + 1):
+            try:
+                async with self._make_session() as session:
+                    async with session.post(self._endpoint(), headers=self._headers(), json=body) as resp:
+                        if resp.status != 200:
+                            text = await resp.text()
+                            error_text = self._extract_error_message(text) or f"HTTP {resp.status}"
+                            raise _LLMHttpError(resp.status, error_text, str(resp.status))
+                        try:
+                            payload = await resp.json()
+                        except Exception:
+                            raise _LLMHttpError(502, "invalid JSON response", str(resp.status))
+                return self._response_from_dict(payload or {})
+            except _NETWORK_EXC as exc:
+                if retry_index >= self.max_retries:
+                    raise
+                delay_ms = _backoff_delay_ms(retry_index)
+                await self._emit_retry(
+                    on_retry,
+                    attempt=retry_index + 1,
+                    error=exc,
+                    scope="network",
+                    delay_ms=delay_ms,
+                )
+                await asyncio.sleep(delay_ms / 1000)
+        raise RuntimeError("unreachable LLMBridge.chat retry state")
+
+    async def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        on_retry: OnRetry | None = None,
+    ) -> AsyncGenerator[LLMResponse, None]:
+        """流式调用上游 LLM，逐 chunk yield LLMResponse。
+
+        不在此记录 request_log：LLM 上游服务本身会记录。
+        """
+        body = self._build_body(messages, tools, stream=True)
+        for retry_index in range(self.max_retries + 1):
+            # 已 yield 过任何 chunk 后再断流 → 不能重试（会重复内容），直接抛。
+            # 只对「建连 + 状态检查 + 首个 chunk 之前」的网络异常做重试。
+            yielded_any = False
+            try:
+                async with self._make_session() as session:
+                    async with session.post(self._endpoint(), headers=self._headers(), json=body) as resp:
+                        if resp.status != 200:
+                            text = await resp.text()
+                            error_text = self._extract_error_message(text) or f"HTTP {resp.status}"
+                            raise _LLMHttpError(resp.status, error_text, str(resp.status))
+                        tool_call_state: dict[int, dict] = {}
+                        usage: dict | None = None
+                        async for raw_line in resp.content:
+                            if not raw_line:
+                                continue
+                            line = raw_line.decode("utf-8", errors="replace")
+                            for payload in iter_sse_payloads(line):
+                                if payload == "[DONE]":
+                                    continue
+                                if not isinstance(payload, dict):
+                                    continue
+                                if isinstance(payload.get("usage"), dict):
+                                    usage = merge_usage(usage, payload["usage"]) if usage else payload["usage"]
+                                    yielded_any = True
+                                    yield LLMResponse(usage=usage, raw=payload)
+                                for choice in payload.get("choices", []) or []:
+                                    delta = choice.get("delta") or {}
+                                    content = delta.get("content") or ""
+                                    tool_calls = self._merge_stream_tool_calls(tool_call_state, delta.get("tool_calls") or [])
+                                    finish_reason = choice.get("finish_reason") or ""
+                                    if content or tool_calls or finish_reason:
+                                        yielded_any = True
+                                        yield LLMResponse(content=content, tool_calls=tool_calls, finish_reason=finish_reason or None, raw=payload)
                 return
-            prompt_tokens = int((usage or {}).get("prompt_tokens") or 0)
-            completion_tokens = int((usage or {}).get("completion_tokens") or 0)
-            total_tokens = int((usage or {}).get("total_tokens") or (prompt_tokens + completion_tokens))
-            log_data = {
-                "request_id": request_id,
-                "created_at": start_time,
-                "api_key": self.api_key,
-                "api_key_name": self.name,
-                "provider_name": self.name,
-                "account_username": "",
-                "model": self.model,
-                "actual_model": self.model,
-                "upstream_returned_model": "",
-                "endpoint": self._endpoint(),
-                "client_type": "agent",
-                "session_id": self.session_id,
-                "success": success,
-                "status": status,
-                "stream": stream,
-                "duration_ms": int((time.time() - start_time) * 1000),
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "request_body": body,
-                "response_body": response_body,
-                "upstream_status": upstream_status,
-                "error": error,
-            }
-            await PostgresClient.insert_request_log(log_data)
-        except Exception as e:
-            logger.warning(f"[LLMBridge] 写入 request_log 失败: {e}")
+            except _NETWORK_EXC as exc:
+                # 已吐过 chunk 后再断流 → 重试会重复内容，直接抛给上层。
+                if yielded_any or retry_index >= self.max_retries:
+                    raise
+                delay_ms = _backoff_delay_ms(retry_index)
+                await self._emit_retry(
+                    on_retry,
+                    attempt=retry_index + 1,
+                    error=exc,
+                    scope="network",
+                    delay_ms=delay_ms,
+                )
+                await asyncio.sleep(delay_ms / 1000)
 
     # ── 工具方法 ──────────────────────────────────────────────
+    @staticmethod
+    def _format_exception(exc: Exception) -> str:
+        """把异常转成人类可读摘要，供 retry 事件的 reason 展示。
+
+        裸的 TimeoutError 之类 str() 为空，补上类型名，避免前端显示空原因。
+        """
+        msg = str(exc).strip()
+        name = type(exc).__name__
+        return f"{name}: {msg}" if msg else name
+
     @staticmethod
     def _extract_error_message(text: str) -> str:
         try:
@@ -254,12 +244,6 @@ class LLMBridge:
         except Exception:
             pass
         return text[:200]
-
-    @staticmethod
-    def _usage_for_stats(payload: dict | None) -> dict | None:
-        if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
-            return payload["usage"]
-        return None
 
     @staticmethod
     def _response_from_dict(payload: dict) -> LLMResponse:

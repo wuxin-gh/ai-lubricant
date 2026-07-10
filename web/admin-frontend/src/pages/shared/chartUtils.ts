@@ -56,6 +56,91 @@ export function formatValue(value: number, decimals = 0): string {
   return formatCount(value)
 }
 
+export type TimePreset = 'today' | '1d' | '7d' | '14d' | '30d' | '90d'
+
+export function presetToRange(preset: TimePreset): { start: string; end: string } {
+  const end = new Date()
+  const start = new Date(end)
+  if (preset === 'today') {
+    start.setHours(0, 0, 0, 0)
+  } else {
+    const days = Number(preset.replace('d', ''))
+    start.setTime(end.getTime() - days * 86_400_000)
+  }
+  return { start: toDateTimeLocal(start), end: toDateTimeLocal(end) }
+}
+
+export function autoGrain(startValue: string, endValue: string): Grain {
+  const start = new Date(startValue).getTime()
+  const end = new Date(endValue).getTime()
+  const spanDays = Math.max(0, end - start) / 86_400_000
+  if (spanDays <= 6) return 'hour'
+  if (spanDays <= 50) return 'day'
+  return 'week'
+}
+
+function formatShortDateTime(value: string): string {
+  const date = new Date(value)
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  const hour = String(date.getHours()).padStart(2, '0')
+  const minute = String(date.getMinutes()).padStart(2, '0')
+  return `${month}/${day} ${hour}:${minute}`
+}
+
+export function rangeLabel(start: string, end: string, preset: TimePreset | 'custom'): string {
+  if (preset === 'today') return '当天'
+  if (preset !== 'custom') return preset
+  return `${formatShortDateTime(start)} - ${formatShortDateTime(end)}`
+}
+
+export type TimeUnit = 'auto' | 'M' | '万' | '亿'
+
+export function formatTokenWithUnit(value: number | undefined | null, unit: TimeUnit): string {
+  const n = Number(value ?? 0)
+  const raw = Math.round(n).toLocaleString('zh-CN')
+  let scaled = ''
+  let suffix = ''
+  if (unit === 'auto') {
+    if (Math.abs(n) >= 100_000_000) { scaled = (n / 1_000_000).toFixed(2); suffix = 'M' }
+    else if (Math.abs(n) >= 10_000) { scaled = (n / 10_000).toFixed(2); suffix = '万' }
+    else { return raw }
+  } else if (unit === 'M') { scaled = (n / 1_000_000).toFixed(2); suffix = 'M' }
+  else if (unit === '万') { scaled = (n / 10_000).toFixed(2); suffix = '万' }
+  else { scaled = (n / 100_000_000).toFixed(2); suffix = '亿' }
+  return `${raw} ≈ ${scaled} ${suffix}`
+}
+
+/** 只返回换算后的值 + 单位（例如 7368.70 万），不带原始数字。 */
+export function formatTokenScaled(value: number | undefined | null, unit: TimeUnit): string {
+  const n = Number(value ?? 0)
+  if (unit === 'auto') {
+    if (Math.abs(n) >= 100_000_000) return `${(n / 1_000_000).toFixed(2)} M`
+    if (Math.abs(n) >= 10_000) return `${(n / 10_000).toFixed(2)} 万`
+    return Math.round(n).toLocaleString('zh-CN')
+  }
+  if (unit === 'M') return `${(n / 1_000_000).toFixed(2)} M`
+  if (unit === '万') return `${(n / 10_000).toFixed(2)} 万`
+  return `${(n / 100_000_000).toFixed(2)} 亿`
+}
+
+
+export function formatTokenLong(value: number | undefined | null): string {
+  const n = Number(value ?? 0)
+  return `${Math.round(n).toLocaleString('zh-CN')} ≈ ${(n / 100_000_000).toFixed(2)} 亿 ≈ ${(n / 1_000_000).toFixed(2)} M`
+}
+
+export function formatDuration(value: number | undefined | null): string {
+  const ms = Number(value ?? 0)
+  if (ms < 1000) return `${ms.toFixed(2)} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)} s`
+  return `${(ms / 60_000).toFixed(2)} min`
+}
+
+export function formatPercent(value: number | undefined | null): string {
+  return `${(Number(value ?? 0) * 100).toFixed(2)}%`
+}
+
 export function colorOf(name: string): string {
   let hash = 0
   for (const ch of name) {

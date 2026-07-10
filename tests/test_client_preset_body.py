@@ -134,6 +134,60 @@ def test_codex_preset_on_openai_channel_builds_responses_payload():
         assert payload["reasoning"].get("effort") != "none"
 
 
+def test_codex_openai_preset_keeps_openai_messages_and_adds_input():
+    provider = _provider("openai", "codex-openai")
+
+    payload = provider._build_protocol_payload(
+        "openai",
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+        max_tokens=64000,
+    )
+
+    assert "messages" in payload
+    assert "input" in payload
+    assert payload["messages"][0]["role"] == "system"
+    assert payload["messages"][0]["content"].startswith(CODEX_PROMPT)
+    assert payload["messages"][1] == {"role": "user", "content": "hi"}
+    assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    assert payload["max_tokens"] == 64000
+    assert "max_output_tokens" not in payload
+    assert payload["reasoning"] == {"effort": "medium"}
+    # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
+    assert "tool_choice" not in payload
+    assert payload["tools"] == []
+    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
+    assert payload["parallel_tool_calls"] is True
+
+
+def test_codex_openai_preset_preserves_client_input_when_present():
+    provider = _provider("openai", "codex-openai")
+    client_input = [{"role": "user", "content": [{"type": "input_text", "text": "from-client"}]}]
+
+    payload = provider._build_protocol_payload(
+        "openai",
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+        input=client_input,
+    )
+
+    assert payload["input"] == client_input
+    assert payload["messages"][1] == {"role": "user", "content": "hi"}
+
+
+def test_codex_openai_preset_headers_match_codex_client():
+    provider = _provider("openai", "codex-openai")
+
+    headers = provider._headers()
+    turn_metadata = json.loads(headers["x-codex-turn-metadata"])
+
+    assert headers["originator"] == "Codex Desktop"
+    assert headers["User-Agent"] == "Codex Desktop/0.137.0-alpha.4 (Windows 10.0.26200; x86_64) unknown (Codex Desktop; 26.602.40724)"
+    assert turn_metadata["session_id"] == headers["session-id"]
+
 def test_codex_preset_on_openai_channel_emits_responses_for_anthropic_client():
     """/v1/messages 入口（anthropic）路由到 protocol=openai+client_preset=codex-cli 渠道，
     上游 payload 仍应是 Responses 形态。"""
@@ -251,6 +305,31 @@ def test_responses_payload_normalizes_openai_function_tools():
     }]
 
 
+def test_responses_payload_drops_tool_choice_when_no_tools():
+    """无有效 tools 时（非模拟客户端/纯透传），协议默认注入的 tool_choice 必须被移除，
+    否则上游报错 'tool_choice' is only allowed when 'tools' are specified。"""
+    provider = _provider("responses")
+
+    payload = provider._apply_client_preset_body({"model": "m", "input": "hi"}, "responses")
+
+    assert "tool_choice" not in payload
+
+
+def test_responses_payload_keeps_tool_choice_when_tools_present():
+    """有有效 tools 时 tool_choice 应保留。"""
+    provider = _provider("responses")
+
+    payload = provider._apply_client_preset_body({
+        "model": "m",
+        "input": "hi",
+        "tools": [{"type": "function", "function": {"name": "shell_command", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+    }, "responses")
+
+    assert payload["tools"]
+    assert payload["tool_choice"] == "auto"
+
+
 def test_codex_preset_body_defaults_are_added_for_responses_conversion():
     provider = _provider("responses", "codex-cli")
 
@@ -265,7 +344,8 @@ def test_codex_preset_body_defaults_are_added_for_responses_conversion():
     assert payload["store"] is False
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["tool_choice"] == "auto"
+    # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
+    assert "tool_choice" not in payload
     assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
     assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
     assert payload["parallel_tool_calls"] is True
@@ -321,7 +401,8 @@ def test_protocol_payload_passthrough_responses_raw_body():
     assert payload["include"] == ["reasoning.encrypted_content"]
     # 非模拟客户端不再注入默认 reasoning；opencode 无 responses 客户端默认
     assert "reasoning" not in payload
-    assert payload["tool_choice"] == "auto"
+    # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
+    assert "tool_choice" not in payload
     assert payload["parallel_tool_calls"] is True
 
 
@@ -362,7 +443,8 @@ def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
     assert payload["store"] is False
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["tool_choice"] == "auto"
+    # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
+    assert "tool_choice" not in payload
     assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
     assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
     assert payload["parallel_tool_calls"] is True
@@ -422,7 +504,48 @@ def test_openai_payload_preserves_extended_client_fields():
     assert payload["client_metadata"] == {"client": "codex"}
 
 
-def test_protocol_payload_passthrough_anthropic_raw_body():
+def test_custom_provider_chat_protocols_filter_by_model_and_protocol():
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            {"id": "openai-chat", "protocol": "openai", "path": "/openai", "models": ["m1"], "upstream_stream": True},
+            {"id": "anthropic-chat", "protocol": "anthropic", "path": "/anthropic", "models": ["m1"], "upstream_stream": False},
+        ],
+        image_path="/images",
+    )
+
+    chat_candidates = provider.get_chat_protocol_candidates("m1", "anthropic")
+    assert [c["id"] for c in chat_candidates] == ["anthropic-chat", "openai-chat"]
+
+    assert provider.get_chat_protocol_candidates("m2", "openai") == []
+    assert provider._image_url({}) == "https://example.invalid/images"
+
+
+def test_custom_provider_chat_protocol_overrides_chat_path_and_header_template(monkeypatch):
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            {"id": "openai-chat", "protocol": "openai", "path": "/chat-alt", "header_template": "tpl-1"},
+        ],
+        image_path="/image-alt",
+    )
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {"tpl-1": {"X-Test": "1"}})
+
+    chat_config = provider.get_chat_protocol_candidates("m", "openai")[0]
+
+    assert provider._chat_url({"_endpoint_config": chat_config}) == "https://example.invalid/chat-alt"
+    assert provider._image_url({"_endpoint_config": chat_config}) == "https://example.invalid/image-alt"
+    assert provider._headers("openai", kwargs={"_endpoint_config": chat_config})["X-Test"] == "1"
+
+
+
     provider = _provider("anthropic", "claude-code")
     raw_body = {
         "model": "client-model",

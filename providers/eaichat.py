@@ -209,7 +209,7 @@ class EaiChatProvider(BaseProvider):
         return models
 
     async def get_tenant_info(self):
-        resp = await self.send_request("GET", "/ai/portal/v2/user/queryUserTenantInfo")
+        resp = await self.send_request("GET", "/ai/portal/v2/user/queryUserTenantInfo", is_auth=False)
         return resp['data']['data'][0]['tenantId']
 
     async def upload_file(
@@ -249,6 +249,31 @@ class EaiChatProvider(BaseProvider):
                     raise e
 
     # ==================== 聊天接口 ====================
+
+    def _raise_error_json(self, err) -> None:
+        """根据上游错误体抛出 HTTPException —— 供流式 JSON / SSE error 帧使用。
+
+        复用 _chat_with_retry 的账号级重试链路，避免错误被 continue 吞掉后下游收到
+        空响应/误判成功。语义对齐 providers/custom.py::_raise_upstream_error。
+        """
+        if isinstance(err, dict):
+            code = err.get("code") or err.get("status") or err.get("status_code")
+            code_text = str(code or "").lower()
+            try:
+                status = int(code) if code is not None else 0
+            except (TypeError, ValueError):
+                status = 0
+            if not (400 <= status < 600):
+                if "rate_limit" in code_text or "cooldown" in code_text:
+                    status = 429
+                else:
+                    status = 502
+            detail = err.get("message") or err.get("msg") or json.dumps(err, ensure_ascii=False)
+        else:
+            status = 502
+            detail = str(err)
+        raise HTTPException(status_code=status, detail=detail)
+
     async def _do_stream_chat(
             self,
             model_id: str,
@@ -264,7 +289,7 @@ class EaiChatProvider(BaseProvider):
         key_model = EaiChatProvider._model_key_map.get(model_id)
         if not key_model:
             logger.warning(f"[EaiChat] model_id={model_id} 未找到 keyModel 映射，尝试重新获取模型列表")
-            await self.fetch_model_list()
+            await self.fetch_upstream_model_list()
             key_model = EaiChatProvider._model_key_map.get(model_id, model_id)
 
         logger.debug(f"[EaiChat] stream chat: model_id={model_id}, key_model={key_model}")
@@ -294,7 +319,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
         try:
             chunk_count = 0
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_request_path_callback=kwargs.get("router_request_path_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 if chunk_count == 0:
                     yield {}
                 chunk_count += 1
@@ -307,7 +332,9 @@ class EaiChatProvider(BaseProvider):
                         error_data = json.loads(message.strip())
                         logger.warning(
                             f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
-                        continue
+                        # 非流式 JSON 错误帧应当作异常抛出，复用上层的账号级重试，
+                        # 而不是 continue 吞掉导致下游空响应或误判成功。
+                        self._raise_error_json(error_data)
                     except json.JSONDecodeError:
                         pass
 
@@ -322,7 +349,9 @@ class EaiChatProvider(BaseProvider):
 
                 choices = event_data.get("choices", [])
                 if not choices:
-                    # state 事件（begin / generating / complete 等）
+                    # state 事件（begin / generating / complete 等）——但若帧带 error，必须抛异常
+                    if isinstance(event_data, dict) and event_data.get("error"):
+                        self._raise_error_json(event_data.get("error"))
                     status = event_data.get("status", "")
                     if status:
                         logger.debug(
@@ -386,7 +415,7 @@ class EaiChatProvider(BaseProvider):
         key_model = EaiChatProvider._model_key_map.get(model_id)
         if not key_model:
             logger.warning(f"[EaiChat] model_id={model_id} 未找到 keyModel 映射，尝试重新获取模型列表")
-            await self.fetch_model_list()
+            await self.fetch_upstream_model_list()
             key_model = EaiChatProvider._model_key_map.get(model_id, model_id)
 
         logger.debug(f"[EaiChat] non-stream chat: model_id={model_id}, key_model={key_model}")
@@ -419,7 +448,7 @@ class EaiChatProvider(BaseProvider):
         conversation_id = None
 
         try:
-            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+            async for message in self.send_sse_request("POST", url, headers, data=send_data, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_body_callback=kwargs.get("router_request_body_callback"), router_request_path_callback=kwargs.get("router_request_path_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
                 if not message.strip():
                     continue
 
@@ -429,7 +458,9 @@ class EaiChatProvider(BaseProvider):
                         error_data = json.loads(message.strip())
                         logger.warning(
                             f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
-                        continue
+                        # 非流式 JSON 错误帧也应当作异常抛出，避免被 continue 吞掉
+                        # 后拼出一个空响应返回给客户端（误判成功）。
+                        self._raise_error_json(error_data)
                     except json.JSONDecodeError:
                         pass
 
@@ -444,6 +475,9 @@ class EaiChatProvider(BaseProvider):
 
                 choices = event_data.get("choices", [])
                 if not choices:
+                    # state 事件——但若帧带 error，必须抛异常
+                    if isinstance(event_data, dict) and event_data.get("error"):
+                        self._raise_error_json(event_data.get("error"))
                     continue
 
                 # 非流式响应用 message，流式用 delta，两者都尝试

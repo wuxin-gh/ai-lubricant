@@ -27,7 +27,8 @@ class Session:
     @property
     def url(self): return self.info.get('url', '')
     def is_active(self):
-        if self.type == 'http' and time.time() - self.connect_at > 60: self.mark_disconnected()
+        if self.type == 'http' and self.disconnect_at is None and time.time() - self.connect_at > 60:
+            self.disconnect_at = time.time()
         return self.disconnect_at is None
     def reconnect(self, client, info):
         self.info = info
@@ -40,8 +41,9 @@ class Session:
         self.connect_at = time.time()
         self.disconnect_at = None
     def mark_disconnected(self):
-        if self.is_active(): log(f"Tab disconnected: {self.url} (Session: {self.id})")
+        was_active = self.disconnect_at is None
         self.disconnect_at = time.time()
+        if was_active: log(f"Tab disconnected: {self.url} (Session: {self.id})")
 
 
 class UserContext:
@@ -107,6 +109,11 @@ class TMWebDriver:
         else:
             self._default_ctx = UserContext("__default__")
 
+        # 会话分配快照：{requester_token: {session_id, ...}}。
+        # requester_token 对应的用户可控制这些属于其它用户会话池的标签页。
+        # 由 configure_driver 在 runtime activate/reload 时热更新。
+        self.session_grants: Dict[str, set] = {}
+
         # Legacy attributes for backward compat (delegate to default context in single-user mode)
         self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
         if not self.is_remote:
@@ -115,13 +122,21 @@ class TMWebDriver:
         else:
             self.remote = f'http://{self.host}:{self.port+1}/link'
 
+    def set_session_grants(self, grants: Dict[str, set]) -> None:
+        """热更新会话分配快照：{requester_token: {session_id, ...}}。"""
+        self.session_grants = {t: set(sids) for t, sids in (grants or {}).items()}
+
     def get_context(self, token: Optional[str] = None) -> UserContext:
         if not self.multi_user:
             return self._default_ctx
+        # 多用户且配置了白名单时，空 token / 非法 token 一律拒绝，
+        # 不再回落到 __default__（否则开启鉴权后不带 token 仍能连进来）。
+        if self.token_manager.allowed_tokens is not None:
+            if not token or not self.token_manager.validate(token):
+                raise ValueError(f"Token rejected: {token}")
+            return self.token_manager.get_context(token)
         if not token:
             return self.token_manager.get_context("__default__")
-        if not self.token_manager.validate(token):
-            raise ValueError(f"Token rejected: {token}")
         return self.token_manager.get_context(token)
 
     # Backward-compatible properties that delegate to default context
@@ -148,6 +163,62 @@ class TMWebDriver:
     def latest_session_id(self, value):
         if not self.multi_user:
             self._default_ctx.latest_session_id = value
+
+    # 会话借用：把「已分配给 requester_token 的 session（来自其它池）」也暴露给 requester。
+    def _borrowed_sessions_for(self, requester_token: Optional[str]) -> Dict[str, Session]:
+        """返回 requester_token 被授权、但属于其它 token 池的活跃 Session 映射。"""
+        borrowed: Dict[str, Session] = {}
+        if not self.multi_user or not requester_token:
+            return borrowed
+        sids = self.session_grants.get(requester_token) or set()
+        if not sids:
+            return borrowed
+        for ctx in self.token_manager.contexts.values():
+            if ctx.token == requester_token:
+                continue
+            for sid, session in ctx.sessions.items():
+                if sid in sids and session.is_active() and sid not in borrowed:
+                    borrowed[sid] = session
+        return borrowed
+
+    def get_all_sessions(self, token=None):
+        if self.is_remote:
+            cmd = {"cmd": "get_all_sessions"}
+            if token: cmd["token"] = token
+            return self._remote_cmd(cmd).get('r', [])
+        ctx = self.get_context(token)
+        own = ctx.get_all_active_sessions()
+        # 把已授权借用的会话也暴露出来（不重复）。
+        borrowed = self._borrowed_sessions_for(token)
+        seen = {s.get('id') for s in own}
+        for sid, session in borrowed.items():
+            if sid in seen:
+                continue
+            seen.add(sid)
+            own.append({'id': sid, **(session.info or {})})
+        return own
+
+    def find_session(self, url_pattern: str, token=None):
+        ctx = self.get_context(token)
+        if url_pattern == '':
+            session = ctx.sessions.get(ctx.latest_session_id)
+            borrowed = self._borrowed_sessions_for(token)
+            if not session or not session.is_active():
+                session = borrowed.get(ctx.latest_session_id)
+            return [(session.id, session.info)] if session else []
+        matching_sessions = []
+        seen = set()
+        for session in list(ctx.sessions.values()) + list(self._borrowed_sessions_for(token).values()):
+            if not session.is_active():
+                continue
+            if 'url' in (session.info or {}) and url_pattern in session.info.get('url', ''):
+                if session.id not in seen:
+                    seen.add(session.id)
+                    matching_sessions.append((session.id, session.info))
+        return matching_sessions
+
+    def get_session_dict(self, token=None):
+        return {session['id']: session['url'] for session in self.get_all_sessions(token=token)}
 
     def start_http_server(self):
         self.app = app = bottle.Bottle()
@@ -296,6 +367,69 @@ class TMWebDriver:
             for session in self._default_ctx.sessions.values():
                 if session.ws_client == client: session.mark_disconnected()
 
+    # ---------- 运行时快照（供管理端“客户端列表”只读展示） ----------
+    def snapshot_contexts(self, token_resolver=None) -> List[Dict[str, Any]]:
+        """返回所有 token 维度的活跃 UserContext + session 快照。
+
+        单用户模式：返回一个 __default__ context。
+        多用户模式：返回每个 token 对应的 context。
+        token 字段为脱敏值，原始 token 不外泄；可选 token_resolver(raw_token) -> user_name
+        用于在管理端关联 MCP 用户名（resolver 在本方法内调用，raw token 不会离开此方法）。
+        """
+        def _mask(t: str) -> str:
+            if not t or t == "__default__":
+                return "__default__"
+            if len(t) <= 8:
+                return t[:2] + "***"
+            return f"{t[:4]}***{t[-4:]}"
+
+        def _session_snapshot(session: Session) -> Dict[str, Any]:
+            info = session.info or {}
+            return {
+                "id": session.id,
+                "url": info.get("url", ""),
+                "title": info.get("title", ""),
+                "type": session.type,
+                "connected_at": info.get("connected_at") or session.connect_at,
+                "connect_at": session.connect_at,
+                "disconnect_at": session.disconnect_at,
+                "active": session.is_active(),
+            }
+
+        contexts: List[Dict[str, Any]] = []
+        if self.multi_user:
+            try:
+                self.token_manager.cleanup_expired()
+            except Exception:
+                pass
+            items = list(self.token_manager.contexts.items())
+        else:
+            items = [("__default__", self._default_ctx)]
+
+        for token, ctx in items:
+            try:
+                ctx.clean_sessions()
+            except Exception:
+                pass
+            user_name = None
+            if token_resolver and token and token != "__default__":
+                try:
+                    user_name = token_resolver(token)
+                except Exception:
+                    user_name = None
+            sessions = [_session_snapshot(s) for s in ctx.sessions.values()]
+            contexts.append({
+                "token": _mask(token),
+                "user_name": user_name,
+                "default_session_id": ctx.default_session_id,
+                "latest_session_id": ctx.latest_session_id,
+                "created_at": ctx.created_at,
+                "last_active": ctx.last_active,
+                "sessions": sessions,
+                "active_count": sum(1 for s in sessions if s["active"]),
+            })
+        return contexts
+
     def execute_js(self, code, timeout=15, session_id=None, token=None) -> Any:
         ctx = self.get_context(token)
         if session_id is None: session_id = ctx.default_session_id
@@ -308,12 +442,15 @@ class TMWebDriver:
             if response.get('error'): raise Exception(response['error'])
             return response
 
-        session = ctx.sessions.get(session_id)
+        borrowed = self._borrowed_sessions_for(token)
+        session = ctx.sessions.get(session_id) or borrowed.get(session_id)
         if not session or not session.is_active():
             time.sleep(3)
-            session = ctx.sessions.get(session_id)
+            borrowed = self._borrowed_sessions_for(token)
+            session = ctx.sessions.get(session_id) or borrowed.get(session_id)
             if not session or not session.is_active():
                 alive_sessions = [s for s in ctx.sessions.values() if s.is_active()]
+                alive_sessions += [s for s in borrowed.values() if s.is_active()]
                 if alive_sessions:
                     session = alive_sessions[0]
                     _tlog(token, f"会话 {session_id} 未连接，自动切换到最新活动会话: {session.id}")
@@ -376,29 +513,6 @@ class TMWebDriver:
                 raise RuntimeError(f"TMWebDriver master returned non-JSON response for {cmd.get('cmd')}: {snippet}") from e
         except (ConnectionError, requests.exceptions.ConnectionError):
             raise ConnectionError("TMWebDriver master未运行，看tmwebdriver_sop启动master")
-
-    def get_all_sessions(self, token=None):
-        if self.is_remote:
-            cmd = {"cmd": "get_all_sessions"}
-            if token: cmd["token"] = token
-            return self._remote_cmd(cmd).get('r', [])
-        ctx = self.get_context(token)
-        return ctx.get_all_active_sessions()
-
-    def get_session_dict(self, token=None):
-        return {session['id']: session['url'] for session in self.get_all_sessions(token=token)}
-
-    def find_session(self, url_pattern: str, token=None):
-        ctx = self.get_context(token)
-        if url_pattern == '':
-            session = ctx.sessions.get(ctx.latest_session_id)
-            return [(session.id, session.info)] if session else []
-        matching_sessions = []
-        for session in ctx.sessions.values():
-            if not session.is_active(): continue
-            if 'url' in session.info and url_pattern in session.info['url']:
-                matching_sessions.append((session.id, session.info))
-        return matching_sessions
 
     def set_session(self, url_pattern: str, token=None) -> bool:
         ctx = self.get_context(token)

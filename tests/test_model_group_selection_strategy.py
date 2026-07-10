@@ -7,9 +7,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from db import PostgresClient
 
 
-def test_normalize_model_group_defaults_selection_strategy_to_sequential():
+def test_normalize_model_group_defaults_selection_strategy_to_intelligent():
     out = PostgresClient.normalize_model_group("g1", {"models": ["m1"]})
-    assert out["selection_strategy"] == "sequential"
+    assert out["selection_strategy"] == "intelligent"
 
 
 def test_normalize_model_group_keeps_legal_selection_strategy():
@@ -17,16 +17,16 @@ def test_normalize_model_group_keeps_legal_selection_strategy():
     assert out["selection_strategy"] == "random_all"
 
 
-def test_normalize_model_group_falls_back_to_sequential_on_invalid_value():
+def test_normalize_model_group_falls_back_to_intelligent_on_invalid_value():
     out = PostgresClient.normalize_model_group("g1", {"models": ["m1"], "selection_strategy": "garbage"})
-    assert out["selection_strategy"] == "sequential"
+    assert out["selection_strategy"] == "intelligent"
 
 
-def test_model_group_table_has_selection_strategy_column_with_sequential_default():
+def test_model_group_table_has_selection_strategy_column_with_intelligent_default():
     source = open("db.py", encoding="utf-8").read()
     assert "ALTER TABLE model_groups" in source
     assert "ADD COLUMN IF NOT EXISTS selection_strategy" in source
-    assert "DEFAULT 'sequential'" in source
+    assert "DEFAULT 'intelligent'" in source
 
 
 def test_model_group_row_reads_selection_strategy():
@@ -37,11 +37,9 @@ def test_model_group_row_reads_selection_strategy():
         "hidden_in_admin": False,
         "extra_cache": False,
         "models": ["m1"],
+        "aliases": [],
         "provider_whitelist": [],
         "provider_blacklist": [],
-        "use_all_api_keys": True,
-        "api_key_ids": [],
-        "api_key_names": [],
         "selection_strategy": "random_member",
         "backup_group": "",
         "response_model": "public-g1",
@@ -55,109 +53,33 @@ import config
 import pytest
 
 
-def test_get_model_group_strategy_falls_back_to_sequential(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True}})))
-    import asyncio
-    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "sequential"
-
-
-def test_get_model_group_strategy_returns_stored_value(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "random_member"}})))
-    import asyncio
-    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "random_member"
-
-
-def test_get_model_group_strategy_normalizes_invalid_value(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({"g1": {"models": ["m1"], "enabled": True, "selection_strategy": "garbage"}})))
-    import asyncio
-    assert asyncio.run(config.Config.get_model_group_strategy("g1")) == "sequential"
-
-
-def test_get_model_group_strategy_for_missing_group(monkeypatch):
-    monkeypatch.setattr(config.Config, "get_enabled_model_groups", classmethod(lambda cls: _async_return({})))
-    import asyncio
-    assert asyncio.run(config.Config.get_model_group_strategy("missing")) == "sequential"
-
-
-import pytest
-from fastapi import HTTPException
-
-import admin
-
-
-def test_validate_model_routing_rejects_invalid_selection_strategy(monkeypatch):
-    routes = []
-    groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "garbage"}}
-    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
-    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
-    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
-    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
-
-    with pytest.raises(HTTPException) as exc:
-        import asyncio
-        asyncio.run(admin._validate_model_routing(routes, groups))
-
-    assert exc.value.status_code == 400
-    assert "selection_strategy" in exc.value.detail
-
-
-def test_validate_model_routing_accepts_legal_selection_strategy(monkeypatch):
-    routes = []
-    groups = {"g1": {"name": "g1", "models": ["m1"], "selection_strategy": "random_all"}}
-    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
-    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
-    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
-    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
-
-    import asyncio
-    asyncio.run(admin._validate_model_routing(routes, groups))
-
-
-def test_validate_model_routing_prunes_missing_group_providers(monkeypatch):
-    routes = []
-    groups = {
-        "g1": {
-            "name": "g1",
-            "models": ["m1"],
-            "provider_whitelist": ["p1", "missing", " p2 "],
-            "provider_blacklist": ["gone", "p2"],
-        }
-    }
-    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({"p1": {}})))
-    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: ["p2"])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
-    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
-    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
-
-    import asyncio
-    asyncio.run(admin._validate_model_routing(routes, groups))
-
-    assert groups["g1"]["provider_whitelist"] == ["p1", "p2"]
-    assert groups["g1"]["provider_blacklist"] == ["p2"]
-
-
-def test_validate_model_routing_prunes_missing_route_provider(monkeypatch):
-    routes = [{"model": "m1", "entries": [{"provider": "missing"}]}]
-    groups = {}
-    monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: _async_return({"p1": {}})))
-    monkeypatch.setattr(admin.ModelClientPool, "get_provider_names", lambda: [])
-    monkeypatch.setattr(admin, "_real_model_ids", lambda: _async_return(set()))
-    monkeypatch.setattr(admin, "_normalize_key_scope", lambda item, api_keys: item)
-    monkeypatch.setattr(admin.PostgresClient, "list_api_keys", classmethod(lambda cls: _async_return([])))
-
-    import asyncio
-    asyncio.run(admin._validate_model_routing(routes, groups))
-
-    # Stale entry with missing provider is pruned; validation does not fail
-    assert routes[0]["entries"] == []
-
-
 def _async_return(value):
     async def _coro():
         return value
     return _coro()
+
+
+def test_get_api_key_strategy_falls_back_to_intelligent(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_api_key_config", classmethod(lambda cls, api_key, include_disabled=False: _async_return({"selection_strategy": ""})))
+    import asyncio
+    assert asyncio.run(config.Config.get_api_key_strategy("sk")) == "intelligent"
+
+
+def test_get_api_key_strategy_returns_stored_value(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_api_key_config", classmethod(lambda cls, api_key, include_disabled=False: _async_return({"selection_strategy": "random_member"})))
+    import asyncio
+    assert asyncio.run(config.Config.get_api_key_strategy("sk")) == "random_member"
+
+
+def test_get_api_key_strategy_normalizes_invalid_value(monkeypatch):
+    monkeypatch.setattr(config.Config, "get_api_key_config", classmethod(lambda cls, api_key, include_disabled=False: _async_return({"selection_strategy": "garbage"})))
+    import asyncio
+    assert asyncio.run(config.Config.get_api_key_strategy("sk")) == "intelligent"
+
+
+def test_get_api_key_strategy_for_missing_key():
+    import asyncio
+    assert asyncio.run(config.Config.get_api_key_strategy(None)) == "intelligent"
 
 
 from rate_limiter import ModelClientPool
@@ -166,10 +88,10 @@ from rate_limiter import ModelClientPool
 def _patch_group(monkeypatch, strategy):
     monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, model: _async_return(model == "g1")))
     monkeypatch.setattr(config.Config, "get_model_group_models", classmethod(lambda cls, model: _async_return(["m1", "m2"] if model == "g1" else [])))
-    monkeypatch.setattr(config.Config, "get_model_group_strategy", classmethod(lambda cls, model: _async_return(strategy)))
+    monkeypatch.setattr(config.Config, "get_api_key_strategy", classmethod(lambda cls, api_key: _async_return(strategy)))
     monkeypatch.setattr(config.Config, "get_model_group_provider_filter", classmethod(lambda cls, model: _async_return((set(), set()))))
     monkeypatch.setattr(config.Config, "get_api_key_provider_filter", classmethod(lambda cls, api_key: _async_return((set(), set()))))
-    monkeypatch.setattr(config.Config, "resolve_model_route", classmethod(lambda cls, model, api_key=None: _async_return(None)))
+    monkeypatch.setattr(config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
 
 
 def test_pick_start_index_for_sequential():
@@ -201,12 +123,13 @@ def test_collect_candidates_iter_rotates_by_start_index(monkeypatch):
 
 
 class _StubAccountClient:
-    def __init__(self, username, weight=1, priority=0):
+    def __init__(self, username, weight=1, priority=0, provider_name="p1"):
         self.username = username
         self.weight = weight
         self.priority = priority
         self._cooldown_until = 0
         self.is_frozen = False
+        self.disabled = False
         self._requests = []
         self._token_usages = []
         self.rpm_limit = 0
@@ -216,8 +139,29 @@ class _StubAccountClient:
         self._recent_picks = []
         self._recent_success = []
         self._recent_failure = []
-        self.provider = type("P", (), {"PROVIDER_NAME": "p1"})()
+        self._consecutive_failures = 0
+        self._failure_cooldown_until = 0
+        self._circuit_failures = []
+        self.balance = None
+        self.balance_threshold = 0
+        self._provider_daily_remaining = None
+        self._provider_daily_limit = None
+        self._provider_quota_disabled_until = 0
+        self.provider = type("P", (), {"PROVIDER_NAME": provider_name})()
         self.last_route_info = {}
+
+    # 智能评分读取的配额 property（贴合真实 AccountClient 契约；返回 None 表示无配额限制）
+    @property
+    def daily_requests_remaining(self):
+        return None
+
+    @property
+    def daily_requests_limit(self):
+        return None
+
+    @property
+    def model_daily_remaining(self):
+        return {}
 
     async def can_accept(self, model, messages):
         return True
@@ -348,6 +292,9 @@ def test_random_all_strategy_first_call_differs_from_sequential_first(monkeypatc
 def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatch):
     monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, model: _async_return(False)))
     monkeypatch.setattr(config.Config, "get_api_key_provider_filter", classmethod(lambda cls, api_key: _async_return((set(), set()))))
+    monkeypatch.setattr(config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
+    # 该用例验证 sequential 分支不再套用旧的候选权重覆盖；默认策略已改为 intelligent，显式钉住 sequential。
+    monkeypatch.setattr(config.Config, "get_api_key_strategy", classmethod(lambda cls, api_key: _async_return("sequential")))
     monkeypatch.setattr(ModelClientPool, "_model_routes", {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
     })
@@ -381,3 +328,74 @@ def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatc
     assert client is account
     assert account.last_route_info["score"] == 1.0  # sequential 不再使用评分，默认 1.0
     assert account.last_route_info["route_id"] == 7
+
+
+def _reset_provider_rotation_state(monkeypatch):
+    monkeypatch.setattr(ModelClientPool, "_provider_pick_history", [])
+    monkeypatch.setattr(ModelClientPool, "_provider_recent_picks", {})
+    monkeypatch.setattr(ModelClientPool, "_upstream_model_affinity", {})
+
+
+def _setup_group_provider_routes(monkeypatch, strategy, providers):
+    members = [f"m{i + 1}" for i in range(len(providers))]
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, model: _async_return(model == "g1")))
+    monkeypatch.setattr(config.Config, "get_model_group_models", classmethod(lambda cls, model: _async_return(members if model == "g1" else [])))
+    monkeypatch.setattr(config.Config, "get_api_key_strategy", classmethod(lambda cls, api_key: _async_return(strategy)))
+    monkeypatch.setattr(config.Config, "get_model_group_provider_filter", classmethod(lambda cls, model: _async_return((set(), set()))))
+    monkeypatch.setattr(config.Config, "get_api_key_provider_filter", classmethod(lambda cls, api_key: _async_return((set(), set()))))
+    monkeypatch.setattr(config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
+    import rate_limiter
+    monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
+    monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
+    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+        member: [{"provider": provider, "upstream_model_id": member}]
+        for member, provider in zip(members, providers)
+    })
+    pools = {}
+    for provider in providers:
+        pool = type("Pool", (), {})()
+        pool.clients = [_StubAccountClient(f"u-{provider}", weight=1, priority=0, provider_name=provider)]
+        pools[provider] = pool
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", pools)
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+
+
+def test_sequential_avoids_last_provider_for_group(monkeypatch):
+    _reset_provider_rotation_state(monkeypatch)
+    _setup_group_provider_routes(monkeypatch, "sequential", ["p1", "p2"])
+
+    import asyncio
+    providers = []
+    for _ in range(2):
+        _, provider_name, _ = asyncio.run(ModelClientPool._get_available_client_with_provider("g1", messages=[]))
+        providers.append(provider_name)
+
+    assert providers == ["p1", "p2"]
+
+
+def test_sequential_rotation_never_repeats_adjacent_provider(monkeypatch):
+    _reset_provider_rotation_state(monkeypatch)
+    _setup_group_provider_routes(monkeypatch, "sequential", ["p1", "p2", "p3"])
+
+    import asyncio
+    providers = []
+    for _ in range(4):
+        _, provider_name, _ = asyncio.run(ModelClientPool._get_available_client_with_provider("g1", messages=[]))
+        providers.append(provider_name)
+
+    assert all(left != right for left, right in zip(providers, providers[1:]))
+    assert len(set(providers)) >= 2
+
+
+def test_provider_rotation_falls_back_when_only_one_provider(monkeypatch):
+    _reset_provider_rotation_state(monkeypatch)
+    _setup_group_provider_routes(monkeypatch, "sequential", ["p1"])
+
+    import asyncio
+    providers = []
+    for _ in range(2):
+        _, provider_name, _ = asyncio.run(ModelClientPool._get_available_client_with_provider("g1", messages=[]))
+        providers.append(provider_name)
+
+    assert providers == ["p1", "p1"]

@@ -381,3 +381,121 @@ async def test_agent_loop_stream_partial_error_does_not_fallback():
             tools_schema=[],
             verbose=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_retries_other_exception_then_succeeds(monkeypatch):
+    """非网络异常（如 RuntimeError）在未吐内容、fallback 也失败时重试，并发出 retry 事件。"""
+    import agent.agent_loop as al
+    monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
+
+    non_stream_resp = _response("recovered", usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+
+    class _Client:
+        max_retries = 1
+
+        def __init__(self):
+            self.chat_calls = 0
+
+        async def stream_chat(self, messages, tools=None):
+            raise RuntimeError("upstream hiccup")
+            yield  # pragma: no cover - async generator
+
+        async def chat(self, messages, tools=None):
+            self.chat_calls += 1
+            if self.chat_calls < 2:
+                raise ValueError("chat also broken on first try")
+            return non_stream_resp
+
+    client = _Client()
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "hi",
+        ScriptedHandler([]),
+        tools_schema=[],
+        verbose=False,
+        on_event=on_event,
+    )
+
+    assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "recovered"}
+    retry_events = [e for e in events if e.get("type") == "retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["attempt"] == 1
+    assert retry_events[0]["max"] == 1
+    assert retry_events[0]["scope"] == "stream"
+    assert "ValueError" in retry_events[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_network_exception_not_retried_at_loop(monkeypatch):
+    """网络异常由 LLMBridge 负责；loop 层收到即代表已耗尽，不再重试直接抛。"""
+    import asyncio as _asyncio
+    import agent.agent_loop as al
+    monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
+
+    class _Client:
+        max_retries = 3  # loop 层会读这个值，但网络异常不走 loop 重试
+
+        async def stream_chat(self, messages, tools=None):
+            raise _asyncio.TimeoutError()
+            yield  # pragma: no cover
+
+        async def chat(self, messages, tools=None):
+            raise _asyncio.TimeoutError()
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    with pytest.raises(_asyncio.TimeoutError):
+        await _collect_loop(
+            _Client(),
+            "system",
+            "hi",
+            ScriptedHandler([]),
+            tools_schema=[],
+            verbose=False,
+            on_event=on_event,
+        )
+    assert not [e for e in events if e.get("type") == "retry"]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_max_retries_zero_just_falls_back(monkeypatch):
+    """max_retries=0 → 不重试，单次 stream 失败直接走 fallback chat；chat 也失败则直抛。"""
+    import agent.agent_loop as al
+    monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
+
+    class _Client:
+        max_retries = 0
+
+        async def stream_chat(self, messages, tools=None):
+            raise RuntimeError("no stream")
+            yield  # pragma: no cover
+
+        async def chat(self, messages, tools=None):
+            raise ValueError("chat also broken")
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    with pytest.raises(ValueError):
+        await _collect_loop(
+            _Client(),
+            "system",
+            "hi",
+            ScriptedHandler([]),
+            tools_schema=[],
+            verbose=False,
+            on_event=on_event,
+        )
+    assert not [e for e in events if e.get("type") == "retry"]

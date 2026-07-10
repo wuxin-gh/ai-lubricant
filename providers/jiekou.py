@@ -16,14 +16,16 @@ user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 class JiekouProvider(BaseProvider):
     """Jiekou AI 模型提供商"""
 
-    BASE_URL = "https://jiekou.ai"
-    API_URL = "https://api-server.jiekou.ai"
+    # jiekou.ai 需要走代理访问，这里用 proxy.comic.xin 作为前置反代，
+    # 逻辑上与 https://jiekou.ai 等价：同一个上游、同样用 Cookie(token=<token>) 鉴权。
+    BASE_URL = "https://proxy.comic.xin/https://jiekou.ai"
+    API_URL = "https://api-server.highwayapi.ai"
     PROVIDER_NAME = "jiekou"
 
     DEFAULT_HEADERS = {
         'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         'Origin': 'https://jiekou.ai',
-        'Referer': 'https://jiekou.ai/',
+        'Referer': 'https://jiekou.ai/zh/models-console/llm-playground',
     }
 
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None, **kwargs):
@@ -51,7 +53,7 @@ class JiekouProvider(BaseProvider):
             headers = {
                 'user-agent': user_agent,
                 'Authorization': f'Bearer {self.token}',
-                'Referer': 'https://jiekou.ai/',
+                'Referer': self.DEFAULT_HEADERS['Referer'],
             }
 
             url = f"{self.API_URL}/v1/user/info"
@@ -79,7 +81,7 @@ class JiekouProvider(BaseProvider):
 
         headers = {
             'Authorization': f'Bearer {self.token}',
-            'Referer': 'https://jiekou.ai/',
+            'Referer': self.DEFAULT_HEADERS['Referer'],
         }
 
         url = f"{self.API_URL}/v1/free-trial/models"
@@ -88,16 +90,22 @@ class JiekouProvider(BaseProvider):
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 models = []
+                # 返回上游全部模型，不用实时配额（hasQuota）过滤——配额是运行时可用性，
+                # 会随 quotaResetAt 恢复，交给限流层判断；否则配额一用完模型就从列表消失。
                 for m in resp.get("models", []):
                     model_id = m.get("modelId")
-                    if model_id and m.get("hasQuota"):
-                        models.append({
-                            "id": model_id,
-                            "name": model_id,
-                            "owned_by": "jiekou",
-                            "created": int(time.time()),
-                            "object": "model",
-                        })
+                    if not model_id:
+                        continue
+                    models.append({
+                        "id": model_id,
+                        "name": model_id,
+                        "owned_by": "jiekou",
+                        "created": int(time.time()),
+                        "object": "model",
+                        "has_quota": m.get("hasQuota"),
+                        "rpm_limit": m.get("rpmLimit"),
+                        "quota_reset_at": m.get("quotaResetAt"),
+                    })
                 return models
 
     # ==================== 聊天接口 ====================
@@ -135,7 +143,6 @@ class JiekouProvider(BaseProvider):
             "messages": jiekou_messages,
             "trigger": "submit-message"
         }
-        self.apply_common_payload_params(data, kwargs, {"stop": "stop_sequences"})
 
         url = f"{self.BASE_URL}/api/free-trial/chat"
         headers = self._build_headers()
@@ -148,7 +155,9 @@ class JiekouProvider(BaseProvider):
 
         # 使用 aiohttp 直接发送请求，检查状态码
         async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            await self.record_router_request_headers(headers, kwargs)
             await self.record_router_request_body(data, kwargs)
+            await self.record_router_request_path(url, kwargs)
             async with session.post(
                 url, headers=headers, data=json.dumps(data, ensure_ascii=False),
                 proxy=self.proxy
@@ -170,6 +179,11 @@ class JiekouProvider(BaseProvider):
                 async for chunk in response.content.iter_any():
                     await self.record_router_response_body(chunk.decode('utf-8', errors='ignore'), kwargs)
                     buffer += chunk
+                    # 上游/前置反代可能用 CRLF（\r\n\r\n）或裸 CR 分隔 SSE 事件，字节里
+                    # 都不含 \n\n，先按 SSE 规范把 \r\n 和单独的 \r 归一化成 \n，否则
+                    # b'\n\n' 永远切不开、事件全卡在 buffer 里被丢弃，整轮零输出 →
+                    # 主链路判零 completion / 空流。归一化是幂等的。
+                    buffer = buffer.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
                     while b'\n\n' in buffer:
                         idx = buffer.find(b'\n\n')
                         message = buffer[:idx + 2].decode('utf-8')
@@ -186,8 +200,6 @@ class JiekouProvider(BaseProvider):
                             try:
                                 event = json.loads(line_data)
                                 event_type = event.get("type", "")
-
-                                logger.debug(f"[Jiekou.sse] type={event_type}, keys={list(event.keys())}")
 
                                 if event_type == "error":
                                     # 处理错误事件，抛出 HTTPException
@@ -226,7 +238,8 @@ class JiekouProvider(BaseProvider):
                                     tool_name = event.get("toolName", "")
                                     tool_input_buffers[tool_id] = {
                                         "name": tool_name,
-                                        "arguments": ""
+                                        "arguments": "",
+                                        "emitted": False,
                                     }
 
                                 elif event_type == "tool-input-delta":
@@ -242,10 +255,16 @@ class JiekouProvider(BaseProvider):
                                     tool_name = event.get("toolName", "")
                                     tool_input = event.get("input", {})
 
-                                    if tool_id in tool_input_buffers:
-                                        arguments = tool_input_buffers[tool_id]["arguments"]
-                                    else:
+                                    buffered = tool_input_buffers.get(tool_id)
+                                    # 优先用累积的 delta；delta 为空则回退到本事件的完整 input，
+                                    # 避免上游把参数只放在 tool-input-available 里时 yield 出空 arguments。
+                                    arguments = (buffered or {}).get("arguments") or ""
+                                    if not arguments:
                                         arguments = json.dumps(tool_input, ensure_ascii=False) if isinstance(tool_input, dict) else str(tool_input)
+                                    tool_name = tool_name or (buffered or {}).get("name", "")
+
+                                    if buffered is not None:
+                                        buffered["emitted"] = True
 
                                     openai_tool_call = {
                                         "id": tool_id,
@@ -280,6 +299,24 @@ class JiekouProvider(BaseProvider):
                     if decoded.strip():
                         logger.debug(f"[Jiekou._do_stream_chat] remaining buffer len={len(decoded)}")
 
+        # 兜底 flush：上游若只发了 tool-input-start / tool-input-delta 就结束（缺失
+        # tool-input-available，或被前置反代截断终止事件），累积的工具调用仍要发出，
+        # 否则整轮无任何输出 → 主链路判零 completion / 空流并重试失败。
+        for tool_id, buffered in tool_input_buffers.items():
+            if buffered.get("emitted"):
+                continue
+            arguments = buffered.get("arguments") or ""
+            openai_tool_call = {
+                "id": tool_id,
+                "type": "function",
+                "function": {
+                    "name": buffered.get("name", ""),
+                    "arguments": arguments,
+                }
+            }
+            logger.info(f"[Jiekou._do_stream_chat] flush 未完成工具调用 tool_id={tool_id}, name={buffered.get('name')}, args_len={len(arguments)}")
+            yield {"content": "", "thinking": "", "tool_calls": [openai_tool_call]}
+
         logger.info(f"[Jiekou._do_stream_chat] model={model_id}, content_len={len(full_content)}, thinking_len={len(full_thinking)}")
 
     async def _do_non_stream_chat(
@@ -313,7 +350,11 @@ class JiekouProvider(BaseProvider):
 
     # ==================== 内部方法 ====================
     def _build_headers(self) -> dict:
-        """构建请求 headers"""
+        """构建请求 headers。
+
+        聊天接口走 jiekou.ai 域名，鉴权用 Cookie（token=<token>），
+        与走 Authorization: Bearer 的 highwayapi.ai 接口（模型列表/认证）不同。
+        """
         headers = dict(self.DEFAULT_HEADERS)
         headers['Cookie'] = f'token={self.token}'
         headers['Content-Type'] = 'application/json'
@@ -325,6 +366,15 @@ class JiekouProvider(BaseProvider):
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
+
+            if role == "system":
+                continue
+            if role == "tool":
+                role = "user"
+                tool_name = msg.get("name") or "tool"
+                content = f"工具 {tool_name} 返回：\n{self._message_content_to_text(content)}"
+            elif role not in ("user", "assistant"):
+                role = "user"
 
             # 处理多部分内容
             parts = []
@@ -340,6 +390,14 @@ class JiekouProvider(BaseProvider):
                                 parts.append({"type": "text", "text": text})
                         elif item.get("type") == "image_url":
                             parts.append({"type": "image", "url": item.get("image_url", {}).get("url", "")})
+                        elif item.get("type") in ("tool_result", "function_result"):
+                            text = self._message_content_to_text(item.get("content", ""))
+                            if text:
+                                parts.append({"type": "text", "text": text})
+            else:
+                text = self._message_content_to_text(content)
+                if text:
+                    parts.append({"type": "text", "text": text})
 
             if parts:
                 jiekou_messages.append({
@@ -349,6 +407,29 @@ class JiekouProvider(BaseProvider):
                 })
 
         return jiekou_messages
+
+    @staticmethod
+    def _message_content_to_text(content) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            texts = []
+            for item in content:
+                if isinstance(item, dict):
+                    if item.get("type") == "text":
+                        texts.append(str(item.get("text", "")))
+                    elif "content" in item:
+                        texts.append(JiekouProvider._message_content_to_text(item.get("content")))
+                    else:
+                        texts.append(json.dumps(item, ensure_ascii=False))
+                else:
+                    texts.append(str(item))
+            return "\n".join(t for t in texts if t)
+        if isinstance(content, dict):
+            return json.dumps(content, ensure_ascii=False)
+        return str(content)
 
     def _convert_tools(self, tools: list[dict]) -> list[dict]:
         """转换 OpenAI tools 格式为 Jiekou 格式"""

@@ -16,15 +16,23 @@ DEFAULT_FREEZE_POLICY = {
             "condition": "status_code",
             "key": "",
             "operator": "==",
-            "value": "429",
-            "freeze_mode": "fixed_duration",
-            "freeze_seconds": 60,
+            "value": "403",
+            "freeze_mode": "account_daily",
+            "freeze_seconds": 0,
         },
         {
             "condition": "exception",
             "key": "",
             "operator": "",
             "value": "",
+            "freeze_mode": "fixed_duration",
+            "freeze_seconds": 60,
+        },
+        {
+            "condition": "status_code",
+            "key": "",
+            "operator": "==",
+            "value": "429",
             "freeze_mode": "fixed_duration",
             "freeze_seconds": 60,
         },
@@ -134,7 +142,8 @@ def seconds_until_month_end() -> int:
 # 冻结条件类型
 FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type")
 # 比较运算符
-FREEZE_OPERATORS = ("==", "!=", "<=", ">=", "<", ">", "exists")
+#   in       "包括"：value 为逗号分隔的多值列表，actual 命中其中任意一个即为真（默认运算符，状态码可填 501,502 等）
+FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists")
 # 冻结方式：
 #   account_daily          账号当天不可用（到当天结束）
 #   account_model_daily    账号对应模型当天不可用（到当天结束）
@@ -143,6 +152,8 @@ FREEZE_OPERATORS = ("==", "!=", "<=", ">=", "<", ">", "exists")
 #   account_model_fixed    账号对应模型固定时长冻结（freeze_seconds 秒）
 #   account_model_weekly   账号对应模型本周内不可用（到本周日结束）
 #   account_model_monthly  账号对应模型本月内不可用（到本月结束）
+#   channel_fixed          渠道固定时长：冻结渠道内所有账号（freeze_seconds 秒）
+#   channel_model_fixed    渠道-模型固定时长：冻结渠道内所有账号对应模型（不冻结账号本身，freeze_seconds 秒）
 FREEZE_MODES = (
     "account_daily",
     "account_model_daily",
@@ -151,6 +162,8 @@ FREEZE_MODES = (
     "account_model_fixed",
     "account_model_weekly",
     "account_model_monthly",
+    "channel_fixed",
+    "channel_model_fixed",
 )
 
 # 永久冻结用一个很大的 TTL 表示（约 10 年），渠道侧只看 key 是否存在/TTL。
@@ -184,12 +197,29 @@ def _compare(actual, operator: str, expected) -> bool:
     """按 operator 比较 actual 与 expected。
 
     - exists：只判断 actual 是否存在（非 None）。
-    - 数值优先按数字比较，否则退化为字符串比较（仅 == / != 有意义）。
+    - in（包括）：expected 为逗号分隔的多值列表，actual 命中其中任意一个即为真。
+      数值优先按数字比较，退化时按字符串比较，便于状态码填写 501,502 这类多值。
+    - 其余数值优先按数字比较，否则退化为字符串比较（仅 == / != 有意义）。
     """
     op = str(operator or "").strip()
     if op == "exists":
         return actual is not None
     if actual is None:
+        return False
+
+    if op == "in":
+        actual_num = _to_number(actual)
+        actual_s = str(actual).strip()
+        for part in str(expected or "").split(","):
+            part = part.strip()
+            if part == "":
+                continue
+            part_num = _to_number(part)
+            if actual_num is not None and part_num is not None:
+                if actual_num == part_num:
+                    return True
+            elif actual_s == part:
+                return True
         return False
 
     actual_num = _to_number(actual)
@@ -252,11 +282,18 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
         value = str(value).strip()
         if value == "":
             return None
+        if operator == "in":
+            # "包括"：value 为逗号分隔多值，规范化为去空白、去空项、去重后的列表。
+            parts = [p.strip() for p in value.split(",")]
+            parts = list(dict.fromkeys(p for p in parts if p))
+            if not parts:
+                return None
+            value = ",".join(parts)
     else:
         value = ""
 
     freeze_seconds = _int_value(rule.get("freeze_seconds"), 0)
-    if freeze_mode in ("fixed_duration", "account_model_fixed") and freeze_seconds <= 0:
+    if freeze_mode in ("fixed_duration", "account_model_fixed", "channel_fixed", "channel_model_fixed") and freeze_seconds <= 0:
         return None
     if freeze_seconds < 0:
         freeze_seconds = 0
@@ -312,7 +349,9 @@ def validate_freeze_policy(policy: dict | None) -> dict:
                 raise ValueError(f"第 {idx + 1} 条冻结规则 headers 条件必须填写 key")
             if operator != "exists" and (rule.get("value") is None or str(rule.get("value")).strip() == ""):
                 raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
-        if freeze_mode in ("fixed_duration", "account_model_fixed") and _int_value(rule.get("freeze_seconds"), 0) <= 0:
+            if operator == "in" and not [p for p in str(rule.get("value") or "").split(",") if p.strip()]:
+                raise ValueError(f"第 {idx + 1} 条冻结规则「包括」运算至少需要一个匹配值")
+        if freeze_mode in ("fixed_duration", "account_model_fixed", "channel_fixed", "channel_model_fixed") and _int_value(rule.get("freeze_seconds"), 0) <= 0:
             raise ValueError(f"第 {idx + 1} 条冻结规则 {freeze_mode} 必须填写正整数 freeze_seconds")
     return normalize_freeze_policy(policy)
 
@@ -321,7 +360,7 @@ def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
     """把冻结方式翻译为冷却动作。
 
     返回:
-      scope: "account" | "account_model"
+      scope: "account" | "account_model" | "channel" | "channel_model"
       seconds: 实际冷却秒数（永久用 PERMANENT_FREEZE_SECONDS）
       permanent: 是否为人工解冻的永久冻结
     """
@@ -340,6 +379,10 @@ def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
         return {"scope": "account_model", "seconds": seconds_until_week_end(), "permanent": False}
     if mode == "account_model_monthly":
         return {"scope": "account_model", "seconds": seconds_until_month_end(), "permanent": False}
+    if mode == "channel_fixed":
+        return {"scope": "channel", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
+    if mode == "channel_model_fixed":
+        return {"scope": "channel_model", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
     return {"scope": "account", "seconds": 0, "permanent": False}
 
 

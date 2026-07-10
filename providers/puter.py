@@ -305,6 +305,7 @@ class PuterProvider(BaseProvider):
         url = f"{self.BASE_URL}/drivers/call"
         async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
+            await self.record_router_request_path(url, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
                 if response.status != 200:

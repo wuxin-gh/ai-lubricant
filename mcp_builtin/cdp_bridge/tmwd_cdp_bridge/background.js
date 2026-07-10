@@ -2,44 +2,54 @@
 try { importScripts('config.js'); } catch (_) {}
 
 const DEFAULT_BRIDGE_CONFIG = {
-  bridgeHost: typeof DEFAULT_BRIDGE_HOST !== 'undefined' ? DEFAULT_BRIDGE_HOST : '127.0.0.1',
-  bridgePort: typeof DEFAULT_BRIDGE_PORT !== 'undefined' ? DEFAULT_BRIDGE_PORT : 18765,
-  bridgeToken: '__default__',
+  bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:18765',
+  bridgeToken: typeof DEFAULT_BRIDGE_TOKEN !== 'undefined' ? DEFAULT_BRIDGE_TOKEN : '__default__',
+  bridgeEnabled: true,
 };
 let bridgeConfig = { ...DEFAULT_BRIDGE_CONFIG };
-let bridgeWsUrl = buildWsUrl(bridgeConfig);
+let bridgeWsUrl = normalizeBridgeUrl(bridgeConfig.bridgeUrl);
 let connecting = false;
 
 async function loadBridgeConfig() {
-  bridgeConfig = await chrome.storage.local.get(DEFAULT_BRIDGE_CONFIG);
-  bridgeConfig.bridgeHost = normalizeBridgeHost(bridgeConfig.bridgeHost || DEFAULT_BRIDGE_CONFIG.bridgeHost);
-  bridgeConfig.bridgePort = normalizeBridgePort(bridgeConfig.bridgeHost, bridgeConfig.bridgePort);
+  const stored = await chrome.storage.local.get({
+    ...DEFAULT_BRIDGE_CONFIG,
+    // 兼容旧版 host/port 配置：首次加载时合并成 bridgeUrl 并清理旧键。
+    bridgeHost: undefined,
+    bridgePort: undefined,
+  });
+  if (stored.bridgeUrl === undefined) {
+    const host = String(stored.bridgeHost || DEFAULT_BRIDGE_CONFIG.bridgeUrl.replace(/^wss?:\/\//, '').replace(/\/+$/, '').split(':')[0] || '');
+    const port = Number(stored.bridgePort);
+    stored.bridgeUrl = (host && Number.isInteger(port) && port > 0)
+      ? `ws://${host}:${port}`
+      : DEFAULT_BRIDGE_CONFIG.bridgeUrl;
+    delete stored.bridgeHost;
+    delete stored.bridgePort;
+    await chrome.storage.local.set({ bridgeUrl: stored.bridgeUrl, bridgeToken: stored.bridgeToken, bridgeEnabled: stored.bridgeEnabled });
+    await chrome.storage.local.remove(['bridgeHost', 'bridgePort']);
+  }
+  bridgeConfig = {
+    bridgeUrl: normalizeBridgeUrl(stored.bridgeUrl),
+    bridgeToken: stored.bridgeToken || DEFAULT_BRIDGE_CONFIG.bridgeToken,
+    bridgeEnabled: stored.bridgeEnabled !== false,
+  };
   if (!bridgeConfig.bridgeToken) {
     bridgeConfig.bridgeToken = DEFAULT_BRIDGE_CONFIG.bridgeToken;
     await chrome.storage.local.set({ bridgeToken: bridgeConfig.bridgeToken });
   }
-  bridgeWsUrl = buildWsUrl(bridgeConfig);
+  bridgeWsUrl = bridgeConfig.bridgeUrl;
   return bridgeConfig;
 }
 
-function normalizeBridgeHost(host) {
-  return String(host || DEFAULT_BRIDGE_CONFIG.bridgeHost).replace(/^wss?:\/\//, '').replace(/\/+$/, '');
+function normalizeBridgeUrl(url) {
+  let u = String(url || DEFAULT_BRIDGE_CONFIG.bridgeUrl).trim();
+  if (!u) return DEFAULT_BRIDGE_CONFIG.bridgeUrl;
+  if (!/^wss?:\/\//i.test(u)) u = 'ws://' + u;
+  return u.replace(/\/+$/, '');
 }
 
-function normalizeBridgePort(host, port) {
-  const parsedPort = Number(port);
-  if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) return parsedPort;
-  return isLocalBridge(host) ? DEFAULT_BRIDGE_CONFIG.bridgePort : '';
-}
-
-function buildWsUrl(config) {
-  const host = normalizeBridgeHost(config.bridgeHost);
-  const port = normalizeBridgePort(host, config.bridgePort);
-  return port ? `ws://${host}:${port}` : `ws://${host}`;
-}
-
-function isLocalBridge(host) {
-  return /^(127\.0\.0\.1|localhost)$/.test(host);
+function isLocalBridge(url) {
+  return /^(ws|wss):\/\/(127\.0\.0\.1|localhost)([:\/]|$)/i.test(String(url || ''));
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -64,11 +74,19 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'bridge_config_set') {
     const nextConfig = { ...(msg.config || {}) };
     if (!nextConfig.bridgeToken) nextConfig.bridgeToken = DEFAULT_BRIDGE_CONFIG.bridgeToken;
+    if (nextConfig.bridgeEnabled === undefined) nextConfig.bridgeEnabled = true;
     await chrome.storage.local.set(nextConfig);
     await loadBridgeConfig();
-    if (ws) ws.close();
-    ws = null;
-    connectWS();
+    // 关闭开关：断开并停止重连；开启开关或地址变更：重连。
+    if (!bridgeConfig.bridgeEnabled) {
+      if (ws) ws.close();
+      ws = null;
+      chrome.alarms.clear('tmwd-ws-probe');
+    } else {
+      if (ws) ws.close();
+      ws = null;
+      connectWS();
+    }
     return { ok: true, data: bridgeConfig };
   }
 
@@ -76,6 +94,9 @@ async function handleExtMessage(msg, sender) {
 
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
+  if (msg.cmd === 'net_start') return await handleNetStart(msg, sender);
+  if (msg.cmd === 'net_get') return handleNetGet(msg, sender);
+  if (msg.cmd === 'net_stop') return await handleNetStop(msg, sender);
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'switch') {
@@ -130,9 +151,226 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
+const netCaptures = new Map();
+const NET_BODY_LIMIT = 1024 * 1024;
+
+function getCapture(tabId) {
+  return netCaptures.get(String(tabId));
+}
+
+async function attachDebugger(tabId) {
+  if (!tabId) throw new Error('no tabId');
+  const cap = getCapture(tabId);
+  if (cap && cap.attached) return { reused: true };
+  await chrome.debugger.attach({ tabId }, '1.3');
+  return { reused: false };
+}
+
+async function detachDebugger(tabId, attachState) {
+  const cap = getCapture(tabId);
+  if (cap && cap.attached) return;
+  if (!attachState || attachState.reused) return;
+  try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+}
+
+function publicRequest(req) {
+  const copy = { ...req };
+  delete copy._finished;
+  return copy;
+}
+
+function captureSummary(cap) {
+  const requests = Array.from(cap.requests.values()).map(publicRequest);
+  return {
+    capturing: cap.capturing,
+    tabId: cap.tabId,
+    startedAt: cap.startedAt,
+    stoppedAt: cap.stoppedAt || null,
+    total: requests.length,
+    requests,
+  };
+}
+
+function notifyCaptureBanner(tabId, action, count) {
+  chrome.tabs.sendMessage(tabId, { cmd: 'network_capture_banner', action, count }).catch(() => {});
+}
+
+function updateCaptureBanner(tabId, force) {
+  const cap = getCapture(tabId);
+  if (!cap) return;
+  const now = Date.now();
+  if (!force && now - cap.lastBannerUpdate < 400) return;
+  cap.lastBannerUpdate = now;
+  notifyCaptureBanner(Number(tabId), cap.capturing ? 'update' : 'hide', cap.requests.size);
+}
+
+function shouldKeepRequest(cap, url) {
+  if (!cap.urlPattern) return true;
+  return String(url || '').includes(cap.urlPattern);
+}
+
+function ensureRequest(cap, requestId) {
+  let req = cap.requests.get(requestId);
+  if (!req) {
+    req = { requestId, events: [] };
+    cap.requests.set(requestId, req);
+  }
+  return req;
+}
+
+async function readResponseBody(tabId, cap, requestId) {
+  try {
+    const body = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId });
+    const req = cap.requests.get(requestId);
+    if (!req) return;
+    const text = String(body.body || '');
+    req.responseBody = text.length > NET_BODY_LIMIT ? text.slice(0, NET_BODY_LIMIT) : text;
+    req.responseBodyBase64Encoded = !!body.base64Encoded;
+    req.responseBodyTruncated = text.length > NET_BODY_LIMIT;
+  } catch (e) {
+    const req = cap.requests.get(requestId);
+    if (req) req.responseBodyError = e.message || String(e);
+  }
+}
+
+function handleDebuggerEvent(source, method, params) {
+  const tabId = source.tabId;
+  if (!tabId) return;
+  const cap = getCapture(tabId);
+  if (!cap || !cap.capturing) return;
+  const requestId = params && params.requestId;
+  if (!requestId) return;
+
+  if (method === 'Network.requestWillBeSent') {
+    if (!shouldKeepRequest(cap, params.request && params.request.url)) return;
+    const req = ensureRequest(cap, requestId);
+    req.events.push(method);
+    req.url = params.request.url;
+    req.method = params.request.method;
+    req.requestHeaders = params.request.headers || {};
+    req.type = params.type || req.type;
+    req.initiator = params.initiator || null;
+    req.wallTime = params.wallTime || null;
+    req.startTimestamp = params.timestamp || null;
+  } else if (method === 'Network.responseReceived') {
+    const req = cap.requests.get(requestId);
+    if (!req) return;
+    req.events.push(method);
+    req.type = params.type || req.type;
+    req.responseUrl = params.response && params.response.url;
+    req.status = params.response && params.response.status;
+    req.statusText = params.response && params.response.statusText;
+    req.mimeType = params.response && params.response.mimeType;
+    req.protocol = params.response && params.response.protocol;
+    req.remoteIPAddress = params.response && params.response.remoteIPAddress;
+    req.remotePort = params.response && params.response.remotePort;
+    req.responseHeaders = params.response && params.response.headers || {};
+    req.responseTimestamp = params.timestamp || null;
+  } else if (method === 'Network.loadingFinished') {
+    const req = cap.requests.get(requestId);
+    if (!req) return;
+    req.events.push(method);
+    req.endTimestamp = params.timestamp || null;
+    req.encodedDataLength = params.encodedDataLength || 0;
+    req.durationMs = req.startTimestamp && req.endTimestamp ? Math.round((req.endTimestamp - req.startTimestamp) * 1000) : null;
+    req.finished = true;
+    if (!req._finished) {
+      req._finished = true;
+      readResponseBody(Number(tabId), cap, requestId).finally(() => updateCaptureBanner(tabId, true));
+    }
+  } else if (method === 'Network.loadingFailed') {
+    const req = cap.requests.get(requestId);
+    if (!req) return;
+    req.events.push(method);
+    req.endTimestamp = params.timestamp || null;
+    req.durationMs = req.startTimestamp && req.endTimestamp ? Math.round((req.endTimestamp - req.startTimestamp) * 1000) : null;
+    req.failed = true;
+    req.errorText = params.errorText || '';
+    req.canceled = !!params.canceled;
+  } else {
+    return;
+  }
+  updateCaptureBanner(tabId, false);
+}
+
+chrome.debugger.onEvent.addListener(handleDebuggerEvent);
+chrome.debugger.onDetach.addListener((source) => {
+  const tabId = source && source.tabId;
+  if (!tabId) return;
+  const cap = getCapture(tabId);
+  if (!cap) return;
+  cap.capturing = false;
+  cap.attached = false;
+  cap.stoppedAt = Date.now();
+  notifyCaptureBanner(tabId, 'hide', cap.requests.size);
+});
+
+async function handleNetStart(msg, sender) {
+  const tabId = msg.tabId || sender.tab?.id;
+  if (!tabId) return { ok: false, error: 'no tabId' };
+  const key = String(tabId);
+  const existing = getCapture(tabId);
+  if (existing && existing.capturing) {
+    notifyCaptureBanner(Number(tabId), 'show', existing.requests.size);
+    return { ok: true, data: captureSummary(existing) };
+  }
+  const cap = {
+    tabId: Number(tabId),
+    capturing: true,
+    attached: false,
+    startedAt: Date.now(),
+    stoppedAt: null,
+    requests: new Map(),
+    urlPattern: String(msg.urlPattern || ''),
+    lastBannerUpdate: 0,
+  };
+  netCaptures.set(key, cap);
+  try {
+    await chrome.debugger.attach({ tabId: Number(tabId) }, '1.3');
+    cap.attached = true;
+    await chrome.debugger.sendCommand({ tabId: Number(tabId) }, 'Network.enable', {
+      maxTotalBufferSize: 100000000,
+      maxResourceBufferSize: 10000000,
+    });
+    notifyCaptureBanner(Number(tabId), 'show', 0);
+    return { ok: true, data: captureSummary(cap) };
+  } catch (e) {
+    netCaptures.delete(key);
+    try { await chrome.debugger.detach({ tabId: Number(tabId) }); } catch (_) {}
+    notifyCaptureBanner(Number(tabId), 'hide', 0);
+    return { ok: false, error: e.message || String(e) };
+  }
+}
+
+function handleNetGet(msg, sender) {
+  const tabId = msg.tabId || sender.tab?.id;
+  if (!tabId) return { ok: false, error: 'no tabId' };
+  const cap = getCapture(tabId);
+  if (!cap) return { ok: true, data: { capturing: false, tabId: Number(tabId), total: 0, requests: [] } };
+  return { ok: true, data: captureSummary(cap) };
+}
+
+async function handleNetStop(msg, sender) {
+  const tabId = msg.tabId || sender.tab?.id;
+  if (!tabId) return { ok: false, error: 'no tabId' };
+  const cap = getCapture(tabId);
+  if (!cap) {
+    notifyCaptureBanner(Number(tabId), 'hide', 0);
+    return { ok: true, data: { capturing: false, tabId: Number(tabId), total: 0, requests: [] } };
+  }
+  cap.capturing = false;
+  cap.attached = false;
+  cap.stoppedAt = Date.now();
+  try { await chrome.debugger.sendCommand({ tabId: Number(tabId) }, 'Network.disable'); } catch (_) {}
+  try { await chrome.debugger.detach({ tabId: Number(tabId) }); } catch (_) {}
+  notifyCaptureBanner(Number(tabId), 'hide', cap.requests.size);
+  return { ok: true, data: captureSummary(cap) };
+}
+
 async function handleBatch(msg, sender) {
   const R = [];
   let attached = null;
+  let attachState = null;
   const resolve$N = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g,
     (_, i, path) => { let v = R[+i]; for (const k of path.split('.')) v = v[k]; return JSON.stringify(v); }));
   try {
@@ -144,8 +382,8 @@ async function handleBatch(msg, sender) {
       } else if (c.cmd === 'cdp') {
         const tabId = c.tabId || msg.tabId || sender.tab?.id;
         if (attached !== tabId) {
-          if (attached) { await chrome.debugger.detach({ tabId: attached }); attached = null; }
-          await chrome.debugger.attach({ tabId }, '1.3');
+          if (attached) { await detachDebugger(attached, attachState); attached = null; attachState = null; }
+          attachState = await attachDebugger(tabId);
           attached = tabId;
         }
         R.push(await chrome.debugger.sendCommand({ tabId }, c.method, resolve$N(c.params)));
@@ -153,10 +391,10 @@ async function handleBatch(msg, sender) {
         R.push({ ok: false, error: 'unknown cmd: ' + c.cmd });
       }
     }
-    if (attached) await chrome.debugger.detach({ tabId: attached });
+    if (attached) await detachDebugger(attached, attachState);
     return { ok: true, results: R };
   } catch (e) {
-    if (attached) try { await chrome.debugger.detach({ tabId: attached }); } catch (_) {}
+    if (attached) try { await detachDebugger(attached, attachState); } catch (_) {}
     return { ok: false, error: e.message, results: R };
   }
 }
@@ -164,13 +402,21 @@ async function handleBatch(msg, sender) {
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
+  const cap = getCapture(tabId);
+  if (cap && cap.attached) {
+    try {
+      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+      return { ok: true, data: result };
+    } catch (e) { return { ok: false, error: e.message }; }
+  }
+  let attachState = null;
   try {
-    await chrome.debugger.attach({ tabId }, '1.3');
+    attachState = await attachDebugger(tabId);
     const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-    await chrome.debugger.detach({ tabId });
+    await detachDebugger(tabId, attachState);
     return { ok: true, data: result };
   } catch (e) {
-    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+    await detachDebugger(tabId, attachState);
     return { ok: false, error: e.message };
   }
 }
@@ -250,10 +496,12 @@ function scheduleKeepalive() {
 async function isServerAlive() {
   try {
     const config = await loadBridgeConfig();
-    if (!isLocalBridge(config.bridgeHost)) return true;
+    if (!isLocalBridge(config.bridgeUrl)) return true;
+    // 本地探测：用 http:// 同地址的 host:port 探活。
+    const httpUrl = config.bridgeUrl.replace(/^ws:\/\//i, 'http://').replace(/^wss:\/\//i, 'https://');
     const ctrl = new AbortController();
     setTimeout(() => ctrl.abort(), 2000);
-    await fetch(`http://${config.bridgeHost}:${config.bridgePort}`, { signal: ctrl.signal });
+    await fetch(httpUrl, { signal: ctrl.signal });
     return true; // Got HTTP response → port is listening
   } catch (e) {
     return false; // Network error (connection refused) or timeout → server not alive
@@ -267,6 +515,11 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
   if (alarm.name === 'tmwd-ws-keepalive') {
     // Keepalive: ping to keep SW alive + detect dead connections
+    const config = await loadBridgeConfig();
+    if (!config.bridgeEnabled) {
+      // 开关已关：停止保活，连接应已断开。
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
       scheduleKeepalive();
@@ -277,6 +530,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     }
   }
   if (alarm.name === 'tmwd-ws-probe') {
+    const config = await loadBridgeConfig();
+    if (!config.bridgeEnabled) return; // 开关已关：不探测、不重连。
     if (ws && ws.readyState <= 1) return; // Already connected/connecting
     if (await isServerAlive()) {
       console.log('[TMWD-WS] Server detected, connecting...');
@@ -361,9 +616,14 @@ async function handleWsExec(data) {
 
 async function connectWS() {
   if (connecting || (ws && ws.readyState <= 1)) return; // CONNECTING or OPEN
+  await loadBridgeConfig();
+  if (!bridgeConfig.bridgeEnabled) {
+    // 开关关闭：不连接也不探测。
+    connecting = false;
+    return;
+  }
   connecting = true;
   ws = null;
-  await loadBridgeConfig();
   console.log('[TMWD-WS] Connecting to', bridgeWsUrl);
   try {
     ws = new WebSocket(bridgeWsUrl);
@@ -415,10 +675,13 @@ async function connectWS() {
       console.error('[TMWD-WS] message parse error', e);
     }
   };
-  ws.onclose = () => {
+  ws.onclose = async () => {
     console.log('[TMWD-WS] Disconnected');
     connecting = false;
     ws = null;
+    // 开关关闭后不再自动重连。
+    await loadBridgeConfig();
+    if (!bridgeConfig.bridgeEnabled) return;
     scheduleProbe();
   };
   ws.onerror = (e) => {
@@ -443,8 +706,23 @@ async function sendTabsUpdate() {
   if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
   ws.send(JSON.stringify(msg));
 }
-chrome.tabs.onUpdated.addListener((_, changeInfo) => {
-  if (changeInfo.status === 'complete') sendTabsUpdate();
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'complete') {
+    sendTabsUpdate();
+    // 整页刷新后内容脚本会重新注入、横幅消失；若该标签页仍在监听，重新提示展示。
+    const cap = getCapture(tabId);
+    if (cap && cap.capturing) notifyCaptureBanner(tabId, 'show', cap.requests.size);
+  }
 });
-chrome.tabs.onRemoved.addListener(() => sendTabsUpdate());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  // 标签页关闭：摘掉对该页的监听状态，避免内存泄漏与悬挂会话。
+  const cap = getCapture(tabId);
+  if (cap) {
+    cap.capturing = false;
+    cap.attached = false;
+    cap.stoppedAt = Date.now();
+    netCaptures.delete(String(tabId));
+  }
+  sendTabsUpdate();
+});
 chrome.tabs.onCreated.addListener(() => sendTabsUpdate());

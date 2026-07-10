@@ -15,6 +15,7 @@ from loguru import logger
 
 from message_utils import (
     parse_sse_event,
+    parse_sse_data_value,
     make_openai_chunk,
     make_openai_response,
     generate_completion_id,
@@ -28,6 +29,19 @@ from message_utils import (
 from usage_utils import merge_usage, normalize_usage, estimate_usage
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
 from limits import ProviderLimitState
+
+
+def _usage_has_nonzero_completion(usage: dict | None) -> bool:
+    """usage 是否带有效输出 token（completion/output）。
+
+    用于流式 usage 输出判定：累计型上游（如 Kimi vLLM）每帧带全量 usage，
+    首帧常为 {prompt:X, completion:0}。若仅凭 prompt 非零就视为"已输出 usage"，
+    会把首帧零 completion 固化进流并锁死后续累计的 completion，导致日志/DB 记 0。
+    因此"是否已发过有效 usage"必须以 completion 非零为准。
+    """
+    if not isinstance(usage, dict):
+        return False
+    return normalize_usage(usage)["completion_tokens"] > 0
 
 
 def validate_upstream_context_budget(model: str, payload: dict, model_info: dict | None = None) -> None:
@@ -48,6 +62,64 @@ def make_insecure_connector() -> aiohttp.TCPConnector:
     except ssl.SSLError:
         pass
     return aiohttp.TCPConnector(ssl=ssl_context)
+
+
+UPSTREAM_DEGRADED_FUNCTION_MESSAGE = "上游函数临时不可用，已按上游异常处理"
+
+
+def is_degraded_function_error(message: str | None) -> bool:
+    text = str(message or "").lower()
+    return "degraded function cannot be invoked" in text
+
+
+def normalize_upstream_error_message(message: str | None) -> str:
+    text = str(message or "").strip()
+    if is_degraded_function_error(text):
+        return UPSTREAM_DEGRADED_FUNCTION_MESSAGE
+    return text
+
+
+def _coerce_status_code(value, default: int) -> int:
+    try:
+        status_code = int(value)
+    except (TypeError, ValueError):
+        return default
+    return status_code if 400 <= status_code <= 599 else default
+
+
+def _openai_sse_error_exception(payload: dict) -> HTTPException | None:
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not error:
+        return None
+
+    if isinstance(error, dict):
+        raw_message = str(error.get("message") or error)
+        err_type = str(error.get("type") or "server_error")
+        code = str(error.get("code") or "upstream_error")
+        param = error.get("param")
+        status_value = error.get("status_code") or error.get("status") or payload.get("status_code") or payload.get("status")
+    else:
+        raw_message = str(error)
+        err_type = str(payload.get("type") or "server_error")
+        code = str(payload.get("code") or "upstream_error")
+        param = payload.get("param")
+        status_value = payload.get("status_code") or payload.get("status")
+
+    degraded = is_degraded_function_error(raw_message)
+    status_code = _coerce_status_code(status_value, 503 if degraded else 502)
+    if degraded:
+        err_type = "server_error"
+        code = "upstream_function_degraded"
+        status_code = 503
+
+    error_detail = {
+        "message": normalize_upstream_error_message(raw_message) or f"HTTP {status_code}",
+        "type": err_type,
+        "code": code,
+    }
+    if param:
+        error_detail["param"] = param
+    return HTTPException(status_code=status_code, detail={"error": error_detail})
 
 
 def _normalize_openai_sse_usage(chunk: str) -> str:
@@ -92,6 +164,23 @@ def format_aiohttp_error(e: Exception, url: str = "") -> str:
     return f"{prefix}{type(e).__name__}: {e}"
 
 
+def normalize_upstream_http_error(status_code: int, detail: str, *, url: str = "", provider: str = "") -> HTTPException:
+    """把上游 HTTP 错误统一成对前端稳定的状态码。
+
+    401/403/404 一律归一成 404，避免前端把上游认证/权限错误
+    误判成管理员登录失效；detail 仍保留原始上游原因用于排查。
+    """
+    normalized_status = 404 if status_code in (401, 403, 404) else status_code
+    prefix_parts = []
+    if provider:
+        prefix_parts.append(provider)
+    if url:
+        prefix_parts.append(url)
+    prefix = f"[{' '.join(prefix_parts)}] " if prefix_parts else ""
+    message = detail.strip() if isinstance(detail, str) and detail.strip() else f"HTTP {status_code}"
+    return HTTPException(status_code=normalized_status, detail=f"{prefix}{message}")
+
+
 class IncompleteStreamError(Exception):
     def __init__(self, message: str = "upstream stream ended before completion", code: str = "upstream_incomplete_stream", upstream_error=None):
         super().__init__(message)
@@ -113,11 +202,32 @@ class BaseProvider(ABC):
     PROVIDER_NAME: str = ""
     SUPPORTS_MULTI_MESSAGES: bool = False
     NEEDS_STREAM_TOOL_FALLBACK: bool = False
-    # 周期任务是否拉取该渠道的上游模型列表。非自定义渠道默认 True，
-    # 自定义渠道由 CustomProvider.__init__ 从配置读取（默认 False）。
-    auto_update_models: bool = True
+    # 周期任务是否拉取该渠道的上游模型列表。生效值一律以渠道配置 auto_update_models
+    # 为准（见下方 property）；此类属性仅作为渠道未注入 / 未显式配置时的兜底默认，
+    # 子类可覆盖默认值（如 MimoCodeFreeProvider 设为 False）。
+    _default_auto_update_models: bool = True
     is_custom_providers: bool = False
     channel_protocol: str = "openai"
+    _channel = None
+
+    def attach_channel(self, channel) -> None:
+        """注入渠道领域对象。账号构造后由 ProviderPool.add_accounts 调用。"""
+        self._channel = channel
+        self._on_channel_attached()
+
+    def _on_channel_attached(self) -> None:
+        """子类钩子：渠道对象注入后刷新派生字段。"""
+        pass
+
+    @property
+    def auto_update_models(self) -> bool:
+        """周期任务是否拉取该渠道上游模型列表。以渠道配置为准；
+        未注入渠道 / 配置缺省时回退到子类的 _default_auto_update_models。"""
+        channel = getattr(self, "_channel", None)
+        default = self._default_auto_update_models
+        if channel is None:
+            return bool(default)
+        return bool(getattr(channel, "auto_update_models", default))
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         self.username = username
@@ -211,6 +321,17 @@ class BaseProvider(ABC):
             except json.JSONDecodeError:
                 body = body["data"]
         result = callback(body)
+        if inspect.isawaitable(result):
+            await result
+
+    async def record_router_request_path(self, url: str, kwargs: dict | None = None) -> None:
+        callback = (kwargs or {}).get("router_request_path_callback")
+        if not callback:
+            return
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        path_only = parsed.path or "/"
+        result = callback(path_only)
         if inspect.isawaitable(result):
             await result
 
@@ -362,6 +483,10 @@ class BaseProvider(ABC):
         """检查认证状态是否有效"""
         pass
 
+    async def health_check(self) -> bool:
+        """健康检查：默认回退到 check_auth。CustomProvider 由渠道对象驱动真打上游。"""
+        return await self.check_auth()
+
     # ==================== 模型列表 ====================
     @abstractmethod
     async def fetch_upstream_model_list(self) -> list[dict]:
@@ -476,14 +601,22 @@ class BaseProvider(ABC):
                                 seen_done_output = True
                                 pending_done_output = True
                             elif isinstance(payload, dict):
+                                stream_error = _openai_sse_error_exception(payload)
+                                if stream_error is not None:
+                                    raise stream_error
                                 if isinstance(payload.get("usage"), dict):
                                     full_usage = merge_usage(full_usage, payload["usage"])
-                                    seen_usage_output = True
+                                    chunk_has_usage = True
                                     normalized_payload_usage = normalize_usage(payload["usage"])
                                     if normalized_payload_usage["prompt_tokens"] + normalized_payload_usage["completion_tokens"] + normalized_payload_usage["cached_tokens"] + normalized_payload_usage["cache_creation_tokens"] + normalized_payload_usage["reasoning_tokens"] > 0:
-                                        seen_nonzero_usage_output = True
                                         chunk_has_nonzero_usage = True
-                                    chunk_has_usage = True
+                                    if _usage_has_nonzero_completion(payload["usage"]):
+                                        seen_nonzero_usage_output = True
+                                    # 累计型上游首帧 usage 常为 {prompt:X, completion:0}：
+                                    # “是否已向客户端发过有效 usage”必须以 completion/output 非零为准，
+                                    # 否则会把零 completion 固化进流并锁死后续累计的 completion（导致日志/DB 记 0）。
+                                    if _usage_has_nonzero_completion(full_usage):
+                                        seen_usage_output = True
                                 for choice in payload.get("choices", []) or []:
                                     reason = choice.get("finish_reason")
                                     if reason:
@@ -559,8 +692,7 @@ class BaseProvider(ABC):
 
                         if usage:
                             full_usage = merge_usage(full_usage, usage)
-                            normalized_chunk_usage = normalize_usage(usage)
-                            if normalized_chunk_usage["prompt_tokens"] + normalized_chunk_usage["completion_tokens"] + normalized_chunk_usage["cached_tokens"] + normalized_chunk_usage["cache_creation_tokens"] + normalized_chunk_usage["reasoning_tokens"] > 0:
+                            if _usage_has_nonzero_completion(usage):
                                 seen_nonzero_usage_output = True
 
                         # 在第一个真实输出（thinking / tool_calls / content）之前发送 role_chunk（兜底）
@@ -592,46 +724,15 @@ class BaseProvider(ABC):
 
                         if chunk_finish_reason and not seen_finish_output:
                             finish_str = str(chunk_finish_reason)
-                            if usage and not seen_usage_output:
-                                normalized_usage = normalize_usage(usage)
-                                if normalized_usage["prompt_tokens"] + normalized_usage["completion_tokens"] + normalized_usage["cached_tokens"] + normalized_usage["cache_creation_tokens"] + normalized_usage["reasoning_tokens"] > 0:
-                                    finish_payload = {
-                                        "id": completion_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": int(time.time()),
-                                        "model": model_id,
-                                        "choices": [{
-                                            "index": 0,
-                                            "delta": {},
-                                            "finish_reason": finish_str,
-                                        }],
-                                        "usage": normalize_usage(usage),
-                                    }
-                                    finish_chunk = f"data: {json.dumps(finish_payload, ensure_ascii=False)}\n\n"
-                                    seen_usage_output = True
-                                else:
-                                    finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
-                            else:
-                                finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
+                            # dict 流式路径的 usage 可能是累计值（Kimi/vLLM 等每帧全量递增）。
+                            # 不在中间帧或 finish 帧写 usage，统一到流结束后用 full_usage 发最终值，
+                            # 避免首个 completion=0/1 的中间 usage 被写进日志后锁死最终统计。
+                            finish_chunk = make_openai_chunk(completion_id, model_id, {}, finish_str)
                             seen_finish_output = True
                             # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=finish, finish_reason={finish_str}")
                             yield finish_chunk
 
-                        if usage and not seen_usage_output:
-                            normalized_usage = normalize_usage(usage)
-                            if normalized_usage["prompt_tokens"] + normalized_usage["completion_tokens"] + normalized_usage["cached_tokens"] + normalized_usage["cache_creation_tokens"] + normalized_usage["reasoning_tokens"] > 0:
-                                usage_chunk = {
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": int(time.time()),
-                                    "model": model_id,
-                                    "choices": [],
-                                    "usage": normalize_usage(usage)
-                                }
-                                usage_str = f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
-                                seen_usage_output = True
-                                # logger.info(f"[Base.stream_yield] completion_id={completion_id}, type=usage, usage={usage}")
-                                yield usage_str
+                        # usage 只累计到 full_usage，不在 dict 路径中途下发；见流结束后的最终 usage 输出。
 
                         if chunk_done and not seen_done_output:
                             seen_done_output = True
@@ -654,7 +755,7 @@ class BaseProvider(ABC):
             # 不完整流检测：上游只发了终止信号（[DONE]/bare done/finish_reason）却没有任何
             # 真实输出（content / reasoning / tool_calls），且 usage 也没有 completion tokens，
             # 此时不能向客户端补发一个"空但合法"的响应，应抛 IncompleteStreamError，
-            # 让上层 _chat_with_retry 切换下一个账号/渠道重试。语义对齐 custom.py / hhhl.py。
+            # 让上层 _chat_with_retry 切换下一个账号/渠道重试。语义对齐 custom.py。
             if kwargs.get("stream_incomplete_error_enabled", True):
                 def _completion_tokens(usage: Union[dict, None]) -> int:
                     if not isinstance(usage, dict):
@@ -690,9 +791,17 @@ class BaseProvider(ABC):
                 seen_finish_output = True
 
             usage_to_emit = full_usage
-            if not seen_nonzero_usage_output:
+            # 没向客户端发过有效 usage（completion 非零）时补发：
+            # - 累计型上游（如 Kimi vLLM 每帧全量 usage），主路径在每个带 usage 的 chunk 透传
+            #   时已发出，seen_usage_output=True，这里不再补发。
+            # - 但若上游直到结束都只有 {prompt:X, completion:0} 型 usage，full_usage 累计的
+            #   completion 仍可能为 0 → 按内容估算兜底；反之若有累计 completion 也应补发给客户端。
+            if not seen_usage_output:
                 normalized_usage = normalize_usage(full_usage)
-                if normalized_usage["completion_tokens"] <= 0:
+                if _usage_has_nonzero_completion(full_usage):
+                    # 累计到了非零 completion 但尚未下发（被首帧零 completion 锁住）→ 补发累计 usage
+                    usage_to_emit = full_usage
+                else:
                     estimated_usage = estimate_usage(
                         {"messages": messages, "tools": kwargs.get("tools")},
                         {"choices": [{"message": {
@@ -793,12 +902,15 @@ class BaseProvider(ABC):
         # 跨协议或客户端/上游 stream 模式不一致：走统一转换链路
         from message_utils import convert_stream_to_anthropic, openai_to_anthropic_response
 
+        cross_kwargs = dict(kwargs)
+        cross_kwargs["_from_anthropic"] = True
+
         if stream:
             usage_capture: dict = {"value": None}
             message_id_capture: dict = {"value": None}
 
             async def _intercept_openai():
-                async for chunk in self.chat(model_id, messages, stream=True, **kwargs):
+                async for chunk in self.chat(model_id, messages, stream=True, **cross_kwargs):
                     if isinstance(chunk, dict):
                         # 首个空 dict 标记会被 convert_stream_to_anthropic 当作 falsy 跳过，安全
                         yield chunk
@@ -822,7 +934,7 @@ class BaseProvider(ABC):
                     yield chunk
 
             first_emitted = False
-            async for anthropic_event in convert_stream_to_anthropic(_intercept_openai(), model_id):
+            async for anthropic_event in convert_stream_to_anthropic(_intercept_openai(), model_id, request_messages=messages):
                 if not first_emitted:
                     first_emitted = True
                     yield {}
@@ -834,7 +946,7 @@ class BaseProvider(ABC):
                 "message_id": message_id_capture["value"],
             }
         else:
-            result = await self._do_non_stream_chat(model_id, messages, **kwargs)
+            result = await self._do_non_stream_chat(model_id, messages, **cross_kwargs)
             anthropic_body = openai_to_anthropic_response(result, model_id) if isinstance(result, dict) else result
             usage = result.get("usage") if isinstance(result, dict) else None
             yield {
@@ -927,12 +1039,15 @@ class BaseProvider(ABC):
         response_headers_callback = kwargs.pop('response_headers_callback', None)
         router_request_headers_callback = kwargs.pop('router_request_headers_callback', None)
         router_request_body_callback = kwargs.pop('router_request_body_callback', None)
+        router_request_path_callback = kwargs.pop('router_request_path_callback', None)
         router_response_body_callback = kwargs.pop('router_response_body_callback', None)
         if router_request_headers_callback:
             await self.record_router_request_headers(headers, {"router_request_headers_callback": router_request_headers_callback})
         if router_request_body_callback:
             request_body = {k: v for k, v in kwargs.items() if k in ("json", "data", "params")}
             await self.record_router_request_body(request_body, {"router_request_body_callback": router_request_body_callback})
+        if router_request_path_callback:
+            await self.record_router_request_path(url, {"router_request_path_callback": router_request_path_callback})
         original_on_headers = on_headers
         if response_headers_callback:
             async def _record_headers(headers):
@@ -1057,8 +1172,15 @@ class BaseProvider(ABC):
                 # OpenAI 格式
                 if "choices" in event:
                     for choice in event["choices"]:
-                        delta = choice.get("delta", {})
-                        message = choice.get("message", {})
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta")
+                        if not isinstance(delta, dict):
+                            # 结束帧可能出现 "delta": [] 这类非法形态，兜底成空 dict。
+                            delta = {}
+                        message = choice.get("message")
+                        if not isinstance(message, dict):
+                            message = {}
                         content += delta.get("content") or ""
                         thinking += (
                             delta.get("reasoning_content", "")
@@ -1076,7 +1198,7 @@ class BaseProvider(ABC):
 
     @staticmethod
     def parse_sse_usage(event_str: str) -> dict | None:
-        """从 SSE 事件中提取 usage（OpenAI 顶层或 Responses/Anthropic 嵌套）。"""
+        """从 SSE 事件中提取 usage（OpenAI 顶层 / Responses/Anthropic 嵌套 / SSE 注释行）。"""
         try:
             _, payload = parse_sse_event(event_str)
             if isinstance(payload, dict):
@@ -1089,6 +1211,26 @@ class BaseProvider(ABC):
                         return value["usage"]
         except (AttributeError, json.JSONDecodeError, ValueError):
             pass
+        # 兜底：部分上游（如 MiniMax）把真实 token 统计放在 SSE 注释行（": {...}"）里，
+        # 而 data: chunk 的 usage 恒为 null。仅当注释 JSON 带 token 字段时才当作 usage，
+        # 避免把 keep-alive / ping 之类普通注释误判成 usage。
+        return BaseProvider._parse_sse_comment_usage(event_str)
+
+    @staticmethod
+    def _parse_sse_comment_usage(event_str: str) -> dict | None:
+        if not isinstance(event_str, str):
+            return None
+        token_keys = (
+            "input_tokens", "output_tokens",
+            "prompt_tokens", "completion_tokens", "total_tokens",
+        )
+        for line in event_str.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(":"):
+                continue
+            parsed = parse_sse_data_value(stripped[1:].strip())
+            if isinstance(parsed, dict) and any(k in parsed for k in token_keys):
+                return parsed
         return None
 
     @staticmethod

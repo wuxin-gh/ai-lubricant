@@ -59,7 +59,7 @@ def _async_return(value):
 
 
 def test_tts_endpoint_requires_model(monkeypatch):
-    monkeypatch.setattr(main, "_extract_api_key", lambda request, authorization: _async_return("k"))
+    monkeypatch.setattr(main, "_extract_api_key", lambda *args, **kwargs: _async_return("k"))
     monkeypatch.setattr(main, "_prepare_client_request_body", lambda body, api_key, headers, path: _async_return((body, "openai")))
     with pytest.raises(HTTPException) as exc:
         asyncio.run(main._tts_endpoint(_FakeRequest({"input": "hello"}), "Bearer k"))
@@ -68,7 +68,7 @@ def test_tts_endpoint_requires_model(monkeypatch):
 
 
 def test_tts_endpoint_requires_input(monkeypatch):
-    monkeypatch.setattr(main, "_extract_api_key", lambda request, authorization: _async_return("k"))
+    monkeypatch.setattr(main, "_extract_api_key", lambda *args, **kwargs: _async_return("k"))
     monkeypatch.setattr(main, "_prepare_client_request_body", lambda body, api_key, headers, path: _async_return((body, "openai")))
     with pytest.raises(HTTPException) as exc:
         asyncio.run(main._tts_endpoint(_FakeRequest({"model": "m"}), "Bearer k"))
@@ -84,12 +84,11 @@ def test_tts_generation_forwards_parameters_and_releases(monkeypatch):
         assert kwargs["operation"] == "tts_generation"
         return provider, "fake", account
 
-    monkeypatch.setattr(main, "_extract_api_key", lambda request, authorization: _async_return("k"))
+    monkeypatch.setattr(main, "_extract_api_key", lambda *args, **kwargs: _async_return("k"))
     monkeypatch.setattr(main, "_prepare_client_request_body", lambda body, api_key, headers, path: _async_return((body, "openai")))
     monkeypatch.setattr(main, "_acquire_api_key_limit", lambda request, api_key: _async_return(None))
     monkeypatch.setattr(main, "_release_api_key_limit", lambda request: _async_return(None))
     monkeypatch.setattr(main, "_api_key_name", lambda api_key: _async_return("key"))
-    monkeypatch.setattr(main.config.Config, "resolve_model_route", lambda model, api_key, api_key_name: _async_return(None))
     monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: 0)
     monkeypatch.setattr(ModelClientPool, "get_model_providers", lambda model: ["fake"])
     monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)

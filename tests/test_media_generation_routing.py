@@ -70,8 +70,8 @@ def test_pick_operation_compatible_route_skips_default_chat_route(monkeypatch):
     })
 
     routes = [
-        {"id": "default", "model": "gpt-image-2", "provider": "chat", "use_all_api_keys": True},
-        {"id": "image", "model": "gpt-image-2", "provider": "image", "use_all_api_keys": True},
+        {"id": "default", "model": "gpt-image-2", "provider": "chat"},
+        {"id": "image", "model": "gpt-image-2", "provider": "image"},
     ]
 
     route, diagnostics = asyncio.run(ModelClientPool.pick_operation_compatible_route("gpt-image-2", routes, "image_generation"))

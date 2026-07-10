@@ -17,10 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 import config
 import model_metadata
+from channel import chat_protocols_from_legacy, _LEGACY_CHAT_KEYS
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, ZenmuxProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, HhhlProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider, AtomcodeProvider, CodeBuddyProvider, CodeBuddyProvider, CodeBuddyProvider
+from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider, AtomcodeProvider, CodeBuddyProvider, CodeBuddyProvider, CodeBuddyProvider
 from providers.cloudflare import CloudflareProvider
-from providers.base import IncompleteStreamError, EmptyNonStreamResponseError
+from providers.base import IncompleteStreamError, EmptyNonStreamResponseError, normalize_upstream_error_message
 from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
@@ -131,13 +132,10 @@ async def lifespan(_app: FastAPI):
     ModelClientPool.register_provider("xiaomi", XiaomiProvider)
     ModelClientPool.register_provider("eaichat", EaiChatProvider)
     ModelClientPool.register_provider("jiekou", JiekouProvider)
-    ModelClientPool.register_provider("zenmux", ZenmuxProvider)
     ModelClientPool.register_provider("puter", PuterProvider)
     ModelClientPool.register_provider("gemini", GeminiProvider)
     ModelClientPool.register_provider("tabbit", TabbitProvider)
     ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
-    ModelClientPool.register_provider("hhhl", HhhlProvider)
-    ModelClientPool.register_provider("cloudflare", CloudflareProvider)
     ModelClientPool.register_provider("edgeone-ai", EdgeOneAIProvider)
     ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
     ModelClientPool.register_provider("copilot", CopilotProvider)
@@ -148,19 +146,42 @@ async def lifespan(_app: FastAPI):
 
     provider_configs = await config.Config.get_providers()
 
+    # 一次性迁移：旧渠道只有顶层 protocol/chat_path 而无 chat_protocols 时，合成一条协议行写回 DB。
+    # 迁移后单一事实来源统一为 chat_protocols；顶层旧字段被移除。
+    for provider_name, provider_config in list(provider_configs.items()):
+        if not isinstance(provider_config, dict):
+            continue
+        existing = provider_config.get("chat_protocols")
+        has_rows = isinstance(existing, list) and any(isinstance(x, dict) for x in existing)
+        has_legacy = any(k in provider_config for k in _LEGACY_CHAT_KEYS)
+        if has_rows and not has_legacy:
+            continue
+        rows = chat_protocols_from_legacy(provider_config)
+        migrated = dict(provider_config)
+        if rows:
+            migrated["chat_protocols"] = rows
+        for legacy_key in _LEGACY_CHAT_KEYS:
+            migrated.pop(legacy_key, None)
+        if migrated == provider_config:
+            continue
+        provider_configs[provider_name] = migrated
+        try:
+            await config.CONFIG_STORE.write_provider_async(provider_name, migrated)
+            logger.info(f"渠道 {provider_name} 已迁移顶层协议字段到 chat_protocols")
+        except Exception as exc:
+            logger.warning(f"渠道 {provider_name} 协议字段迁移写回失败: {exc}")
+
     # 注册自定义渠道 / 基于内置模板创建的派生渠道（排除已内置的固定名称）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "zenmux", "puter", "gemini", "tabbit", "kimi-ai", "hhhl", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "atomcode", "qoder", "codebuddy"}
+    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "puter", "gemini", "tabbit", "kimi-ai", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "atomcode", "qoder", "codebuddy"}
     BUILTIN_PROVIDER_CLASSES = {
         "qwen": QwenProvider,
         "xiaomi": XiaomiProvider,
         "eaichat": EaiChatProvider,
         "jiekou": JiekouProvider,
-        "zenmux": ZenmuxProvider,
         "puter": PuterProvider,
         "gemini": GeminiProvider,
         "tabbit": TabbitProvider,
         "kimi-ai": KimiAiProvider,
-        "hhhl": HhhlProvider,
         "cloudflare": CloudflareProvider,
         "edgeone-ai": EdgeOneAIProvider,
         "mimocode-free": MimoCodeFreeProvider,
@@ -181,11 +202,10 @@ async def lifespan(_app: FastAPI):
         if provider_config.get("type") == "custom" or provider_config.get("custom_channel"):
             ModelClientPool.register_provider(provider_name, CustomProvider)
 
-    # 添加账号
+    # 添加账号：渠道禁用只影响发送消息路由，不影响账号加载/认证/初始化/测试/模型同步。
     for provider_name, provider_config in provider_configs.items():
-        if provider_config.get("enabled", True):
-            accounts = provider_config.get("accounts", [])
-            await ModelClientPool.add_accounts(provider_name, accounts)
+        accounts = provider_config.get("accounts", [])
+        await ModelClientPool.add_accounts(provider_name, accounts)
 
     # 初始化账号与模型管理器
     asyncio.create_task(
@@ -216,14 +236,24 @@ async def lifespan(_app: FastAPI):
 
     yield
 
-    # 清理
-    await stop_mcp_runtime_supervisor()
-    await stop_auth_scanner()
-    await stop_atomcode_daily_refresh()
-    await AgentTaskRunner.stop()
-    await RelayTaskScheduler.stop()
-    ModelClientPool.stop()
-    await PostgresClient.close()
+    # 清理：每步独立超时 + 日志。任何一步卡住（例如 asyncpg pool.close 等待
+    # 未释放的连接、provider.close 长连接收尾）都不会让 Ctrl+C 无声挂死——
+    # 超时后记录告警并继续下一步，保证进程一定能退出。
+    async def _shutdown_step(name: str, coro, timeout: float = 5.0):
+        try:
+            await asyncio.wait_for(coro, timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"[shutdown] {name} 超时 {timeout}s，跳过继续关闭")
+        except Exception as e:
+            logger.warning(f"[shutdown] {name} 失败: {e}")
+
+    await _shutdown_step("mcp_runtime_supervisor", stop_mcp_runtime_supervisor())
+    await _shutdown_step("auth_scanner", stop_auth_scanner())
+    await _shutdown_step("atomcode_daily_refresh", stop_atomcode_daily_refresh())
+    await _shutdown_step("agent_task_runner", AgentTaskRunner.stop())
+    await _shutdown_step("relay_task_scheduler", RelayTaskScheduler.stop())
+    await _shutdown_step("model_client_pool", ModelClientPool.stop())
+    await _shutdown_step("postgres", PostgresClient.close())
     logger.info("服务关闭")
 
 
@@ -311,7 +341,7 @@ async def _release_api_key_limit(request: Request) -> None:
 
 
 def _openai_error(message: str, error_type: str = "invalid_request_error", code: str | None = None, param: str | None = None) -> dict:
-    error = {"message": message, "type": error_type, "code": code}
+    error = {"message": normalize_upstream_error_message(message), "type": error_type, "code": code}
     if param is not None:
         error["param"] = param
     return {"error": error}
@@ -321,12 +351,12 @@ def _error_message_from_detail(detail) -> str:
     if isinstance(detail, dict):
         error = detail.get("error")
         if isinstance(error, dict) and error.get("message"):
-            return str(error.get("message"))
+            return normalize_upstream_error_message(str(error.get("message")))
         if detail.get("message"):
-            return str(detail.get("message"))
+            return normalize_upstream_error_message(str(detail.get("message")))
     if isinstance(detail, str):
-        return detail
-    return str(detail)
+        return normalize_upstream_error_message(detail)
+    return normalize_upstream_error_message(str(detail))
 
 
 def _openai_error_type_for_status(status_code: int) -> str:
@@ -361,7 +391,12 @@ def _anthropic_error_type_for_status(status_code: int) -> str:
 async def openai_http_exception_handler(request: Request, exc: HTTPException):
     detail = exc.detail
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
-        return JSONResponse(detail, status_code=exc.status_code, headers=exc.headers)
+        normalized_detail = dict(detail)
+        normalized_error = dict(normalized_detail["error"])
+        if normalized_error.get("message") is not None:
+            normalized_error["message"] = normalize_upstream_error_message(str(normalized_error.get("message")))
+        normalized_detail["error"] = normalized_error
+        return JSONResponse(normalized_detail, status_code=exc.status_code, headers=exc.headers)
     message = _error_message_from_detail(detail)
     extra = {}
     if isinstance(exc, NoAvailableAccountError):
@@ -569,10 +604,10 @@ async def _validate_chat_request(body: dict, api_key: str | None = None):
         logger.warning("缺少 messages 参数")
         raise HTTPException(status_code=400, detail="缺少 messages 参数")
 
-    api_key_name = await _api_key_name(api_key)
+    # 访问控制按请求名（组主名/别名/真实模型名）匹配 API Key 的模型白/黑名单。
+    if not await config.Config.api_key_allows_model(api_key, model):
+        raise HTTPException(status_code=403, detail=f"API Key 无权使用模型 '{model}'")
     if await config.Config.is_model_group(model):
-        if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
-            raise HTTPException(status_code=403, detail=f"API Key 无权使用模型组 '{model}'")
         if not await model_metadata.has_explicit_metadata(model):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
         if not await ModelClientPool.get_model_group_available_members(model):
@@ -906,6 +941,7 @@ def _build_channel_attempt_log(
         "request_body": request_body,
         "router_request_body": route_info.get("router_request_body"),
         "router_request_headers": route_info.get("router_request_headers"),
+        "router_request_path": route_info.get("router_request_path"),
         "router_response_body": route_info.get("router_response_body"),
         "response_body": response_body,
         "request_headers": request_headers,
@@ -1147,11 +1183,16 @@ def _thinking_config_mode(thinking: dict) -> str:
 
 
 def _inject_thinking_for_protocol(body: dict, mode: str, max_thinking_tokens: int, protocol: str) -> dict:
-    """按协议注入 thinking/reasoning 标准参数（不注入任何非标准参数）"""
+    """按协议注入 thinking/reasoning 标准参数（不注入任何非标准参数）。
+
+    "关闭思考"（mode=none）的语义：省略对应参数，不显式下发 none
+    （与 _convert_thinking_for_protocol 保持一致）。anthropic 用 {type:disabled}
+    表达关闭（这是 anthropic 协议的标准关闭表示）。
+    """
     body = dict(body)
     if protocol == "openai":
         if mode == "none":
-            body["reasoning_effort"] = "none"
+            body.pop("reasoning_effort", None)
         elif mode == "auto":
             body["reasoning_effort"] = "medium"
         elif mode == "thinking":
@@ -1163,7 +1204,7 @@ def _inject_thinking_for_protocol(body: dict, mode: str, max_thinking_tokens: in
             body["thinking"] = {"type": "enabled", "budget_tokens": max_thinking_tokens}
     elif protocol == "responses":
         if mode == "none":
-            body["reasoning"] = {"effort": "none"}
+            body.pop("reasoning", None)
         elif mode == "auto":
             body["reasoning"] = {"effort": "medium", "max_tokens": max_thinking_tokens}
         elif mode == "thinking":
@@ -1282,7 +1323,7 @@ def _stream_response_headers() -> dict:
 
 
 def _openai_stream_error_chunk(message: str, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", status_code: int = 429) -> str:
-    payload = {"error": {"message": message, "type": error_type, "code": code, "status_code": status_code}}
+    payload = {"error": {"message": normalize_upstream_error_message(message) or message, "type": error_type, "code": code, "status_code": status_code}}
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
@@ -1426,17 +1467,29 @@ def _response_has_content(data: dict) -> bool:
     return False
 
 
-def _validate_upstream_usage_payload(payload, stream: bool = False) -> None:
+def _validate_upstream_usage_payload(payload, stream: bool = False, had_content: bool = False) -> None:
+    payload_has_content = had_content
+    zero_usage_payloads: list[dict] = []
     for data in _stream_payloads(payload):
+        if _response_has_content(data):
+            payload_has_content = True
         usage = _extract_usage_payload(data)
         if usage is None or not _usage_has_zero_completion(usage):
             continue
-        if _response_has_content(data):
-            for key in ("usage",):
-                if key in data:
-                    del data[key]
-            continue
-        _raise_zero_completion_usage(stream)
+        zero_usage_payloads.append(data)
+
+    if not zero_usage_payloads:
+        return
+
+    # 有真实内容时，零 completion usage 只是不可靠的上游统计，不能判失败。
+    # 删除顶层 usage，后续 _usage(..., estimate=True) / 流式估算会按内容兜底。
+    if payload_has_content:
+        for data in zero_usage_payloads:
+            if "usage" in data:
+                del data["usage"]
+        return
+
+    _raise_zero_completion_usage(stream)
 
 
 def _chunk_has_stream_content(chunk) -> bool:
@@ -1673,6 +1726,31 @@ async def list_models():
     return await ModelClientPool.get_models_response()
 
 
+# "关闭思考"的等价 effort 取值（跨协议均视为 disabled）
+_DISABLED_EFFORTS = ("minimal", "none")
+
+
+def _normalize_openai_effort(effort: str) -> str:
+    """把 Anthropic output_config.effort 值域对齐到 OpenAI reasoning_effort 值域。
+
+    OpenAI 接受 none/low/medium/high/xhigh；Anthropic 用 low/medium/high/max。
+    仅 max↔xhigh 需要互映，其余原样透传。
+    """
+    if effort == "max":
+        return "xhigh"
+    return effort
+
+
+def _normalize_anthropic_effort(effort: str) -> str:
+    """把 OpenAI reasoning_effort 值域对齐到 Anthropic output_config.effort 值域。
+
+    xhigh↔max 互映，其余原样透传。
+    """
+    if effort == "xhigh":
+        return "max"
+    return effort
+
+
 def _convert_thinking_for_protocol(
     source_params: dict,
     source_protocol: str,
@@ -1680,53 +1758,80 @@ def _convert_thinking_for_protocol(
 ) -> dict:
     """跨协议 thinking 参数转换。
 
-    提取源协议的 thinking 语义，映射到目标协议标准字段。
-    仅返回目标协议有对应字段的格式。
+    提取源协议的 thinking 语义（是否开启 / effort 强度 / 思考预算），
+    映射到目标协议标准字段。仅返回目标协议有对应字段的格式。
+
+    约定（见记忆 feedback_protocol_passthrough / 用户确认）：
+    - "关闭思考"一律通过"省略参数"表达，不再向 OpenAI 发 reasoning_effort:none。
+    - Anthropic 的 thinking.type=="adaptive" 表示自适应思考（开启），
+      不能当作关闭；其思考强度由 output_config.effort 决定。
+    - effort 值域对齐：OpenAI 的 xhigh ↔ Anthropic 的 max，其余原样。
     """
-    effort = None
+    effort = None            # 目标为 openai 时使用（openai 值域）
+    anthropic_effort = None  # 目标为 anthropic 时使用（anthropic 值域）
     budget = 1024
     enabled = True
 
     if source_protocol == "openai":
-        effort = source_params.get("reasoning_effort")
-        if effort:
-            enabled = effort not in ("minimal", "none")
+        raw_effort = source_params.get("reasoning_effort")
+        if raw_effort:
+            enabled = raw_effort not in _DISABLED_EFFORTS
+            effort = raw_effort
+            anthropic_effort = _normalize_anthropic_effort(raw_effort)
         else:
             # 用户用 thinking 对象传递（OpenAI 不标准但用户可能传）
             thinking_obj = source_params.get("thinking")
             if isinstance(thinking_obj, dict):
-                enabled = thinking_obj.get("type") == "enabled"
+                enabled = thinking_obj.get("type") in ("enabled", "adaptive")
                 budget = thinking_obj.get("budget_tokens", 1024)
                 effort = "high" if enabled else "none"
+                anthropic_effort = effort
     elif source_protocol == "anthropic":
         thinking_obj = source_params.get("thinking")
         if isinstance(thinking_obj, dict):
-            enabled = thinking_obj.get("type") == "enabled"
+            # enabled=显式开启并给预算；adaptive=自适应开启（由模型/effort 决定深度）
+            t_type = thinking_obj.get("type")
+            enabled = t_type in ("enabled", "adaptive")
             budget = thinking_obj.get("budget_tokens", 1024)
-            effort = "high" if enabled else "none"
+            # 思考强度取自 output_config.effort（GA 参数，位于顶层 output_config 内）
+            output_config = source_params.get("output_config")
+            cfg_effort = output_config.get("effort") if isinstance(output_config, dict) else None
+            if enabled:
+                anthropic_effort = cfg_effort or "high"
+                effort = _normalize_openai_effort(anthropic_effort)
+            else:
+                effort = "none"
+                anthropic_effort = "none"
     elif source_protocol == "responses":
         reasoning_obj = source_params.get("reasoning")
         if isinstance(reasoning_obj, dict):
-            effort = reasoning_obj.get("effort", "medium")
+            raw_effort = reasoning_obj.get("effort", "medium")
             budget = reasoning_obj.get("max_tokens", 1024)
-            enabled = effort not in ("minimal", "none") if effort else True
+            enabled = raw_effort not in _DISABLED_EFFORTS if raw_effort else True
+            effort = raw_effort
+            anthropic_effort = _normalize_anthropic_effort(raw_effort) if raw_effort else None
 
     if effort is None:
         return {}
 
+    disabled = not enabled or effort in _DISABLED_EFFORTS
+
     result = {}
     if target_protocol == "openai":
-        result["reasoning_effort"] = "none" if not enabled or effort in ("minimal", "none") else effort
+        # 关闭思考 → 省略参数（不发 reasoning_effort），开启 → 发规范化后的 effort
+        if not disabled:
+            result["reasoning_effort"] = _normalize_openai_effort(effort)
     elif target_protocol == "anthropic":
-        if not enabled or effort in ("minimal", "none"):
+        if disabled:
             result["thinking"] = {"type": "disabled"}
         else:
             result["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if anthropic_effort and anthropic_effort not in _DISABLED_EFFORTS:
+                result["output_config"] = {"effort": anthropic_effort}
     elif target_protocol == "responses":
-        if not enabled or effort in ("minimal", "none"):
-            result["reasoning"] = {"effort": "none"}
-        else:
-            result["reasoning"] = {"effort": effort, "max_tokens": budget}
+        # 关闭思考 → 省略 reasoning，开启 → 发规范化后的 effort
+        if not disabled:
+            result["reasoning"] = {"effort": _normalize_openai_effort(effort), "max_tokens": budget}
     # Gemini: 丢弃
     return result
 
@@ -1762,7 +1867,7 @@ def _build_protocol_kwargs(body: dict, target_protocol: str, source_protocol: st
             "parallel_tool_calls", "store", "include",
             "truncation", "previous_response_id", "user", "stream_options",
             "metadata", "service_tier", "container", "context_management", "mcp_servers",
-            "prompt_cache_key", "client_metadata",
+            "prompt_cache_key", "client_metadata", "input",
             "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
         ):
             val = body.get(key)
@@ -1819,13 +1924,16 @@ def _post_process_anthropic_kwargs(kwargs: dict, body: dict) -> dict:
 
     - 将 Qwen 风格 thinking 参数转为 OpenAI 标准 reasoning_effort
     - 删除非标准 thinking 参数
+
+    注意：思考强度以 _convert_thinking_for_protocol 的结果为准（它已读取
+    anthropic 的 output_config.effort）。这里的 Qwen 风格映射仅作兜底，
+    不覆盖已算好的 reasoning_effort，避免 output_config.effort 被拉平成 high。
+    关闭思考一律省略 reasoning_effort，不发 none。
     """
     if kwargs.get("thinking_enabled") is True or kwargs.get("thinking_mode"):
         thinking_mode = kwargs.get("thinking_mode", "Fast")
-        if kwargs.get("thinking_enabled") is True:
+        if "reasoning_effort" not in kwargs and kwargs.get("thinking_enabled") is True:
             kwargs["reasoning_effort"] = "medium" if thinking_mode == "Auto" else "high"
-        elif kwargs.get("thinking_enabled") is False:
-            kwargs["reasoning_effort"] = "none"
         for key in ("thinking_enabled", "thinking_mode", "auto_thinking", "thinking_budget", "thinking_format", "auto_search", "research_mode"):
             kwargs.pop(key, None)
     if body.get("stream") is True and "stream_options" not in kwargs and body.get("stream_options") is None:
@@ -1840,27 +1948,18 @@ def _responses_access_error(message: str, status_code: int, code: str) -> HTTPEx
     )
 
 
-async def _has_configured_model_route(model: str) -> bool:
-    routes = await _maybe_await(config.Config.get_model_routes())
-    return any(
-        isinstance(route, dict) and route.get("enabled", True) and route.get("model") == model
-        for route in routes
-    )
-
-
 async def _raise_responses_route_error(model: str, api_key: str | None, api_key_name: str | None, reason: str) -> None:
     is_group = await config.Config.is_model_group(model)
-    has_configured_route = await _has_configured_model_route(model)
     has_runtime_route = bool(ModelClientPool.get_model_routes(model))
     has_info = bool(ModelClientPool.get_model_info(model))
     has_metadata = await model_metadata.has_explicit_metadata(model)
     if config.Config.system_debug_enabled():
         logger.warning(
             f"[/v1/responses] route error: model={model}, "
-            f"reason={reason}, is_group={is_group}, has_configured_route={has_configured_route}, "
+            f"reason={reason}, is_group={is_group}, "
             f"has_runtime_route={has_runtime_route}, has_info={has_info}, has_metadata={has_metadata}"
         )
-    if not is_group and not has_configured_route and not has_runtime_route and not has_info and not has_metadata:
+    if not is_group and not has_runtime_route and not has_info and not has_metadata:
         raise _responses_access_error(f"The model '{model}' does not exist.", 404, "model_not_found")
     raise _responses_access_error(f"You do not have access to model '{model}'.", 403, "model_access_denied")
 
@@ -1873,16 +1972,16 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
         raise HTTPException(status_code=400, detail="缺少 input 参数")
     if api_key:
         api_key_name = await _api_key_name(api_key)
+        if not await config.Config.api_key_allows_model(api_key, model):
+            await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model")
         if await config.Config.is_model_group(model):
-            if not await config.Config.model_group_allows_api_key(model, api_key, api_key_name):
-                await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model_group")
             if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
             if not await ModelClientPool.get_model_group_available_members(model):
                 raise HTTPException(status_code=429, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
         else:
-            if not await config.Config.resolve_model_route(model, api_key, api_key_name):
-                await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model")
+            if not ModelClientPool.get_model_routes(model):
+                await _raise_responses_route_error(model, api_key, api_key_name, "model_not_found")
             if not await model_metadata.has_explicit_metadata(model):
                 raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
@@ -1946,6 +2045,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     kwargs["client_request_path"] = request.url.path
     kwargs["client_type"] = client_type
     kwargs["client_request_body"] = body
+    kwargs["request_protocol"] = "openai"
     start_time = time.time()
     api_key_name = await _api_key_name(api_key)
     stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=api_key_name, **kwargs)
@@ -2193,16 +2293,14 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     传入 ``"chat_anthropic"``，由 BaseProvider.chat_anthropic 决定同协议直通或跨协议转换。
     `model` 既可指向单一模型也可指向模型组（向后兼容，由 _chat_with_retry 编排）。
     """
-    route = await config.Config.resolve_model_route(model, api_key, api_key_name)
-    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
-    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    route = None
     model_providers = ModelClientPool.get_model_providers(model)
     if not model_providers and await config.Config.is_model_group(model):
         for group_model in await config.Config.get_model_group_models(model):
             model_providers = ModelClientPool.get_model_providers(group_model)
             if model_providers:
                 break
-    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
     total_attempts = max_retries + 1
     tried_accounts = []
@@ -2216,6 +2314,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     client_type = kwargs.pop("client_type", "unknown")
     session_id = kwargs.pop("session_id", None) or kwargs.pop("client_session_id", None)
     client_request_body = kwargs.pop("client_request_body", None)
+    request_protocol = kwargs.pop("request_protocol", None)
     parent_log_id = kwargs.pop("parent_log_id", None)
     first_attempt_log_id = parent_log_id
 
@@ -2233,7 +2332,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             first_attempt_log_task = None
         attempt_parent_log_id = first_attempt_log_id
         try:
-            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key, session_id=session_id)
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key, session_id=session_id, request_protocol=request_protocol)
             username = getattr(client, 'username', None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
             route_info.setdefault("provider", provider_name)
@@ -2265,6 +2364,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
 
             def router_request_body_callback(payload):
                 route_info["router_request_body"] = payload
+
+            def router_request_path_callback(path):
+                route_info["router_request_path"] = path
 
             def router_response_body_callback(payload):
                 _append_limited_router_response(route_info, payload)
@@ -2308,9 +2410,14 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_request_path_callback"] = router_request_path_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
             attempt_kwargs["client_type"] = client_type
+            # 渠道模型级客户端模拟：优先级高于渠道 client_preset（服务端配置无条件覆盖）。
+            _per_model_preset = route_info.get("client_preset")
+            if route_info.get("endpoint_config"):
+                attempt_kwargs["_endpoint_config"] = route_info.get("endpoint_config")
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
             chat_callable = getattr(client, chat_method)
             public_model_id = route_info.get("routed_model") or model
@@ -2351,6 +2458,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             attempt_kwargs["public_model_id"] = public_model_id
             accumulated_usage = {}
             stream_had_content = False
+            nonstream_had_content = False
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 raw_chunk = chunk
                 if stream:
@@ -2358,7 +2466,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     if not stream_had_content and _chunk_has_stream_content(raw_chunk):
                         stream_had_content = True
                 else:
-                    _validate_upstream_usage_payload(raw_chunk, stream=False)
+                    if not nonstream_had_content and _response_has_content(raw_chunk):
+                        nonstream_had_content = True
+                    _validate_upstream_usage_payload(raw_chunk, stream=False, had_content=nonstream_had_content)
                 upstream_model = _extract_response_model(raw_chunk)
                 if upstream_model:
                     route_info["upstream_returned_model"] = upstream_model
@@ -2385,7 +2495,14 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             if attempt_stream_summary is not None and attempt_usage_body is None:
                 attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)
             route_info["status"] = "success"
-            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
+            ModelClientPool.record_account_success(
+                provider_name,
+                username,
+                model,
+                session_id=session_id,
+                upstream_model_id=route_info.get("upstream_model_id"),
+                duration_ms=_duration_ms(attempt_start),
+            )
             last_route_info = dict(route_info)
             attempt_logged = True
             finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
@@ -2767,6 +2884,7 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     full_kwargs["client_request_path"] = request.url.path
     full_kwargs["client_type"] = client_type
     full_kwargs["client_request_body"] = body
+    full_kwargs["request_protocol"] = "responses"
     start_time = time.time()
     api_key_name = await _api_key_name(api_key)
     parent_log_id = await _log_request({
@@ -2912,6 +3030,10 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                         "response_body": {"stream": True, "response_id": captured_response_id},
                         "response_headers": _last_route_field(last_route_info, "response_headers"),
                         "upstream_status": _last_route_field(last_route_info, "upstream_status"),
+                        "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+                        "router_request_headers": _last_route_field(last_route_info, "router_request_headers"),
+                        "router_request_path": _last_route_field(last_route_info, "router_request_path"),
+                        "router_response_body": _last_route_field(last_route_info, "router_response_body"),
                         "error": error,
                         **usage_for_stats,
                     })
@@ -2991,6 +3113,10 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
             "response_body": usage_holder,
             "response_headers": _last_route_field(last_route_info, "response_headers"),
             "upstream_status": _last_route_field(last_route_info, "upstream_status"),
+            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
+            "router_request_headers": _last_route_field(last_route_info, "router_request_headers"),
+            "router_request_path": _last_route_field(last_route_info, "router_request_path"),
+            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
             **usage_for_stats,
         })
 
@@ -3076,6 +3202,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     full_kwargs["client_request_path"] = request.url.path
     full_kwargs["client_type"] = client_type
     full_kwargs["client_request_body"] = body
+    full_kwargs["request_protocol"] = "anthropic"
     start_time = time.time()
     # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
     # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
@@ -3129,9 +3256,10 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 logger.error(f"[anthropic_stream] error after {chunk_count} chunks: {type(e).__name__}: {e}")
                 logger.exception(e)
                 from message_utils import make_anthropic_sse_event
+                normalized_error_message = normalize_upstream_error_message(str(e))
                 error_event = make_anthropic_sse_event("error", {
                     "type": "error",
-                    "error": {"type": "api_error", "message": str(e)}
+                    "error": {"type": "api_error", "message": normalized_error_message}
                 })
                 yield error_event
             finally:
@@ -3381,19 +3509,9 @@ async def _media_generation_with_retry(
 ) -> dict:
     operation = "image_generation" if kind == "image" else "video_generation"
     method_name = "generate_image" if kind == "image" else "generate_video"
-    try:
-        routes = await config.Config.resolve_model_routes(model, api_key, api_key_name)
-    except Exception as e:
-        logger.warning(f"媒体生成读取模型路由失败，回退单线路解析: {e}")
-        legacy_route = await config.Config.resolve_model_route(model, api_key, api_key_name)
-        routes = [legacy_route] if legacy_route else []
-    route, route_diagnostics = await ModelClientPool.pick_operation_compatible_route(model, routes, operation)
-    if route_diagnostics:
-        logger.info(f"媒体生成路由筛选 model={model} operation={operation}: {' | '.join(route_diagnostics)}")
-    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
-    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    route = None
     model_providers = ModelClientPool.get_model_providers(model)
-    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
     total_attempts = max_retries + 1
     tried_accounts = []
@@ -3453,6 +3571,9 @@ async def _media_generation_with_retry(
             def router_request_body_callback(payload):
                 route_info["router_request_body"] = payload
 
+            def router_request_path_callback(path):
+                route_info["router_request_path"] = path
+
             def router_response_body_callback(payload):
                 _append_limited_router_response(route_info, payload)
 
@@ -3460,6 +3581,7 @@ async def _media_generation_with_retry(
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_request_path_callback"] = router_request_path_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["client_type"] = client_type
 
@@ -3619,19 +3741,9 @@ async def _tts_generation_with_retry(
     client_type: str,
 ) -> dict | bytes:
     operation = "tts_generation"
-    try:
-        routes = await config.Config.resolve_model_routes(model, api_key, api_key_name)
-    except Exception as e:
-        logger.warning(f"TTS 读取模型路由失败，回退单线路解析: {e}")
-        legacy_route = await config.Config.resolve_model_route(model, api_key, api_key_name)
-        routes = [legacy_route] if legacy_route else []
-    route, route_diagnostics = await ModelClientPool.pick_operation_compatible_route(model, routes, operation)
-    if route_diagnostics:
-        logger.info(f"TTS 路由筛选 model={model} operation={operation}: {' | '.join(route_diagnostics)}")
-    route_entries = route.get("entries") if route and isinstance(route.get("entries"), list) else []
-    route_provider = route_entries[0].get("provider") if route_entries and isinstance(route_entries[0], dict) else (route.get("provider") if route else None)
+    route = None
     model_providers = ModelClientPool.get_model_providers(model)
-    retry_provider = route_provider or (model_providers[0] if model_providers else model)
+    retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
     total_attempts = max_retries + 1
     tried_accounts = []
@@ -3691,6 +3803,9 @@ async def _tts_generation_with_retry(
             def router_request_body_callback(payload):
                 route_info["router_request_body"] = payload
 
+            def router_request_path_callback(path):
+                route_info["router_request_path"] = path
+
             def router_response_body_callback(payload):
                 _append_limited_router_response(route_info, payload)
 
@@ -3698,6 +3813,7 @@ async def _tts_generation_with_retry(
             attempt_kwargs["response_headers_callback"] = response_headers_callback
             attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
             attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_request_path_callback"] = router_request_path_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["client_type"] = client_type
 

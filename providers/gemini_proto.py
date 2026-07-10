@@ -139,7 +139,7 @@ def _tool_calls_to_parts(tool_calls: list[dict]) -> list[dict]:
 
 
 def _tool_message_to_part(msg: dict) -> dict:
-    name = msg.get("name") or msg.get("tool_call_id") or "tool"
+    name = msg.get("name") or "tool"
     content = msg.get("content", "")
     if isinstance(content, str):
         response = {"result": content}

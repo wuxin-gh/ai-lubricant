@@ -4,12 +4,17 @@ import pytest
 from fastapi import HTTPException
 
 from message_utils import (
+    anthropic_to_openai_messages,
     combine_messages,
     iter_sse_payloads,
+    normalize_responses_input,
     openai_messages_to_responses_payload,
     parse_sse_data_value,
+    responses_to_openai_messages,
+    sanitize_anthropic_request_body,
     sanitize_anthropic_tool_id,
     sanitize_anthropic_tool_ids_in_body,
+    coerce_anthropic_system,
 )
 from providers.base import BaseProvider, IncompleteStreamError
 from providers.custom import CustomProvider
@@ -266,6 +271,39 @@ def test_parse_sse_data_value_done_markers():
     assert parse_sse_data_value('{"key": "value"}') == {"key": "value"}
 
 
+def test_openai_reasoning_xhigh_maps_to_anthropic_output_config_max():
+    payload = _provider()._openai_request_to_anthropic({
+        "model": "claude-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "xhigh",
+    })
+
+    assert payload["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert payload["output_config"] == {"effort": "max"}
+
+
+def test_openai_reasoning_effort_maps_to_responses_reasoning():
+    payload = openai_messages_to_responses_payload(
+        "resp-test",
+        [{"role": "user", "content": "hi"}],
+        False,
+        {"reasoning_effort": "xhigh"},
+    )
+
+    assert payload["reasoning"] == {"effort": "xhigh"}
+
+
+def test_openai_reasoning_disabled_omits_responses_reasoning():
+    payload = openai_messages_to_responses_payload(
+        "resp-test",
+        [{"role": "user", "content": "hi"}],
+        False,
+        {"reasoning_effort": "none"},
+    )
+
+    assert "reasoning" not in payload
+
+
 # ===================== BaseProvider 不完整流检测 (Task 4) =====================
 
 
@@ -454,7 +492,7 @@ class _ConnThenChunksProvider(_FakeStreamProvider):
 
 
 class _NoConnProvider(_FakeStreamProvider):
-    """模拟 custom.py / hhhl.py 模式：不发连接 {}，直到有真实内容才 yield。"""
+    """模拟 custom.py 模式：不发连接 {}，直到有真实内容才 yield。"""
 
     async def _do_stream_chat(self, model_id, messages, **kwargs):
         for chunk in self._chunks:
@@ -550,7 +588,7 @@ def test_task8_done_string_empty_stream_no_role_leak():
 
 
 def test_task8_no_conn_marker_role_chunk_still_fires_on_first_content():
-    """场景3：custom.py / hhhl.py 模式（不发连接 {}，直到内容才 yield）。
+    """场景3：custom.py 模式（不发连接 {}，直到内容才 yield）。
 
     断言 role_chunk 仍在首个真实内容块上触发（行为不变）。
     """
@@ -639,3 +677,374 @@ def test_sanitize_anthropic_tool_ids_in_body_preserves_pairing():
     assert sanitized["messages"] is not raw_body["messages"]
     # 原始 body 未被突变
     assert raw_body["messages"][0]["content"][1]["id"] == "functions.todowrite:3"
+
+
+def test_anthropic_to_openai_messages_sanitizes_illegal_tool_ids():
+    """跨协议转换：Anthropic tool_use.id 含非法字符（冒号）时，转成 OpenAI
+    tool_calls[].id / tool_call_id 前被清洗，且 tool_use 与 tool_result 配对不断裂。
+
+    复现线上报错：客户端 /v1/messages 传入 id="WebSearch:0"（含 ':'），
+    经 openai 协议渠道出口透传给上游 Anthropic 兼容网关时被拒。
+    """
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "let me search"},
+                    {"type": "tool_use", "id": "WebSearch:0", "name": "WebSearch",
+                     "input": {"query": "hello"}},
+                    {"type": "tool_use", "id": "mcp__codegraph__codegraph_explore:1",
+                     "name": "mcp__codegraph__codegraph_explore", "input": {"query": "x"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "WebSearch:0", "content": "r0"},
+                    {"type": "tool_result",
+                     "tool_use_id": "mcp__codegraph__codegraph_explore:1", "content": "r1"},
+                ],
+            },
+        ],
+    }
+
+    messages, _kwargs = anthropic_to_openai_messages(body)
+
+    import re
+    pattern = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    tool_call_ids = [tc["id"] for tc in assistant_msg["tool_calls"]]
+    assert tool_call_ids == ["WebSearch_0", "mcp__codegraph__codegraph_explore_1"]
+    for tid in tool_call_ids:
+        assert pattern.match(tid), f"tool_call id {tid!r} 仍含非法字符"
+
+    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    tool_call_id_refs = [m["tool_call_id"] for m in tool_msgs]
+    # 配对不断裂：tool 消息引用的 id 与 assistant tool_calls 的 id 一致
+    assert tool_call_id_refs == tool_call_ids
+    for tid in tool_call_id_refs:
+        assert pattern.match(tid), f"tool_call_id {tid!r} 仍含非法字符"
+
+    # tool 消息回带原始工具名，且名字绝不等于（清洗后的）id
+    tool_names = [m.get("name") for m in tool_msgs]
+    assert tool_names == ["WebSearch", "mcp__codegraph__codegraph_explore"]
+    for name, tid in zip(tool_names, tool_call_id_refs):
+        assert name != tid, f"工具名 {name!r} 不应等于 tool_call_id"
+
+
+def test_anthropic_to_openai_messages_tool_result_carries_tool_name():
+    """Anthropic tool_result 不带 name，转成 OpenAI role=tool 时应从前面的
+    tool_use 回带原始工具名，避免下游 provider 用 tool_call_id 当函数名。
+
+    复现线上报错：`工具 call_a6ce550dae0949f48df56953 返回：...`
+    """
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_a", "name": "search",
+                     "input": {"q": "hi"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_a", "content": "ok"},
+                ],
+            },
+        ],
+    }
+
+    messages, _ = anthropic_to_openai_messages(body)
+    tool_msg = next(m for m in messages if m.get("role") == "tool")
+    assert tool_msg["name"] == "search"
+    assert tool_msg["tool_call_id"] == "call_a"
+    assert tool_msg["name"] != tool_msg["tool_call_id"]
+
+
+def test_anthropic_to_openai_messages_empty_tool_use_name_falls_back_to_tool():
+    """tool_use 缺 name 时，OpenAI function.name 兜底为 "tool"，不留空串。"""
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_a", "input": {"q": "hi"}},
+                ],
+            },
+        ],
+    }
+
+    messages, _ = anthropic_to_openai_messages(body)
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    assert assistant_msg["tool_calls"][0]["function"]["name"] == "tool"
+
+
+def test_anthropic_to_openai_messages_orphan_tool_result_no_id_as_name():
+    """无匹配 tool_use 的 orphan tool_result：不发明名字，也绝不把 id 当 name。"""
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_orphan", "content": "ok"},
+                ],
+            },
+        ],
+    }
+
+    messages, _ = anthropic_to_openai_messages(body)
+    tool_msg = next(m for m in messages if m.get("role") == "tool")
+    assert tool_msg.get("name") != tool_msg["tool_call_id"]
+    assert "name" not in tool_msg
+
+
+def test_responses_to_openai_messages_tool_result_carries_tool_name():
+    """Responses function_call_output 不带 name，转成 OpenAI role=tool 时应从
+    前面的 function_call 回带原始工具名。"""
+    messages, _ = responses_to_openai_messages({
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]
+    })
+
+    tool_msg = next(m for m in messages if m.get("role") == "tool")
+    assert tool_msg["name"] == "lookup"
+    assert tool_msg["tool_call_id"] == "c1"
+    assert tool_msg["name"] != tool_msg["tool_call_id"]
+
+
+def test_combine_messages_tool_no_name_uses_tool_not_id():
+    """combine_messages 对仅含 tool_call_id 的 role=tool 用 "tool" 兜底，
+    不再把 id 截断当名字（旧行为 tool_<id前缀>）。"""
+    combined = combine_messages([
+        {"role": "tool", "tool_call_id": "call_a6ce550dae0949f48df56953", "content": "ok"},
+    ])
+    assert 'name="tool"' in combined
+    assert "call_a6ce" not in combined
+
+
+# ==================== Anthropic thinking block sanitizer ====================
+
+
+def test_sanitize_anthropic_request_body_strips_empty_signature_thinking():
+    """空 signature 的 thinking block 无法被上游 Anthropic 校验通过，必须剔除。
+
+    复现线上报错：客户端回传历史 assistant 消息，thinking block 的 signature 为空字符串，
+    上游报 `data did not match any variant of untagged enum MessageContent`。
+    我们做 Claude Code 伪装，出口为 Anthropic Messages，必须把这类无效块清掉。
+    """
+    body = {
+        "model": "claude-opus-4-8",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "some reasoning", "signature": ""},
+                    {"type": "tool_use", "id": "toolu_bdrk_01ABC",
+                     "name": "mcp__codegraph__codegraph_explore", "input": {"query": "q"}},
+                ],
+            },
+        ],
+    }
+
+    sanitized = sanitize_anthropic_request_body(body)
+
+    content = sanitized["messages"][1]["content"]
+    # 空 signature 的 thinking block 被剔除
+    assert not any(b.get("type") == "thinking" for b in content), "空 signature thinking 未被剔除"
+    # tool_use block 保留
+    assert any(b.get("type") == "tool_use" for b in content), "tool_use 被误删"
+    # 原始 body 未被突变
+    assert body["messages"][1]["content"][0]["signature"] == ""
+
+
+def test_sanitize_anthropic_request_body_keeps_valid_signature_thinking():
+    """合法 signature 的 thinking block 必须原样保留。"""
+    body = {
+        "model": "claude-opus-4-8",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "real reasoning",
+                     "signature": "EuYBCk...validSig..."},
+                    {"type": "text", "text": "answer"},
+                ],
+            },
+        ],
+    }
+
+    sanitized = sanitize_anthropic_request_body(body)
+    content = sanitized["messages"][0]["content"]
+    thinking_blocks = [b for b in content if b.get("type") == "thinking"]
+    assert len(thinking_blocks) == 1
+    assert thinking_blocks[0]["signature"] == "EuYBCk...validSig..."
+
+
+def test_sanitize_anthropic_request_body_strips_missing_signature_thinking():
+    """signature 字段缺失的 thinking block 也要剔除。"""
+    body = {
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "no sig field"},
+                {"type": "text", "text": "ok"},
+            ]},
+        ],
+    }
+
+    sanitized = sanitize_anthropic_request_body(body)
+    content = sanitized["messages"][0]["content"]
+    assert not any(b.get("type") == "thinking" for b in content)
+    assert any(b.get("type") == "text" for b in content)
+
+
+# ==================== coerce_anthropic_system ====================
+
+
+def test_coerce_system_auto_and_empty_keep_original():
+    """auto / 空类型 / 空值均原样返回，不做任何转化。"""
+    arr = [{"type": "text", "text": "a"}]
+    assert coerce_anthropic_system("s", "auto") == "s"
+    assert coerce_anthropic_system(arr, "auto") is arr
+    assert coerce_anthropic_system("s", "") == "s"
+    assert coerce_anthropic_system(None, "str") is None
+    assert coerce_anthropic_system("", "array") == ""
+
+
+def test_coerce_system_to_str_merges_list_text_blocks():
+    system = [
+        {"type": "text", "text": "part1"},
+        {"type": "text", "text": "part2", "cache_control": {"type": "ephemeral"}},
+    ]
+    assert coerce_anthropic_system(system, "str") == "part1\n\npart2"
+    # 已是字符串则原样
+    assert coerce_anthropic_system("plain", "str") == "plain"
+
+
+def test_coerce_system_to_array_wraps_string_and_keeps_list():
+    assert coerce_anthropic_system("hello", "array") == [{"type": "text", "text": "hello"}]
+    # 已是列表原样保留 cache_control
+    system = [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]
+    assert coerce_anthropic_system(system, "array") is system
+
+
+def _anthropic_provider_with_system_type(system_type: str):
+    return CustomProvider(
+        "u",
+        "sk-test",
+        protocol="anthropic",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            {"id": "anthropic-chat", "protocol": "anthropic", "path": "/v1/messages",
+             "upstream_stream": True, "system_type": system_type},
+        ],
+    )
+
+
+def test_apply_system_type_str_merges_client_list_system():
+    """system_type=str：list system 合并为字符串（直通与跨协议共用同一出口逻辑）。"""
+    provider = _anthropic_provider_with_system_type("str")
+    endpoint = provider.get_chat_protocol_candidates("m", "anthropic")[0]
+    data = {"system": [{"type": "text", "text": "you are"}, {"type": "text", "text": "helpful"}]}
+    result = provider._apply_system_type(data, {"_endpoint_config": endpoint})
+    assert result["system"] == "you are\n\nhelpful"
+
+
+def test_apply_system_type_array_wraps_string_system():
+    """system_type=array：字符串 system 包成列表。"""
+    provider = _anthropic_provider_with_system_type("array")
+    endpoint = provider.get_chat_protocol_candidates("m", "anthropic")[0]
+    data = {"system": "be nice"}
+    result = provider._apply_system_type(data, {"_endpoint_config": endpoint})
+    assert result["system"] == [{"type": "text", "text": "be nice"}]
+
+
+def test_apply_system_type_auto_keeps_system_untouched():
+    """auto：保持原始 system 形态不变。"""
+    provider = _anthropic_provider_with_system_type("auto")
+    endpoint = provider.get_chat_protocol_candidates("m", "anthropic")[0]
+    data = {"system": [{"type": "text", "text": "sys"}]}
+    result = provider._apply_system_type(data, {"_endpoint_config": endpoint})
+    assert result["system"] == [{"type": "text", "text": "sys"}]
+
+
+def test_apply_system_type_end_to_end_str_via_build_payload():
+    """端到端：str 类型在跨协议构造出口把注入后的 system 收敛为字符串。"""
+    provider = _anthropic_provider_with_system_type("str")
+    endpoint = provider.get_chat_protocol_candidates("m", "anthropic")[0]
+    payload = provider._build_anthropic_payload(
+        "m",
+        [{"role": "system", "content": "be nice"}, {"role": "user", "content": "hi"}],
+        False,
+        _from_openai=True,
+        _endpoint_config=endpoint,
+    )
+    # 无论 preset 是否注入 marker，最终 system 必为字符串形态
+    assert isinstance(payload["system"], str)
+    assert "be nice" in payload["system"]
+
+
+# ==================== Responses call_id / tool fallback ====================
+
+
+def test_openai_messages_to_responses_payload_fills_tool_fields():
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "", "type": "function", "function": {"arguments": ""}}],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+
+    payload = openai_messages_to_responses_payload("gpt-5", messages, False, {})
+    function_call = next(item for item in payload["input"] if item.get("type") == "function_call")
+    output = next(item for item in payload["input"] if item.get("type") == "function_call_output")
+
+    assert function_call["call_id"].startswith("call_")
+    assert function_call["name"] == "tool"
+    assert function_call["arguments"] == "{}"
+    assert output["call_id"] == function_call["call_id"]
+
+
+def test_normalize_responses_input_fills_missing_call_id_name_arguments():
+    normalized = normalize_responses_input([
+        {"type": "function_call", "id": "fc_1", "name": "", "arguments": ""},
+        {"type": "function_call_output", "output": None},
+    ])
+
+    assert normalized[0]["call_id"] == "fc_1"
+    assert normalized[0]["name"] == "tool"
+    assert normalized[0]["arguments"] == "{}"
+    assert normalized[1]["call_id"].startswith("call_")
+    assert normalized[1]["output"] == ""
+
+
+def test_responses_to_openai_messages_pairs_missing_output_call_id():
+    messages, _ = responses_to_openai_messages({
+        "input": [
+            {"type": "function_call", "name": "", "arguments": ""},
+            {"type": "function_call_output", "output": "ok"},
+        ]
+    })
+
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    tool_msg = next(m for m in messages if m.get("role") == "tool")
+    assert assistant_msg["tool_calls"][0]["id"].startswith("call_")
+    assert assistant_msg["tool_calls"][0]["function"]["name"] == "tool"
+    assert assistant_msg["tool_calls"][0]["function"]["arguments"] == "{}"
+    assert tool_msg["tool_call_id"] == assistant_msg["tool_calls"][0]["id"]

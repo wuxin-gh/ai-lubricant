@@ -8,6 +8,7 @@ runtime.
 from __future__ import annotations
 
 import json
+import secrets
 from typing import Any
 
 
@@ -386,3 +387,299 @@ async def delete_service_env_var(service_id: int, key: str) -> bool:
             key,
         )
     return result.endswith("0") is False
+
+
+# ── MCP 用户体系 + 服务鉴权 ──
+
+_TOKEN_PREFIX = "mcpu_"
+
+
+def _gen_token() -> str:
+    """生成 MCP 用户 token；带前缀便于识别、日志中好认。"""
+    return _TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def _mask_token(token: str) -> str:
+    """token 脱敏：保留前缀 + 末 4 位，中间打码。"""
+    if not token:
+        return ""
+    tail = token[-4:] if len(token) > 4 else ""
+    return f"{_TOKEN_PREFIX}****{tail}"
+
+
+def _mcp_user_to_dict(row, *, mask_token: bool = True) -> dict:
+    d = dict(row)
+    for key in ("created_at", "updated_at"):
+        if d.get(key) is not None:
+            d[key] = d[key].isoformat()
+    raw = d.get("token") or ""
+    d["token"] = _mask_token(raw) if mask_token else raw
+    d["masked"] = mask_token
+    return d
+
+
+async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, name, token, enabled, description, created_at, updated_at FROM mcp_users ORDER BY id"
+        )
+    return [_mcp_user_to_dict(r, mask_token=mask_token) for r in rows]
+
+
+async def get_mcp_user(user_id: int, *, mask_token: bool = True) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, name, token, enabled, description, created_at, updated_at FROM mcp_users WHERE id=$1",
+            user_id,
+        )
+    return _mcp_user_to_dict(row, mask_token=mask_token) if row else None
+
+
+async def create_mcp_user(
+    name: str,
+    *,
+    token: str | None = None,
+    description: str = "",
+    enabled: bool = True,
+) -> dict:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    token = (token or "").strip() or _gen_token()
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO mcp_users(name, token, description, enabled)
+            VALUES($1, $2, $3, $4)
+            RETURNING id, name, token, enabled, description, created_at, updated_at
+            """,
+            name.strip(),
+            token,
+            description or "",
+            enabled,
+        )
+    # 创建后返回真实 token，方便管理员立刻复制。
+    return _mcp_user_to_dict(row, mask_token=False)
+
+
+async def update_mcp_user(
+    user_id: int,
+    *,
+    name: str | None = None,
+    token: str | None = None,
+    description: str | None = None,
+    enabled: bool | None = None,
+) -> dict | None:
+    """局部更新 MCP 用户。传入的字段才更新；token 传空串不覆盖（走 rotate 接口重置）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    sets: list[str] = []
+    params: list[Any] = []
+    idx = 1
+    if name is not None:
+        sets.append(f"name=${idx}"); params.append(name.strip()); idx += 1
+    if token:
+        sets.append(f"token=${idx}"); params.append(token.strip()); idx += 1
+    if description is not None:
+        sets.append(f"description=${idx}"); params.append(description); idx += 1
+    if enabled is not None:
+        sets.append(f"enabled=${idx}"); params.append(enabled); idx += 1
+    if not sets:
+        return await get_mcp_user(user_id, mask_token=False)
+    sets.append("updated_at=now()")
+    params.append(user_id)
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
+            "RETURNING id, name, token, enabled, description, created_at, updated_at",
+            *params,
+        )
+    return _mcp_user_to_dict(row, mask_token=False) if row else None
+
+
+async def rotate_mcp_user_token(user_id: int) -> dict | None:
+    """重新生成 token。返回含真实 token 的用户。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE mcp_users SET token=$2, updated_at=now() WHERE id=$1
+            RETURNING id, name, token, enabled, description, created_at, updated_at
+            """,
+            user_id,
+            _gen_token(),
+        )
+    return _mcp_user_to_dict(row, mask_token=False) if row else None
+
+
+async def delete_mcp_user(user_id: int) -> bool:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute("DELETE FROM mcp_users WHERE id=$1", user_id)
+    return result.endswith("0") is False
+
+
+async def list_service_users(service_id: int) -> list[int]:
+    """返回某服务已授权的 MCP 用户 id 列表。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id FROM mcp_service_users WHERE service_id=$1 ORDER BY user_id",
+            service_id,
+        )
+    return [r["user_id"] for r in rows]
+
+
+async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
+    """全量替换某服务的授权用户（事务内 DELETE + INSERT）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    unique_ids = list(dict.fromkeys(int(u) for u in user_ids))
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM mcp_service_users WHERE service_id=$1", service_id)
+            for uid in unique_ids:
+                await conn.execute(
+                    "INSERT INTO mcp_service_users(service_id, user_id) VALUES($1, $2) "
+                    "ON CONFLICT(service_id, user_id) DO NOTHING",
+                    service_id,
+                    uid,
+                )
+    return await list_service_users(service_id)
+
+
+async def set_service_auth_enabled(service_id: int, enabled: bool) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE mcp_services SET auth_enabled=$2, updated_at=now() WHERE id=$1 RETURNING *",
+            service_id,
+            enabled,
+        )
+    return service_row_to_dict(row) if row else None
+
+
+async def get_service_auth(service_id: int) -> dict:
+    """返回服务鉴权快照：{auth_enabled, allowed_tokens}。
+
+    allowed_tokens 只含 enabled=TRUE 的用户 token，供 runtime activate 时快照。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {"auth_enabled": False, "allowed_tokens": set()}
+    async with PostgresClient.pool.acquire() as conn:
+        enabled = await conn.fetchval(
+            "SELECT auth_enabled FROM mcp_services WHERE id=$1", service_id
+        )
+        rows = await conn.fetch(
+            """
+            SELECT u.token FROM mcp_service_users su
+            JOIN mcp_users u ON u.id = su.user_id
+            WHERE su.service_id=$1 AND u.enabled=TRUE
+            """,
+            service_id,
+        )
+    return {
+        "auth_enabled": bool(enabled),
+        "allowed_tokens": {r["token"] for r in rows},
+    }
+
+
+# ── CDP 会话分配：把 cdp-bridge 的浏览器会话分配给某 MCP 用户控制 ──
+
+async def list_session_grants(service_id: int) -> list[dict]:
+    """返回某服务的会话→用户分配列表：[{session_id, user_id}]。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT session_id, user_id FROM mcp_cdp_session_grants WHERE service_id=$1 ORDER BY session_id",
+            service_id,
+        )
+    return [{"session_id": r["session_id"], "user_id": r["user_id"]} for r in rows]
+
+
+async def set_session_grants(service_id: int, grants: list[dict], *, granted_by: str = "") -> list[dict]:
+    """全量替换某服务的会话分配。grants: [{session_id, user_id}]。
+
+    user_id 为空/None 的项视为撤销该会话分配（不写入）。事务内 DELETE + INSERT。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    # 去重：同一 session_id 只保留最后一次分配。
+    cleaned: dict[str, int] = {}
+    for g in grants or []:
+        sid = str(g.get("session_id") or "").strip()
+        uid = g.get("user_id")
+        if not sid or uid is None:
+            continue
+        cleaned[sid] = int(uid)
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM mcp_cdp_session_grants WHERE service_id=$1", service_id)
+            for sid, uid in cleaned.items():
+                await conn.execute(
+                    "INSERT INTO mcp_cdp_session_grants(service_id, session_id, user_id, granted_by) "
+                    "VALUES($1, $2, $3, $4) "
+                    "ON CONFLICT(service_id, session_id) DO UPDATE SET user_id=EXCLUDED.user_id, granted_by=EXCLUDED.granted_by, granted_at=now()",
+                    service_id,
+                    sid,
+                    uid,
+                    granted_by or "",
+                )
+    return await list_session_grants(service_id)
+
+
+async def get_session_grants_by_token(service_id: int) -> dict[str, set[str]]:
+    """返回 {user_token: {session_id, ...}} 快照，供 CDP driver 做会话访问过滤。
+
+    只含 enabled=TRUE 的用户。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {}
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT u.token AS token, g.session_id AS session_id
+            FROM mcp_cdp_session_grants g
+            JOIN mcp_users u ON u.id = g.user_id
+            WHERE g.service_id=$1 AND u.enabled=TRUE
+            """,
+            service_id,
+        )
+    out: dict[str, set[str]] = {}
+    for r in rows:
+        out.setdefault(r["token"], set()).add(r["session_id"])
+    return out

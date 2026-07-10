@@ -169,6 +169,7 @@ class QoderProvider(BaseProvider):
         headers = self._headers()
 
         await self.record_router_request_body(payload, kwargs)
+        await self.record_router_request_path(url, kwargs)
 
         full_content = ""
         try:
@@ -238,6 +239,7 @@ class QoderProvider(BaseProvider):
         completion_id = generate_completion_id()
 
         await self.record_router_request_body(payload, kwargs)
+        await self.record_router_request_path(url, kwargs)
 
         try:
             async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:

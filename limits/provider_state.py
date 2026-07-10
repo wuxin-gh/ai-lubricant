@@ -66,9 +66,13 @@ class ProviderLimitState:
         if not provider_name or not username:
             return
         try:
-            from limit_policy_store import get_effective_provider_policy_sync, match_freeze_rules
-            policy = get_effective_provider_policy_sync(provider_name)
-            matched = match_freeze_rules(policy.get("freeze_policy"), status_code=None, headers=headers)
+            channel = getattr(self.provider, "_channel", None)
+            if channel is not None and hasattr(channel, "match_freeze"):
+                matched = channel.match_freeze(status_code=None, headers=headers)
+            else:
+                from limit_policy_store import get_effective_provider_policy_sync, match_freeze_rules
+                policy = get_effective_provider_policy_sync(provider_name)
+                matched = match_freeze_rules(policy.get("freeze_policy"), status_code=None, headers=headers)
             if not matched:
                 return
         except Exception:
@@ -76,9 +80,29 @@ class ProviderLimitState:
         scope = matched["scope"]
         seconds = matched["seconds"]
         freeze_reason = f"freeze_policy:{matched['freeze_mode']}"
-        # 若是 model scope 但 model_id 缺失，降级为 account scope
+        # 若是 model scope 但 model_id 缺失，降级到更宽的 scope（account_model→account，channel_model→channel）
+        if scope == "channel_model" and not model_id:
+            scope = "channel"
         if scope == "account_model" and not model_id:
             scope = "account"
+
+        # 渠道级 scope 需要冻结整个渠道的所有账号，取账号池遍历。
+        if scope in ("channel", "channel_model"):
+            pool = None
+            try:
+                from rate_limiter import ModelClientPool
+                pool = ModelClientPool.get_provider_pool(provider_name)
+            except Exception:
+                pool = None
+            clients = getattr(pool, "clients", None) or []
+            if scope == "channel_model":
+                for client in clients:
+                    await RedisLimitBackend.set_account_model_cooldown(provider_name, client.username, model_id, seconds, freeze_reason)
+            else:
+                for client in clients:
+                    client.set_cooldown(seconds, freeze_reason)
+                    await RedisLimitBackend.set_account_cooldown(provider_name, client.username, seconds, freeze_reason)
+            return
         if scope == "account_model":
             await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
         else:

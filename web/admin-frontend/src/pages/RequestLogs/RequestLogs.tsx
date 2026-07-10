@@ -8,6 +8,7 @@ import {
   Descriptions,
   Input,
   Modal,
+  Pagination,
   Select,
   Space,
   Spin,
@@ -19,6 +20,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
+  ClearOutlined,
   CopyOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -1010,9 +1012,16 @@ function DetailModal({
         },
         {
           key: 'endpoint',
-          label: '请求路径',
+          label: '客户端请求路径',
           children: (
             <Typography.Text code>{detail.endpoint || '-'}</Typography.Text>
+          ),
+        },
+        {
+          key: 'router_path',
+          label: '渠道请求路径',
+          children: (
+            <Typography.Text code>{detail.router_request_path || '-'}</Typography.Text>
           ),
         },
         { key: 'api_key', label: 'API Key', children: detail.api_key_name || '-' },
@@ -1359,6 +1368,31 @@ export function RequestLogs() {
     setPage(1)
   }
 
+  // 重置筛选：清空所有筛选条件并恢复默认时间范围，立即重新查询
+  const handleReset = () => {
+    const now = dayjs()
+    const start = now.subtract(24, 'hour')
+    const end = now.add(2, 'hour')
+    setRange([start, end])
+    setProviderFilter('')
+    setModelFilter('')
+    setClientTypeFilter('')
+    setSessionIdFilter('')
+    setApiKeyFilter('')
+    setStatusFilter('')
+    setAppliedFilters({
+      start_time: start.unix(),
+      end_time: end.unix(),
+      provider_name: '',
+      model: '',
+      client_type: '',
+      session_id: '',
+      api_key_name: '',
+      status: '',
+    })
+    setPage(1)
+  }
+
   const total = data?.total ?? 0
   const rows = data?.rows ?? []
 
@@ -1367,7 +1401,7 @@ export function RequestLogs() {
     {
       title: 'ID',
       dataIndex: 'id',
-      width: 60,
+      width: 76,
       align: 'center',
       render: (id: number) => (
         <Typography.Text code type="secondary">
@@ -1378,7 +1412,7 @@ export function RequestLogs() {
     {
       title: '时间',
       dataIndex: 'time',
-      width: 150,
+      width: 138,
       align: 'center',
       render: (time: number) => new Date(time * 1000).toLocaleString(),
     },
@@ -1421,7 +1455,7 @@ export function RequestLogs() {
     {
       title: '渠道 / 账号',
       dataIndex: 'provider_name',
-      width: 105,
+      width: 122,
       align: 'center',
       render: (_: unknown, record: RequestLog) => {
         const providerId = record.provider_name || ''
@@ -1459,7 +1493,7 @@ export function RequestLogs() {
     {
       title: 'API Key',
       dataIndex: 'api_key_name',
-      width: 110,
+      width: 92,
       align: 'center',
       render: (name: string) => name || '-',
     },
@@ -1575,60 +1609,26 @@ export function RequestLogs() {
       },
     },
     {
-      title: '请求路径',
-      dataIndex: 'endpoint',
-      width: 120,
+      title: '父ID',
+      dataIndex: 'parent_log_id',
+      width: 100,
       align: 'center',
-      render: (_: unknown, record: RequestLog) => {
-        const requestPath = record.endpoint || record.request_id || '-'
-        return (
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-              alignItems: 'center',
-            }}
-          >
-            <Tooltip title={requestPath}>
-              <Typography.Text
-                code
-                type="secondary"
-                style={{
-                  fontSize: 11,
-                  maxWidth: 115,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  display: 'block',
-                }}
-              >
-                {requestPath}
-              </Typography.Text>
-            </Tooltip>
-            <Space size={4} wrap>
-              <Tooltip title={record.request_id || '-'}>
-                <Typography.Text
-                  code
-                  style={{
-                    fontSize: 11,
-                    maxWidth: 110,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    display: 'block',
-                  }}
-                >
-                  {record.request_id || '-'}
-                </Typography.Text>
-              </Tooltip>
-              {record.parent_log_id != null && (
-                <Tag color="processing">父 #{record.parent_log_id}</Tag>
-              )}
-            </Space>
-          </div>
-        )
-      },
+      render: (_: unknown, record: RequestLog) => (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 3,
+            alignItems: 'center',
+          }}
+        >
+          {record.parent_log_id != null ? (
+            <Tag color="processing">父 #{record.parent_log_id}</Tag>
+          ) : (
+            <Typography.Text type="secondary">-</Typography.Text>
+          )}
+        </div>
+      ),
     },
     {
       title: '结果',
@@ -1638,12 +1638,14 @@ export function RequestLogs() {
     },
     {
       title: '异常内容',
-      width: 196,
+      width: 140,
       align: 'center',
       render: (_: unknown, record: RequestLog) => {
         const errorText = formatLogError(record.error_preview)
         if (!errorText)
           return <Typography.Text type="secondary">-</Typography.Text>
+        const displayErrorText =
+          errorText.length > 30 ? `${errorText.slice(0, 30)}...` : errorText
         return (
           <Tooltip title={errorText}>
             <Typography.Text
@@ -1652,15 +1654,17 @@ export function RequestLogs() {
               }
               style={{
                 display: '-webkit-box',
-                WebkitLineClamp: 3,
+                WebkitLineClamp: 2,
                 WebkitBoxOrient: 'vertical',
                 overflow: 'hidden',
                 wordBreak: 'break-word',
-                whiteSpace: 'normal',
                 fontSize: 13,
+                lineHeight: '21px',
+                maxHeight: 42,
+                textAlign: 'center',
               }}
             >
-              {errorText}
+              {displayErrorText}
             </Typography.Text>
           </Tooltip>
         )
@@ -1682,9 +1686,10 @@ export function RequestLogs() {
     <AdminPage
       title="请求日志"
       description="查看所有 API 请求的详细记录和状态"
+      contentStyle={{ gap: 16 }}
     >
       {/* 筛选栏 */}
-      <Card size="small">
+      <Card size="small" style={{ flex: '0 0 auto' }}>
         <div
           style={{
             display: 'flex',
@@ -1873,6 +1878,14 @@ export function RequestLogs() {
           >
             查询
           </Button>
+
+          <Button
+            icon={<ClearOutlined />}
+            onClick={handleReset}
+            disabled={loading}
+          >
+            重置
+          </Button>
         </div>
       </Card>
 
@@ -1895,27 +1908,34 @@ export function RequestLogs() {
       )}
 
       {/* 数据表格 */}
-      <Table<RequestLog>
-        rowKey="id"
-        columns={columns}
-        dataSource={rows}
-        loading={loading}
-        scroll={{ x: 1600 }}
-        size="small"
-        pagination={{
-          current: page,
-          pageSize,
-          total,
-          showSizeChanger: true,
-          showTotal: (t) => `共 ${t} 条`,
-          pageSizeOptions: PAGE_SIZE_OPTIONS,
-          onChange: (p, ps) => {
-            setPage(p)
-            setPageSize(ps)
-          },
-        }}
-        locale={{ emptyText: loading ? '加载中...' : '暂无日志' }}
-      />
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+          <Table<RequestLog>
+            rowKey="id"
+            columns={columns}
+            dataSource={rows}
+            loading={loading}
+            scroll={{ x: 1600 }}
+            size="small"
+            pagination={false}
+            locale={{ emptyText: loading ? '加载中...' : '暂无日志' }}
+          />
+        </div>
+        <div style={{ flex: '0 0 auto', display: 'flex', justifyContent: 'flex-end', paddingTop: 12 }}>
+          <Pagination
+            current={page}
+            pageSize={pageSize}
+            total={total}
+            showSizeChanger
+            showTotal={(t) => `共 ${t} 条`}
+            pageSizeOptions={PAGE_SIZE_OPTIONS}
+            onChange={(p, ps) => {
+              setPage(p)
+              setPageSize(ps)
+            }}
+          />
+        </div>
+      </div>
 
       {/* 详情弹窗 */}
       {detailId !== null && (

@@ -76,11 +76,17 @@ class MCPRegistry:
             except Exception as e:  # 订阅者异常不能影响注册流程
                 logger.warning(f"[mcp-registry] subscriber error: {e}")
 
-    async def activate_custom(self, name: str, code: str, env: dict | None = None) -> LoadedPlugin:
+    async def activate_custom(self, name: str, code: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> LoadedPlugin:
         """加载 custom 插件源码并原子替换旧版本。失败抛 PluginLoadError，旧版本保留。"""
         async with self._lock:
             registrar = load_plugin_source(code, name, env=env)  # 失败在此抛出, 旧版未动
-            ctx = PluginContext(plugin_name=name, env=env or {})
+            ctx = PluginContext(
+                plugin_name=name,
+                env=env or {},
+                auth_enabled=auth_enabled,
+                allowed_tokens=set(allowed_tokens or set()),
+                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
+            )
             # 用 registrar 收集到的 ToolDef 构造 LoadedPlugin；namespace 保留以防 GC
             new_plugin = LoadedPlugin(
                 name=name,
@@ -93,11 +99,12 @@ class MCPRegistry:
             logger.info(f"[mcp-registry] activated custom plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
 
-    async def activate_builtin(self, name: str, env: dict | None = None) -> LoadedPlugin:
+    async def activate_builtin(self, name: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> LoadedPlugin:
         """加载内置插件（vendored in-tree）。失败抛 PluginLoadError，旧版本保留。
 
         与 activate_custom 不同：不走 exec，直接 import adapter 的 register(reg)。
-        env 仅用于 PluginContext 透传，cdp-bridge 当前不读取 env（端口/令牌走环境变量）。
+        env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register，adapter 据此
+        配置 driver（如 cdp-bridge 的 multi_user / allowed_tokens）。
         """
         global _BUILTIN_ADAPTERS
         if not _BUILTIN_ADAPTERS:
@@ -106,14 +113,26 @@ class MCPRegistry:
         if adapter is None:
             raise PluginLoadError(f"no built-in adapter registered for service '{name}'")
         async with self._lock:
-            registrar = PluginRegistrar(name, env=env or {})
+            registrar = PluginRegistrar(
+                name,
+                env=env or {},
+                auth_enabled=auth_enabled,
+                allowed_tokens=set(allowed_tokens or set()),
+                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
+            )
             try:
                 adapter.register(registrar)
             except Exception as e:
                 raise PluginLoadError(f"builtin '{name}' register() failed: {type(e).__name__}: {e}") from e
             if not registrar.tools:
                 raise PluginLoadError(f"builtin '{name}' did not register any tool")
-            ctx = PluginContext(plugin_name=name, env=env or {})
+            ctx = PluginContext(
+                plugin_name=name,
+                env=env or {},
+                auth_enabled=auth_enabled,
+                allowed_tokens=set(allowed_tokens or set()),
+                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
+            )
             new_plugin = LoadedPlugin(
                 name=name,
                 tools=list(registrar.tools),

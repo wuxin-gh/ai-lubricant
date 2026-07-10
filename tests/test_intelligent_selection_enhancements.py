@@ -34,10 +34,14 @@ def _reset_session_state():
     ModelClientPool._session_affinity.clear()
     ModelClientPool._session_failures.clear()
     ModelClientPool._channel_scores.clear()
+    ModelClientPool._provider_recent_picks.clear()
+    ModelClientPool._provider_pick_history.clear()
     yield
     ModelClientPool._session_affinity.clear()
     ModelClientPool._session_failures.clear()
     ModelClientPool._channel_scores.clear()
+    ModelClientPool._provider_recent_picks.clear()
+    ModelClientPool._provider_pick_history.clear()
 
 
 # ── 一、连续失败指数降权 + 秒级熔断 ──────────────────────────────
@@ -283,3 +287,174 @@ def test_cleanup_session_state_removes_expired():
 
     assert sid not in ModelClientPool._session_affinity
     assert sid not in ModelClientPool._session_failures
+
+
+# ── 四、窗口式短冷却（1-2 次失败即降权，间歇失败也触发） ───────────
+
+def _pool_with(client, provider="custom"):
+    """构造一个带 client_class.__name__ 的假 pool，供 record_account_* 通过 _score_enabled/_find_account_client。"""
+    pool = SimpleNamespace()
+    pool.client_class = SimpleNamespace(__name__="CustomProvider")
+    pool.clients = [client]
+    return pool
+
+
+def test_windowed_circuit_triggers_at_two_failures(monkeypatch):
+    """2 次账号级失败即触发短冷却（不再要求连续 5 次）。"""
+    monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
+    client = _make_client()
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": _pool_with(client)})
+    monkeypatch.setattr(ModelClientPool, "_incr_daily_outcome", classmethod(lambda *a, **k: None))
+
+    ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
+    # 1 次不触发（阈值 2）
+    assert client._failure_cooldown_until == 0
+    ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 5xx")
+    assert client._failure_cooldown_until > time.time()
+    assert client._failure_cooldown_until <= time.time() + ModelClientPool.WINDOW_CIRCUIT_MAX
+
+
+def test_intermittent_failures_still_trigger_cooldown(monkeypatch):
+    """失败-成功-失败-成功-失败…间歇失败也累计窗口失败次数并触发冷却。"""
+    monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
+    client = _make_client()
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": _pool_with(client)})
+    monkeypatch.setattr(ModelClientPool, "_incr_daily_outcome", classmethod(lambda *a, **k: None))
+
+    ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
+    ModelClientPool.record_account_success("custom", "acct1")   # 中间成功（清零连续，但窗口失败不清）
+    ModelClientPool.record_account_failure("custom", "acct1", reason="timeout")
+    # 2 次窗口内失败已触发，即便中间成功过
+    assert client._failure_cooldown_until > time.time()
+    assert len(client._circuit_failures) == 2
+
+
+def test_cooldown_short_circuits_score_to_zero():
+    """冷却期内评分短路为 0；到期恢复但 reliability 仍压低（解冻 ≠ 回满血）。"""
+    client = _make_client()
+    client._consecutive_failures = 2
+    client._failure_cooldown_until = time.time() + 30
+    info = ModelClientPool._intelligent_score("custom", client, "m1", reliability_factor=0.5)
+    assert info["score"] == 0
+    assert info.get("consecutive_cooldown") is True
+
+    client._failure_cooldown_until = time.time() - 1  # 解冻
+    after = ModelClientPool._intelligent_score("custom", client, "m1", reliability_factor=0.5)
+    assert after["score"] > 0
+    # 可靠性乘子仍生效：与 reliability=1.0 相比分数约为一半
+    full = ModelClientPool._intelligent_score("custom", client, "m1", reliability_factor=1.0)
+    assert after["score"] < full["score"]
+    assert after["score"] == pytest.approx(full["score"] * 0.5, rel=1e-6)
+
+
+# ── 五、长期可靠性因子（Redis 日级成功率） ──────────────────────────
+
+def test_reliability_low_samples_returns_neutral(monkeypatch):
+    """当天样本不足 MIN_SAMPLES 返回中性 1.0，不压新账号。"""
+    async def fake_get(key, cal):
+        kind = key.rsplit(":", 1)[-1]
+        return {"success": 2, "failure": 1}.get(kind, 0)
+    monkeypatch.setattr("limits.backend.RedisLimitBackend.get_calendar_count", classmethod(lambda cls, key, cal: fake_get(key, cal)))
+    factor = __import__("asyncio").run(ModelClientPool._account_daily_reliability("custom", "acct1"))
+    assert factor == 1.0
+
+
+def test_reliability_reflects_daily_success_rate(monkeypatch):
+    """succ=8 fail=2 → reliability≈0.8；全失败 → 触底 RELIABILITY_FLOOR。"""
+    async def fake_get(key, cal):
+        kind = key.rsplit(":", 1)[-1]
+        return {"success": 8, "failure": 2}.get(kind, 0)
+    monkeypatch.setattr("limits.backend.RedisLimitBackend.get_calendar_count", classmethod(lambda cls, key, cal: fake_get(key, cal)))
+    asyncio = __import__("asyncio")
+    factor = asyncio.run(ModelClientPool._account_daily_reliability("custom", "acct1"))
+    assert factor == pytest.approx(0.8, abs=1e-6)
+
+
+def test_reliability_floor_when_all_fail(monkeypatch):
+    async def fake_get(key, cal):
+        kind = key.rsplit(":", 1)[-1]
+        return 10 if kind == "failure" else 0
+    monkeypatch.setattr("limits.backend.RedisLimitBackend.get_calendar_count", classmethod(lambda cls, key, cal: fake_get(key, cal)))
+    factor = __import__("asyncio").run(ModelClientPool._account_daily_reliability("custom", "acct1"))
+    assert factor == pytest.approx(ModelClientPool.RELIABILITY_FLOOR)
+
+
+def test_fast_score_downweights_flaky_fast_channel():
+    """fast 策略：速度最快但可靠性低的渠道，分数不应碾压慢但稳定的渠道（乘性可靠性压制）。"""
+    ModelClientPool._channel_scores = {
+        "fast": {"ttft_ewma_ms": 100},    # 最快
+        "stable": {"ttft_ewma_ms": 1000},  # 慢
+    }
+    flaky = _make_client()
+    stable = _make_client()
+    # 候选集最快 ttft=100 → fast 的 speed_score=1.0, stable=100/1000=0.1
+    flaky_info = ModelClientPool._fast_intelligent_score("fast", flaky, "m1", reliability_factor=0.2, ttft_min=100)
+    stable_info = ModelClientPool._fast_intelligent_score("stable", stable, "m1", reliability_factor=1.0, ttft_min=100)
+    # 快但 flaky（可靠 0.2）不应明显碾压慢但稳定
+    assert flaky_info["speed_score"] == 1.0
+    assert stable_info["speed_score"] == 0.1
+    # 乘性可靠性把 flaky 分数压到与稳定渠道同一量级甚至更低
+    assert flaky_info["score"] <= stable_info["score"] * 2
+
+
+def test_relative_speed_ranking(monkeypatch):
+    """有 ttft_min 时速度分按相对排名：最快=1.0，5 倍慢≈0.2。"""
+    ModelClientPool._channel_scores = {
+        "p1": {"ttft_ewma_ms": 100},
+        "p2": {"ttft_ewma_ms": 500},
+        "p3": {"ttft_ewma_ms": 1000},
+    }
+    assert ModelClientPool._speed_score("p1", 100) == 1.0
+    assert ModelClientPool._speed_score("p2", 100) == pytest.approx(100 / 500)
+    assert ModelClientPool._speed_score("p3", 100) == pytest.approx(100 / 1000)
+    # 下限 0.1
+    assert ModelClientPool._speed_score("p3", 50) == 0.1
+
+
+# ── 六、探索 epsilon（次优候选不被饿死） ─────────────────────────────
+
+def test_exploration_epsilon_keeps_second_choice_alive():
+    """带权随机中次优 provider 权重不低于 top*EXPLORE_EPSILON，跑多次仍能被选中。"""
+    pa = _make_client()
+    pb = _make_client()
+    pa.provider.PROVIDER_NAME = "p1"
+    pb.provider.PROVIDER_NAME = "p2"
+    ModelClientPool._channel_scores = {"p1": {"ttft_ewma_ms": 100}, "p2": {"ttft_ewma_ms": 5000}}
+    candidates = [
+        {"provider_name": "p1", "account_client": pa, "routed_model": "m1", "route_info": {}},
+        {"provider_name": "p2", "account_client": pb, "routed_model": "m1", "route_info": {}},
+    ]
+    p2_hits = 0
+    for _ in range(200):
+        picked = ModelClientPool._provider_first_weighted_pick([
+            {**c, "route_info": {"score": ModelClientPool._intelligent_score(
+                c["provider_name"], c["account_client"], c["routed_model"], None, 1.0,
+                ModelClientPool._candidate_ttft_min(candidates))["score"]}} for c in candidates
+        ])
+        if picked["provider_name"] == "p2":
+            p2_hits += 1
+    # p2 明显劣势，但探索下限保证它仍偶尔命中（远高于 0）
+    assert p2_hits > 0
+
+
+# ── 七、record_account_* 异步写 Redis 日级计数 ──────────────────────
+
+def test_record_failure_increments_daily_count(monkeypatch):
+    """record_account_failure 异步 incr Redis 日失败计数；Redis 不可用时静默降级。"""
+    calls = []
+    async def fake_incr(key, cal, amount=1):
+        calls.append((key, cal, amount))
+    monkeypatch.setattr("limits.backend.RedisLimitBackend.incr_calendar_count", classmethod(lambda cls, *a, **k: fake_incr(*a, **k)))
+    monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
+    client = _make_client()
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": _pool_with(client)})
+
+    asyncio = __import__("asyncio")
+    async def run():
+        ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
+        # 异步任务排空
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    asyncio.run(run())
+    assert any(c[0] == "routing:daily:custom:acct1:failure" for c in calls)
+

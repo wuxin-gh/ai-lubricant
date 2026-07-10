@@ -38,9 +38,6 @@ class KimiAiProvider(CustomProvider):
     _nonce_cache: dict[str, Any] = {"value": None, "created_at": 0.0, "failures": 0}
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        kwargs.setdefault("base_url", "https://kimi-ai.chat")
-        kwargs.setdefault("auto_update_models", False)
-        kwargs.setdefault("upstream_stream", True)
         super().__init__(username, password, proxy, **kwargs)
         self.PROVIDER_NAME = "kimi-ai"
         self.upstream_url = kwargs.get("upstream_url") or UPSTREAM_URL
@@ -95,6 +92,7 @@ class KimiAiProvider(CustomProvider):
                     "session_id": session_id,
                 }
                 await self.record_router_request_body({"model": model, **payload}, kwargs)
+                await self.record_router_request_path(self.upstream_url, kwargs)
                 async with session.post(self.upstream_url, headers=headers, data=payload, proxy=self.proxy) as response:
                     text = await response.text()
                     await self.record_response_headers({**dict(response.headers), ":status": str(response.status)}, kwargs)

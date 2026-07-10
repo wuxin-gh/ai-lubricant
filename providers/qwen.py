@@ -292,6 +292,7 @@ class QwenProvider(BaseProvider):
                 response_headers_callback=kwargs.get("response_headers_callback"),
                 router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_request_body_callback=kwargs.get("router_request_body_callback"),
+                router_request_path_callback=kwargs.get("router_request_path_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback")
             ):
                 if chunk_count == 0:
@@ -379,6 +380,7 @@ class QwenProvider(BaseProvider):
                 response_headers_callback=kwargs.get("response_headers_callback"),
                 router_request_headers_callback=kwargs.get("router_request_headers_callback"),
                 router_request_body_callback=kwargs.get("router_request_body_callback"),
+                router_request_path_callback=kwargs.get("router_request_path_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback")
             ):
                 content, thinking, tool_calls, usage = self._parse_qwen_sse_data(message)

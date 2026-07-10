@@ -166,7 +166,8 @@ def _stream_payloads(chunk) -> list[dict]:
     return [payload for payload in iter_sse_payloads(chunk) if isinstance(payload, dict)]
 
 
-def usage_value(usage: dict, *keys: str) -> int:
+def _usage_value_with_key(usage: dict, *keys: str) -> tuple[int, str | None]:
+    """同 usage_value，但额外返回命中的 key（便于判断 token 来源口径）。"""
     for key in keys:
         value = usage
         for part in key.split("."):
@@ -176,33 +177,148 @@ def usage_value(usage: dict, *keys: str) -> int:
             value = value.get(part)
         if value is not None:
             try:
-                return int(value)
+                return int(value), key
             except (TypeError, ValueError):
-                return 0
+                return 0, key
+    return 0, None
+
+
+def _usage_sum_value_with_key(usage: dict, *keys: str) -> tuple[int, str | None]:
+    """同 usage_sum_value，但额外返回命中的 key。"""
+    for key in keys:
+        value = usage
+        for part in key.split("."):
+            if not isinstance(value, dict):
+                value = None
+                break
+            value = value.get(part)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            total = 0
+            stack = list(value.values())
+            while stack:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    stack.extend(item.values())
+                    continue
+                try:
+                    total += int(item)
+                except (TypeError, ValueError):
+                    continue
+            if total:
+                return total, key
+            continue
+        try:
+            scalar = int(value)
+        except (TypeError, ValueError):
+            scalar = 0
+        if scalar:
+            return scalar, key
+    return 0, None
+
+
+def usage_value(usage: dict, *keys: str) -> int:
+    value, _ = _usage_value_with_key(usage, *keys)
+    return value
+
+
+def usage_sum_value(usage: dict, *keys: str) -> int:
+    """Return the first non-zero scalar value, or sum numeric leaves of a dict value.
+
+    Some upstreams expose cache write as a scalar (cache_creation_tokens), while
+    Anthropic-style payloads may expose cache_creation as a breakdown object, e.g.
+    {ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}.
+    """
+    for key in keys:
+        value = usage
+        for part in key.split("."):
+            if not isinstance(value, dict):
+                value = None
+                break
+            value = value.get(part)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            total = 0
+            stack = list(value.values())
+            while stack:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    stack.extend(item.values())
+                    continue
+                try:
+                    total += int(item)
+                except (TypeError, ValueError):
+                    continue
+            if total:
+                return total
+            continue
+        try:
+            scalar = int(value)
+        except (TypeError, ValueError):
+            scalar = 0
+        if scalar:
+            return scalar
     return 0
+
+
+def _input_field_is_total_input(input_key: str | None, cached_key: str | None, cache_creation_key: str | None) -> bool:
+    """判断命中的 input 字段是否已经是“总输入”。
+
+    口径：total_tokens = 总输入 + 输出。
+
+    - OpenAI chat: prompt_tokens 本身就是总输入，prompt_tokens_details.* 只是明细。
+    - OpenAI Responses: input_tokens 本身是总输入，input_tokens_details.* 只是明细。
+    - Anthropic: input_tokens 不含 cache_read/cache_creation；顶层
+      cache_read_input_tokens/cache_creation_input_tokens 是并列输入块，需要加回。
+    """
+    if input_key in ("prompt_tokens", "promptTokens"):
+        return True
+    if input_key in ("input_tokens", "inputTokens"):
+        # input_tokens_details.* 表示 input_tokens 已经是总输入（OpenAI Responses 风格）。
+        return any(
+            key is not None and key.startswith("input_tokens_details.")
+            for key in (cached_key, cache_creation_key)
+        )
+    return False
 
 
 def normalize_usage(usage: dict | None) -> dict:
     usage = usage or {}
     native_usage = usage.get("nativeUsage") if isinstance(usage.get("nativeUsage"), dict) else {}
     source = {**native_usage, **usage}
-    prompt = usage_value(source, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
-    completion = usage_value(source, "completion_tokens", "output_tokens", "completionTokens", "outputTokens")
-    cached = usage_value(
+    # raw 分量 + 命中 key（用于判断上游是否已经提供“总输入”）
+    input_val, input_key = _usage_value_with_key(
+        source, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens"
+    )
+    completion = usage_value(
+        source, "completion_tokens", "output_tokens", "completionTokens", "outputTokens"
+    )
+    cached, cached_key = _usage_value_with_key(
         source,
         "cached_tokens",
         "cache_read_input_tokens",
         "prompt_tokens_details.cached_tokens",
         "input_tokens_details.cached_tokens",
     )
-    cache_creation = usage_value(
+    cache_creation, cache_creation_key = _usage_sum_value_with_key(
         source,
         "cache_creation_tokens",
         "cache_creation_input_tokens",
+        "cache_write_tokens",
+        "prompt_cache_miss_tokens",
+        "cache_creation",
         "prompt_tokens_details.cache_creation_input_tokens",
         "prompt_tokens_details.cache_creation_tokens",
+        "prompt_tokens_details.cache_write_tokens",
+        "prompt_tokens_details.prompt_cache_miss_tokens",
+        "prompt_tokens_details.cache_creation",
         "input_tokens_details.cache_creation_tokens",
         "input_tokens_details.cache_creation_input_tokens",
+        "input_tokens_details.cache_write_tokens",
+        "input_tokens_details.prompt_cache_miss_tokens",
+        "input_tokens_details.cache_creation",
     )
     reasoning = usage_value(
         source,
@@ -210,14 +326,24 @@ def normalize_usage(usage: dict | None) -> dict:
         "completion_tokens_details.reasoning_tokens",
         "output_tokens_details.reasoning_tokens",
     )
-    upstream_total = usage_value(
-        source,
-        "total_tokens",
-        "total",
-        "usage.total_tokens",
-        "usage.total",
-    )
-    total = upstream_total if upstream_total > 0 else prompt + completion
+
+    # 缓存 = 缓存读 + 缓存写（两者都属于输入 token）。
+    cache_total = cached + cache_creation
+
+    if _input_field_is_total_input(input_key, cached_key, cache_creation_key):
+        # 上游声称给了总输入（OpenAI 风格），缓存本应是这份输入里的明细子集。
+        # 但部分渠道把缓存从 input 里扣掉了：当 输入 <= 缓存 时，说明缓存并未计入
+        # 该 input，需要把缓存加回，令 输入 = 缓存 + 输入。缓存为 0 时不触发。
+        if cache_total > 0 and input_val <= cache_total:
+            prompt = input_val + cache_total
+        else:
+            prompt = input_val
+    else:
+        # 上游只有输入分量（典型 Anthropic）：常规输入 + 缓存读 + 缓存写 = 总输入。
+        prompt = input_val + cache_total
+
+    # total 恒等于 总输入 + 输出，不再采信上游自报 total（上游 total 可能漏缓存或口径不一致）。
+    total = prompt + completion
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,

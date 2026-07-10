@@ -21,7 +21,7 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from providers.base import IncompleteStreamError, format_aiohttp_error
+from providers.base import IncompleteStreamError, format_aiohttp_error, normalize_upstream_http_error
 from usage_utils import merge_usage
 from providers.custom import CustomProvider
 
@@ -179,10 +179,6 @@ class CopilotProvider(CustomProvider):
         }
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
-        kwargs.setdefault("protocol", "openai")
-        kwargs.setdefault("base_url", DEFAULT_COPILOT_API_BASE)
-        kwargs.setdefault("models_path", "/models")
-        kwargs.setdefault("chat_path", "/chat/completions")
         super().__init__(username, password, proxy, **kwargs)
 
         self.github_domain = kwargs.get("github_domain", DEFAULT_GITHUB_DOMAIN)
@@ -216,9 +212,11 @@ class CopilotProvider(CustomProvider):
                             f"status={resp.status} url={url} domain={domain} "
                             f"proxy={self.proxy!r} body={text[:500]}"
                         )
-                        raise HTTPException(
-                            status_code=502,
-                            detail=f"GitHub device code 请求失败: HTTP {resp.status} {text[:200]}",
+                        raise normalize_upstream_http_error(
+                            resp.status,
+                            f"GitHub device code 请求失败: HTTP {resp.status} {text[:200]}",
+                            url=url,
+                            provider=self.PROVIDER_NAME,
                         )
                     result = await resp.json()
         except HTTPException:
@@ -367,13 +365,17 @@ class CopilotProvider(CustomProvider):
                     elif resp.status == 401:
                         self._last_fetch_models_error = f"GitHub token 无效，无法换取 Copilot token (GET {url} → HTTP 401)"
                         logger.error("[copilot] GitHub token invalid for copilot token exchange")
+                        raise normalize_upstream_http_error(resp.status, "GitHub token 无效，无法换取 Copilot token", url=url, provider=self.PROVIDER_NAME)
                     elif resp.status == 403:
                         self._last_fetch_models_error = f"无 Copilot 订阅 (GET {url} → HTTP 403)"
                         logger.error("[copilot] no Copilot subscription")
+                        raise normalize_upstream_http_error(resp.status, "无 Copilot 订阅", url=url, provider=self.PROVIDER_NAME)
                     else:
                         text = await resp.text()
                         self._last_fetch_models_error = f"GET {url} → HTTP {resp.status} {text[:200]}"
                         logger.error(f"[copilot] copilot token exchange failed: HTTP {resp.status} {text[:200]}")
+        except HTTPException:
+            raise
         except Exception as e:
             self._last_fetch_models_error = f"Copilot token exchange 失败: {format_aiohttp_error(e, url)}"
             logger.error(f"[copilot] copilot token exchange error: {e}")
@@ -413,10 +415,10 @@ class CopilotProvider(CustomProvider):
         if self.copilot_token and self.copilot_token_expires_at - now > TOKEN_REFRESH_BUFFER_SECONDS:
             return
         if not self.github_token:
-            raise HTTPException(status_code=401, detail="Copilot 未授权：请先完成 OAuth 授权")
+            raise HTTPException(status_code=404, detail="Copilot 未授权：请先完成 OAuth 授权")
         await self._exchange_copilot_token(self.github_token, self.github_domain)
         if not self.copilot_token:
-            raise HTTPException(status_code=401, detail="Copilot token 刷新失败")
+            raise HTTPException(status_code=404, detail="Copilot token 刷新失败")
 
     def _get_api_base(self) -> str:
         return self.dynamic_api_base or self.base_url or DEFAULT_COPILOT_API_BASE
@@ -489,25 +491,86 @@ class CopilotProvider(CustomProvider):
             logger.warning(f"[copilot] fetch models error: {err} proxy={self.proxy!r}")
             return []
 
-        raw_models = data.get("data") if isinstance(data, dict) else data
+        payload = data if isinstance(data, dict) else {"data": data}
+
+        # 打印响应结构摘要，避免上游 payload 过大刷爆日志
+        try:
+            if isinstance(data, dict):
+                data_len = len(data.get("data") or []) if isinstance(data.get("data"), list) else 0
+                logger.info(f"[copilot] fetch models raw payload summary: keys={list(data.keys())[:10]} data_len={data_len}")
+            else:
+                logger.info(f"[copilot] fetch models raw payload summary: type={type(data).__name__}")
+        except Exception:
+            pass
+
+        def _looks_like_model_list(value) -> bool:
+            if not isinstance(value, list):
+                return False
+            for entry in value:
+                if isinstance(entry, str):
+                    return True
+                if isinstance(entry, dict) and any(entry.get(k) for k in ("id", "name", "model", "model_id")):
+                    return True
+            return False
+
+        raw_models = None
+        for key in ("data", "models", "items", "entries"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                raw_models = value
+                break
+        if raw_models is None and isinstance(data, list):
+            raw_models = data
+        if raw_models is None and isinstance(data, dict):
+            # 某些上游可能返回嵌套结构，但没有标准字段；只兜底提取“看起来像模型列表”的 list
+            for value in data.values():
+                if _looks_like_model_list(value):
+                    raw_models = value
+                    break
         models = []
         for item in raw_models or []:
+            if isinstance(item, str):
+                item = {"id": item, "name": item}
             if not isinstance(item, dict):
                 continue
-            model_id = item.get("id") or item.get("name")
+            model_id = item.get("id") or item.get("name") or item.get("model") or item.get("model_id")
             if not model_id:
                 continue
-            if item.get("model_picker_enabled") is False:
+            policy = item.get("policy") if isinstance(item.get("policy"), dict) else {}
+            supported_endpoints = item.get("supported_endpoints")
+            is_chat_default = bool(item.get("is_chat_default"))
+            is_chat_fallback = bool(item.get("is_chat_fallback"))
+            if isinstance(supported_endpoints, list) and supported_endpoints and "/chat/completions" not in supported_endpoints:
+                continue
+            # fallback-only 是 Copilot 内部兜底模型，不适合作为用户手动选择模型导入。
+            if is_chat_fallback and not is_chat_default:
+                continue
+            if str(policy.get("state") or "").lower() == "disabled" and not is_chat_default:
                 continue
             models.append({
                 "id": model_id,
                 "name": item.get("name") or model_id,
-                "owned_by": item.get("vendor", "copilot"),
+                "owned_by": item.get("vendor", item.get("owned_by", "copilot")),
                 "created": int(time.time()),
             })
+            try:
+                logger.debug(
+                    f"[copilot] model entry: id={model_id!r} name={item.get('name')!r} "
+                    f"vendor={item.get('vendor')!r} model_picker_enabled={item.get('model_picker_enabled')!r} "
+                    f"policy_state={policy.get('state')!r} is_chat_default={item.get('is_chat_default')!r} "
+                    f"is_chat_fallback={item.get('is_chat_fallback')!r} "
+                    f"supported_endpoints={item.get('supported_endpoints')!r} preview={item.get('preview')!r}"
+                )
+            except Exception:
+                pass
         if not models:
-            self._last_fetch_models_error = f"GET {url} 未返回可识别模型列表"
-            logger.warning(f"[copilot] fetch models empty: {self._last_fetch_models_error}")
+            # 上游实际返回了 200 + JSON，但解析后无可导入项（例如全部 disabled）。
+            # 这是“上游无可用模型”，不是“上游请求失败”：
+            # 不要写 _last_fetch_models_error，否则上层 fetch_provider_upstream_models 会误判成 502。
+            logger.info(
+                f"[copilot] fetch models: 上游返回 200 但无可导入模型（可能全部被过滤或上游列表为空），"
+                f"raw_count={len(raw_models or [])}"
+            )
         else:
             self._last_fetch_models_error = ""
         return models
@@ -545,8 +608,9 @@ class CopilotProvider(CustomProvider):
     # ────────────── 模型 ID 规范化 ──────────────
 
     def _upstream_model_id(self, model_id: str) -> str:
-        normalized = normalize_copilot_model_id(model_id)
-        return normalized if normalized else model_id
+        # /models 返回的 ID 是 Copilot chat/completions 接口的权威上游 ID。
+        # 不再做 dash→dot 等二次规范化，避免把真实可用 ID 改成 model_not_supported。
+        return model_id
 
     # ────────────── 流式聊天 ──────────────
 
@@ -607,6 +671,7 @@ class CopilotProvider(CustomProvider):
                 on_headers=_on_headers,
                 response_headers_callback=kwargs.get("response_headers_callback"),
                 router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+                router_request_path_callback=kwargs.get("router_request_path_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if self.is_sse_comment_only(event):
@@ -642,6 +707,7 @@ class CopilotProvider(CustomProvider):
         data = self._build_openai_payload(normalized_model, messages, False, **kwargs)
         self._validate_final_payload_context(normalized_model, data, kwargs)
         await self.record_router_request_body(data, kwargs)
+        await self.record_router_request_path(self._chat_url(), kwargs)
 
         async with self._make_session() as session:
             async with session.post(
@@ -653,14 +719,13 @@ class CopilotProvider(CustomProvider):
                 text = await response.text()
                 await self.record_router_response_body(text, kwargs)
                 if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
+                    raise normalize_upstream_http_error(response.status, text, url=self._chat_url(), provider=self.PROVIDER_NAME)
                 try:
                     await self.on_response_headers(dict(response.headers), model_id, kwargs)
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
                 body = self._parse_json_response(text)
-                if isinstance(body, dict) and body.get("error"):
-                    self._raise_upstream_error(body["error"])
+                self._raise_upstream_error_from_body(body)
                 return body
 
     # ────────────── 保存授权凭据到配置 ──────────────

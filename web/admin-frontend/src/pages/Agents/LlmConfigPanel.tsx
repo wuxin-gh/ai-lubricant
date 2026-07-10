@@ -4,6 +4,7 @@ import {
   Button,
   Form,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Select,
@@ -39,6 +40,8 @@ interface LlmFormValues {
   models: string[]
   protocol: string
   enabled: boolean
+  timeout_seconds: number
+  max_retries: number
 }
 
 function currentOrigin() {
@@ -55,6 +58,8 @@ function configToFormValues(cfg: LlmConfig): LlmFormValues {
     models: cfg.models || [],
     protocol: cfg.protocol || 'openai',
     enabled: cfg.enabled,
+    timeout_seconds: cfg.timeout_seconds ?? 600,
+    max_retries: cfg.max_retries ?? 2,
   }
 }
 
@@ -81,7 +86,17 @@ function LlmConfigModal({
     form.setFieldsValue(
       editing
         ? configToFormValues(editing)
-        : { name: '', base_url: currentOrigin(), chat_path: '/chat/completions', api_key: '', models: [], protocol: 'openai', enabled: true },
+        : {
+            name: '',
+            base_url: currentOrigin(),
+            chat_path: '/chat/completions',
+            api_key: '',
+            models: [],
+            protocol: 'openai',
+            enabled: true,
+            timeout_seconds: 600,
+            max_retries: 2,
+          },
     )
   }, [open, editing, form])
 
@@ -105,6 +120,25 @@ function LlmConfigModal({
         <Form.Item label="请求路径" name="chat_path" rules={[{ required: true, message: '请输入路径' }]}>
           <Input placeholder="/chat/completions" />
         </Form.Item>
+        <Space size={16} style={{ width: '100%' }}>
+          <Form.Item
+            label="请求超时（秒）"
+            name="timeout_seconds"
+            rules={[{ required: true, message: '请输入请求超时时间' }]}
+            style={{ flex: 1 }}
+          >
+            <InputNumber min={1} max={3600} precision={0} style={{ width: '100%' }} placeholder="600" />
+          </Form.Item>
+          <Form.Item
+            label="失败重试次数"
+            name="max_retries"
+            rules={[{ required: true, message: '请输入重试次数' }]}
+            tooltip="Agent 侧独立重试次数；0 表示关闭重试"
+            style={{ flex: 1 }}
+          >
+            <InputNumber min={0} max={10} precision={0} style={{ width: '100%' }} placeholder="2" />
+          </Form.Item>
+        </Space>
         <Form.Item
           label={isEdit ? 'API Key（留空表示不修改）' : 'API Key'}
           name="api_key"
@@ -280,6 +314,8 @@ export function LlmConfigPanel({ onChanged }: LlmConfigPanelProps) {
           models: values.models,
           protocol: values.protocol,
           enabled: values.enabled,
+          timeout_seconds: values.timeout_seconds,
+          max_retries: values.max_retries,
         }
         if (values.api_key) payload.api_key = values.api_key
         await updateLlmConfig(editingConfig.id, payload)
@@ -293,6 +329,8 @@ export function LlmConfigPanel({ onChanged }: LlmConfigPanelProps) {
           models: values.models,
           protocol: values.protocol,
           enabled: values.enabled,
+          timeout_seconds: values.timeout_seconds,
+          max_retries: values.max_retries,
         })
         message.success('LLM 配置已创建')
       }

@@ -89,16 +89,6 @@
 - 工具调用不稳定，基类中存在小米专属非流式兜底，建议改成渠道能力 hook。
 - `fetch_model_list()` 对上游字段结构假设较强，缺少缺字段保护。
 
-## Zenmux 渠道
-
-来源：[docs/providers/zenmux.md](../docs/providers/zenmux.md)
-
-- 文件内有两个同名 `generate_image()` 定义，后者覆盖前者，应删除重复实现。
-- `__init__` 中直接判断 `'ctoken' not in cookie`，当 cookie 为 `None` 时会报错。
-- `init_auth()` 中 `if await self.check_auth(): raise TypeError('初始化失败')` 逻辑疑似反了。
-- 聊天会话创建失败后仍继续请求，chatId 可能为 None，应明确降级策略。
-- 多处错误日志打印 payload 和 headers，可能包含敏感 Cookie/Token。
-
 ## 管理端
 
 来源：[docs/modules/admin.md](../docs/modules/admin.md)

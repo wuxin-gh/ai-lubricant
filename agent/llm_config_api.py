@@ -33,6 +33,8 @@ class CreateLlmConfigRequest(BaseModel):
     models: list[str] = []
     protocol: str = "openai"
     enabled: bool = True
+    timeout_seconds: int = Field(default=600, ge=1)
+    max_retries: int = Field(default=2, ge=0)
 
 
 class UpdateLlmConfigRequest(BaseModel):
@@ -43,6 +45,8 @@ class UpdateLlmConfigRequest(BaseModel):
     models: list[str] | None = None
     protocol: str | None = None
     enabled: bool | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1)
+    max_retries: int | None = Field(default=None, ge=0)
 
 
 class CreateLlmModelRequest(BaseModel):
@@ -151,6 +155,8 @@ async def create_llm_config(request: CreateLlmConfigRequest, authorization: Opti
             models=request.models,
             protocol=request.protocol,
             enabled=request.enabled,
+            timeout_seconds=request.timeout_seconds,
+            max_retries=request.max_retries,
         )
         await _sync_config_models(row["id"], request.models)
     except Exception as e:

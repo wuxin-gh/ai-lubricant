@@ -151,15 +151,24 @@ def _parse_openai_tool_arguments(arguments, tool_name: str):
     if arguments is None or arguments == "":
         return {}
     if isinstance(arguments, dict):
-        return arguments
+        return dict(arguments)
     if not isinstance(arguments, str):
-        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} must be a JSON object")
+        logger.warning(
+            f"OpenAI tool call arguments for {tool_name or 'unknown'} must be a JSON object; falling back to {{}}"
+        )
+        return {}
     try:
         parsed = json.loads(arguments)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} are not valid JSON") from e
+    except json.JSONDecodeError:
+        logger.warning(
+            f"OpenAI tool call arguments for {tool_name or 'unknown'} are not valid JSON; falling back to {{}}"
+        )
+        return {}
     if not isinstance(parsed, dict):
-        raise ValueError(f"OpenAI tool call arguments for {tool_name or 'unknown'} must decode to a JSON object")
+        logger.warning(
+            f"OpenAI tool call arguments for {tool_name or 'unknown'} must decode to a JSON object; falling back to {{}}"
+        )
+        return {}
     return parsed
 
 
@@ -231,6 +240,88 @@ def sanitize_anthropic_tool_ids_in_body(body: dict) -> dict:
     return sanitized
 
 
+def coerce_anthropic_system(system, system_type: str):
+    """按渠道协议行配置的 system_type 强制 Anthropic ``system`` 字段形态。
+
+    Anthropic ``system`` 允许字符串或文本块列表两种形态,不同上游接受度不一。
+
+    - system_type 非 ``str``/``array``(含 ``auto``/空)→ 原样返回,保持"同协议直通
+      原样、跨协议默认字符串"的现状,不做任何转化。
+    - system 为空(None/"")→ 原样返回。
+    - 目标 ``str``:列表则提取各 text 块的 ``text`` 用 "\\n\\n" 合并
+      (字符串形态无法承载 cache_control 等,合并时丢弃);已是字符串原样返回。
+    - 目标 ``array``:字符串包成 ``[{"type": "text", "text": s}]``;
+      已是列表原样返回(保留 cache_control 等块级属性)。
+    """
+    target = str(system_type or "").lower()
+    if target not in ("str", "array"):
+        return system
+    if system is None or system == "":
+        return system
+    if target == "str":
+        if isinstance(system, str):
+            return system
+        if isinstance(system, list):
+            parts = []
+            for block in system:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text")
+                    if text:
+                        parts.append(str(text))
+                elif isinstance(block, str) and block:
+                    parts.append(block)
+            return "\n\n".join(parts)
+        return system
+    # target == "array"
+    if isinstance(system, str):
+        return [{"type": "text", "text": system}]
+    return system
+
+
+def sanitize_anthropic_request_body(body: dict) -> dict:
+    """清洗发往 Anthropic Messages API 的请求体。
+
+    - tool_use.id / tool_result.tool_use_id 规范化为 Anthropic 允许的字符集。
+    - 删除无效的 thinking block：Anthropic 上游要求 thinking.signature 是上游返回的
+      非空 opaque 签名；空 signature 无法伪造，继续透传会导致请求体反序列化/校验失败。
+    """
+    sanitized = sanitize_anthropic_tool_ids_in_body(body)
+    if not isinstance(sanitized, dict):
+        return sanitized
+
+    messages = sanitized.get("messages")
+    if not isinstance(messages, list):
+        return sanitized
+
+    import copy
+
+    next_body = sanitized
+    copied = False
+    for msg_index, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        next_content = []
+        changed = False
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "thinking":
+                signature = block.get("signature")
+                if not isinstance(signature, str) or not signature.strip():
+                    changed = True
+                    continue
+            next_content.append(block)
+        if not changed:
+            continue
+        if not copied:
+            next_body = copy.deepcopy(sanitized)
+            messages = next_body.get("messages")
+            copied = True
+        messages[msg_index]["content"] = next_content or ""
+    return next_body
+
+
 def sanitize_anthropic_tool_id(tool_id) -> str:
     """将任意来源的 tool 调用 ID 规范化为 Anthropic 允许的格式。
 
@@ -264,13 +355,12 @@ def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]
     blocks: list[dict] = []
     for tool_call in tool_calls or []:
         if not isinstance(tool_call, dict):
-            raise ValueError("OpenAI tool_calls entries must be objects")
+            logger.warning("OpenAI tool_call entry is not an object; skipping")
+            continue
         function = tool_call.get("function") or {}
         if not isinstance(function, dict):
-            raise ValueError("OpenAI tool_call.function must be an object")
-        name = function.get("name") or ""
-        if not name:
-            raise ValueError("OpenAI tool_call.function.name is required")
+            function = {}
+        name = function.get("name") or "tool"
         blocks.append({
             "type": "tool_use",
             "id": sanitize_anthropic_tool_id(tool_call.get("id")),
@@ -282,9 +372,7 @@ def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]
 
 def openai_tool_message_to_anthropic_block(message: dict) -> dict:
     """将 OpenAI role=tool 消息转换为 Anthropic tool_result block。"""
-    tool_call_id = message.get("tool_call_id") or message.get("id")
-    if not tool_call_id:
-        raise ValueError("OpenAI tool message is missing tool_call_id")
+    tool_call_id = message.get("tool_call_id") or message.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"
     tool_call_id = sanitize_anthropic_tool_id(tool_call_id)
     return {
         "type": "tool_result",
@@ -391,10 +479,8 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
             continue
 
         if role == "tool":
-            tool_name = msg.get("name", "")
-            if not tool_name:
-                tool_call_id = msg.get("tool_call_id", "unknown")
-                tool_name = f"tool_{tool_call_id[:8]}"
+            # 仅用消息自带的 name；缺失时统一 "tool"，绝不把 tool_call_id 截断当名字
+            tool_name = msg.get("name") or "tool"
             parts.append(f"<tool_result name=\"{tool_name}\">\n{content}\n</tool_result>")
             continue
 
@@ -591,6 +677,9 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     """
     messages = []
     input_summaries = []
+    # tool_use.id → tool_use.name 映射：Anthropic tool_result 不带 name，
+    # 转成 OpenAI role=tool 时需从前面的 tool_use 回带，避免下游用 tool_call_id 兜底当名字。
+    tool_id_to_name: dict[str, str] = {}
 
     # 处理 system prompt
     system = body.get("system")
@@ -660,11 +749,15 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                     if redacted:
                         redacted_thinking_parts.append(redacted)
                 elif block_type == "tool_use":
+                    tool_use_id = sanitize_anthropic_tool_id(block.get("id"))
+                    tool_use_name = block.get("name") or "tool"
+                    if block.get("name"):
+                        tool_id_to_name[tool_use_id] = block.get("name")
                     tool_calls.append({
-                        "id": block.get("id", ""),
+                        "id": tool_use_id,
                         "type": "function",
                         "function": {
-                            "name": block.get("name", ""),
+                            "name": tool_use_name,
                             "arguments": json.dumps(block.get("input", {}), ensure_ascii=False)
                         }
                     })
@@ -674,7 +767,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                         texts = [rb.get("text", "") for rb in result_content if rb.get("type") == "text"]
                         result_content = "\n".join(texts)
                     tool_results.append({
-                        "tool_use_id": block.get("tool_use_id", ""),
+                        "tool_use_id": sanitize_anthropic_tool_id(block.get("tool_use_id")),
                         "content": str(result_content)
                     })
 
@@ -689,11 +782,16 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
             elif role == "user":
                 # Anthropic 中 tool_result 在 user 消息内，OpenAI 用 tool 角色
                 for tr in tool_results:
-                    messages.append({
+                    tool_msg = {
                         "role": "tool",
                         "content": tr["content"],
                         "tool_call_id": tr["tool_use_id"]
-                    })
+                    }
+                    # 从前面的 tool_use 回带原始工具名；orphan result 不发明名字，留给下游 "tool" 兜底
+                    recovered_name = tool_id_to_name.get(tr["tool_use_id"])
+                    if recovered_name:
+                        tool_msg["name"] = recovered_name
+                    messages.append(tool_msg)
                 if text_parts:
                     messages.append({"role": "user", "content": "\n".join(text_parts)})
 
@@ -1041,6 +1139,37 @@ def openai_usage_to_responses_usage(usage: dict | None) -> dict:
     }
 
 
+def normalize_responses_input(input_items) -> list:
+    """清洗 Responses input 数组中的 function_call / function_call_output。"""
+    normalized = []
+    if not isinstance(input_items, list):
+        return normalized
+    for item in input_items:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call":
+            call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+            normalized.append({
+                **item,
+                "type": "function_call",
+                "call_id": call_id,
+                "name": item.get("name") or "tool",
+                "arguments": item.get("arguments") or "{}",
+            })
+            continue
+        if item_type == "function_call_output":
+            normalized.append({
+                **item,
+                "type": "function_call_output",
+                "call_id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                "output": item.get("output") or "",
+            })
+            continue
+        normalized.append(item)
+    return normalized
+
+
 def normalize_responses_tools(tools) -> list:
     normalized = []
     if not isinstance(tools, list):
@@ -1048,11 +1177,14 @@ def normalize_responses_tools(tools) -> list:
     for tool in tools:
         if not isinstance(tool, dict):
             continue
-        if tool.get("type") == "function":
+        tool_type = tool.get("type")
+        if tool_type == "function":
             converted = _openai_tool_to_responses(tool) if isinstance(tool.get("function"), dict) else dict(tool)
             if str(converted.get("name") or "").strip():
                 normalized.append(converted)
             continue
+        # Responses 原生工具类型（web_search / file_search / computer_use 等）原样保留；
+        # 未知 type 但带 name 的也保留（部分上游接受自定义 type），无 name 的丢弃。
         if str(tool.get("name") or "").strip():
             normalized.append(tool)
     return normalized
@@ -1068,7 +1200,10 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     if isinstance(input_value, str):
         messages.append({"role": "user", "content": input_value})
     elif isinstance(input_value, list):
-        pending_tool_outputs = []
+        pending_call_ids: list[str] = []
+        # call_id → function name：function_call_output 不带 name，
+        # 转成 OpenAI role=tool 时从前面的 function_call 回带，避免下游用 call_id 兜底当名字。
+        call_id_to_name: dict[str, str] = {}
         for item in input_value:
             if isinstance(item, str):
                 messages.append({"role": "user", "content": item})
@@ -1077,22 +1212,31 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                 continue
             item_type = item.get("type")
             if item_type == "function_call_output":
-                messages.append({
+                call_id = item.get("call_id") or item.get("id") or (pending_call_ids.pop(0) if pending_call_ids else None) or f"call_{uuid.uuid4().hex[:24]}"
+                tool_msg = {
                     "role": "tool",
                     "content": _responses_text_from_content(item.get("output")),
-                    "tool_call_id": item.get("call_id") or item.get("id") or "",
-                })
+                    "tool_call_id": call_id,
+                }
+                recovered_name = call_id_to_name.get(call_id)
+                if recovered_name:
+                    tool_msg["name"] = recovered_name
+                messages.append(tool_msg)
                 continue
             if item_type == "function_call":
+                call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+                pending_call_ids.append(call_id)
+                if item.get("name"):
+                    call_id_to_name[call_id] = item.get("name")
                 messages.append({
                     "role": "assistant",
                     "content": "",
                     "tool_calls": [{
-                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                        "id": call_id,
                         "type": "function",
                         "function": {
-                            "name": item.get("name", ""),
-                            "arguments": _json_dumps_compact(item.get("arguments") or ""),
+                            "name": item.get("name") or "tool",
+                            "arguments": _json_dumps_compact(item.get("arguments")) or "{}",
                         },
                     }],
                 })
@@ -1103,7 +1247,6 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
             content = _responses_text_from_content(item.get("content"))
             if content or role in ("system", "user", "assistant"):
                 messages.append({"role": role, "content": content})
-        messages.extend(pending_tool_outputs)
 
     kwargs: dict = {}
     if body.get("max_output_tokens") is not None:
@@ -1174,6 +1317,7 @@ def _openai_content_to_responses_parts(content, role: str) -> list[dict]:
 def openai_messages_to_responses_payload(model: str, messages: list[dict], stream: bool, kwargs: dict) -> dict:
     payload = {"model": model, "input": [], "stream": stream}
     instruction_parts = []
+    pending_call_ids: list[str] = []
     for message in messages or []:
         role = message.get("role", "user")
         content = message.get("content", "")
@@ -1182,20 +1326,25 @@ def openai_messages_to_responses_payload(model: str, messages: list[dict], strea
                 instruction_parts.append(_responses_text_from_content(content))
             continue
         if role == "tool":
+            call_id = message.get("tool_call_id") or (pending_call_ids.pop(0) if pending_call_ids else None) or f"call_{uuid.uuid4().hex[:24]}"
             payload["input"].append({
                 "type": "function_call_output",
-                "call_id": message.get("tool_call_id", ""),
+                "call_id": call_id,
                 "output": _responses_text_from_content(content),
             })
             continue
         if role == "assistant" and message.get("tool_calls"):
             for tool_call in message.get("tool_calls") or []:
                 function = tool_call.get("function") or {}
+                if not isinstance(function, dict):
+                    function = {}
+                call_id = tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+                pending_call_ids.append(call_id)
                 payload["input"].append({
                     "type": "function_call",
-                    "call_id": tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
-                    "name": function.get("name", ""),
-                    "arguments": function.get("arguments", ""),
+                    "call_id": call_id,
+                    "name": function.get("name") or "tool",
+                    "arguments": function.get("arguments") or "{}",
                 })
         if content or role in ("user", "assistant"):
             content_parts = _openai_content_to_responses_parts(content, role)
@@ -1220,6 +1369,12 @@ def openai_messages_to_responses_payload(model: str, messages: list[dict], strea
     ):
         if kwargs.get(key) is not None:
             payload[key] = kwargs.get(key)
+    # 跨协议 thinking 映射：OpenAI reasoning_effort → Responses reasoning.effort。
+    # 关闭思考（none/minimal）省略 reasoning，不显式下发；已带 reasoning 对象时不覆盖。
+    if payload.get("reasoning") is None:
+        effort = kwargs.get("reasoning_effort")
+        if effort and effort not in ("minimal", "none"):
+            payload["reasoning"] = {"effort": effort}
     return payload
 
 
@@ -1239,12 +1394,15 @@ def openai_to_responses_response(openai_resp: dict, model: str) -> dict:
         })
     for tool_call in message.get("tool_calls") or []:
         function = tool_call.get("function") or {}
+        if not isinstance(function, dict):
+            function = {}
+        call_id = tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
         output.append({
             "type": "function_call",
-            "id": tool_call.get("id") or f"fc_{uuid.uuid4().hex[:24]}",
-            "call_id": tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
-            "name": function.get("name", ""),
-            "arguments": function.get("arguments", ""),
+            "id": tool_call.get("id") or f"fc_{call_id[5:] if str(call_id).startswith('call_') else call_id}",
+            "call_id": call_id,
+            "name": function.get("name") or "tool",
+            "arguments": function.get("arguments") or "{}",
             "status": "completed",
         })
     return {
@@ -1273,7 +1431,7 @@ def responses_to_openai_response(resp: dict, model: str) -> dict:
             tool_calls.append({
                 "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
                 "type": "function",
-                "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "")},
+                "function": {"name": item.get("name") or "tool", "arguments": item.get("arguments") or "{}"},
             })
         elif item_type == "reasoning":
             reasoning_parts.append(_responses_text_from_content(item.get("content") or item.get("summary")))
@@ -1387,12 +1545,16 @@ def _merge_tool_calls(partial_tool_calls: list) -> list:
     """合并流式中的部分 tool calls"""
     merged = {}
     for tc in partial_tool_calls:
+        if not isinstance(tc, dict):
+            continue
         idx = tc.get("index", len(merged))
         if idx not in merged:
             merged[idx] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
         if tc.get("id"):
             merged[idx]["id"] = tc["id"]
-        func = tc.get("function", {})
+        func = tc.get("function") or {}
+        if not isinstance(func, dict):
+            func = {}
         if func.get("name"):
             merged[idx]["function"]["name"] += func["name"]
         if func.get("arguments"):
@@ -1400,16 +1562,25 @@ def _merge_tool_calls(partial_tool_calls: list) -> list:
 
     result = list(merged.values())
     for tc in result:
-        if not tc["id"]:
-            tc["id"] = f"toolu_{uuid.uuid4().hex[:24]}"
+        tc["id"] = sanitize_anthropic_tool_id(tc.get("id"))
+        fn = tc.setdefault("function", {})
+        if not isinstance(fn, dict):
+            tc["function"] = fn = {}
+        fn["name"] = fn.get("name") or "tool"
+        fn["arguments"] = fn.get("arguments") or "{}"
     return result
 
 
 async def convert_stream_to_anthropic(
     openai_stream,
     model: str,
+    request_messages: list[dict] | None = None,
 ) -> AsyncGenerator[str, None]:
-    """将 OpenAI 流式响应转换为 Anthropic SSE 事件流"""
+    """将 OpenAI 流式响应转换为 Anthropic SSE 事件流
+
+    request_messages（OpenAI 格式）仅用于上游不返回 usage 时兜底估算 input_tokens；
+    若上游返回了 usage，则优先用上游值。
+    """
     message_id = generate_anthropic_message_id()
 
     block_index = 0
@@ -1422,6 +1593,19 @@ async def convert_stream_to_anthropic(
     output_text = ""
     reasoning_text = ""
 
+    # 上游通常不在 SSE 里返回 input_tokens；用请求 messages 估算兜底，
+    # 避免 Claude Code 因 message_start.usage.input_tokens=0 报上下文/计费错误。
+    estimated_input_tokens = 0
+    if request_messages:
+        prompt_text = ""
+        for msg in request_messages:
+            if isinstance(msg, dict):
+                prompt_text += "\n" + json.dumps(msg.get("content", ""), ensure_ascii=False)
+                if msg.get("tool_calls"):
+                    prompt_text += "\n" + json.dumps(msg["tool_calls"], ensure_ascii=False)
+        estimated_input_tokens = estimate_tokens_from_text(prompt_text)
+        total_input_tokens = estimated_input_tokens
+
     # message_start
     yield make_anthropic_sse_event("message_start", {
         "type": "message_start",
@@ -1433,7 +1617,7 @@ async def convert_stream_to_anthropic(
             "model": model,
             "stop_reason": None,
             "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": 0}
+            "usage": {"input_tokens": total_input_tokens, "output_tokens": 0}
         }
     })
 
@@ -1463,7 +1647,11 @@ async def convert_stream_to_anthropic(
             if not choices:
                 continue
 
-            delta = choices[0].get("delta", {})
+            delta = choices[0].get("delta")
+            if not isinstance(delta, dict):
+                # 部分上游在结束帧会回 "delta": [] 之类的非法形态，兜底成空 dict，
+                # 只保留 finish_reason 信息，避免后续 .get 触发 'list' object has no attribute 'get'。
+                delta = {}
             fr = choices[0].get("finish_reason")
 
             if fr:
@@ -1473,8 +1661,8 @@ async def convert_stream_to_anthropic(
             usage = chunk_data.get("usage")
             if usage:
                 usage = normalize_usage(usage)
-                total_input_tokens = usage.get("prompt_tokens", total_input_tokens)
-                total_output_tokens = usage.get("completion_tokens", total_output_tokens)
+                total_input_tokens = max(total_input_tokens, usage.get("prompt_tokens", 0) or 0)
+                total_output_tokens = max(total_output_tokens, usage.get("completion_tokens", 0) or 0)
 
             # reasoning_content → thinking block
             reasoning = delta.get("reasoning_content", "")
@@ -1543,10 +1731,12 @@ async def convert_stream_to_anthropic(
                 f"merged_tool_calls={len(merged_tc)}, finish_reason={finish_reason}")
 
     for tc in merged_tc:
-        func = tc.get("function", {})
-        tc_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
-        tc_name = func.get("name", "")
-        tc_input = func.get("arguments", "{}")
+        func = tc.get("function") or {}
+        if not isinstance(func, dict):
+            func = {}
+        tc_id = sanitize_anthropic_tool_id(tc.get("id"))
+        tc_name = func.get("name") or "tool"
+        tc_input = func.get("arguments") or "{}"
 
         yield make_anthropic_sse_event("content_block_start", {
             "type": "content_block_start",
@@ -1592,6 +1782,9 @@ async def convert_stream_to_anthropic(
     yield make_anthropic_sse_event("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": max(total_output_tokens, estimate_tokens_from_text(fallback_text))}
+        "usage": {
+            "input_tokens": total_input_tokens,
+            "output_tokens": max(total_output_tokens, estimate_tokens_from_text(fallback_text)),
+        }
     })
     yield make_anthropic_sse_event("message_stop", {"type": "message_stop"})

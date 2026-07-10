@@ -32,20 +32,81 @@ def test_normalize_usage_keeps_cache_tokens_as_input_details():
     }
 
 
-def test_normalize_usage_prefers_upstream_total_over_prompt_plus_completion():
+def test_normalize_usage_extracts_cache_write_aliases_and_breakdowns():
+    assert normalize_usage({
+        "input_tokens": 100,
+        "output_tokens": 30,
+        "cache_write_tokens": 12,
+    })["cache_creation_tokens"] == 12
+    assert normalize_usage({
+        "input_tokens": 100,
+        "output_tokens": 30,
+        "prompt_cache_miss_tokens": 13,
+    })["cache_creation_tokens"] == 13
+    assert normalize_usage({
+        "input_tokens": 100,
+        "output_tokens": 30,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 10,
+            "ephemeral_1h_input_tokens": 20,
+        },
+    })["cache_creation_tokens"] == 30
+    assert normalize_usage({
+        "input_tokens": 100,
+        "output_tokens": 30,
+        "input_tokens_details": {
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 7,
+                "ephemeral_1h_input_tokens": 8,
+            },
+        },
+    })["cache_creation_tokens"] == 15
+
+
+def test_normalize_usage_adds_cache_when_total_input_excludes_it():
+    # OpenAI 风格（prompt_tokens 本应是总输入）但渠道把缓存从 input 扣掉了：
+    # input(50) <= 缓存(命中40 + 写入20 = 60)，需把缓存加回 -> 50 + 60 = 110。
+    usage = normalize_usage({
+        "prompt_tokens": 50,
+        "completion_tokens": 30,
+        "prompt_tokens_details": {
+            "cached_tokens": 40,
+            "cache_creation_input_tokens": 20,
+        },
+    })
+    assert usage["prompt_tokens"] == 110
+    assert usage["cached_tokens"] == 40
+    assert usage["cache_creation_tokens"] == 20
+    assert usage["total_tokens"] == 140
+
+
+def test_normalize_usage_keeps_total_input_when_it_already_includes_cache():
+    # 正常 OpenAI：prompt_tokens 已含缓存明细，input(100) > 缓存(40)，不重复加。
     usage = normalize_usage({
         "prompt_tokens": 100,
         "completion_tokens": 30,
-        "total_tokens": 150,  # upstream total is the authoritative accounting field
+        "prompt_tokens_details": {
+            "cached_tokens": 40,
+        },
     })
-    assert usage["total_tokens"] == 150, "total should use upstream total when provided"
+    assert usage["prompt_tokens"] == 100
+    assert usage["total_tokens"] == 130
 
 
-def test_normalize_usage_uses_upstream_total_as_fallback_when_prompt_completion_missing():
+def test_normalize_usage_recomputes_total_from_prompt_plus_completion():
+    usage = normalize_usage({
+        "prompt_tokens": 100,
+        "completion_tokens": 30,
+        "total_tokens": 150,  # upstream total may omit/cache-differ; normalized total is authoritative
+    })
+    assert usage["total_tokens"] == 130, "total should be normalized as prompt + completion"
+
+
+def test_normalize_usage_ignores_upstream_total_when_prompt_completion_missing():
     usage = normalize_usage({
         "total_tokens": 200,
     })
-    assert usage["total_tokens"] == 200, "should use upstream total when prompt/completion unavailable"
+    assert usage["total_tokens"] == 0, "upstream-only total is not enough to derive normalized prompt + completion"
 
 
 def test_normalize_usage_total_zero_when_all_missing():
@@ -71,12 +132,12 @@ def test_usage_normalization_keeps_cache_tokens_as_input_details():
         "cache_creation_tokens": 10,
         "reasoning_tokens": 0,
     }
-    assert normalize_usage({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4}) == {
-        "prompt_tokens": 10,
+    assert normalize_usage({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 3}) == {
+        "prompt_tokens": 17,
         "completion_tokens": 5,
-        "total_tokens": 15,
+        "total_tokens": 22,
         "cached_tokens": 4,
-        "cache_creation_tokens": 0,
+        "cache_creation_tokens": 3,
         "reasoning_tokens": 0,
     }
 
@@ -821,9 +882,31 @@ def test_get_request_log_detail_loads_attempts_via_parent_log_id():
     assert "attempts" in body
 
 
-def test_dashboard_stats_and_billing_use_parent_log_id_filter():
+def test_startup_hook_repairs_legacy_prompt_and_total_tokens():
     db_source = open("db.py", encoding="utf-8").read()
-    for method in ("dashboard_stats", "billing_usage", "recent_logs", "total_successful_request_count", "token_stats", "account_daily_usage"):
+    start = db_source.index("async def _normalize_legacy_usage_tokens")
+    end = db_source.index("    @classmethod", start + 1)
+    body = db_source[start:end]
+    assert "UPDATE request_logs" in body
+    assert "prompt_tokens = prompt_tokens + cached_tokens + cache_creation_tokens" in body
+    assert "total_tokens = prompt_tokens + cached_tokens + cache_creation_tokens + completion_tokens" in body
+    assert "prompt_tokens <= cached_tokens + cache_creation_tokens" in body
+
+
+def test_dashboard_stats_filters_by_positive_total_tokens_only():
+    db_source = open("db.py", encoding="utf-8").read()
+    start = db_source.index("async def dashboard_stats")
+    end = db_source.index("    @classmethod", start + 1)
+    body = db_source[start:end]
+    assert "total_tokens > 0" in body
+    assert "parent_log_id IS NULL" not in body
+    assert "parent_request_id" not in body
+    assert "retry_path" not in body
+
+
+def test_usage_endpoints_still_reference_parent_log_id_where_required():
+    db_source = open("db.py", encoding="utf-8").read()
+    for method in ("billing_usage", "recent_logs", "total_successful_request_count", "token_stats", "account_daily_usage"):
         start = db_source.index(f"async def {method}")
         end = db_source.index("    @classmethod", start + 1)
         body = db_source[start:end]
@@ -1126,6 +1209,41 @@ def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
     assert scheduled == []
 
 
+def test_stream_error_chunk_normalizes_degraded_function_message():
+    chunk = main._openai_stream_error_chunk(
+        "Function id '3b9748d8-1d85-40e8-8573-0eeaa63a4b63': DEGRADED function cannot be invoked"
+    )
+
+    payload = json.loads(chunk.split("data:", 1)[1].strip())
+    assert payload["error"]["message"] == "上游函数临时不可用，已按上游异常处理"
+    assert "Function id" not in payload["error"]["message"]
+
+
+def test_http_exception_handler_normalizes_openai_error_shape():
+    class FakeURL:
+        path = "/v1/chat/completions"
+
+    class FakeRequest:
+        url = FakeURL()
+
+    exc = HTTPException(
+        status_code=503,
+        detail={
+            "error": {
+                "message": "Function id '3b9748d8-1d85-40e8-8573-0eeaa63a4b63': DEGRADED function cannot be invoked",
+                "type": "server_error",
+                "code": "upstream_error",
+            }
+        },
+    )
+
+    response = asyncio.run(main.openai_http_exception_handler(FakeRequest(), exc))
+    payload = json.loads(response.body.decode("utf-8"))
+
+    assert payload["error"]["message"] == "上游函数临时不可用，已按上游异常处理"
+    assert "Function id" not in payload["error"]["message"]
+
+
 def test_invalid_request_error_is_retryable_unless_configured():
     error = HTTPException(
         status_code=400,
@@ -1248,7 +1366,6 @@ def test_responses_route_error_uses_openai_not_found_shape_for_unknown_model(mon
         return False
 
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
-    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: []))
     monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
     monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", false_async)
@@ -1275,9 +1392,7 @@ def test_responses_route_error_uses_openai_permission_shape_for_denied_model(mon
         return False
 
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
-    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: [{"model": "gpt-denied", "enabled": True, "use_all_api_keys": False, "api_key_names": ["other"]}]))
-    monkeypatch.setattr(main.config.Config, "resolve_model_route", classmethod(lambda cls, *args, **kwargs: None))
-    monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
+    monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [{"provider": "chat"}])
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
     monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", false_async)
     monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
@@ -1302,8 +1417,6 @@ def test_responses_route_error_treats_metadata_only_model_as_access_denied(monke
         return True
 
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_async))
-    monkeypatch.setattr(main.config.Config, "get_model_routes", classmethod(lambda cls: []))
-    monkeypatch.setattr(main.config.Config, "resolve_model_route", classmethod(lambda cls, *args, **kwargs: None))
     monkeypatch.setattr(main.ModelClientPool, "get_model_routes", lambda model: [])
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: None)
     monkeypatch.setattr(main.model_metadata, "has_explicit_metadata", true_async)

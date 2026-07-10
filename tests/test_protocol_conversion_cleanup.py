@@ -1,3 +1,5 @@
+import asyncio
+
 from providers.custom import CustomProvider
 
 
@@ -181,3 +183,67 @@ def test_responses_passthrough_body_stays_original_except_model_and_stream():
         "include": ["reasoning.encrypted_content"],
         "client_metadata": {"client": "codex"},
     }
+
+
+def _drain_chat_anthropic(provider, model_id, messages, stream, **kwargs):
+    async def _run():
+        chunks = []
+        async for chunk in provider.chat_anthropic(model_id, messages, stream=stream, **kwargs):
+            chunks.append(chunk)
+        return chunks
+
+    return asyncio.run(_run())
+
+
+def test_chat_anthropic_cross_protocol_nonstream_passes_from_anthropic_flag():
+    """anthropic 客户端 → openai 渠道（跨协议）时，chat_anthropic 必须把 _from_anthropic
+    透传给 _do_non_stream_chat，否则 _build_openai_payload 会走全量白名单，把 anthropic
+    源协议字段（context_management/mcp_servers/container 等）原样泄漏进 /v1/chat/completions。
+    """
+    provider = _provider("openai", "none")
+    captured = {}
+
+    async def _fake_non_stream(model_id, messages, **kwargs):
+        captured.update(kwargs)
+        return {
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+
+    provider._do_non_stream_chat = _fake_non_stream
+
+    _drain_chat_anthropic(
+        provider,
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        stream=False,
+        context_management={"edits": []},
+        mcp_servers=[{"name": "mcp"}],
+    )
+
+    assert captured.get("_from_anthropic") is True
+
+
+def test_chat_anthropic_cross_protocol_stream_passes_from_anthropic_flag():
+    """流式跨协议路径同样必须下传 _from_anthropic。"""
+    provider = _provider("openai", "none")
+    captured = {}
+
+    async def _fake_chat(model_id, messages, stream=True, **kwargs):
+        captured.update(kwargs)
+        yield {}
+        yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    provider.chat = _fake_chat
+
+    _drain_chat_anthropic(
+        provider,
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        stream=True,
+        context_management={"edits": []},
+        mcp_servers=[{"name": "mcp"}],
+    )
+
+    assert captured.get("_from_anthropic") is True

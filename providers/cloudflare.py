@@ -44,14 +44,6 @@ class CloudflareProvider(CustomProvider):
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         account_id = (kwargs.get("account_id") or username or "").strip()
-        if account_id and not kwargs.get("base_url"):
-            kwargs["base_url"] = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-        if account_id and not kwargs.get("models_path"):
-            kwargs["models_path"] = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search"
-        kwargs.setdefault("protocol", "openai")
-        kwargs.setdefault("chat_path", "/chat/completions")
-        kwargs.setdefault("supports_stream", True)
-        kwargs.setdefault("auto_update_models", True)
         super().__init__(username, password, proxy, **kwargs)
         self.PROVIDER_NAME = "cloudflare"
         self.account_id = account_id

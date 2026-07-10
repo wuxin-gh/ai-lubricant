@@ -32,6 +32,9 @@ def _load_cdp_bridge_tools():
             browser_focus_tab,
             browser_get_tabs,
             browser_navigate,
+            browser_network_get,
+            browser_network_start,
+            browser_network_stop,
             browser_scan,
             browser_screenshot,
             browser_switch_tab,
@@ -54,6 +57,9 @@ def _load_cdp_bridge_tools():
         "browser_wait": browser_wait,
         "browser_navigate": browser_navigate,
         "browser_screenshot": browser_screenshot,
+        "browser_network_start": browser_network_start,
+        "browser_network_get": browser_network_get,
+        "browser_network_stop": browser_network_stop,
         "configure_driver": configure_driver,
     }
 
@@ -65,11 +71,21 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     JSON string. The runtime calls handlers as ``fn(args: dict, ctx)``. We
     forward matching kwargs and parse the JSON string into a dict so the SSE
     gateway can shape it as MCP content.
+
+    此外把 runtime 通用 current_request_token 桥接到 cdp 的 current_token，
+    使每个 MCP 用户的 token 成为浏览器会话池的隔离键。
     """
     import json
+    from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
+    from mcp_runtime.plugin_loader import current_request_token
 
     async def handler(args: dict, _ctx: PluginContext) -> Any:
-        result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
+        token = current_request_token.get("")
+        tok = cdp_current_token.set(token)
+        try:
+            result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
+        finally:
+            cdp_current_token.reset(tok)
         if isinstance(result, str):
             try:
                 return json.loads(result)
@@ -170,6 +186,37 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
         "Take a screenshot of the active tab (returns base64 PNG).",
         {"type": "object", "properties": {"tab_id": {"type": "string", "default": ""}}},
     ),
+    (
+        "browser_network_start",
+        "browser_network_start",
+        "Start capturing network requests on a tab. Attaches the debugger and keeps "
+        "it attached, buffering every request (URL, method, headers, status, timing, "
+        "response body). A 'capturing' banner is shown at the top of the page until "
+        "stopped. Use browser_network_get to read captured requests and "
+        "browser_network_stop to finish.",
+        {
+            "type": "object",
+            "properties": {
+                "tab_id": {"type": "string", "default": ""},
+                "url_pattern": {"type": "string", "default": ""},
+            },
+        },
+    ),
+    (
+        "browser_network_get",
+        "browser_network_get",
+        "Return the network requests captured so far on a tab without stopping the "
+        "capture. Each request includes URL, method, request/response headers, status, "
+        "MIME type, timing, and response body (truncated to 1MB).",
+        {"type": "object", "properties": {"tab_id": {"type": "string", "default": ""}}},
+    ),
+    (
+        "browser_network_stop",
+        "browser_network_stop",
+        "Stop capturing network requests on a tab, detach the debugger, hide the "
+        "banner, and return all captured requests.",
+        {"type": "object", "properties": {"tab_id": {"type": "string", "default": ""}}},
+    ),
 ]
 
 
@@ -182,13 +229,19 @@ def register(reg: PluginRegistrar) -> None:
     import os
 
     tools = _load_cdp_bridge_tools()
-    ws_port = int(os.environ.get("CDP_BRIDGE_WS_PORT", "18765"))
-    tokens_env = os.environ.get("CDP_BRIDGE_TOKENS", "")
-    allowed_tokens = [t.strip() for t in tokens_env.split(",") if t.strip()] or None
-    # Single-user mode: the SSE gateway does not carry per-request tokens, so
-    # we run the driver in its default (no multi-user) configuration.
-    tools["configure_driver"](websocket_port=ws_port, multi_user=False, allowed_tokens=None)
-    _ = allowed_tokens  # kept for future per-token routing
+    ws_port = int((reg.env or {}).get("CDP_BRIDGE_WS_PORT") or os.environ.get("CDP_BRIDGE_WS_PORT", "18765"))
+    tokens_env = (reg.env or {}).get("CDP_BRIDGE_TOKENS") or os.environ.get("CDP_BRIDGE_TOKENS", "")
+    env_tokens = {t.strip() for t in tokens_env.split(",") if t.strip()}
+    allowed_tokens = set(reg.allowed_tokens or set()) | env_tokens
+    multi_user = bool(reg.auth_enabled)
+    # 会话分配快照：{requester_token: {session_id, ...}}。被分配的会话允许对应用户跨池控制。
+    session_grants = {k: set(v) for k, v in (getattr(reg, "session_grants", None) or {}).items()}
+    tools["configure_driver"](
+        websocket_port=ws_port,
+        multi_user=multi_user,
+        allowed_tokens=list(allowed_tokens) if multi_user else None,
+        session_grants=session_grants,
+    )
 
     for name, fn_key, description, params in _TOOLS:
         reg.tool(name=name, description=description, params=params)(_wrap(tools[fn_key]))

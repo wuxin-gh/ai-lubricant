@@ -14,28 +14,123 @@ def test_hourly_log_stats_table_exists_in_schema():
     assert "PRIMARY KEY (hour, provider_name, model)" in db
 
 
+def test_hourly_dashboard_stats_table_exists_in_schema():
+    db = load_source("db.py")
+    assert "CREATE TABLE IF NOT EXISTS hourly_dashboard_stats" in db
+    assert "PRIMARY KEY (hour, provider_name, account_username, api_key_name, model)" in db
+    assert "idx_hourly_dashboard_stats_api_key" in db
+
+
 def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
     db = load_source("db.py")
     assert "ON CONFLICT (hour, provider_name, model) DO NOTHING" in db
     assert "parent_log_id IS NULL" in db
 
 
-def test_dashboard_stats_uses_hourly_log_stats():
+def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
     db = load_source("db.py")
-    assert "hourly_log_stats" in db
-    assert "dashboard_stats" in db
+    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    assert "INSERT INTO hourly_dashboard_stats" in body
+    assert "account_username" in body
+    assert "api_key_name" in body
+    assert "coalesce(actual_model, model, 'unknown') AS model" in body
+    assert "GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(actual_model, model, 'unknown')" in body
+    assert "ON CONFLICT (hour, provider_name, account_username, api_key_name, model) DO UPDATE SET" in body
+    assert "status NOT IN ('ok','success','200')" in body
+    # 先删后插：避免旧主键口径（自定义模型名）行残留导致同一小时被重复统计
+    assert "DELETE FROM hourly_log_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz" in body
+    assert "DELETE FROM hourly_dashboard_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz" in body
 
 
-def test_dashboard_stats_fallback_for_account_api_key_filter():
+def test_backfill_rebuilds_hourly_stats_tables_to_drop_legacy_model_rows():
     db = load_source("db.py")
-    assert "dashboard_stats" in db
-    assert "account" in db or "account_id" in db
-    assert "api_key" in db or "api_key_id" in db
-    assert (
-        "raw_dashboard" in db
-        or "raw_dashboard_stats" in db
-        or "fallback" in db.lower()
-    )
+    body = db[db.index("async def backfill_hourly_dashboard_stats"):db.index("    @classmethod\n    async def dashboard_stats")]
+    assert "TRUNCATE hourly_dashboard_stats" in body
+    assert "TRUNCATE hourly_log_stats" in body
+
+
+def test_dashboard_stats_uses_hourly_dashboard_stats():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert "hourly_dashboard_stats" in body
+    assert "hourly_log_stats" not in body
+
+
+def test_dashboard_stats_live_range_does_not_overlap_hourly_aggregate():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    # hourly_dashboard_stats 已覆盖 [aggregate_start, aggregate_end)，且 aggregate_end <= current_hour。
+    # 实时 request_logs 只能从 current_hour 开始，否则会和预聚合段 UNION ALL 重叠导致 token 翻倍。
+    assert "live_start = current_hour" in body
+    assert "add_raw_range(aggregate_start, prefix_end" not in body
+    assert "add_raw_range(aggregate_end, end_dt" not in body
+
+
+def test_dashboard_stats_returns_token_component_series():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert "model_input_distribution" in body
+    assert "model_output_distribution" in body
+    assert "model_cache_read_distribution" in body
+    assert "model_cache_write_distribution" in body
+    assert "model_failure_distribution" in body
+
+
+def test_dashboard_stats_zero_fills_missing_series_buckets():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert "start_bucket = align_bucket(start_dt)" in body
+    assert "end_bucket = align_bucket(end_dt)" in body
+    assert "names = sorted({r[\"name\"] for r in raw_rows})" in body
+    assert "filled.append(values.get((bucket, name)" in body
+    assert "\"value\": value_type(0)" in body
+
+
+def test_dashboard_stats_does_not_fallback_to_raw_for_api_key_filter():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert "if account_filter or api_key_filter" not in body
+    assert "api_key_name =" in body
+    assert "account_username =" in body
+
+
+def test_hourly_stats_schema_contains_reasoning_columns():
+    db = load_source("db.py")
+    assert "reasoning_tokens BIGINT NOT NULL DEFAULT 0" in db
+    assert "reasoning_requests INTEGER NOT NULL DEFAULT 0" in db
+    assert "ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS reasoning_tokens" in db
+    assert "ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_requests" in db
+
+
+def test_dashboard_stats_filters_to_effective_token_requests():
+    db = load_source("db.py")
+    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    dashboard_body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert aggregate_body.count("total_tokens > 0") >= 2
+    assert dashboard_body.count("total_tokens > 0") >= 2
+
+
+def test_dashboard_stats_returns_reasoning_summary_and_rankings():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    assert "reasoning_tokens" in body
+    assert "reasoning_requests" in body
+    assert "reasoning_request_rate" in body
+    for key in (
+        "model_usage_top",
+        "provider_usage_top",
+        "model_requests_top",
+        "provider_requests_top",
+        "provider_success_rate_top",
+        "model_speed_top",
+        "provider_speed_top",
+        "model_cache_hit_top",
+        "provider_cache_hit_top",
+    ):
+        assert key in body
+    assert "cache_hit_rate" in body
+    assert "success_rate" in body
+    assert "avg_duration_ms" in body
 
 
 def test_config_get_log_retention_days_default_30():
@@ -56,7 +151,10 @@ def test_admin_data_retention_endpoint_exists():
 
 
 def test_admin_html_has_log_days_field():
-    html = load_source("static/admin.html")
+    path = ROOT / "static/admin.html"
+    if not path.exists():
+        pytest.skip("legacy static/admin.html is not present in the Vite admin frontend")
+    html = path.read_text(encoding="utf-8")
     assert (
         "drLogDays" in html
         or "data_retention" in html

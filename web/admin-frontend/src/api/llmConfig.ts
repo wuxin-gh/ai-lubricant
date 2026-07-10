@@ -31,6 +31,8 @@ export interface LlmConfig {
   model_items?: LlmModel[];
   protocol: string;
   enabled: boolean;
+  timeout_seconds: number;
+  max_retries: number;
   created_at: string;
   updated_at: string;
 }
@@ -43,6 +45,8 @@ export interface CreateLlmConfigPayload {
   models?: string[];
   protocol?: string;
   enabled?: boolean;
+  timeout_seconds?: number;
+  max_retries?: number;
 }
 
 export type UpdateLlmConfigPayload = Partial<

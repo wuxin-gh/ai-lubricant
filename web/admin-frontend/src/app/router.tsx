@@ -29,7 +29,7 @@ function ProtectedRoute() {
 const router = createBrowserRouter([
   {
     path: '/',
-    element: <Navigate to="/test-model" replace />,
+    element: <Navigate to="/data-dashboard" replace />,
   },
   {
     path: '/login',

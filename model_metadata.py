@@ -40,9 +40,13 @@ def _redis():
 
 
 async def _build_groups_index(by_id: dict, default: dict) -> dict:
-    """把每个启用的模型组合成一条特殊模型元数据。"""
+    """把每个启用的模型组合成一条特殊模型元数据。
+
+    组名及别名均会进入 groups_by_id，便于元数据解析按「组主名 > 组别名 > 真实模型名」取值。
+    成员解析允许成员名与组名/别名/其他组重名（仅取真实模型），由 get_model_group_models 承担。
+    """
     try:
-        group_names = list((await config.Config.get_enabled_model_groups()).keys())
+        group_index = await config.Config.get_model_group_index()
     except Exception:
         return {}
     try:
@@ -50,10 +54,12 @@ async def _build_groups_index(by_id: dict, default: dict) -> dict:
     except (TypeError, ValueError):
         default_max = 0
     groups_by_id: dict = {}
-    for name in group_names:
+    for display_id in group_index:
+        group = group_index[display_id]
+        primary_name = group.get("name") or display_id
         best_record = None
         best_max = None
-        for member in await config.Config.get_model_group_models(name):
+        for member in await config.Config.get_model_group_models(primary_name):
             record = by_id.get(member)
             if not record:
                 continue
@@ -64,8 +70,8 @@ async def _build_groups_index(by_id: dict, default: dict) -> dict:
             if best_record is None or eff < best_max:
                 best_record = record
                 best_max = eff
-        if best_record is not None:
-            groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
+        if best_record is not None and display_id not in groups_by_id:
+            groups_by_id[display_id] = {k: v for k, v in best_record.items() if k != "model_id"}
     return groups_by_id
 
 

@@ -338,6 +338,7 @@ class TabbitProvider(BaseProvider):
 
         async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
             await self.record_router_request_body(data, kwargs)
+            await self.record_router_request_path(url, kwargs)
             async with session.post(url, headers=headers, json=data, cookies=cookies, proxy=self.proxy) as resp:
                 await self.record_response_headers(resp.headers, kwargs)
                 if resp.status != 200:

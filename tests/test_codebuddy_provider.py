@@ -30,13 +30,19 @@ class _FakeJsonResponse:
 
 
 class _FakeCodeBuddySession:
-    """Serves POST/GET responses for auth endpoints."""
+    """Serves POST/GET responses for auth endpoints.
 
-    def __init__(self, post_payload=None, get_payload=None, post_status=200, get_status=200):
+    get_payload：所有 GET 通用响应；或用 get_payload_map={url_substr: payload}
+    按命中的第一个 URL 子串返回不同 payload（用于 /v3/config + 企业接口两段拉取）。
+    """
+
+    def __init__(self, post_payload=None, get_payload=None, post_status=200, get_status=200,
+                 get_payload_map=None):
         self._post_payload = post_payload
         self._get_payload = get_payload
         self._post_status = post_status
         self._get_status = get_status
+        self._get_payload_map = get_payload_map or {}
         self.post_calls = []
         self.get_calls = []
 
@@ -52,7 +58,13 @@ class _FakeCodeBuddySession:
 
     def get(self, url, **kwargs):
         self.get_calls.append({"url": url, "kwargs": kwargs})
-        return _FakeJsonResponse(self._get_payload, status=self._get_status)
+        payload = self._get_payload
+        for substr, mapped in self._get_payload_map.items():
+            if substr in url:
+                payload = mapped
+                break
+        return _FakeJsonResponse(payload, status=self._get_status)
+
 
 
 def test_codebuddy_provider_defaults():
@@ -82,7 +94,11 @@ def test_admin_builtin_provider_metadata_for_codebuddy():
     assert types["codebuddy"]["remark"] == "CodeBuddy (Tencent)"
 
     cfg = admin._builtin_provider_default_config("codebuddy")
-    assert cfg["protocol"] == "openai"
+    # 顶层 protocol/chat_path 已折叠进 chat_protocols 行（单一事实来源）。
+    assert "protocol" not in cfg
+    rows = cfg["chat_protocols"]
+    assert rows and rows[0]["protocol"] == "openai"
+    assert rows[0]["path"] == CODEBUDDY_CHAT_PATH
     assert cfg["base_url"] == CODEBUDDY_BASE_URL
     assert cfg["builtin_type"] == "codebuddy"
 
@@ -95,6 +111,7 @@ def test_admin_builtin_provider_metadata_for_codebuddy():
 def test_chat_url_uses_v2_chat_completions():
     provider = CodeBuddyProvider("alice", "rtk")
     assert provider._chat_url() == f"{CODEBUDDY_BASE_URL}{CODEBUDDY_CHAT_PATH}"
+    assert provider._chat_url({"model": "claude-sonnet"}) == f"{CODEBUDDY_BASE_URL}{CODEBUDDY_CHAT_PATH}"
 
 
 def test_legacy_plugin_chat_path_is_corrected():
@@ -110,7 +127,8 @@ def test_headers_inject_bearer_and_urlencoded_user_id():
     assert headers["Authorization"] == "Bearer atk-123"
     # @ 需被 URL 编码为 %40
     assert headers["X-User-Id"] == "alice%40example.com"
-    assert headers["User-Agent"] == "codebuddy"
+    assert headers["User-Agent"].startswith("CLI/")
+    assert headers["X-IDE-Version"]
 
 
 def test_headers_falls_back_to_account_id_when_no_login():
@@ -187,21 +205,31 @@ def test_refresh_sends_correct_headers(monkeypatch):
     assert headers["X-Auth-Refresh-Source"] == "plugin"
 
 
-def test_fetch_models_uses_builtin_without_upstream_probe():
-    """CodeBuddy 模型来自内置 product.json 表，不探测未确认的上游 models 路径。"""
-    provider = CodeBuddyProvider("alice", "")
+def test_fetch_models_personal_uses_v3_config(monkeypatch):
+    """个人版（无 enterprise_id）走 /v3/config 拿云端产品配置里的模型目录，不调企业接口、不退硬编码表。"""
+    config_payload = {
+        "code": 0,
+        "msg": "OK",
+        "data": {"data": {"models": [
+            {"id": "default-model", "name": "Default", "maxInputTokens": 176000, "maxOutputTokens": 24000, "supportsImages": True, "supportsToolCall": True, "supportsReasoning": True},
+            {"id": "gpt-5.5", "name": "GPT-5.5", "maxInputTokens": 1000000, "maxOutputTokens": 72000, "supportsImages": True, "supportsToolCall": True, "supportsReasoning": True},
+        ]}},
+    }
+    session = _FakeCodeBuddySession(get_payload=config_payload)
+    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
 
-    async def _boom():
-        raise AssertionError("fetch_upstream_model_list should not refresh token or call upstream")
-
-    provider._ensure_access_token = _boom
+    provider = CodeBuddyProvider("alice", "rtk", access_token="atk")
+    provider._ensure_access_token = lambda: _async_noop()
 
     import asyncio
     models = asyncio.run(provider.fetch_upstream_model_list())
     ids = [m["id"] for m in models]
-    assert "default-model" in ids
-    assert "gpt-5.5" in ids
+    assert "default-model" in ids and "gpt-5.5" in ids
     assert all(m["owned_by"] == "codebuddy" for m in models)
+    # 只命中 /v3/config，不应调企业接口
+    assert session.get_calls and any("/v3/config" in c["url"] for c in session.get_calls)
+    assert not any("console/enterprises" in c["url"] for c in session.get_calls)
+    assert provider._last_fetch_models_error == ""
 
 
 def test_account_schema_has_manual_and_device_code():
@@ -275,8 +303,15 @@ async def _async_noop():
 
 
 def test_fetch_models_calls_enterprise_config_endpoint(monkeypatch):
-    """有 enterprise_id 时应调 /console/enterprises/{id}/config/models 并映射模型。"""
-    models_payload = {
+    """有 enterprise_id 时先调 /v3/config 取基础目录，再调 /console/enterprises/{id}/config/models 按id合并。"""
+    config_payload = {
+        "code": 0,
+        "msg": "OK",
+        "data": {"data": {"models": [
+            {"id": "default-model", "name": "Default", "maxInputTokens": 176000, "maxOutputTokens": 24000, "supportsImages": True, "supportsToolCall": True, "supportsReasoning": True},
+        ]}},
+    }
+    enterprise_payload = {
         "code": 0,
         "msg": "OK",
         "data": {"data": [
@@ -284,31 +319,42 @@ def test_fetch_models_calls_enterprise_config_endpoint(monkeypatch):
             {"id": "glm-5.0", "name": "GLM-5.0", "maxInputTokens": 200000, "maxOutputTokens": 48000, "supportsImages": False, "supportsToolCall": True, "supportsReasoning": True},
         ]},
     }
-    session = _FakeCodeBuddySession(get_payload=models_payload)
+    session = _FakeCodeBuddySession(
+        get_payload=config_payload,
+        get_payload_map={"console/enterprises": enterprise_payload},
+    )
     monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
 
     provider = CodeBuddyProvider("alice", "rtk", access_token="atk", enterprise_id="ent-123")
-    # 跳过 token 刷新
     provider._ensure_access_token = lambda: _async_noop()
 
     import asyncio
     models = asyncio.run(provider.fetch_upstream_model_list())
     ids = [m["id"] for m in models]
-    assert "gpt-5.5" in ids and "glm-5.0" in ids
+    # 基础目录 + 企业覆盖项都在
+    assert {"default-model", "gpt-5.5", "glm-5.0"} <= set(ids)
     gpt = next(m for m in models if m["id"] == "gpt-5.5")
     assert gpt["max_input_tokens"] == 1000000
     assert gpt["supports_images"] is True
     assert gpt["owned_by"] == "codebuddy"
-    # URL 含 enterprise_id
-    assert session.get_calls and "ent-123" in session.get_calls[0]["url"]
+    # 先 /v3/config 后企业接口（含 enterprise_id）
+    urls = [c["url"] for c in session.get_calls]
+    assert any("/v3/config" in u for u in urls)
+    assert any("ent-123" in u and "console/enterprises" in u for u in urls)
 
 
-def test_fetch_models_falls_back_without_enterprise_id():
-    """无 enterprise_id 时退回内置模型表，不调上游。"""
+def test_fetch_models_returns_empty_when_upstream_fails(monkeypatch):
+    """/v3/config 不可达且无企业接口时返回空并写 error，不退硬编码表。"""
+    session = _FakeCodeBuddySession(get_payload=None, get_status=500)
+    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+
     provider = CodeBuddyProvider("alice", "rtk", access_token="atk")
-    provider._ensure_access_token = lambda: _async_noop()  # 不应被调用
+    provider._ensure_access_token = lambda: _async_noop()
+
     import asyncio
     models = asyncio.run(provider.fetch_upstream_model_list())
-    assert any(m["id"] == "default-model" for m in models)
+    assert models == []
+    assert provider._last_fetch_models_error
+
 
 

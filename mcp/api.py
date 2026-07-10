@@ -1,18 +1,128 @@
 """MCP market API — CRUD for MCP services registry."""
 from __future__ import annotations
 
+import io
 import json
 import os
+import zipfile
+from pathlib import Path
 from typing import Any
 
 import aiohttp
 from fastapi import APIRouter, HTTPException, Header
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import mcp_plugin_store
 from agent.mcp_client import MCPManager, MCPServerConfig
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
+
+
+# ── Manifest 加载：内置 MCP 从代码目录读 manifest.json；自定义服务套默认 manifest ──
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BUILTIN_MANIFEST_DIRS = {
+    "cdp-bridge": _REPO_ROOT / "mcp_builtin" / "cdp_bridge",
+}
+
+
+_DEFAULT_MANIFEST_ACTIONS = [
+    {"id": "info", "label": "基础信息", "panel": "info"},
+    {"id": "env", "label": "环境变量", "panel": "env"},
+    {"id": "users", "label": "用户管理", "panel": "users"},
+    {"id": "config", "label": "连接配置", "panel": "config"},
+    {"id": "tools", "label": "工具列表", "panel": "tools"},
+]
+
+
+def _default_manifest(service: dict) -> dict:
+    """自定义 MCP 没有自带 manifest 时套用的默认 manifest。"""
+    return {
+        "schema": 1,
+        "name": service.get("name"),
+        "display_name": service.get("display_name") or service.get("name"),
+        "description": service.get("description") or "",
+        "icon": None,
+        "category": service.get("category") or "custom",
+        "builtin_rules": {
+            "default_installed": False,
+            "removable": True,
+            "editable_fields": [
+                "display_name", "description", "enabled", "command",
+                "args", "transport", "url", "env_template",
+            ],
+        },
+        "home_actions": _DEFAULT_MANIFEST_ACTIONS,
+        "panels": {
+            "info": {"kind": "info", "read_only": False},
+            "env": {"kind": "env", "read_only": False},
+            "users": {
+                "kind": "users",
+                "read_only": False,
+                "storage": {
+                    "type": "api",
+                    "list": "/mcp/users",
+                    "create": "/mcp/users",
+                    "update": "/mcp/users/{id}",
+                    "delete": "/mcp/users/{id}",
+                    "rotate_token": "/mcp/users/{id}/rotate-token",
+                    "get_users": "/mcp/services/{service_id}/users",
+                    "save_users": "/mcp/services/{service_id}/users",
+                    "save_auth": "/mcp/services/{service_id}/auth",
+                },
+                "reload_after_save": True,
+            },
+            "config": {
+                "kind": "config",
+                "read_only": True,
+                "storage": {
+                    "type": "api",
+                    "get": "/mcp/runtime/services/{service_id}/client-config",
+                },
+                "copyable": True,
+            },
+            "tools": {"kind": "tools", "read_only": True},
+        },
+    }
+
+
+def _load_builtin_manifest(name: str) -> dict | None:
+    """从代码目录读 manifest.json；缺失返回 None。"""
+    base = _BUILTIN_MANIFEST_DIRS.get(name)
+    if not base:
+        return None
+    manifest_path = base / "manifest.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"_error": f"manifest.json 解析失败: {e}", "name": name}
+
+
+def _manifest_for_service(service: dict) -> dict:
+    """取服务的 manifest：内置优先读文件，没有则默认；自定义走默认。"""
+    name = service.get("name")
+    if name and service.get("builtin"):
+        m = _load_builtin_manifest(name)
+        if m and "_error" not in m:
+            return m
+        if m and "_error" in m:
+            return m
+    return _default_manifest(service)
+
+
+def _service_manifest_dir(name: str) -> Path | None:
+    """返回内置 MCP 的 manifest 所在目录（用于附件下载相对路径解析）。"""
+    return _BUILTIN_MANIFEST_DIRS.get(name)
+
+
+def _mask_token(t: str) -> str:
+    if not t:
+        return ""
+    tail = t[-4:] if len(t) > 4 else ""
+    return f"****{tail}"
 
 
 # ── Request/Response models ──
@@ -65,6 +175,46 @@ class UpdateMCPEnvVarsRequest(BaseModel):
     items: list[MCPEnvVar] = []
 
 
+class MCPUserRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    token: str | None = None
+    enabled: bool = True
+    description: str = ""
+
+
+class UpdateMCPUserRequest(BaseModel):
+    name: str | None = None
+    token: str | None = None
+    enabled: bool | None = None
+    description: str | None = None
+
+
+class UpdateMCPServiceUsersRequest(BaseModel):
+    user_ids: list[int] = []
+
+
+class UpdateMCPServiceAuthRequest(BaseModel):
+    auth_enabled: bool = True
+
+
+class McpSopFile(BaseModel):
+    name: str
+    content: str
+
+
+class McpSopRequest(BaseModel):
+    files: list[McpSopFile] = []
+
+
+class McpSessionGrantItem(BaseModel):
+    session_id: str
+    user_id: int | None = None
+
+
+class McpSessionGrantsRequest(BaseModel):
+    grants: list[McpSessionGrantItem] = []
+
+
 # ── CRUD endpoints ──
 
 @router.get("/catalog")
@@ -94,6 +244,145 @@ async def list_services() -> list[dict]:
     return [_service_row_to_dict(row) for row in rows]
 
 
+@router.get("/services/manifests")
+async def list_service_manifests() -> list[dict]:
+    """返回所有已安装服务的 manifest + DB runtime 状态。"""
+    services = await mcp_plugin_store.list_services()
+    out: list[dict] = []
+    for service in services:
+        manifest = _manifest_for_service(service)
+        # 附件下载 URL 由后端补齐，前端只渲染即可。
+        assets = []
+        for asset in manifest.get("assets") or []:
+            a = dict(asset)
+            a["download_url"] = f"/mcp/services/{service['name']}/assets/{asset.get('id')}/download"
+            assets.append(a)
+        if assets:
+            manifest = dict(manifest)
+            manifest["assets"] = assets
+        out.append({"service": service, "manifest": manifest})
+    return out
+
+
+@router.get("/services/{service_name}/assets")
+async def list_service_assets(service_name: str) -> dict:
+    service = await mcp_plugin_store.get_service_by_name(service_name)
+    if not service:
+        raise HTTPException(404, f"MCP service '{service_name}' not found")
+    manifest = _manifest_for_service(service)
+    assets = []
+    for asset in manifest.get("assets") or []:
+        a = dict(asset)
+        a["download_url"] = f"/mcp/services/{service_name}/assets/{asset.get('id')}/download"
+        assets.append(a)
+    return {"service_name": service_name, "assets": assets}
+
+
+def _resolve_asset_path(service_name: str, source: str) -> Path:
+    base = _service_manifest_dir(service_name)
+    if not base:
+        raise HTTPException(404, f"No manifest directory for service '{service_name}'")
+    target = (base / source).resolve()
+    base_resolved = base.resolve()
+    if not str(target).startswith(str(base_resolved)):
+        raise HTTPException(400, "Invalid asset path")
+    if not target.exists():
+        raise HTTPException(404, f"Asset source not found: {source}")
+    return target
+
+
+@router.get("/services/{service_name}/assets/{asset_id}/download")
+async def download_service_asset(service_name: str, asset_id: str):
+    service = await mcp_plugin_store.get_service_by_name(service_name)
+    if not service:
+        raise HTTPException(404, f"MCP service '{service_name}' not found")
+    manifest = _manifest_for_service(service)
+    asset = next((a for a in (manifest.get("assets") or []) if a.get("id") == asset_id), None)
+    if not asset:
+        raise HTTPException(404, f"Asset '{asset_id}' not found")
+    source = asset.get("source") or ""
+    target = _resolve_asset_path(service_name, source)
+    file_name = asset.get("file_name") or target.name
+    mime = asset.get("mime") or "application/octet-stream"
+    kind = asset.get("kind") or "file"
+
+    if kind == "directory_zip":
+        if not target.is_dir():
+            raise HTTPException(400, "Asset source is not a directory")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path in target.rglob("*"):
+                if path.is_file():
+                    zf.write(path, path.relative_to(target.parent).as_posix())
+        buf.seek(0)
+        headers = {"Content-Disposition": f'attachment; filename="{file_name}"'}
+        return StreamingResponse(buf, media_type=mime, headers=headers)
+
+    if kind == "file":
+        if not target.is_file():
+            raise HTTPException(400, "Asset source is not a file")
+        data = target.read_bytes()
+        headers = {"Content-Disposition": f'attachment; filename="{file_name}"'}
+        return StreamingResponse(io.BytesIO(data), media_type=mime, headers=headers)
+
+    raise HTTPException(400, f"Unsupported asset kind: {kind}")
+
+
+# ── SOP：内置服务的 SOP markdown 在线读写（写回源 .md 文件） ──
+
+def _service_sop_dir(service_name: str) -> Path | None:
+    """内置服务的 sop 目录（与 manifest 同级）。"""
+    base = _service_manifest_dir(service_name)
+    if not base:
+        return None
+    return base / "sop"
+
+
+@router.get("/services/{service_name}/sop")
+async def get_service_sop(service_name: str, authorization: str | None = Header(None)) -> dict:
+    """读取内置服务 sop/*.md 文件内容。自定义服务返回空列表。"""
+    await _require_admin(authorization)
+    service = await mcp_plugin_store.get_service_by_name(service_name)
+    if not service:
+        raise HTTPException(404, f"MCP service '{service_name}' not found")
+    sop_dir = _service_sop_dir(service_name)
+    files: list[dict] = []
+    if sop_dir and sop_dir.is_dir():
+        for p in sorted(sop_dir.glob("*.md")):
+            files.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
+    return {"service_name": service_name, "files": files}
+
+
+@router.put("/services/{service_name}/sop")
+async def update_service_sop(service_name: str, payload: McpSopRequest, authorization: str | None = Header(None)) -> dict:
+    """写回 sop/*.md。仅允许覆盖已存在的文件，禁止新建/删除/路径穿越。"""
+    await _require_admin(authorization)
+    service = await mcp_plugin_store.get_service_by_name(service_name)
+    if not service:
+        raise HTTPException(404, f"MCP service '{service_name}' not found")
+    sop_dir = _service_sop_dir(service_name)
+    if not sop_dir or not sop_dir.is_dir():
+        raise HTTPException(400, f"Service '{service_name}' has no SOP directory")
+    updated: list[dict] = []
+    for f in payload.files:
+        name = (f.name or "").strip()
+        # 仅允许文件名：无路径分隔符、无 .. 。
+        if not name or "/" in name or "\\" in name or ".." in name:
+            raise HTTPException(400, f"Invalid SOP file name: {f.name!r}")
+        if not name.endswith(".md"):
+            raise HTTPException(400, f"SOP file must be .md: {name}")
+        target = (sop_dir / name).resolve()
+        sop_dir_resolved = sop_dir.resolve()
+        if not str(target).startswith(str(sop_dir_resolved)):
+            raise HTTPException(400, "Invalid SOP path")
+        if not target.is_file():
+            # 不允许新建文件，避免在仓库里凭空生成 .md。
+            raise HTTPException(404, f"SOP file not found: {name}")
+        target.write_text(f.content, encoding="utf-8")
+        updated.append({"name": name, "bytes": len(f.content.encode("utf-8"))})
+    return {"service_name": service_name, "updated": updated}
+
+
 @router.get("/services/{service_id}")
 async def get_service(service_id: int) -> dict:
     from db import PostgresClient
@@ -114,13 +403,16 @@ async def list_service_env_vars(service_id: int) -> list[dict]:
 
 
 @router.put("/services/{service_id}/env-vars")
-async def update_service_env_vars(service_id: int, request: UpdateMCPEnvVarsRequest) -> list[dict]:
+async def update_service_env_vars(service_id: int, request: UpdateMCPEnvVarsRequest, authorization: str | None = Header(None)) -> list[dict]:
+    await _require_admin(authorization)
     if not await mcp_plugin_store.get_service(service_id):
         raise HTTPException(404, f"MCP service {service_id} not found")
-    return await mcp_plugin_store.replace_service_env_vars(
+    saved = await mcp_plugin_store.replace_service_env_vars(
         service_id,
         [item.model_dump() for item in request.items],
     )
+    await _reload_service(service_id, authorization)
+    return saved
 
 
 @router.delete("/services/{service_id}/env-vars/{key}")
@@ -131,6 +423,131 @@ async def delete_service_env_var(service_id: int, key: str) -> dict:
     if not deleted:
         raise HTTPException(404, f"MCP env var '{key}' not found")
     return {"ok": True}
+
+
+# ── MCP 用户体系：全局共享，服务间用授权区分 ──
+
+@router.get("/users")
+async def list_users(authorization: str | None = Header(None)) -> list[dict]:
+    await _require_admin(authorization)
+    return await mcp_plugin_store.list_mcp_users(mask_token=True)
+
+
+@router.post("/users")
+async def create_user(payload: MCPUserRequest, authorization: str | None = Header(None)) -> dict:
+    """创建 MCP 用户；token 不传则系统生成。创建响应返回真实 token（仅此一次可见）。"""
+    await _require_admin(authorization)
+    return await mcp_plugin_store.create_mcp_user(
+        payload.name,
+        token=payload.token,
+        description=payload.description,
+        enabled=payload.enabled,
+    )
+
+
+@router.patch("/users/{user_id}")
+async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
+    return await mcp_plugin_store.update_mcp_user(
+        user_id,
+        name=payload.name,
+        token=payload.token,
+        description=payload.description,
+        enabled=payload.enabled,
+    )
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(user_id: int, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
+    if not await mcp_plugin_store.delete_mcp_user(user_id):
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    return {"ok": True}
+
+
+@router.post("/users/{user_id}/rotate-token")
+async def rotate_user_token(user_id: int, authorization: str | None = Header(None)) -> dict:
+    """重新生成 token；返回完整新 token。"""
+    await _require_admin(authorization)
+    result = await mcp_plugin_store.rotate_mcp_user_token(user_id)
+    if not result:
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    return result
+
+
+# ── 服务 ↔ 用户 授权关系 ──
+
+@router.get("/services/{service_id}/users")
+async def list_service_users(service_id: int, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    user_ids = await mcp_plugin_store.list_service_users(service_id)
+    auth = await mcp_plugin_store.get_service_auth(service_id)
+    return {
+        "service_id": service_id,
+        "user_ids": user_ids,
+        "auth_enabled": auth["auth_enabled"],
+    }
+
+
+@router.put("/services/{service_id}/users")
+async def set_service_users(service_id: int, payload: UpdateMCPServiceUsersRequest, authorization: str | None = Header(None)) -> dict:
+    """全量替换授权用户列表。保存后自动重新加载服务配置（无需重启）。"""
+    await _require_admin(authorization)
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    user_ids = await mcp_plugin_store.set_service_users(service_id, payload.user_ids)
+    await _reload_service(service_id, authorization)
+    return {"service_id": service_id, "user_ids": user_ids}
+
+
+@router.put("/services/{service_id}/auth")
+async def set_service_auth(service_id: int, payload: UpdateMCPServiceAuthRequest, authorization: str | None = Header(None)) -> dict:
+    """开关访问控制。保存后自动重新加载服务配置（无需重启）。"""
+    await _require_admin(authorization)
+    if not await mcp_plugin_store.get_service(service_id):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    result = await mcp_plugin_store.set_service_auth_enabled(service_id, payload.auth_enabled)
+    if not result:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    await _reload_service(service_id, authorization)
+    return {"service_id": service_id, "auth_enabled": result["auth_enabled"]}
+
+
+@router.get("/services/{service_id}/session-grants")
+async def list_service_session_grants(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """返回 CDP 浏览器会话分配快照。"""
+    await _require_admin(authorization)
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    grants = await mcp_plugin_store.list_session_grants(service_id)
+    clients: dict[str, Any] = {"service_name": service.get("name"), "contexts": []}
+    if service.get("name") == "cdp-bridge":
+        try:
+            clients = await _runtime_proxy("GET", f"/mcp/admin/services/{service['name']}/clients", authorization)
+        except HTTPException as e:
+            if e.status_code != 503:
+                raise
+            clients = {"service_name": service.get("name"), "contexts": [], "note": str(e.detail)}
+    return {"service_id": service_id, "service_name": service.get("name"), "grants": grants, "clients": clients}
+
+
+@router.put("/services/{service_id}/session-grants")
+async def set_service_session_grants(service_id: int, payload: McpSessionGrantsRequest, authorization: str | None = Header(None)) -> dict:
+    """全量替换 CDP 浏览器会话分配，保存后热重载 runtime 配置。"""
+    await _require_admin(authorization)
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    grants = await mcp_plugin_store.set_session_grants(
+        service_id,
+        [item.model_dump() for item in payload.grants],
+        granted_by=(authorization or "")[:16],
+    )
+    await _reload_service(service_id, authorization)
+    return {"service_id": service_id, "service_name": service.get("name"), "grants": grants}
 
 
 @router.post("/services")
@@ -179,6 +596,16 @@ async def update_service(service_id: int, request: UpdateMCPServiceRequest) -> d
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
 
+    # 先取服务行，按 manifest 的 editable_fields 收紧可改字段（内置服务不能改启动命令等）。
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_services WHERE id=$1", service_id)
+    if not row:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    service = _service_row_to_dict(row)
+    manifest = _manifest_for_service(service)
+    rules = manifest.get("builtin_rules") or {}
+    allowed = set(rules.get("editable_fields") or [])
+
     updates = []
     params: list[Any] = [service_id]
     idx = 2
@@ -191,16 +618,22 @@ async def update_service(service_id: int, request: UpdateMCPServiceRequest) -> d
     for field_name, field_type in field_map.items():
         value = getattr(request, field_name, None)
         if value is not None:
+            if allowed and field_name not in allowed:
+                raise HTTPException(403, f"字段 '{field_name}' 不允许修改（当前服务 manifest 限制可编辑字段：{sorted(allowed)}）")
             updates.append(f"{field_name}=${idx}")
             params.append(value)
             idx += 1
 
     if request.args is not None:
+        if allowed and "args" not in allowed:
+            raise HTTPException(403, "字段 'args' 不允许修改")
         updates.append(f"args=${idx}::jsonb")
         params.append(json.dumps(request.args))
         idx += 1
 
     if request.env_template is not None:
+        if allowed and "env_template" not in allowed:
+            raise HTTPException(403, "字段 'env_template' 不允许修改")
         updates.append(f"env_template=${idx}::jsonb")
         params.append(json.dumps(request.env_template))
         idx += 1
@@ -330,6 +763,91 @@ def _service_row_to_dict(row) -> dict:
     return mcp_plugin_store.service_row_to_dict(row)
 
 
+def _infer_type(value: Any) -> str:
+    """按默认值推断字段类型；None/未知一律 string。"""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    return "string"
+
+
+def _agent_config_schema(service: dict, version: dict | None = None) -> dict:
+    """聚合服务的 per-agent 可配置参数 schema。
+
+    来源：
+      1. manifest.agent_config.fields（内置/市场声明，优先级最高）
+      2. active version config_json.agent_config.fields 或 config_schema 中 scope='agent' 的字段
+
+    注意：env_template 是服务运行配置（端口、token、secret 等），不自动暴露为 Agent 配置；
+    需要出现在 Agent 编辑器里的字段必须显式声明为 agent_config。
+
+    同 key 去重：manifest > config_json。返回 {service_name, fields}。
+    version 由路由层异步取好后传入；纯函数，便于单测。
+    """
+    name = service.get("name") or ""
+    fields: list[dict] = []
+    seen: set[str] = set()
+
+    def add_field(f: dict, source: str) -> None:
+        if not isinstance(f, dict):
+            return
+        key = f.get("key")
+        if not key or key in seen:
+            return
+        seen.add(key)
+        fields.append({
+            "key": key,
+            "label": f.get("label") or key,
+            "type": f.get("type") or _infer_type(f.get("default")),
+            "default": f.get("default"),
+            "description": f.get("description") or "",
+            "required": bool(f.get("required")),
+            "enum": f.get("enum"),
+            "secret": bool(f.get("secret")),
+            "source": source,
+        })
+
+    # 1) manifest.agent_config.fields —— 优先级最高，先放进去
+    manifest = _manifest_for_service(service) or {}
+    for f in (manifest.get("agent_config") or {}).get("fields", []) or []:
+        add_field(f, "manifest")
+
+    # 2) active version config_json —— 仅接收显式声明为 Agent 侧配置的字段
+    if version:
+        cfg_json = version.get("config_json") or {}
+        if isinstance(cfg_json, dict):
+            agent_fields = (cfg_json.get("agent_config") or {}).get("fields")
+            if isinstance(agent_fields, list):
+                entries = [f for f in agent_fields if isinstance(f, dict)]
+            else:
+                declared = cfg_json.get("config_schema")
+                entries = [
+                    f for f in declared
+                    if isinstance(f, dict) and f.get("scope") == "agent"
+                ] if isinstance(declared, list) else []
+            for f in entries:
+                add_field(f, "config_json")
+
+    return {"service_name": name, "fields": fields}
+
+
+@router.get("/services/{service_id}/agent-config-schema")
+async def get_service_agent_config_schema(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """返回 MCP 服务在 Agent 编辑器里可配置的参数 schema（显式 agent_config 声明）。"""
+    await _require_admin(authorization)
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    version = await mcp_plugin_store.get_active_version(service_id)
+    return _agent_config_schema(service, version)
+
+
 # ── MCP Runtime: 插件版本管理 + 安全审查 + 热加载 ──
 # 这些端点代理到 MCP Runtime 进程（默认 8003）。Runtime 负责实际加载与 AI 审查，
 # 主服务只做转发并复用 admin session 鉴权。Runtime 不可达时返回 503。
@@ -374,6 +892,17 @@ async def _runtime_proxy(method: str, path: str, authorization: str | None, *, j
         raise
     except Exception as e:
         raise HTTPException(503, f"MCP Runtime 不可达: {e}")
+
+
+async def _reload_service(service_id: int, authorization: str | None) -> Any:
+    """重新读取 DB/env/auth/manifest 并热更新 runtime 内存状态。"""
+    try:
+        return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/reload", authorization)
+    except HTTPException as e:
+        # 保存配置不应因 Runtime 临时不可达而回滚 DB，但要把 reload 失败告诉前端。
+        if e.status_code == 503:
+            return {"ok": False, "status": "reload_skipped", "error": str(e.detail)}
+        raise
 
 
 @router.get("/runtime/services")
@@ -445,6 +974,26 @@ async def stop_service(service_id: int, authorization: str | None = Header(None)
     return await runtime_stop_service(service_id, authorization)
 
 
+@router.post("/runtime/services/{service_id}/reload")
+async def runtime_reload_service(service_id: int, authorization: str | None = Header(None)):
+    """热重载 MCP 服务配置（env/auth/manifest），无需停止服务。"""
+    await _require_admin(authorization)
+    return await _runtime_proxy("POST", f"/mcp/admin/services/{service_id}/reload", authorization)
+
+
+@router.post("/services/{service_id}/reload")
+async def reload_service(service_id: int, authorization: str | None = Header(None)):
+    """热重载 MCP 服务配置（管理页使用的短路径）。"""
+    return await runtime_reload_service(service_id, authorization)
+
+
+@router.get("/runtime/services/{service_name}/clients")
+async def runtime_service_clients(service_name: str, authorization: str | None = Header(None)):
+    """返回服务当前活跃客户端/会话快照。"""
+    await _require_admin(authorization)
+    return await _runtime_proxy("GET", f"/mcp/admin/services/{service_name}/clients", authorization)
+
+
 @router.get("/runtime/services/{service_id}/client-config")
 async def runtime_client_config(service_id: int, authorization: str | None = Header(None)):
     """返回第三方客户端连接本 MCP 服务的 SSE 配置片段。"""
@@ -455,35 +1004,59 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
     name = service["name"]
     base = _runtime_public_base()
     sse_url = f"{base}/mcp/{name}/sse"
-    # Claude Desktop 风格的 SSE 配置；其它 MCP 客户端字段名略有差异但结构一致。
-    claude_desktop = {
-        "mcpServers": {
-            name: {"url": sse_url, "transport": "sse"}
+    messages_endpoint = f"{base}/mcp/{name}/messages"
+    auth = await mcp_plugin_store.get_service_auth(service_id)
+    note_suffix = (
+        " 鉴权已开启：连接时必须带 ?token=<MCP用户token> 或 Authorization: Bearer <token>，"
+        "未授权 token 会被拒绝。"
+        if auth["auth_enabled"]
+        else " 该服务未开启鉴权，任何人可连接。"
+    )
+
+    def _configs_for(url: str) -> dict:
+        # Claude Desktop 风格的 SSE 配置；其它 MCP 客户端字段名略有差异但结构一致。
+        return {
+            "claude_desktop": {"mcpServers": {name: {"url": url, "transport": "sse"}}},
+            "cursor": {"mcpServers": {name: {"url": url, "transport": "sse"}}},
+            "generic": {
+                "transport": "sse",
+                "url": url,
+                "messages_endpoint": messages_endpoint,
+                "note": "SSE 连接后，endpoint 事件会返回带 session_id 的 messages 地址。" + note_suffix,
+            },
         }
-    }
-    cursor = {
-        "mcpServers": {
-            name: {"url": sse_url, "transport": "sse"}
-        }
-    }
-    generic = {
-        "transport": "sse",
-        "url": sse_url,
-        "messages_endpoint": f"{base}/mcp/{name}/messages",
-        "note": "SSE 连接后，endpoint 事件会返回带 session_id 的 messages 地址。",
-    }
+
+    # 鉴权开启时，SSE URL 需要带 token（EventSource 无法设 header，统一走 query）。
+    # 顶层 configs 用 <TOKEN> 占位模板，方便管理员复制后自行替换；
+    # users 数组给出每个已授权用户的真实 token 及即用配置，按需整份复制。
+    token_template = f"{sse_url}?token=<TOKEN>" if auth["auth_enabled"] else sse_url
+    user_configs: list[dict] = []
+    if auth["auth_enabled"]:
+        all_users = await mcp_plugin_store.list_mcp_users(mask_token=False)
+        for u in all_users:
+            if u["token"] not in auth["allowed_tokens"]:
+                continue
+            user_sse = f"{sse_url}?token={u['token']}"
+            user_configs.append({
+                "user_id": u["id"],
+                "name": u["name"],
+                "token": u["token"],
+                "sse_url": user_sse,
+                "configs": _configs_for(user_sse),
+            })
+
     return {
         "service_id": service_id,
         "service_name": name,
         "transport": "sse",
         "sse_url": sse_url,
+        "token_template": token_template,
+        "auth_enabled": auth["auth_enabled"],
+        "authorized_tokens": sorted(auth["allowed_tokens"]),
+        "users": user_configs,
         "runtime_status": service.get("runtime_status"),
         "enabled": service.get("enabled"),
-        "configs": {
-            "claude_desktop": claude_desktop,
-            "cursor": cursor,
-            "generic": generic,
-        },
+        "configs": _configs_for(token_template),
     }
 
 

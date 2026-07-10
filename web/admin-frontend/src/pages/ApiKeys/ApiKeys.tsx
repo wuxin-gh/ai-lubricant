@@ -48,7 +48,21 @@ interface KeyFormValues {
   concurrentRequests?: number | null
   whitelist?: string[]
   blacklist?: string[]
+  modelWhitelist?: string[]
+  modelBlacklist?: string[]
+  selectionStrategy?: string
 }
+
+const SELECTION_STRATEGY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'intelligent', label: '智能选择（推荐）' },
+  { value: 'fast_intelligent', label: '快速智能选择' },
+  { value: 'sequential', label: '顺序（按优先级依次尝试）' },
+  { value: 'random_member', label: '成员随机（按自定义模型成员随机）' },
+  { value: 'model_random', label: '模型随机' },
+  { value: 'random_all', label: '全局随机（所有可用渠道随机）' },
+]
+
+const DEFAULT_SELECTION_STRATEGY = 'intelligent'
 
 const USAGE_METRICS: { key: string; label: string }[] = [
   { key: 'rpm', label: 'RPM' },
@@ -95,6 +109,9 @@ function keyToFormData(key: ApiKey): KeyFormValues {
     concurrentRequests: valueFromRateLimit(rl, ['concurrent_requests', 'concurrent']),
     whitelist: key.provider_whitelist,
     blacklist: key.provider_blacklist,
+    modelWhitelist: key.model_whitelist,
+    modelBlacklist: key.model_blacklist,
+    selectionStrategy: key.selection_strategy || DEFAULT_SELECTION_STRATEGY,
   }
 }
 
@@ -118,6 +135,9 @@ function formDataToPayload(data: KeyFormValues): Record<string, unknown> {
     rate_limit: rateLimit,
     provider_whitelist: data.whitelist || [],
     provider_blacklist: data.blacklist || [],
+    model_whitelist: (data.modelWhitelist || []).map((m) => m.trim()).filter(Boolean),
+    model_blacklist: (data.modelBlacklist || []).map((m) => m.trim()).filter(Boolean),
+    selection_strategy: data.selectionStrategy || DEFAULT_SELECTION_STRATEGY,
   }
 }
 
@@ -146,6 +166,7 @@ function KeyModal({
   error,
   newKey,
   allChannels,
+  allModels,
   onSave,
   onClose,
 }: {
@@ -155,6 +176,7 @@ function KeyModal({
   error: string | null
   newKey: string | null
   allChannels: string[]
+  allModels: string[]
   onSave: (data: KeyFormValues) => void
   onClose: () => void
 }) {
@@ -164,7 +186,11 @@ function KeyModal({
 
   useEffect(() => {
     if (!open) return
-    form.setFieldsValue(editingKey ? keyToFormData(editingKey) : { name: '', whitelist: [], blacklist: [] })
+    form.setFieldsValue(
+      editingKey
+        ? keyToFormData(editingKey)
+        : { name: '', whitelist: [], blacklist: [], modelWhitelist: [], modelBlacklist: [], selectionStrategy: DEFAULT_SELECTION_STRATEGY },
+    )
   }, [open, editingKey, form])
 
   return (
@@ -218,6 +244,16 @@ function KeyModal({
             <Select mode="multiple" allowClear placeholder="留空表示不屏蔽任何渠道" options={allChannels.map((name) => ({ label: name, value: name }))} />
           </Form.Item>
 
+          <Form.Item label="选择策略" name="selectionStrategy" extra="决定命中多个可用渠道时如何挑选">
+            <Select options={SELECTION_STRATEGY_OPTIONS} placeholder="默认：顺序" />
+          </Form.Item>
+          <Form.Item label="模型白名单" name="modelWhitelist" extra="留空表示允许所有模型；填写后仅允许调用列出的模型名（含自定义模型名/别名）">
+            <Select mode="tags" allowClear placeholder="输入模型名后回车，可多个" options={allModels.map((name) => ({ label: name, value: name }))} />
+          </Form.Item>
+          <Form.Item label="模型黑名单" name="modelBlacklist" extra="留空表示不屏蔽任何模型">
+            <Select mode="tags" allowClear placeholder="输入模型名后回车，可多个" options={allModels.map((name) => ({ label: name, value: name }))} />
+          </Form.Item>
+
           {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} /> : null}
 
           <Form.Item style={{ marginBottom: 0, textAlign: 'right' }}>
@@ -248,6 +284,11 @@ export function ApiKeys() {
   const [togglingGlobal, setTogglingGlobal] = useState(false)
 
   const allChannelNames = useMemo(() => providers.map((p) => p.name).filter(Boolean).sort(), [providers])
+  const allModelNames = useMemo(() => {
+    const set = new Set<string>()
+    providers.forEach((p) => (p.models || []).forEach((m) => { if (m) set.add(m) }))
+    return Array.from(set).sort()
+  }, [providers])
 
   const fetchData = useCallback(async () => {
     setLoading(true)
@@ -403,6 +444,23 @@ export function ApiKeys() {
       },
     },
     {
+      title: '模型与策略',
+      width: 260,
+      render: (_, keyObj) => {
+        const whitelist = keyObj.model_whitelist || []
+        const blacklist = keyObj.model_blacklist || []
+        const strategy = SELECTION_STRATEGY_OPTIONS.find((o) => o.value === keyObj.selection_strategy)
+        return (
+          <Space direction="vertical" size={4}>
+            <div><Typography.Text type="secondary">策略：</Typography.Text><Tag color="blue">{strategy?.label ?? keyObj.selection_strategy ?? DEFAULT_SELECTION_STRATEGY}</Tag></div>
+            {whitelist.length > 0 ? <div><Typography.Text type="secondary">白名单：</Typography.Text>{whitelist.map((name) => <Tag color="green" key={name}>{name}</Tag>)}</div> : null}
+            {blacklist.length > 0 ? <div><Typography.Text type="secondary">黑名单：</Typography.Text>{blacklist.map((name) => <Tag color="red" key={name}>{name}</Tag>)}</div> : null}
+            {whitelist.length === 0 && blacklist.length === 0 ? <Typography.Text type="secondary">模型不限制</Typography.Text> : null}
+          </Space>
+        )
+      },
+    },
+    {
       title: '操作',
       width: 220,
       fixed: 'right',
@@ -482,6 +540,7 @@ export function ApiKeys() {
         error={modalError}
         newKey={newKey}
         allChannels={allChannelNames}
+        allModels={allModelNames}
         onSave={handleSave}
         onClose={() => setModalOpen(false)}
       />

@@ -26,6 +26,7 @@ import {
   getProviderAccountAuthStatus,
   cancelProviderAccountAuth,
   getProviders,
+  getHeaderTemplates,
   initProviderAccount,
   previewCustomProviderModels,
   refreshProviderAccountAuth,
@@ -48,8 +49,10 @@ import type {
   AccountDailyUsageResponse,
   AccountSchemaField,
   BuiltinProviderInfo,
+  ChatProtocolConfig,
   DashboardStats,
   DetectModelResult,
+  HeaderTemplate,
   ProviderAccount,
   ProviderAccountPayload,
   ProviderAccountStatus,
@@ -128,7 +131,7 @@ function getChannelAuthMode(providerId: string, builtinType?: string | null): Ch
   if (type === 'cloudflare') return 'cloudflare'
   if (['copilot', 'codex', 'atomcode', 'codebuddy'].includes(type)) return 'device_auth'
   if (['qwen', 'eaichat', 'xiaomi', 'kimi-ai'].includes(type)) return 'password_login'
-  if (['qoder', 'tabbit', 'jiekou', 'zenmux', 'puter', 'gemini', 'hhhl'].includes(type)) return 'api_key'
+  if (['qoder', 'tabbit', 'jiekou', 'puter', 'gemini'].includes(type)) return 'api_key'
   if (type === 'edgeone-ai' || type === 'mimocode-free') return 'manual_values'
   if (builtinType === 'custom') return 'custom'
   return 'api_key'
@@ -145,14 +148,12 @@ const PROVIDER_WEBSITE_URLS: Record<string, string> = {
   atomcode: 'https://platform.atomgit.com',
   codebuddy: 'https://www.codebuddy.cn',
   jiekou: 'https://jiekou.ai',
-  zenmux: 'https://zenmux.ai',
   puter: 'https://puter.chat',
   gemini: 'https://gemini.google.com',
   qoder: 'https://qoder.ai',
   tabbit: 'https://tabbit-ai.com',
   mimocode: 'https://api.xiaomimimo.com',
   'mimocode-free': 'https://api.xiaomimimo.com',
-  hhhl: 'https://hhhl.com',
   'edgeone-ai': 'https://edgeone.dev',
 }
 
@@ -168,7 +169,16 @@ function formatProviderType(provider: ProviderSummary): string {
 }
 
 type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'error' | 'disabled'
-type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'hhhl' | 'cloudflare' | 'gemini' | 'other'
+type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'cloudflare' | 'gemini' | 'other'
+type ProviderSortKey = 'updated' | 'id' | 'name' | 'accounts' | 'models'
+
+const PROVIDER_SORT_OPTIONS: { value: ProviderSortKey; label: string }[] = [
+  { value: 'updated', label: '更新时间' },
+  { value: 'id', label: 'ID' },
+  { value: 'name', label: '名字' },
+  { value: 'accounts', label: '账号数' },
+  { value: 'models', label: '模型数' },
+]
 type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts' | 'stats'
 
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
@@ -254,10 +264,23 @@ const FREEZE_MODE_LABEL: Record<string, string> = {
   account_model_fixed: '账号-模型固定时长冻结',
   account_model_weekly: '账号-模型本周内不可用',
   account_model_monthly: '账号-模型本月内不可用',
+  channel_fixed: '渠道固定时长冻结',
+  channel_model_fixed: '渠道-模型固定时长冻结',
 }
 
 // 需要 freeze_seconds 的冻结方式
-const FREEZE_MODES_WITH_SECONDS = ['fixed_duration', 'account_model_fixed']
+const FREEZE_MODES_WITH_SECONDS = ['fixed_duration', 'account_model_fixed', 'channel_fixed', 'channel_model_fixed']
+
+// 运算符展示文案：折叠态简写用
+const FREEZE_OPERATOR_LABEL: Record<string, string> = {
+  in: '包括',
+  '==': '==',
+  '!=': '!=',
+  '<=': '≤',
+  '>=': '≥',
+  '<': '<',
+  '>': '>',
+}
 
 function freezeRuleSummary(rule: ProviderLimitFreezeRule): string {
   const modeText = FREEZE_MODE_LABEL[rule.freeze_mode] || rule.freeze_mode
@@ -266,14 +289,20 @@ function freezeRuleSummary(rule: ProviderLimitFreezeRule): string {
     : modeText
   const condMap: Record<string, string> = { status_code: '状态码', headers: '响应头', exception: '异常', error_type: '错误类型' }
   const condText = condMap[rule.condition] || rule.condition
+  // 运算符 + 匹配值的简写：exists 显示"存在"，in 显示"包括 x,y"，其余显示"运算符+值"
+  const opValueText = rule.operator === 'exists'
+    ? '存在'
+    : rule.operator === 'in'
+      ? `包括${rule.value || ''}`
+      : `${FREEZE_OPERATOR_LABEL[rule.operator] || rule.operator}${rule.value || ''}`
   if (rule.condition === 'status_code') {
-    return `${condText}${rule.value || ''}的冻结${durationText}`
+    return `${condText}${opValueText}的冻结${durationText}`
   }
   if (rule.condition === 'headers') {
-    return `${condText}${rule.key ? `「${rule.key}」` : ''}${rule.operator === 'exists' ? '存在' : `${rule.operator}${rule.value || ''}`}的冻结${durationText}`
+    return `${condText}${rule.key ? `「${rule.key}」` : ''}${opValueText}的冻结${durationText}`
   }
   if (rule.condition === 'error_type') {
-    return `${condText}${rule.operator === 'exists' ? '存在' : `${rule.operator}${rule.value || ''}`}的冻结${durationText}`
+    return `${condText}${opValueText}的冻结${durationText}`
   }
   return `${condText}触发的冻结${durationText}`
 }
@@ -393,6 +422,22 @@ function defaultLimitPolicy(providerName: string): ProviderLimitPolicy {
     freeze_policy: {
       enabled: true,
       rules: [
+        {
+          condition: 'status_code',
+          key: '',
+          operator: '==',
+          value: '403',
+          freeze_mode: 'account_daily',
+          freeze_seconds: 0,
+        },
+        {
+          condition: 'exception',
+          key: '',
+          operator: '',
+          value: '',
+          freeze_mode: 'fixed_duration',
+          freeze_seconds: 60,
+        },
         {
           condition: 'status_code',
           key: '',
@@ -577,6 +622,18 @@ function ModelEditorModal({
         <div>
           <label style={labelStyle}>扩展配置（JSON，可选）</label>
           <textarea value={stringifyJson(draft.extra_config ?? {})} onChange={(e) => update({ extra_config: parseJsonObject(e.target.value, {}) })} rows={4} style={{ ...textareaStyle, minHeight: 80 }} />
+        </div>
+        <div>
+          <label style={labelStyle}>客户端模拟（可选，覆盖渠道配置）</label>
+          <select
+            value={safeString((draft.extra_config as Record<string, unknown> | undefined)?.client_preset ?? 'none')}
+            onChange={(e) => update({ extra_config: { ...((draft.extra_config as Record<string, unknown> | undefined) ?? {}), client_preset: e.target.value } })}
+            style={inputStyle}
+          >
+            {CLIENT_PRESET_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
           <button onClick={onClose} style={btnGhost}>取消</button>
@@ -1121,11 +1178,6 @@ function AccountsTab({
       api_key: '',
       proxy: '',
       switch: true,
-      priority: 0,
-      weight: 0,
-      rpm_limit: 0,
-      tpm_limit: 0,
-      concurrent_limit: 0,
       price_remark: '',
     })
   }
@@ -1145,11 +1197,6 @@ function AccountsTab({
       key: safeString(raw.key),
       proxy: (raw.proxy_id ?? raw.proxy) === null ? null : safeString(raw.proxy_id ?? raw.proxy),
       switch: account.switch,
-      priority: account.priority,
-      weight: account.weight,
-      rpm_limit: account.rpm_limit,
-      tpm_limit: account.tpm_limit,
-      concurrent_limit: account.concurrent_limit,
       price_remark: safeString(raw.price_remark),
       account_id: safeString(raw.account_id ?? (isCloudflare ? raw.username : '')),
       name: safeString(raw.name),
@@ -1184,11 +1231,6 @@ function AccountsTab({
       const payload: ProviderAccountPayload = {
         username,
         switch: form.switch !== false,
-        priority: safeNumber(form.priority),
-        weight: safeNumber(form.weight),
-        rpm_limit: safeNumber(form.rpm_limit),
-        tpm_limit: safeNumber(form.tpm_limit),
-        concurrent_limit: safeNumber(form.concurrent_limit),
         price_remark: safeString(form.price_remark).trim(),
       }
       // 密码 / API Key（空值不发，避免覆盖既有值）
@@ -1285,6 +1327,30 @@ function AccountsTab({
     setTestModal({ username })
   }
 
+  // 测试弹框协议下拉项：渠道自身配置的协议置首（作默认），再补齐后端支持的全集，
+  // 这样任意协议线都能被选来测试「走这条协议会怎样」，而不局限于渠道已配置的行。
+  const accountTestProtocolOptions = useMemo(() => {
+    const values: string[] = []
+    const push = (v: unknown) => {
+      const s = safeString(v).trim().toLowerCase()
+      if (s && !values.includes(s)) values.push(s)
+    }
+    // 1) 渠道自身配置的协议：主协议 + chat_protocols/supported_protocols 行，置首。
+    push(provider?.protocol)
+    const supported = (rawConfig as Record<string, unknown> | null)?.supported_protocols
+    if (Array.isArray(supported)) supported.forEach(push)
+    const cps = (rawConfig as Record<string, unknown> | null)?.chat_protocols
+    if (Array.isArray(cps)) {
+      cps.forEach((cp) => {
+        if (cp && typeof cp === 'object') push((cp as Record<string, unknown>).protocol)
+      })
+    }
+    // 2) 后端 test_provider_accounts 支持的协议全集：openai/anthropic/responses/gemini。
+    ;['openai', 'anthropic', 'responses', 'gemini'].forEach(push)
+    return values.length > 0 ? values : ['openai']
+  }, [rawConfig, provider?.protocol])
+  const defaultTestProtocol = accountTestProtocolOptions[0] || safeString(provider?.protocol) || 'openai'
+
   const proxyOptions = proxies.map((p) => (
     <option key={p.id} value={p.id}>{p.name || p.url}</option>
   ))
@@ -1322,7 +1388,8 @@ function AccountsTab({
     } else if (field.type === 'datetime') {
       control = <input value={value} readOnly style={{ ...inputStyle, opacity: 0.7 }} />
     } else {
-      control = <input type={field.type === 'number' ? 'number' : (field.secret || field.type === 'password' ? 'password' : 'text')} value={value} onChange={(e) => setValue(field.type === 'number' ? Number(e.target.value) : e.target.value)} {...common} />
+      const inputType = field.type === 'number' ? 'number' : (['api_key', 'key'].includes(field.key) ? 'text' : (field.secret || field.type === 'password' ? 'password' : 'text'))
+      control = <input type={inputType} value={value} onChange={(e) => setValue(field.type === 'number' ? Number(e.target.value) : e.target.value)} {...common} />
     }
     return (
       <div key={field.key} style={{ gridColumn: Number(field.span || 1) > 1 || field.type === 'textarea' ? '1 / -1' : undefined }}>
@@ -1398,7 +1465,7 @@ function AccountsTab({
               const acc = status.account as Record<string, unknown> | undefined
               if (acc && acc.username) {
                 setForm((prev) => {
-                  const next: Record<string, unknown> = { ...prev }
+                  const next: ProviderAccountPayload = { ...prev }
                   for (const field of normalizeSchemaFields(accountSchema)) {
                     if (acc[field.key] !== undefined && acc[field.key] !== null) {
                       next[field.key] = acc[field.key]
@@ -1532,7 +1599,7 @@ function AccountsTab({
                   {authMode !== 'device_auth' && (
                     <div>
                       <label style={labelStyle}>{passwordLabel}</label>
-                      <input value={safeString(form.password)} onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))} style={inputStyle} placeholder={authMode === 'password_login' ? '登录密码' : 'sk-...'} type={authMode === 'password_login' ? 'password' : 'text'} />
+                      <input value={safeString(form.password)} onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))} style={inputStyle} placeholder={authMode === 'password_login' ? '登录密码' : 'sk-...'} type="text" />
                     </div>
                   )}
                   {schemaFields.length > 0 && authMode !== 'device_auth' && (
@@ -1572,26 +1639,6 @@ function AccountsTab({
                   </div>
                 </div>
               )}
-
-              {/* 限流配置 */}
-              <div>
-                <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>限流配置</div>
-                <div style={grid2Style}>
-                  <div><label style={labelStyle}>优先级</label><input type="number" value={safeString(form.priority)} onChange={(e) => setForm((prev) => ({ ...prev, priority: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
-                  <div><label style={labelStyle}>权重</label><input type="number" value={safeString(form.weight)} onChange={(e) => setForm((prev) => ({ ...prev, weight: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
-                  <div><label style={labelStyle}>每账号并发</label><input type="number" value={safeString(form.concurrent_limit)} onChange={(e) => setForm((prev) => ({ ...prev, concurrent_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
-                  <div><label style={labelStyle}>RPM 覆盖</label><input type="number" value={safeString(form.rpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, rpm_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
-                  <div><label style={labelStyle}>TPM 覆盖</label><input type="number" value={safeString(form.tpm_limit)} onChange={(e) => setForm((prev) => ({ ...prev, tpm_limit: Number(e.target.value) }))} style={inputStyle} placeholder="留空使用渠道默认" /></div>
-                  <div>
-                    <label style={labelStyle}>默认 provider RPM</label>
-                    <input
-                      value={displayString((rawConfig?.rate_limit as Record<string, unknown> | undefined)?.rpm_per_account ?? (rawConfig?.rate_limit as Record<string, unknown> | undefined)?.requests_per_minute_per_account)}
-                      disabled
-                      style={{ ...inputStyle, opacity: 0.7 }}
-                    />
-                  </div>
-                </div>
-              </div>
 
               {/* 备注 */}
               <div>
@@ -1900,7 +1947,16 @@ function AccountsTab({
       </Modal>
 
       {testModal && provider && (
-        <AccountTestModal providerId={provider.id} accounts={accounts} defaultUsername={testModal.username} onRefresh={onRefresh} onClose={() => setTestModal(null)} reloadAccounts={loadAccounts} />
+        <AccountTestModal
+          providerId={provider.id}
+          accounts={accounts}
+          defaultUsername={testModal.username}
+          protocolOptions={accountTestProtocolOptions}
+          defaultProtocol={defaultTestProtocol}
+          onRefresh={onRefresh}
+          onClose={() => setTestModal(null)}
+          reloadAccounts={loadAccounts}
+        />
       )}
     </>
   )
@@ -1920,6 +1976,8 @@ function AccountTestModal({
   providerId,
   accounts,
   defaultUsername,
+  protocolOptions,
+  defaultProtocol,
   onRefresh,
   onClose,
   reloadAccounts,
@@ -1927,6 +1985,8 @@ function AccountTestModal({
   providerId: string
   accounts: ProviderAccount[]
   defaultUsername: string
+  protocolOptions: string[]
+  defaultProtocol: string
   onRefresh?: () => void
   onClose: () => void
   reloadAccounts: () => Promise<void>
@@ -1935,7 +1995,8 @@ function AccountTestModal({
   const accountList = enabledAccounts.length > 0 ? enabledAccounts : accounts
   const initialUsername = accountList.some((a) => a.username === defaultUsername) ? defaultUsername : (accountList[0]?.username ?? '')
   const [username, setUsername] = useState(initialUsername)
-  const [testType, setTestType] = useState<'chat' | 'stream' | 'health'>('chat')
+  const [testType, setTestType] = useState<'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode'>('chat')
+  const [protocol, setProtocol] = useState(defaultProtocol || '')
   const [rows, setRows] = useState<AccountTestRow[]>([])
   const [running, setRunning] = useState(false)
   const [loadModelsError, setLoadModelsError] = useState<string | null>(null)
@@ -1985,14 +2046,15 @@ function AccountTestModal({
     updateRow(model, { state: 'running', message: '正在测试...', statusCode: undefined, durationMs: undefined })
     const start = performance.now()
     try {
-      const resp = await testProviderAccounts(providerId, { username, model, test_type: testType })
+      const resp = await testProviderAccounts(providerId, { username, model, test_type: testType, protocol: protocol || undefined })
       const r = (resp.results || [])[0] || {}
       const elapsed = typeof r.duration_ms === 'number' ? r.duration_ms : Math.round(performance.now() - start)
       const statusCode = typeof r.status_code === 'number' ? r.status_code : undefined
+      const protocolPrefix = safeString(r.protocol || protocol).trim() ? `[${safeString(r.protocol || protocol)}] ` : ''
       if (r.ok) {
-        updateRow(model, { state: 'ok', message: r.preview ? String(r.preview) : '可用', statusCode, durationMs: elapsed })
+        updateRow(model, { state: 'ok', message: `${protocolPrefix}${r.preview ? String(r.preview) : '可用'}`, statusCode, durationMs: elapsed })
       } else {
-        const errTxt = statusCode ? `[${statusCode}] ${safeString(r.error)}`.trim() : (safeString(r.error) || '测试失败')
+        const errTxt = statusCode ? `[${statusCode}] ${protocolPrefix}${safeString(r.error)}`.trim() : (`${protocolPrefix}${safeString(r.error)}`.trim() || '测试失败')
         updateRow(model, { state: 'fail', message: errTxt, statusCode, durationMs: elapsed })
       }
     } catch (e) {
@@ -2061,10 +2123,24 @@ function AccountTestModal({
           </div>
           <div style={{ width: 160 }}>
             <label style={labelStyle}>测试类型</label>
-            <select value={testType} onChange={(e) => setTestType(e.target.value as 'chat' | 'stream' | 'health')} style={selectStyle}>
+            <select value={testType} onChange={(e) => setTestType(e.target.value as 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode')} style={selectStyle}>
               <option value="chat">聊天</option>
               <option value="stream">流式</option>
-              <option value="health">连通性</option>
+              <option value="tool">工具</option>
+              <option value="thinking">思考</option>
+              <option value="multi">多messages</option>
+              <option value="claude-code">模拟: Claude Code</option>
+              <option value="codex">模拟: Codex</option>
+              <option value="codex-openai">模拟: Codex OpenAI</option>
+              <option value="opencode">模拟: OpenCode</option>
+            </select>
+          </div>
+          <div style={{ width: 150 }}>
+            <label style={labelStyle}>协议</label>
+            <select value={protocol} onChange={(e) => setProtocol(e.target.value)} style={selectStyle} title="选择测试时上游实际走的协议线">
+              {protocolOptions.length > 0 ? protocolOptions.map((p) => (
+                <option key={p} value={p}>{p}</option>
+              )) : <option value="">默认</option>}
             </select>
           </div>
         </div>
@@ -2253,14 +2329,22 @@ function ProviderStatsTab({ providerName, active }: { providerName: string; acti
 export function UnifiedProviderModal({
   open,
   provider,
+  providerId,
+  mode = 'edit',
   initialTab = 'basic',
+  initialBuiltinType = '',
+  presetData,
   onClose,
   onRefresh,
   onDelete,
 }: {
   open: boolean
-  provider: ProviderSummary | null
+  provider?: ProviderSummary | null
+  providerId?: string
+  mode?: 'edit' | 'create'
   initialTab?: ProviderTab
+  initialBuiltinType?: string
+  presetData?: { base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null
   onClose: () => void
   onRefresh?: () => void
   onDelete?: (id: string) => Promise<void>
@@ -2287,6 +2371,9 @@ export function UnifiedProviderModal({
   const [freezePolicyEnabled, setFreezePolicyEnabled] = useState(true)
   const [freezeRules, setFreezeRules] = useState<ProviderLimitFreezeRule[]>([])
   const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
+  const [chatProtocols, setChatProtocols] = useState<ChatProtocolConfig[]>([])
+  const [expandedChatProtocols, setExpandedChatProtocols] = useState<Set<number>>(new Set())
+  const [headerTemplates, setHeaderTemplates] = useState<HeaderTemplate[]>([])
   const [upstreamSelectMode, setUpstreamSelectMode] = useState(false)
   const [upstreamDraftModels, setUpstreamDraftModels] = useState<ProviderModelEntry[]>([])
   const [upstreamSelected, setUpstreamSelected] = useState<Set<string>>(new Set())
@@ -2309,14 +2396,82 @@ export function UnifiedProviderModal({
   // 渠道模型编辑态
   const [editingModel, setEditingModel] = useState<{ row: ProviderModelEntry; index: number; isNew: boolean } | null>(null)
 
-  const isCustom = provider?.custom_channel ?? false
-  const providerCategory = detail ? getProviderCategory(detail.builtin_type || '') : 0
+  // 新增态专属 state（edit 模式不使用）
+  const [createdName, setCreatedName] = useState<string | null>(null)
+  const [createAccounts, setCreateAccounts] = useState<Array<{ username: string; api_key: string; account_id: string; proxy: string; priority: number; weight: number }>>([])
+  const [proxies, setProxies] = useState<ProxyEntry[]>([])
+  const emptyCreateAccount = () => ({ username: '', api_key: '', account_id: '', proxy: '', priority: 0, weight: 1 })
+
+  // 模式与渠道名：edit 用 provider.id；create 用后端返回的 createdName
+  const isCreate = mode === 'create'
+  const providerName = isCreate ? createdName : (providerId || provider?.id || '')
+  const isCustom = isCreate ? true : (provider?.custom_channel ?? false)
+  const createBuiltinType = initialBuiltinType || ''
+  const providerCategory = isCreate ? getProviderCategory(createBuiltinType) : (detail ? getProviderCategory(detail.builtin_type || '') : 0)
 
   const [limitPolicyLoading, setLimitPolicyLoading] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
-  void limitPolicyLoading; void modelsLoading
+  void limitPolicyLoading; void modelsLoading; void proxies; void providerName
+
+  const initCreate = useCallback(() => {
+    if (!open) return
+    setLoading(false)
+    setError(null)
+    setCreatedName(null)
+    const proto = safeString(presetData?.protocol).trim() || 'openai'
+    const defs = getProtocolDefaultPaths(proto)
+    const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === createBuiltinType)?.label || createBuiltinType
+    const base: ProviderBaseConfig = {
+      id: '',
+      name: '',
+      enabled: true,
+      rate_limit: { rpm_per_account: 0, tpm_per_account: 0, tpm_per_model: 0, concurrent_per_account: 0 },
+      clear_conversation: {},
+      remark: safeString(presetData?.remark).trim() || builtinLabel,
+      type: createBuiltinType ? 'builtin' : 'custom',
+      custom_channel: !createBuiltinType,
+      builtin_type: createBuiltinType,
+      protocol: proto,
+      base_url: safeString(presetData?.base_url).trim(),
+      chat_path: safeString(presetData?.chat_path).trim() || defs.chat_path,
+      models_path: safeString(presetData?.models_path).trim() || defs.models_path,
+      image_path: safeString(presetData?.image_path).trim() || defs.image_path,
+      video_path: safeString(presetData?.video_path).trim() || defs.video_path,
+      speech_path: '/v1/audio/speech',
+      chat_protocols: [],
+      supports_image_generation: false,
+      supports_video_generation: false,
+      supports_tts: false,
+      account_priority: safeNumber(presetData?.account_priority, 0),
+      account_weight: safeNumber(presetData?.account_weight, 0),
+      auto_update_models: presetData?.auto_update_models ?? true,
+      timeout: safeNumber(presetData?.timeout, 600),
+      health_check: { enabled: false, interval_minutes: 30, test_model: '' },
+      billing_mode: 'token',
+      balance: {},
+      models: (presetData?.models || []).map(String),
+    }
+    setDetail(base)
+    setEnabled(true)
+    setRemarkText(base.remark)
+    setModels((presetData?.models || []).map((m) => buildUpstreamModelRow(m)))
+    setChatProtocols([buildChatProtocolRow(proto, base.chat_path || undefined)])
+    setExpandedChatProtocols(new Set([0]))
+    setCreateAccounts(presetData?.accounts?.map((a) => ({ username: a.username || '', api_key: a.api_key || '', account_id: a.username || '', proxy: '', priority: 0, weight: 1 })) || [emptyCreateAccount()])
+    const policy = defaultLimitPolicy(safeString(presetData?.remark).trim() || 'new-provider')
+    setLimitPolicy(policy)
+    setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
+    setFreezeRules(policy.freeze_policy?.rules.map((r) => ({ ...r })) || [])
+    setExpandedFreezeRules(new Set())
+    getHeaderTemplates().then(setHeaderTemplates).catch(() => setHeaderTemplates([]))
+    getProxies().then(setProxies).catch(() => setProxies([]))
+  }, [open, createBuiltinType, presetData])
 
   const loadData = useCallback(async () => {
+    if (isCreate) {
+      initCreate()
+      return
+    }
     if (!provider) return
     setLoading(true)
     setError(null)
@@ -2331,6 +2486,21 @@ export function UnifiedProviderModal({
         image_path: safeString(base.image_path).trim() || defs.image_path,
         video_path: safeString(base.video_path).trim() || defs.video_path,
       })
+      // 对话协议行：优先用 chat_protocols；旧 endpoint_configs（含 kind=chat 行）也会被后端镜像过来
+      const protocols = Array.isArray(base.chat_protocols) && base.chat_protocols.length > 0
+        ? base.chat_protocols
+        : (Array.isArray(base.endpoint_configs) ? base.endpoint_configs : [])
+      setChatProtocols(protocols.map((p) => ({
+        id: safeString(p.id),
+        enabled: p.enabled !== false,
+        protocol: safeString(p.protocol) || 'openai',
+        path: safeString(p.path),
+        upstream_stream: p.upstream_stream !== false,
+        client_preset: safeString(p.client_preset) || 'none',
+        header_template: safeString(p.header_template),
+        system_type: safeString(p.system_type) || 'auto',
+        models: Array.isArray(p.models) ? p.models.map(String) : [],
+      })))
       setModels(base.models.map((m) => buildModelRow({ model_id: m, upstream_model_id: m } as ProviderModelEntry)))
       // init edit state
       setEnabled(safeBoolean(base.enabled))
@@ -2342,6 +2512,9 @@ export function UnifiedProviderModal({
       setHcEnabled(safeBoolean(hc?.enabled))
       setHcInterval(safeNumber(hc?.interval_minutes, 30))
       setHcTestModel(safeString(hc?.test_model))
+
+      // header 模板库（系统配置）
+      getHeaderTemplates().then(setHeaderTemplates).catch(() => setHeaderTemplates([]))
 
       // load models and policy independently
       setModelsLoading(true)
@@ -2374,7 +2547,7 @@ export function UnifiedProviderModal({
     } finally {
       setLoading(false)
     }
-  }, [provider])
+  }, [provider, isCreate, initCreate])
 
   useEffect(() => {
     if (open) {
@@ -2398,14 +2571,128 @@ export function UnifiedProviderModal({
       setUpstreamDraftModels([])
       setUpstreamSelected(new Set())
       setUpstreamSearch('')
+      setCreatedName(null)
+      setCreateAccounts([])
     }
   }, [open, initialTab, loadData])
 
+  const enabledChatProtocols = chatProtocols.filter((p) => p.enabled !== false)
+  const chatProtocolsError = chatProtocols.length === 0
+    ? '未配置对话协议：至少添加一条 chat_protocols 协议行才能保存'
+    : (enabledChatProtocols.length === 0 ? '所有协议行均被禁用：至少启用一条对话协议行' : '')
+
+  const compactChatProtocols = () => chatProtocols.map((p) => ({
+    id: safeString(p.id),
+    enabled: p.enabled !== false,
+    protocol: safeString(p.protocol) || 'openai',
+    path: safeString(p.path),
+    upstream_stream: p.upstream_stream !== false,
+    client_preset: safeString(p.client_preset) || 'none',
+    header_template: safeString(p.header_template),
+    system_type: safeString(p.system_type) || 'auto',
+    models: Array.isArray(p.models) ? p.models.map(String).filter(Boolean) : [],
+  }))
+
+  const buildCreateAccountsPayload = () => {
+    const saveAuthMode = getChannelAuthMode(createBuiltinType, createBuiltinType)
+    if (saveAuthMode === 'device_auth') return []
+    const hasCred = (a: { api_key: string; username: string }) => a.api_key.trim() || (saveAuthMode === 'cloudflare' && a.username.trim()) || (saveAuthMode === 'manual_values' && a.username.trim())
+    return createAccounts.filter(hasCred).map((a, i) => {
+      const username = a.username.trim() || `key-${i + 1}`
+      const base: Record<string, unknown> = {
+        username,
+        ...(a.proxy.trim() ? { proxy: a.proxy.trim() } : {}),
+        priority: a.priority,
+        weight: a.weight,
+      }
+      if (saveAuthMode === 'password_login') {
+        base.password = a.api_key.trim()
+      } else if (saveAuthMode === 'cloudflare') {
+        base.api_key = a.api_key.trim()
+        base.account_id = a.username.trim()
+      } else {
+        base.api_key = a.api_key.trim()
+      }
+      return base
+    })
+  }
+
   const handleSave = async () => {
-    if (!provider || !detail || !limitPolicy) return
+    if (!detail || !limitPolicy) return
+    if (chatProtocolsError) {
+      setActiveTab('config')
+      setError(chatProtocolsError)
+      return
+    }
+    if (!remarkText.trim()) {
+      setError('渠道名称不能为空')
+      setActiveTab('basic')
+      return
+    }
+    if (isCreate && providerCategory === 0 && !safeString(detail.base_url).trim()) {
+      setError('渠道地址不能为空')
+      setActiveTab('config')
+      return
+    }
     setSaving(true)
     setError(null)
     try {
+      if (isCreate) {
+        // 新增态：先创建渠道拿 name，再保存冻结策略；createdName 支持失败后重试
+        let name = createdName
+        if (!name) {
+          const res = await createCustomProvider({
+            builtin_type: createBuiltinType || undefined,
+            remark: remarkText.trim(),
+            enabled,
+            ...(providerCategory === 0 ? {
+              base_url: safeString(detail.base_url).trim(),
+              chat_protocols: compactChatProtocols(),
+              models_path: safeString(detail.models_path).trim() || undefined,
+              image_path: safeString(detail.image_path).trim() || undefined,
+              video_path: safeString(detail.video_path).trim() || undefined,
+              speech_path: safeString(detail.speech_path).trim() || undefined,
+            } : {}),
+            timeout: safeNumber(detail.timeout, 600),
+            auto_update_models: safeBoolean(detail.auto_update_models),
+            account_priority: safeNumber(detail.account_priority),
+            account_weight: safeNumber(detail.account_weight),
+            accounts: buildCreateAccountsPayload(),
+            models: models.map((row) => compactProviderModelRow(row)).filter((row) => row.upstream_model_id),
+          })
+          name = res.name
+          setCreatedName(name)
+        }
+        // 二步保存冻结策略
+        const nextPolicy: ProviderLimitPolicy = {
+          ...limitPolicy,
+          provider_name: name,
+          name: limitPolicy.name || 'default',
+          enabled: enabled || safeBoolean(limitPolicy.enabled),
+          account_rpm: safeNumber(limitPolicy.account_rpm),
+          account_tpm: safeNumber(limitPolicy.account_tpm),
+          model_tpm: safeNumber(limitPolicy.model_tpm),
+          account_concurrent: safeNumber(limitPolicy.account_concurrent),
+          cooldown_policy: {},
+          freeze_policy: {
+            enabled: freezePolicyEnabled,
+            rules: freezeRules,
+          },
+        }
+        try {
+          await updateProviderLimitPolicy(name, nextPolicy)
+        } catch (err) {
+          onRefresh?.()
+          setError(`渠道已创建（${name}），但冻结策略保存失败：${err instanceof Error ? err.message : '未知错误'}。可再次点击保存重试冻结策略。`)
+          return
+        }
+        onRefresh?.()
+        onClose()
+        return
+      }
+
+      // 编辑态
+      if (!provider) return
       if (enabled !== provider.enabled) {
         await updateProviderEnabled(provider.id, enabled)
       }
@@ -2413,21 +2700,19 @@ export function UnifiedProviderModal({
       const customPayload: Record<string, unknown> = {
         remark: remarkText.trim(),
         base_url: detail.base_url,
-        protocol: detail.protocol,
         chat_path: detail.chat_path,
         models_path: detail.models_path,
         image_path: detail.image_path,
         video_path: detail.video_path,
         speech_path: detail.speech_path,
+        chat_protocols: chatProtocols,
         supports_image_generation: detail.supports_image_generation,
         supports_video_generation: detail.supports_video_generation,
         supports_tts: detail.supports_tts,
         account_priority: safeNumber(detail.account_priority),
         account_weight: safeNumber(detail.account_weight),
-        upstream_stream: safeBoolean(detail.upstream_stream),
         auto_update_models: safeBoolean(detail.auto_update_models),
         timeout: safeNumber(detail.timeout, 600),
-        client_preset: detail.client_preset,
         billing_mode: detail.billing_mode || 'token',
         balance: detail.balance ?? {},
         rate_limit: detail.rate_limit ?? {},
@@ -2488,8 +2773,27 @@ export function UnifiedProviderModal({
     try {
       const data = await getProviderUpstreamModels(provider.id)
       const rawList = Array.isArray(data.upstream_models) ? data.upstream_models : []
+      const existingByUpstream = new Map<string, ProviderModelEntry>()
+      models.forEach((model) => {
+        const upstream = safeString(model.upstream_model_id).trim()
+        if (upstream) existingByUpstream.set(upstream, model)
+      })
       const list = rawList
-        .map((item) => buildUpstreamModelRow(item))
+        .map((item) => {
+          const row = buildUpstreamModelRow(item)
+          const upstream = safeString(row.upstream_model_id).trim()
+          const existing = upstream ? existingByUpstream.get(upstream) : undefined
+          if (!existing) return row
+          return {
+            ...row,
+            model_id: safeString(existing.model_id).trim() || safeString(row.model_id).trim(),
+            max_tokens: existing.max_tokens,
+            account_tpm: existing.account_tpm,
+            thinking_mode: existing.thinking_mode,
+            thinking_max_tokens: existing.thinking_max_tokens,
+            extra_config: existing.extra_config,
+          }
+        })
         .filter((item) => safeString(item.upstream_model_id).trim())
       if (list.length === 0) {
         window.alert(rawList.length === 0 ? '上游返回了 0 个模型' : '未能解析上游模型列表')
@@ -2582,9 +2886,18 @@ export function UnifiedProviderModal({
   const upstreamVisibleKeys = upstreamVisibleEntries.map(({ row, index }) => modelDraftKey(row, index))
   const upstreamVisibleSelectedCount = upstreamVisibleKeys.filter((key) => upstreamSelected.has(key)).length
   const confirmUpstreamSelection = () => {
+    const existingByUpstream = new Map<string, ProviderModelEntry>()
+    models.forEach((model) => {
+      const upstream = safeString(model.upstream_model_id).trim()
+      if (upstream) existingByUpstream.set(upstream, model)
+    })
     setModels(upstreamDraftModels
       .filter((row, index) => upstreamSelected.has(modelDraftKey(row, index)))
-      .map((row) => compactProviderModelRow(row))
+      .map((row) => {
+        const upstream = safeString(row.upstream_model_id).trim()
+        const existing = upstream ? existingByUpstream.get(upstream) : undefined
+        return compactProviderModelRow(existing ? { ...row, ...existing, upstream_model_id: upstream } : row)
+      })
       .filter((row) => row.upstream_model_id))
     setUpstreamSelectMode(false)
     setUpstreamDraftModels([])
@@ -2670,32 +2983,12 @@ export function UnifiedProviderModal({
                   <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用渠道</span>
                   <button onClick={() => setEnabled((v) => !v)} style={{ ...btnPrimary, background: enabled ? 'var(--green)' : 'var(--text2)', borderColor: enabled ? 'var(--green)' : 'var(--text2)' }}>{enabled ? '已启用' : '已禁用'}</button>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: providerCategory !== 2 ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)', gap: '12px' }}>
-                  <div>
-                    <label style={labelStyle}>账号优先级</label>
-                    <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
-                  </div>
-                  <div>
-                    <label style={labelStyle}>账号权重</label>
-                    <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
-                  </div>
-                  <div>
-                    <label style={labelStyle}>计费方式</label>
-                    <select value={safeString(detail.billing_mode) || 'token'} onChange={(e) => setDetail((prev) => prev ? { ...prev, billing_mode: e.target.value } : prev)} style={selectStyle}>
-                      <option value="token">按 Token 计费</option>
-                      <option value="request">按请求计费</option>
-                    </select>
-                  </div>
-                  {providerCategory !== 2 && (
-                    <div>
-                      <label style={labelStyle}>客户端伪装</label>
-                      <select value={safeString(detail.client_preset) || 'none'} onChange={(e) => setDetail((prev) => prev ? { ...prev, client_preset: e.target.value } : prev)} style={selectStyle}>
-                        {CLIENT_PRESET_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
+                <div>
+                  <label style={labelStyle}>计费方式</label>
+                  <select value={safeString(detail.billing_mode) || 'token'} onChange={(e) => setDetail((prev) => prev ? { ...prev, billing_mode: e.target.value } : prev)} style={selectStyle}>
+                    <option value="token">按 Token 计费</option>
+                    <option value="request">按请求计费</option>
+                  </select>
                 </div>
 
                 <SectionBlock title="健康检查" action={<button onClick={handleHealthCheck} disabled={saving} style={btnGhost}>立即执行</button>}>
@@ -2742,58 +3035,136 @@ export function UnifiedProviderModal({
                       <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} disabled={providerCategory > 0} />
                     </div>
                     <div>
-                      <label style={labelStyle}>协议</label>
-                      <select value={safeString(detail.protocol) || 'openai'} onChange={(e) => setDetail((prev) => {
-                        if (!prev) return prev
-                        const next = e.target.value
-                        const defs = getProtocolDefaultPaths(next)
-                        const apply = (key: 'chat_path' | 'models_path' | 'image_path' | 'video_path') =>
-                          isPathDefaultOrEmpty(prev[key], key) ? defs[key] : prev[key]
-                        return {
-                          ...prev,
-                          protocol: next,
-                          chat_path: apply('chat_path'),
-                          models_path: apply('models_path'),
-                          image_path: apply('image_path'),
-                          video_path: apply('video_path'),
-                        }
-                      })} style={selectStyle} disabled={providerCategory > 0}>
-                        {PROTOCOL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                        {detail.protocol && !PROTOCOL_OPTIONS.some((o) => o.value === detail.protocol) && (
-                          <option value={detail.protocol}>{detail.protocol}</option>
-                        )}
-                      </select>
-                    </div>
-                    <div>
                       <label style={labelStyle}>超时（秒）</label>
                       <input type="number" value={String(detail.timeout ?? 600)} onChange={(e) => setDetail((prev) => prev ? { ...prev, timeout: e.target.value === '' ? 600 : Number(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                   </div>
                   {providerCategory === 0 && (
                     <>
-                      <div style={grid2Style}>
-                        <div>
-                          <label style={labelStyle}>聊天路径</label>
-                          <input value={safeString(detail.chat_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, chat_path: e.target.value } : prev)} style={inputStyle} />
-                        </div>
-                        <div>
-                          <label style={labelStyle}>模型列表路径</label>
-                          <input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} />
-                        </div>
-                        <div>
-                          <label style={labelStyle}>图片生成路径</label>
-                          <input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} />
-                        </div>
-                        <div>
-                          <label style={labelStyle}>视频生成路径</label>
-                          <input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} />
-                        </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px' }}>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>对话协议</span>
+                        <button
+                          onClick={() => {
+                            setChatProtocols((prev) => [...prev, buildChatProtocolRow('openai')])
+                            setExpandedChatProtocols((s) => new Set([...s, chatProtocols.length]))
+                          }}
+                          style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}
+                        >新增对话协议</button>
                       </div>
-                      <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '4px' }}>
-                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
-                        <button onClick={() => setDetail((prev) => prev ? { ...prev, upstream_stream: !prev.upstream_stream } : prev)} style={{ ...btnPrimary, background: detail.upstream_stream ? 'var(--green)' : 'var(--text2)', borderColor: detail.upstream_stream ? 'var(--green)' : 'var(--text2)' }}>{detail.upstream_stream ? '开' : '关'}</button>
+                      {chatProtocolsError && (
+                        <div style={{ padding: '8px 12px', background: 'rgba(220,38,38,0.1)', border: '1px solid var(--red, #dc2626)', borderRadius: 'var(--radius)', color: 'var(--red, #dc2626)', fontSize: '13px' }}>{chatProtocolsError}</div>
+                      )}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                        {chatProtocols.map((cp, index) => {
+                          const expanded = expandedChatProtocols.has(index)
+                          const summary = `${cp.protocol || 'openai'} · ${cp.path || '未设路径'} · ${cp.upstream_stream ? '流式' : '非流式'}${cp.client_preset && cp.client_preset !== 'none' ? ` · ${cp.client_preset}` : ''}`
+                          return (
+                            <div key={index} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
+                              <div
+                                role="button"
+                                onClick={() => setExpandedChatProtocols((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(index)) next.delete(index)
+                                  else next.add(index)
+                                  return next
+                                })}
+                                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                                  <span style={{ color: 'var(--text2)', fontSize: '12px', flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
+                                  <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--textH)' }}>协议 {index + 1}</span>
+                                  {!expanded && <span style={{ color: 'var(--text2)', fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>}
+                                </div>
+                                <div style={{ display: 'flex', gap: '6px' }} onClick={(e) => e.stopPropagation()}>
+                                  <button onClick={() => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, enabled: !c.enabled } : c))} style={{ ...btnPrimary, padding: '3px 8px', fontSize: '12px', background: cp.enabled === false ? 'var(--text2)' : 'var(--green)', borderColor: cp.enabled === false ? 'var(--text2)' : 'var(--green)' }}>{cp.enabled === false ? '关' : '开'}</button>
+                                  <button onClick={() => setChatProtocols((prev) => prev.filter((_, i) => i !== index))} style={{ ...btnDanger, padding: '3px 8px', fontSize: '12px' }}>删除</button>
+                                  {index > 0 && <button onClick={() => setChatProtocols((prev) => { const list = [...prev]; [list[index - 1], list[index]] = [list[index], list[index - 1]]; return list })} style={{ ...btnGhost, padding: '3px 8px', fontSize: '12px' }}>上移</button>}
+                                  {index < chatProtocols.length - 1 && <button onClick={() => setChatProtocols((prev) => { const list = [...prev]; [list[index], list[index + 1]] = [list[index + 1], list[index]]; return list })} style={{ ...btnGhost, padding: '3px 8px', fontSize: '12px' }}>下移</button>}
+                                </div>
+                              </div>
+                              {!expanded && (
+                                <div style={{ fontSize: '12px', color: 'var(--text2)' }}>{summary}</div>
+                              )}
+                              {expanded && (
+                                <div style={grid2Style}>
+                                  <div>
+                                    <label style={labelStyle}>协议</label>
+                                    <select value={cp.protocol || 'openai'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? updateChatProtocolProtocol(c, e.target.value) : c))} style={selectStyle}>
+                                      {PROTOCOL_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label style={labelStyle}>路径</label>
+                                    <input value={safeString(cp.path)} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, path: e.target.value } : c))} style={inputStyle} placeholder="/v1/chat/completions" />
+                                  </div>
+                                  <div>
+                                    <label style={labelStyle}>流式</label>
+                                    <button onClick={() => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, upstream_stream: !c.upstream_stream } : c))} style={{ ...btnPrimary, background: cp.upstream_stream ? 'var(--green)' : 'var(--text2)', borderColor: cp.upstream_stream ? 'var(--green)' : 'var(--text2)' }}>{cp.upstream_stream ? '开' : '关'}</button>
+                                  </div>
+                                  <div>
+                                    <label style={labelStyle}>客户端伪装</label>
+                                    <select value={safeString(cp.client_preset) || 'none'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, client_preset: e.target.value } : c))} style={selectStyle}>
+                                      {CLIENT_PRESET_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  {(cp.protocol || 'openai') === 'anthropic' && (
+                                    <div>
+                                      <label style={labelStyle}>system 类型</label>
+                                      <select value={safeString(cp.system_type) || 'auto'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, system_type: e.target.value } : c))} style={selectStyle}>
+                                        {SYSTEM_TYPE_OPTIONS.map((opt) => (
+                                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <label style={labelStyle}>Header 模板</label>
+                                    <select value={safeString(cp.header_template)} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, header_template: e.target.value } : c))} style={selectStyle}>
+                                      <option value="">不套用模板</option>
+                                      {headerTemplates.map((tpl) => (
+                                        <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label style={labelStyle}>支持模型（勾选，空=全部）</label>
+                                    <div style={{ ...panelStyle, maxHeight: '120px', overflowY: 'auto', display: 'flex', flexWrap: 'wrap', gap: '6px', padding: '6px' }}>
+                                      {models.length === 0 && <span style={{ color: 'var(--text2)', fontSize: '12px' }}>渠道下暂无模型</span>}
+                                      {models.map((m) => {
+                                        const mid = safeString(m.upstream_model_id || m.model_id)
+                                        const checked = (cp.models || []).includes(mid)
+                                        return (
+                                          <label key={mid} style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
+                                            <input type="checkbox" checked={checked} onChange={() => setChatProtocols((prev) => prev.map((c, i) => {
+                                              if (i !== index) return c
+                                              const set = new Set(c.models || [])
+                                              if (checked) set.delete(mid); else set.add(mid)
+                                              return { ...c, models: [...set] }
+                                            }))} />
+                                            {safeString(m.model_id) || mid}
+                                          </label>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                        {chatProtocols.length === 0 && (
+                          <div style={{ color: 'var(--red, #dc2626)', fontSize: '13px' }}>暂无对话协议：至少添加一条协议行才能保存，否则该渠道无法发送对话请求。</div>
+                        )}
+                      </div>
+                      <div style={grid2Style}>
+                        <div><label style={labelStyle}>模型列表路径</label><input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/models" /></div>
+                        <div><label style={labelStyle}>图片生成路径</label><input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/images/generations" /></div>
+                        <div><label style={labelStyle}>视频生成路径</label><input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/videos/generations" /></div>
+                        <div><label style={labelStyle}>语音合成路径</label><input value={safeString(detail.speech_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, speech_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/audio/speech" /></div>
                       </div>
                     </>
                   )}
@@ -2883,17 +3254,21 @@ export function UnifiedProviderModal({
                       <input type="number" value={String(limitPolicy.account_tpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_tpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>每模型 TPM</label>
-                      <input type="number" value={String(limitPolicy.model_tpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, model_tpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
-                    </div>
-                    <div>
                       <label style={labelStyle}>每账号并发</label>
                       <input type="number" value={String(limitPolicy.account_concurrent)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_concurrent: safeNumber(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>每账号优先级</label>
+                      <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>每账号权重</label>
+                      <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                   </div>
                 </SectionBlock>
 
-                <SectionBlock title="冻结策略" action={<button onClick={() => setFreezeRules((prev) => { const next = [...prev, { condition: 'status_code' as const, key: '', operator: '==' as const, value: '429', freeze_mode: 'fixed_duration' as const, freeze_seconds: 60 }]; setExpandedFreezeRules((s) => new Set([...s, prev.length])); return next; })} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>添加规则</button>}>
+                <SectionBlock title="冻结策略" action={<button onClick={() => setFreezeRules((prev) => { const next = [...prev, { condition: 'status_code' as const, key: '', operator: 'in' as const, value: '429', freeze_mode: 'fixed_duration' as const, freeze_seconds: 60 }]; setExpandedFreezeRules((s) => new Set([...s, prev.length])); return next; })} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>添加规则</button>}>
                   <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用冻结策略</span>
@@ -2939,9 +3314,9 @@ export function UnifiedProviderModal({
                                   const condition = e.target.value as ProviderLimitFreezeRule['condition']
                                   // 切换条件时重置无关字段，避免脏数据导致后端校验失败
                                   if (condition === 'exception') return { ...item, condition, key: '', operator: '' as ProviderLimitFreezeRule['operator'], value: '' }
-                                  if (condition === 'error_type') return { ...item, condition, key: '', operator: (item.operator || '==') as ProviderLimitFreezeRule['operator'], value: item.value || 'upstream_incomplete_stream' }
-                                  if (condition === 'status_code') return { ...item, condition, key: '', operator: (item.operator || '==') as ProviderLimitFreezeRule['operator'], value: item.value || '429' }
-                                  return { ...item, condition, operator: (item.operator || '==') as ProviderLimitFreezeRule['operator'] }
+                                  if (condition === 'error_type') return { ...item, condition, key: '', operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'], value: item.value || 'upstream_incomplete_stream' }
+                                  if (condition === 'status_code') return { ...item, condition, key: '', operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'], value: item.value || '429' }
+                                  return { ...item, condition, operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'] }
                                 }))} style={selectStyle}>
                                   <option value="status_code">状态码</option>
                                   <option value="headers">响应头</option>
@@ -2953,6 +3328,7 @@ export function UnifiedProviderModal({
                                 <div>
                                   <label style={labelStyle}>比较运算</label>
                                   <select value={rule.operator} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, operator: e.target.value as ProviderLimitFreezeRule['operator'] } : item))} style={selectStyle}>
+                                    <option value="in">包括 (多值，逗号分隔)</option>
                                     <option value="==">等于 (==)</option>
                                     <option value="!=">不等于 (!=)</option>
                                     <option value="<=">小于等于 (≤)</option>
@@ -2972,7 +3348,7 @@ export function UnifiedProviderModal({
                               {rule.condition === 'status_code' && (
                                 <div>
                                   <label style={labelStyle}>匹配值</label>
-                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder="如 429" style={inputStyle} />
+                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder={rule.operator === 'in' ? '如 429,500,502（逗号分隔多个）' : '如 429'} style={inputStyle} />
                                 </div>
                               )}
                               {rule.condition === 'headers' && (
@@ -3002,6 +3378,8 @@ export function UnifiedProviderModal({
                                   <option value="account_model_weekly">账号-模型本周内不可用</option>
                                   <option value="account_model_monthly">账号-模型本月内不可用</option>
                                   <option value="account_permanent">账号永久冻结</option>
+                                  <option value="channel_fixed">渠道固定时长冻结</option>
+                                  <option value="channel_model_fixed">渠道-模型固定时长冻结</option>
                                 </select>
                               </div>
                               {FREEZE_MODES_WITH_SECONDS.includes(rule.freeze_mode) && (
@@ -3022,7 +3400,7 @@ export function UnifiedProviderModal({
 
             {/* 账号管理 */}
             {activeTab === 'accounts' && (
-              <AccountsTab provider={provider} active={open && activeTab === 'accounts'} onRefresh={onRefresh} />
+              <AccountsTab provider={provider ?? null} active={open && activeTab === 'accounts'} onRefresh={onRefresh} />
             )}
 
             {/* 数据统计 */}
@@ -3208,10 +3586,44 @@ function isPathDefaultOrEmpty(value: string | null | undefined, key: 'chat_path'
   return false
 }
 
+function buildChatProtocolRow(protocol = 'openai', path?: string): ChatProtocolConfig {
+  const nextProtocol = safeString(protocol).toLowerCase() || 'openai'
+  const defs = getProtocolDefaultPaths(nextProtocol)
+  const requested = safeString(path).trim()
+  return {
+    id: '',
+    enabled: true,
+    protocol: nextProtocol,
+    path: requested || defs.chat_path,
+    upstream_stream: true,
+    client_preset: 'none',
+    header_template: '',
+    system_type: 'auto',
+    models: [],
+  }
+}
+
+function updateChatProtocolProtocol(row: ChatProtocolConfig, protocol: string): ChatProtocolConfig {
+  const nextProtocol = safeString(protocol).toLowerCase() || 'openai'
+  const defs = getProtocolDefaultPaths(nextProtocol)
+  return {
+    ...row,
+    protocol: nextProtocol,
+    path: isPathDefaultOrEmpty(row.path, 'chat_path') ? defs.chat_path : row.path,
+  }
+}
+
+const SYSTEM_TYPE_OPTIONS = [
+  { value: 'auto', label: 'auto（同协议不转）' },
+  { value: 'str', label: '字符串' },
+  { value: 'array', label: '数组' },
+]
+
 const CLIENT_PRESET_OPTIONS = [
   { value: 'none', label: '无 (none)' },
   { value: 'claude-code', label: 'Claude Code' },
   { value: 'codex-cli', label: 'Codex CLI' },
+  { value: 'codex-openai', label: 'Codex OpenAI' },
   { value: 'opencode', label: 'OpenCode' },
   { value: 'cursor', label: 'Cursor' },
   { value: 'cline', label: 'Cline' },
@@ -3223,19 +3635,15 @@ const CLIENT_PRESET_OPTIONS = [
 // category: 2 = BaseProvider 直接继承（可改超时/定时更新）
 const BUILTIN_TYPE_OPTIONS = [
   { value: '', label: '自定义', category: 0 },
-  { value: 'hhhl', label: 'HHHL', category: 1 },
   { value: 'kimi-ai', label: 'Kimi AI', category: 1 },
   { value: 'cloudflare', label: 'Cloudflare Workers AI', category: 1 },
-  { value: 'edgeone-ai', label: 'EdgeOne AI', category: 1 },
   { value: 'copilot', label: 'GitHub Copilot', category: 1 },
   { value: 'codex', label: 'OpenAI Codex', category: 1 },
-  { value: 'atomcode', label: 'Atomcode (AtomGit)', category: 1 },
   { value: 'codebuddy', label: 'CodeBuddy (Tencent)', category: 1 },
   { value: 'qwen', label: '通义千问', category: 2 },
-  { value: 'xiaomi', label: '小米 AI', category: 2 },
-  { value: 'eaichat', label: '中国电信 EAI', category: 2 },
+  { value: 'xiaomi', label: 'mimo studio', category: 2 },
+  { value: 'eaichat', label: '云智助手', category: 2 },
   { value: 'jiekou', label: 'Jiekou AI', category: 2 },
-  { value: 'zenmux', label: 'Zenmux AI', category: 2 },
   { value: 'puter', label: 'Puter AI', category: 2 },
   { value: 'gemini', label: 'Google Gemini', category: 2 },
   { value: 'tabbit', label: 'Tabbit AI', category: 2 },
@@ -3251,7 +3659,6 @@ function getProviderCategory(builtinType: string): number {
 
 // 下拉菜单图标
 const BUILTIN_ICONS: Record<string, React.ReactNode> = {
-  'hhhl': <><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></>,
   'kimi-ai': <><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></>,
   'cloudflare': <><path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z"/></>,
   'edgeone-ai': <><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></>,
@@ -3267,7 +3674,6 @@ const BUILTIN_ICONS: Record<string, React.ReactNode> = {
   '__default': <><rect x="2" y="2" width="20" height="20" rx="3"/><path d="M7 7h10M7 12h10M7 17h6"/></>,
 }
 const BUILTIN_COLORS: Record<string, string> = {
-  'hhhl': '#f43f5e',
   'kimi-ai': '#3b82f6',
   'cloudflare': '#f59e0b',
   'edgeone-ai': '#06b6d4',
@@ -3420,7 +3826,7 @@ function CreateCustomProviderModal({
   onClose: () => void
   onCreated: () => void
   initialBuiltinType?: string
-  presetData?: { base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; upstream_stream?: boolean; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null
+  presetData?: { base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null
 }) {
   const category: number = getProviderCategory(initialBuiltinType)
   const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)?.label || initialBuiltinType
@@ -3430,15 +3836,13 @@ function CreateCustomProviderModal({
 
   const [form, setForm] = useState({
     remark: '',
-    protocol: 'openai',
     base_url: '',
     chat_path: '/v1/chat/completions',
     models_path: '/v1/models',
     image_path: '/v1/images/generations',
     video_path: '/v1/videos/generations',
+    speech_path: '/v1/audio/speech',
     timeout: 600,
-    client_preset: 'none',
-    upstream_stream: true,
     auto_update_models: true,
     account_priority: 0,
     account_weight: 0,
@@ -3447,6 +3851,8 @@ function CreateCustomProviderModal({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [modelRows, setModelRows] = useState<ProviderModelEntry[]>([])
+  const [chatProtocols, setChatProtocols] = useState<ChatProtocolConfig[]>([buildChatProtocolRow('openai')])
+  const [expandedChatProtocols, setExpandedChatProtocols] = useState<Set<number>>(new Set([0]))
   const [upstreamSelectMode, setUpstreamSelectMode] = useState(false)
   const [upstreamDraftModels, setUpstreamDraftModels] = useState<ProviderModelEntry[]>([])
   const [upstreamSelected, setUpstreamSelected] = useState<Set<string>>(new Set())
@@ -3458,9 +3864,9 @@ function CreateCustomProviderModal({
   const [editingModel, setEditingModel] = useState<{ row: ProviderModelEntry; index: number; isNew: boolean } | null>(null)
 
   const defaultForm = {
-    remark: '', protocol: 'openai', base_url: '',
-    chat_path: '/v1/chat/completions', models_path: '/v1/models', image_path: '/v1/images/generations', video_path: '/v1/videos/generations',
-    timeout: 600, client_preset: 'none', upstream_stream: true, auto_update_models: true,
+    remark: '', base_url: '',
+    chat_path: '/v1/chat/completions', models_path: '/v1/models', image_path: '/v1/images/generations', video_path: '/v1/videos/generations', speech_path: '/v1/audio/speech',
+    timeout: 600, auto_update_models: true,
     account_priority: 0, account_weight: 0,
   }
 
@@ -3471,6 +3877,8 @@ function CreateCustomProviderModal({
       setError(null)
       setSaving(false)
       setModelRows([])
+      setChatProtocols([buildChatProtocolRow('openai')])
+      setExpandedChatProtocols(new Set([0]))
       setUpstreamSelectMode(false)
       setUpstreamDraftModels([])
       setUpstreamSelected(new Set())
@@ -3485,19 +3893,20 @@ function CreateCustomProviderModal({
         ...defaultForm,
         remark: presetData.remark || '',
         base_url: presetData.base_url || '',
-        protocol: proto,
         chat_path: presetData.chat_path || defs.chat_path,
         models_path: presetData.models_path || defs.models_path,
         image_path: presetData.image_path || defs.image_path,
         video_path: presetData.video_path || defs.video_path,
         timeout: presetData.timeout ?? 600,
-        client_preset: presetData.client_preset || 'none',
-        upstream_stream: presetData.upstream_stream ?? true,
         auto_update_models: presetData.auto_update_models ?? true,
         account_priority: presetData.account_priority ?? 0,
         account_weight: presetData.account_weight ?? 0,
       })
       setAccounts(presetData.accounts?.map((a) => ({ username: a.username || '', api_key: a.api_key || '', account_id: a.username || '', proxy: '', priority: 0, weight: 1 })) || [emptyAccount()])
+      const presetProto = presetData.protocol || 'openai'
+      const presetDefs = getProtocolDefaultPaths(presetProto)
+      setChatProtocols([buildChatProtocolRow(presetProto, presetData.chat_path || presetDefs.chat_path)])
+      setExpandedChatProtocols(new Set([0]))
       setModelRows((presetData.models || []).map((model) => buildUpstreamModelRow(model)))
     } else if (initialBuiltinType) {
       const opt = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)
@@ -3516,21 +3925,6 @@ function CreateCustomProviderModal({
 
   const updateForm = (patch: Partial<typeof form>) => setForm((p) => ({ ...p, ...patch }))
 
-  // 切换协议：仅当路径为空或为某协议默认值时，才自动套用新协议的默认路径，避免覆盖用户自定义。
-  const changeProtocol = (next: string) => setForm((p) => {
-    const defs = getProtocolDefaultPaths(next)
-    const apply = (key: 'chat_path' | 'models_path' | 'image_path' | 'video_path') =>
-      isPathDefaultOrEmpty(p[key], key) ? defs[key] : p[key]
-    return {
-      ...p,
-      protocol: next,
-      chat_path: apply('chat_path'),
-      models_path: apply('models_path'),
-      image_path: apply('image_path'),
-      video_path: apply('video_path'),
-    }
-  })
-
   const toggleStyle = (active: boolean): React.CSSProperties => ({
     ...btnPrimary,
     background: active ? 'var(--green)' : 'var(--text2)',
@@ -3538,15 +3932,30 @@ function CreateCustomProviderModal({
     padding: '5px 12px',
   })
 
+  const createChatProtocolsError = category === 0 && chatProtocols.length === 0
+    ? '至少需要添加一条对话协议'
+    : (category === 0 && !chatProtocols.some((p) => p.enabled !== false) ? '至少需要启用一条对话协议' : '')
+  const compactCreateChatProtocols = () => chatProtocols.map((p) => ({
+    id: safeString(p.id),
+    enabled: p.enabled !== false,
+    protocol: safeString(p.protocol) || 'openai',
+    path: safeString(p.path),
+    upstream_stream: p.upstream_stream !== false,
+    client_preset: safeString(p.client_preset) || 'none',
+    header_template: safeString(p.header_template),
+    system_type: safeString(p.system_type) || 'auto',
+    models: Array.isArray(p.models) ? p.models.map(String).filter(Boolean) : [],
+  }))
+
   const handleFetchModels = async () => {
-    if (!form.base_url.trim() || !form.protocol) return
+    if (!form.base_url.trim()) return
     const firstKey = accounts.find((a) => a.api_key.trim())?.api_key.trim()
     setLoadingPreview(true)
     setError(null)
     try {
       const data = await previewCustomProviderModels({
-        protocol: form.protocol,
         base_url: form.base_url.trim(),
+        chat_protocols: compactCreateChatProtocols(),
         accounts: firstKey ? [{ api_key: firstKey }] : [],
       })
       const upstreamItems = Array.isArray(data.upstream_models) ? data.upstream_models : []
@@ -3587,6 +3996,11 @@ function CreateCustomProviderModal({
       setError('渠道地址不能为空')
       return
     }
+    if (createChatProtocolsError) {
+      setError(createChatProtocolsError)
+      setActiveTab('config')
+      return
+    }
     setSaving(true)
     setError(null)
     try {
@@ -3594,17 +4008,15 @@ function CreateCustomProviderModal({
         builtin_type: initialBuiltinType || undefined,
         remark: form.remark.trim(),
         ...(category === 0 ? {
-          protocol: form.protocol,
           base_url: form.base_url.trim(),
-          chat_path: form.chat_path.trim() || undefined,
+          chat_protocols: compactCreateChatProtocols(),
           models_path: form.models_path.trim() || undefined,
           image_path: form.image_path.trim() || undefined,
           video_path: form.video_path.trim() || undefined,
-          upstream_stream: form.upstream_stream,
+          speech_path: form.speech_path.trim() || undefined,
         } : {}),
         timeout: form.timeout,
         auto_update_models: form.auto_update_models,
-        ...(category !== 2 ? { client_preset: form.client_preset } : {}),
         account_priority: form.account_priority,
         account_weight: form.account_weight,
         accounts: (() => {
@@ -3731,24 +4143,8 @@ function CreateCustomProviderModal({
                       <input value={form.base_url} onChange={(e) => updateForm({ base_url: e.target.value })} placeholder="https://api.openai.com" style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>协议</label>
-                      <select value={form.protocol} onChange={(e) => changeProtocol(e.target.value)} style={selectStyle}>
-                        {PROTOCOL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
                       <label style={labelStyle}>超时（秒）</label>
                       <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>客户端伪装</label>
-                      <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
-                        {CLIENT_PRESET_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
                     </div>
                   </div>
                   <div onClick={() => setShowAdvanced((v) => !v)} style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--blue)', marginTop: '4px', userSelect: 'none' }}>
@@ -3760,11 +4156,82 @@ function CreateCustomProviderModal({
                       <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
                       <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
                       <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
+                      <div><label style={labelStyle}>语音合成路径</label><input value={safeString(form.speech_path)} onChange={(e) => updateForm({ speech_path: e.target.value })} placeholder="/v1/audio/speech" style={inputStyle} /></div>
                     </div>
                   )}
-                  <div style={{ ...panelStyle, display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '4px' }}>
-                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>流式转发</span>
-                    <button onClick={() => updateForm({ upstream_stream: !form.upstream_stream })} style={toggleStyle(form.upstream_stream)}>{form.upstream_stream ? '开' : '关'}</button>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>对话协议</span>
+                      <button
+                        onClick={() => {
+                          setChatProtocols((prev) => [...prev, buildChatProtocolRow('openai')])
+                          setExpandedChatProtocols((prev) => new Set([...prev, chatProtocols.length]))
+                        }}
+                        style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}
+                      >新增对话协议</button>
+                    </div>
+                    {createChatProtocolsError && (
+                      <div style={{ padding: '8px 12px', background: 'rgba(220,38,38,0.1)', border: '1px solid var(--red, #dc2626)', borderRadius: 'var(--radius)', color: 'var(--red, #dc2626)', fontSize: '13px' }}>{createChatProtocolsError}</div>
+                    )}
+                    {chatProtocols.map((cp, index) => {
+                      const expanded = expandedChatProtocols.has(index)
+                      const summary = `${cp.protocol || 'openai'} · ${cp.path || '未设路径'} · ${cp.upstream_stream ? '流式' : '非流式'}${cp.client_preset && cp.client_preset !== 'none' ? ` · ${cp.client_preset}` : ''}`
+                      return (
+                        <div key={index} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
+                          <div
+                            role="button"
+                            onClick={() => setExpandedChatProtocols((prev) => {
+                              const next = new Set(prev)
+                              if (next.has(index)) next.delete(index)
+                              else next.add(index)
+                              return next
+                            })}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}
+                          >
+                            <span style={{ fontSize: '13px', fontWeight: 600, color: cp.enabled === false ? 'var(--text2)' : 'var(--text)' }}>{expanded ? '▾' : '▸'} 协议 {index + 1}：{summary}</span>
+                            <div style={{ display: 'flex', gap: '6px' }} onClick={(e) => e.stopPropagation()}>
+                              <button onClick={() => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, enabled: !c.enabled } : c))} style={{ ...btnPrimary, padding: '3px 8px', fontSize: '12px', background: cp.enabled === false ? 'var(--text2)' : 'var(--green)', borderColor: cp.enabled === false ? 'var(--text2)' : 'var(--green)' }}>{cp.enabled === false ? '关' : '开'}</button>
+                              {index > 0 && <button onClick={() => setChatProtocols((prev) => { const list = [...prev]; [list[index - 1], list[index]] = [list[index], list[index - 1]]; return list })} style={{ ...btnGhost, padding: '3px 8px', fontSize: '12px' }}>上移</button>}
+                              {index < chatProtocols.length - 1 && <button onClick={() => setChatProtocols((prev) => { const list = [...prev]; [list[index], list[index + 1]] = [list[index + 1], list[index]]; return list })} style={{ ...btnGhost, padding: '3px 8px', fontSize: '12px' }}>下移</button>}
+                              <button onClick={() => setChatProtocols((prev) => prev.filter((_, i) => i !== index))} style={{ ...btnDanger, padding: '3px 8px', fontSize: '12px' }}>删除</button>
+                            </div>
+                          </div>
+                          {expanded && (
+                            <div style={grid2Style}>
+                              <div>
+                                <label style={labelStyle}>协议</label>
+                                <select value={cp.protocol || 'openai'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? updateChatProtocolProtocol(c, e.target.value) : c))} style={selectStyle}>
+                                  {PROTOCOL_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                                </select>
+                              </div>
+                              <div>
+                                <label style={labelStyle}>聊天路径</label>
+                                <input value={safeString(cp.path)} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, path: e.target.value } : c))} style={inputStyle} placeholder="/v1/chat/completions" />
+                              </div>
+                              <div>
+                                <label style={labelStyle}>流式转发</label>
+                                <button onClick={() => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, upstream_stream: !c.upstream_stream } : c))} style={toggleStyle(cp.upstream_stream !== false)}>{cp.upstream_stream !== false ? '开' : '关'}</button>
+                              </div>
+                              <div>
+                                <label style={labelStyle}>客户端模拟</label>
+                                <select value={safeString(cp.client_preset) || 'none'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, client_preset: e.target.value } : c))} style={selectStyle}>
+                                  {CLIENT_PRESET_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                                </select>
+                              </div>
+                              {(cp.protocol || 'openai') === 'anthropic' && (
+                                <div>
+                                  <label style={labelStyle}>system 类型</label>
+                                  <select value={safeString(cp.system_type) || 'auto'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, system_type: e.target.value } : c))} style={selectStyle}>
+                                    {SYSTEM_TYPE_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                                  </select>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                    {chatProtocols.length === 0 && <div style={{ color: 'var(--red, #dc2626)', fontSize: '13px' }}>暂无对话协议：至少添加一条协议行才能保存。</div>}
                   </div>
                 </>
               ) : (
@@ -3774,16 +4241,6 @@ function CreateCustomProviderModal({
                       <label style={labelStyle}>超时（秒）</label>
                       <input type="number" value={String(form.timeout)} onChange={(e) => updateForm({ timeout: e.target.value === '' ? 600 : Number(e.target.value) })} style={inputStyle} />
                     </div>
-                    {category === 1 && (
-                      <div>
-                        <label style={labelStyle}>客户端伪装</label>
-                        <select value={form.client_preset} onChange={(e) => updateForm({ client_preset: e.target.value })} style={selectStyle}>
-                          {CLIENT_PRESET_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>{opt.label}</option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
                   </div>
                 </>
               )}
@@ -3931,7 +4388,7 @@ function CreateCustomProviderModal({
                                 value={acc.api_key}
                                 onChange={(e) => setAccounts((prev) => prev.map((a, i) => i === idx ? { ...a, api_key: e.target.value } : a))}
                                 placeholder={credPlaceholder}
-                                type="password"
+                                type="text"
                                 style={inputStyle}
                               />
                             </div>
@@ -4196,6 +4653,7 @@ export function Channels() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'frozen' | 'authenticated' | 'unauthenticated'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | 'custom' | 'builtin'>('all')
   const [viewFilter, setViewFilter] = useState<ProviderViewFilter>('all')
+  const [sortBy, setSortBy] = useState<ProviderSortKey>('updated')
   const [modelFilter, setModelFilter] = useState('')
   const [modalProvider, setModalProvider] = useState<ProviderSummary | null>(null)
   const [modalInitialTab, setModalInitialTab] = useState<ProviderTab>('overview')
@@ -4204,7 +4662,7 @@ export function Channels() {
   const [builtinProviders, setBuiltinProviders] = useState<BuiltinProviderInfo[]>([])
   const [addDropdownOpen, setAddDropdownOpen] = useState(false)
   const [quickAddOpen, setQuickAddOpen] = useState(false)
-  const [quickAddPreset, setQuickAddPreset] = useState<{ base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; upstream_stream?: boolean; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null>(null)
+  const [quickAddPreset, setQuickAddPreset] = useState<{ base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; speech_path?: string | null; timeout?: number; client_preset?: string; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null)
 
@@ -4345,9 +4803,8 @@ export function Channels() {
           models_path: detail.models_path,
           image_path: detail.image_path,
           video_path: detail.video_path,
+          speech_path: detail.speech_path,
           timeout: detail.timeout,
-          client_preset: detail.client_preset,
-          upstream_stream: detail.upstream_stream,
           auto_update_models: detail.auto_update_models,
           account_priority: detail.account_priority,
           account_weight: detail.account_weight,
@@ -4396,10 +4853,9 @@ export function Channels() {
     const protocol = (p.protocol || '').toLowerCase()
     if (filter === 'openai') return protocol === 'openai'
     if (filter === 'qwen') return protocol === 'qwen'
-    if (filter === 'hhhl') return protocol === 'hhhl'
     if (filter === 'cloudflare') return protocol === 'cloudflare'
     if (filter === 'gemini') return protocol === 'gemini'
-    if (filter === 'other') return protocol.length > 0 && !['openai', 'qwen', 'hhhl', 'cloudflare', 'gemini'].includes(protocol)
+    if (filter === 'other') return protocol.length > 0 && !['openai', 'qwen', 'cloudflare', 'gemini'].includes(protocol)
     return true
   }
 
@@ -4426,8 +4882,27 @@ export function Channels() {
       result = result.filter((p) => p.type === typeFilter)
     }
 
-    return result
-  }, [providers, search, modelFilter, statusFilter, typeFilter, viewFilter])
+    const sorted = [...result]
+    sorted.sort((a, b) => {
+      switch (sortBy) {
+        case 'id':
+          return safeString(a.id).localeCompare(safeString(b.id))
+        case 'name':
+          return safeString(a.remark || a.id).localeCompare(safeString(b.remark || b.id))
+        case 'accounts':
+          return (b.account_count ?? 0) - (a.account_count ?? 0)
+        case 'models':
+          return getProviderModelsCount(b) - getProviderModelsCount(a)
+        case 'updated':
+        default: {
+          const av = typeof a.updated_at_ts === 'number' ? a.updated_at_ts : 0
+          const bv = typeof b.updated_at_ts === 'number' ? b.updated_at_ts : 0
+          return bv - av
+        }
+      }
+    })
+    return sorted
+  }, [providers, search, modelFilter, statusFilter, typeFilter, viewFilter, sortBy])
 
   const summary = useMemo(() => {
     const totalProviders = providers.length
@@ -4464,6 +4939,7 @@ export function Channels() {
     <AdminPage
       title="渠道管理"
       description="配置和管理模型服务渠道"
+      contentStyle={{}}
       actions={
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
           <div style={{ position: 'relative', display: 'inline-block' }}>
@@ -4576,13 +5052,8 @@ export function Channels() {
       }
     >
       <SectionCard
-        title="渠道列表"
-        description="当前已配置的所有服务渠道"
-        toolbar={
-          <span style={{ fontSize: '12px', color: 'var(--text2)' }}>
-            模型 {formatNumber(summary.totalModels)} · 显示 {filteredProviders.length} / {providers.length}{activeProviderQuery ? ` · provider: ${activeProviderQuery}` : ''}
-          </span>
-        }
+        style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        bodyStyle={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
       >
         <div
           style={{
@@ -4596,6 +5067,7 @@ export function Channels() {
             border: '1px solid var(--border)',
             alignItems: 'center',
             justifyContent: 'space-between',
+            flex: '0 0 auto',
           }}
         >
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -4651,10 +5123,19 @@ export function Channels() {
               <option value="builtin">只看内置</option>
               <option value="openai">OpenAI</option>
               <option value="qwen">Qwen</option>
-              <option value="hhhl">HHHL</option>
               <option value="cloudflare">Cloudflare</option>
               <option value="gemini">Gemini</option>
               <option value="other">其他协议</option>
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as ProviderSortKey)}
+              style={{ ...selectStyle, width: '140px', minWidth: '140px' }}
+              title="排序方式"
+            >
+              {PROVIDER_SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>排序：{opt.label}</option>
+              ))}
             </select>
             {activeProviderQuery && (
               <span style={{ ...tagBase, borderColor: 'var(--blue)', color: 'var(--blue)', background: 'var(--tint)' }}>
@@ -4669,6 +5150,7 @@ export function Channels() {
                   setStatusFilter('all')
                   setTypeFilter('all')
                   setViewFilter('all')
+                  setSortBy('updated')
                   if (providerParam) setSearchParams((current) => {
                     const next = new URLSearchParams(current)
                     next.delete('provider')
@@ -4698,6 +5180,7 @@ export function Channels() {
           </div>
         </div>
 
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
         {loading && providers.length === 0 ? (
           <div style={{ padding: '24px 0', color: 'var(--text2)' }}>正在加载渠道数据...</div>
         ) : error && providers.length === 0 ? (
@@ -4732,6 +5215,7 @@ export function Channels() {
             ))}
           </div>
         )}
+        </div>
       </SectionCard>
 
       <UnifiedProviderModal

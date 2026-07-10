@@ -15,14 +15,16 @@ from message_utils import (
     openai_messages_to_anthropic_messages,
     openai_messages_to_responses_payload,
     normalize_responses_tools,
+    normalize_responses_input,
     responses_to_openai_response,
     responses_usage_to_openai_usage,
     iter_sse_payloads,
     _merge_tool_calls,
-    sanitize_anthropic_tool_ids_in_body,
+    sanitize_anthropic_request_body,
     normalize_anthropic_sse_event,
+    coerce_anthropic_system,
 )
-from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError
+from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError, is_degraded_function_error, normalize_upstream_error_message
 from usage_utils import merge_usage
 from providers.gemini_proto import (
     gemini_stream_url,
@@ -34,6 +36,23 @@ from providers.gemini_proto import (
     normalize_gemini_models,
 )
 from config import Config
+from channel import Channel, normalize_chat_protocols
+
+
+def _resolve_header_template_sync(template_id: str) -> dict | None:
+    """同步读 header 模板缓存。模板库由 admin 写入 app_config 后失效缓存。
+
+    ModelClientPool 维护内存缓存（_header_templates），这里直接读同步视图，
+    避免在 _headers() 这种同步方法里跑事件循环。缓存若未加载则返回 None（不覆盖）。
+    """
+    try:
+        from rate_limiter import ModelClientPool
+    except Exception:
+        return None
+    cache = getattr(ModelClientPool, "_header_templates", None)
+    if not isinstance(cache, dict):
+        return None
+    return dict(cache.get(template_id) or {}) or None
 
 
 class CustomProvider(BaseProvider):
@@ -61,6 +80,16 @@ class CustomProvider(BaseProvider):
             "anthropic-dangerous-direct-browser-access": "true",
         },
         "codex-cli": {
+            "originator": "Codex Desktop",
+            "User-Agent": "Codex Desktop/0.137.0-alpha.4 (Windows 10.0.26200; x86_64) unknown (Codex Desktop; 26.602.40724)",
+            "x-codex-window-id": "019ea213-658d-78a1-97bb-cf61a69729d8:0",
+            "x-client-request-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "thread-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "session-id": "019ea213-658d-78a1-97bb-cf61a69729d8",
+            "x-codex-beta-features": "terminal_resize_reflow",
+            "x-codex-turn-metadata": '{"session_id":"019ea213-658d-78a1-97bb-cf61a69729d8","thread_id":"019ea213-658d-78a1-97bb-cf61a69729d8","thread_source":"user","turn_id":"019ea2bd-a57f-7f11-9f4b-9001bfc8cc9c","sandbox":"windows_elevated","turn_started_at_unix_ms":1780846798451,"workspace_kind":"projectless","request_kind":"turn","window_id":"019ea213-658d-78a1-97bb-cf61a69729d8:0"}',
+        },
+        "codex-openai": {
             "originator": "Codex Desktop",
             "User-Agent": "Codex Desktop/0.137.0-alpha.4 (Windows 10.0.26200; x86_64) unknown (Codex Desktop; 26.602.40724)",
             "x-codex-window-id": "019ea213-658d-78a1-97bb-cf61a69729d8:0",
@@ -115,6 +144,7 @@ class CustomProvider(BaseProvider):
     # 例如 protocol=openai + client_preset=codex-cli 应发 Responses 形态的 input/instructions）。
     PRESET_TARGET_PROTOCOL: dict[str, str] = {
         "codex-cli": "responses",
+        "codex-openai": "openai",
         "claude-code": "anthropic",
         "opencode": "openai",
         "cursor": "openai",
@@ -135,6 +165,20 @@ class CustomProvider(BaseProvider):
             "responses": {
                 "instructions": CODEX_DEFAULT_INSTRUCTIONS,
                 "text": {"verbosity": "low"},
+                "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "medium"},
+                "tool_choice": "auto",
+                "tools": [],
+                "client_metadata": {
+                    "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7",
+                },
+                "prompt_cache_key": "019f1b0c-5d36-74d2-a70c-2b3d93c267bd",
+                "parallel_tool_calls": True,
+            },
+        },
+        "codex-openai": {
+            "openai": {
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
                 "reasoning": {"effort": "medium"},
@@ -176,7 +220,7 @@ class CustomProvider(BaseProvider):
         "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a",
         "reasoning_effort", "parallel_tool_calls", "store", "include",
         "truncation", "previous_response_id", "reasoning", "user", "stream_options",
-        "prompt_cache_key", "client_metadata",
+        "prompt_cache_key", "client_metadata", "input",
     )
 
     OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS = (
@@ -201,7 +245,7 @@ class CustomProvider(BaseProvider):
 
     RESPONSES_FROM_OPENAI_PAYLOAD_KEYS = (
         "max_tokens", "tools", "tool_choice", "temperature", "top_p",
-        "parallel_tool_calls", "store", "user", "include", "reasoning",
+        "parallel_tool_calls", "store", "user", "include", "reasoning", "reasoning_effort",
         "prompt_cache_key", "client_metadata", "text",
     )
 
@@ -227,47 +271,135 @@ class CustomProvider(BaseProvider):
 
     def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
-        self.protocol = kwargs.get("protocol", "openai").lower()
         self.PROVIDER_NAME = kwargs.get("provider_name") or kwargs.get("channel_name") or self.PROVIDER_NAME
-        self.base_url = (kwargs.get("base_url") or "").rstrip("/")
-        self.chat_path = kwargs.get("chat_path")
-        self.models_path = kwargs.get("models_path") or ("/v1beta/models" if self.protocol == "gemini" else "/v1/models")
-        self.gemini_api_version = kwargs.get("gemini_api_version") or "v1beta"
-        self.auth_header_style = (kwargs.get("auth_header_style") or kwargs.get("gemini_auth_style") or "api_key_header").lower()
-        self.image_path = kwargs.get("image_path") or "/v1/images/generations"
-        self.video_path = kwargs.get("video_path") or "/v1/videos/generations"
-        self.speech_path = kwargs.get("speech_path") or "/v1/audio/speech"
-        self.supports_tts = bool(kwargs.get("supports_tts", False))
-        self.supports_image_generation = bool(kwargs.get("supports_image_generation", False))
-        self.supports_video_generation = bool(kwargs.get("supports_video_generation", False))
-        self.upstream_stream = kwargs.get("upstream_stream", kwargs.get("supports_stream", True)) is not False
-        self.supports_stream = self.upstream_stream
-        self.auto_update_models = kwargs.get("auto_update_models", True)
-        self.channel_remark = kwargs.get("remark", "")
-        self.price_remark = kwargs.get("price_remark", "")
-        self.test_model = kwargs.get("test_model")
-        self.client_preset = (kwargs.get("client_preset") or "none").lower()
-        self.balance_config = kwargs.get("balance") or {}
-        self.api_key = kwargs.get("api_key") or kwargs.get("key") or password
-        try:
-            self.timeout_seconds = int(kwargs.get("timeout") or 600)
-        except (TypeError, ValueError):
-            self.timeout_seconds = 600
-        if self.timeout_seconds <= 0:
-            self.timeout_seconds = 600
+        self._api_key = kwargs.get("api_key") or kwargs.get("key") or password
         self._last_balance = None
         self._balance_checked_at = 0
         self._last_fetch_models_error: str = ""
-        self.response_compat_mode = bool(kwargs.get("response_compat_mode", False))
-        # 渠道支持的协议列表（默认等于自身 protocol）。客户端协议若在列表中则直通 payload，
-        # 否则按映射表做字段转换
-        supported = kwargs.get("supported_protocols") or [self.protocol]
-        self.supported_protocols = [
-            str(p).lower() for p in supported if isinstance(p, str) and str(p).strip()
-        ]
-        if not self.supported_protocols:
-            self.supported_protocols = [self.protocol] if self.protocol else ["openai"]
+        # 池内账号会由 ProviderPool 注入共享 Channel；池外临时实例用 kwargs 构造兜底 Channel。
+        if self._channel is None:
+            self.attach_channel(Channel(self.PROVIDER_NAME, kwargs))
 
+    def _channel_get(self, name: str, default=None):
+        channel = getattr(self, "_channel", None)
+        if channel is None:
+            return default
+        return getattr(channel, name, default)
+
+    @property
+    def protocol(self):
+        return self._channel_get("protocol", "openai")
+
+    @property
+    def base_url(self):
+        account_id = getattr(self, "account_id", None) or getattr(self, "username", None)
+        channel = getattr(self, "_channel", None)
+        if channel and getattr(channel, "provider_name", "") == "cloudflare":
+            return channel.cloudflare_base_url(account_id)
+        return self._channel_get("base_url", "")
+
+    @property
+    def chat_path(self):
+        return self._channel_get("chat_path")
+
+    @property
+    def models_path(self):
+        account_id = getattr(self, "account_id", None) or getattr(self, "username", None)
+        channel = getattr(self, "_channel", None)
+        if channel and getattr(channel, "provider_name", "") == "cloudflare":
+            return channel.cloudflare_models_url(account_id)
+        return self._channel_get("models_path", "/v1/models")
+
+    @property
+    def gemini_api_version(self):
+        return self._channel_get("gemini_api_version", "v1beta")
+
+    @property
+    def auth_header_style(self):
+        return self._channel_get("auth_header_style", "api_key_header")
+
+    @property
+    def image_path(self):
+        return self._channel_get("image_path", "/v1/images/generations")
+
+    @property
+    def video_path(self):
+        return self._channel_get("video_path", "/v1/videos/generations")
+
+    @property
+    def speech_path(self):
+        return self._channel_get("speech_path", "/v1/audio/speech")
+
+    @property
+    def supports_tts(self):
+        return bool(self._channel_get("supports_tts", False))
+
+    @property
+    def supports_image_generation(self):
+        return bool(self._channel_get("supports_image_generation", False))
+
+    @property
+    def supports_video_generation(self):
+        return bool(self._channel_get("supports_video_generation", False))
+
+    @property
+    def upstream_stream(self):
+        return self._channel_get("upstream_stream", True) is not False
+
+    @property
+    def supports_stream(self):
+        return self.upstream_stream
+
+    # auto_update_models 由 BaseProvider 的 property 统一按渠道配置解析，无需在此重复覆盖。
+
+    @property
+    def channel_remark(self):
+        return self._channel_get("channel_remark", "")
+
+    @property
+    def price_remark(self):
+        return self._channel_get("price_remark", "")
+
+    @property
+    def test_model(self):
+        return self._channel_get("test_model")
+
+    @property
+    def client_preset(self):
+        return self._channel_get("client_preset", "none")
+
+    @property
+    def balance_config(self):
+        return self._channel_get("balance_config", {})
+
+    @property
+    def timeout_seconds(self):
+        return int(self._channel_get("timeout_seconds", 600) or 600)
+
+    @timeout_seconds.setter
+    def timeout_seconds(self, value):
+        # BaseProvider.__init__ 会赋值；CustomProvider 的真实 timeout 由 Channel 控制。
+        pass
+
+    @property
+    def response_compat_mode(self):
+        return bool(self._channel_get("response_compat_mode", False))
+
+    @property
+    def chat_protocols(self):
+        return self._channel_get("chat_protocols", [])
+
+    @property
+    def supported_protocols(self):
+        return self._channel_get("supported_protocols", [self.protocol] if self.protocol else ["openai"])
+
+    @property
+    def api_key(self):
+        return getattr(self, "_api_key", "")
+
+    @api_key.setter
+    def api_key(self, value):
+        self._api_key = value or ""
     def is_init(self) -> bool:
         return bool(self.api_key and self.base_url)
 
@@ -450,17 +582,17 @@ class CustomProvider(BaseProvider):
             }
             return
 
-        if self.protocol == "anthropic":
+        endpoint = self._resolve_build_endpoint(self.protocol, kwargs.get("client_preset"))
+        if endpoint == "anthropic":
             async for chunk in self._anthropic_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
-        if self.protocol == "responses":
+        if endpoint == "responses":
             kwargs["_from_openai"] = True
             async for chunk in self._responses_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
-
-        if self.protocol == "gemini":
+        if endpoint == "gemini":
             async for chunk in self._gemini_stream_chat(model_id, messages, **kwargs):
                 yield chunk
             return
@@ -506,7 +638,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._headers("openai", kwargs=kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(kwargs), self._headers("openai", kwargs=kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_path_callback=kwargs.get("router_request_path_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if self.is_sse_comment_only(event):
                 continue
             self._check_openai_sse_error(event)
@@ -577,12 +709,13 @@ class CustomProvider(BaseProvider):
         upstream_stream = self._upstream_stream_enabled()
         if upstream_stream:
             return await self._collect_stream_chat_result(model_id, messages, **kwargs)
-        if self.protocol == "anthropic":
+        endpoint = self._resolve_build_endpoint(self.protocol, kwargs.get("client_preset"))
+        if endpoint == "anthropic":
             return await self._anthropic_non_stream_chat(model_id, messages, **kwargs)
-        if self.protocol == "responses":
+        if endpoint == "responses":
             kwargs["_from_openai"] = True
             return await self._responses_non_stream_chat(model_id, messages, **kwargs)
-        if self.protocol == "gemini":
+        if endpoint == "gemini":
             return await self._gemini_non_stream_chat(model_id, messages, **kwargs)
 
         data = self._build_protocol_payload("openai", model_id, messages, upstream_stream, **kwargs)
@@ -590,8 +723,10 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_body(data, kwargs)
         request_headers = self._headers("openai", kwargs=kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        chat_url = self._chat_url(kwargs)
+        await self.record_router_request_path(chat_url, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
+            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -604,8 +739,7 @@ class CustomProvider(BaseProvider):
                 except Exception as e:
                     await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
                 body = self._parse_json_response(text)
-                if isinstance(body, dict) and body.get("error"):
-                    self._raise_upstream_error(body["error"])
+                self._raise_upstream_error_from_body(body)
                 if self._is_restricted_client_response(body):
                     raise EmptyNonStreamResponseError("upstream returned restricted-client message with zero usage")
                 if self._is_empty_non_stream_response(body):
@@ -663,6 +797,19 @@ class CustomProvider(BaseProvider):
                 return False
         return True
 
+    def _apply_system_type(self, data: dict, kwargs: dict) -> dict:
+        """按活跃对话协议行的 system_type 强制 anthropic system 形态。
+
+        auto/缺省不动 system(保持同协议直通原样、跨协议默认字符串);str/array 强制转化。
+        对直通与非直通两条路径统一在 sanitize 之后调用。
+        """
+        if not isinstance(data, dict) or data.get("system") is None:
+            return data
+        active = self._active_chat_protocol(kwargs)
+        system_type = (active or {}).get("system_type") if isinstance(active, dict) else None
+        data["system"] = coerce_anthropic_system(data["system"], system_type or "auto")
+        return data
+
     def _build_anthropic_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         """构造发往 anthropic 上游的请求体。
 
@@ -676,8 +823,37 @@ class CustomProvider(BaseProvider):
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
-            data = sanitize_anthropic_tool_ids_in_body(data)
-            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=False)
+            data = sanitize_anthropic_request_body(data)
+            data = self._apply_system_type(data, kwargs)
+            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=False, client_preset_override=kwargs.get("client_preset"))
+        # 同协议直通：Anthropic 客户端/渠道本身就是 anthropic 时，不把 content 字符串二次转换成 block。
+        if self.protocol == "anthropic" and not (kwargs.get("_from_openai") or kwargs.get("_from_responses")):
+            data = {
+                "model": self._upstream_model_id(model_id),
+                "messages": [],
+                "stream": stream,
+            }
+            system_parts = []
+            for msg in messages or []:
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("role") == "system":
+                    if msg.get("content") is not None:
+                        system_parts.append(str(msg.get("content")))
+                    continue
+                data["messages"].append(dict(msg))
+            for key in self.ANTHROPIC_PAYLOAD_PARAMS:
+                if key in ("system",):
+                    continue
+                if kwargs.get(key) is not None:
+                    data[key] = kwargs[key]
+            if kwargs.get("system") is not None:
+                data["system"] = kwargs.get("system")
+            elif system_parts:
+                data["system"] = "\n\n".join(system_parts)
+            data = sanitize_anthropic_request_body(data)
+            data = self._apply_system_type(data, kwargs)
+            return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=True, client_preset_override=kwargs.get("client_preset"))
         if kwargs.get("_from_responses"):
             payload_kwargs = {k: kwargs[k] for k in self.ANTHROPIC_FROM_RESPONSES_PAYLOAD_KEYS if kwargs.get(k) is not None}
             apply_defaults = False
@@ -686,8 +862,9 @@ class CustomProvider(BaseProvider):
             apply_defaults = True
         openai_payload = self._build_openai_payload(model_id, messages, stream, **payload_kwargs, _skip_client_preset_body=True)
         data = self._openai_request_to_anthropic({**openai_payload, "_skip_client_preset_body": True})
-        data = sanitize_anthropic_tool_ids_in_body(data)
-        return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=apply_defaults)
+        data = sanitize_anthropic_request_body(data)
+        data = self._apply_system_type(data, kwargs)
+        return self._apply_client_preset_body(data, "anthropic", kwargs.get("client_type"), apply_defaults=apply_defaults, client_preset_override=kwargs.get("client_preset"))
 
     async def _anthropic_passthrough_stream(self, model_id: str, body: dict, **kwargs):
         """同协议原始 SSE 直通（流式）。
@@ -701,7 +878,8 @@ class CustomProvider(BaseProvider):
             - 结束时 yield ``{"_passthrough_done": True, "usage": {...}, "message_id": "..."}``
         """
         data = dict(body) if isinstance(body, dict) else {}
-        data = sanitize_anthropic_tool_ids_in_body(data)
+        data = sanitize_anthropic_request_body(data)
+        data = self._apply_system_type(data, kwargs)
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = True
         await self.record_router_request_body(data, kwargs)
@@ -721,10 +899,11 @@ class CustomProvider(BaseProvider):
                     raise
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._anthropic_headers(data, kwargs), json=data,
+            "POST", self._chat_url(kwargs), self._anthropic_headers(data, kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+            router_request_path_callback=kwargs.get("router_request_path_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -734,6 +913,11 @@ class CustomProvider(BaseProvider):
             if event_type == "error":
                 err = payload.get("error") if isinstance(payload, dict) else None
                 self._raise_upstream_error(err or payload)
+            # 兜底：上游返回 OpenAI 式顶层 error 帧（{"error":...}，无 type 字段），
+            # parse_sse_type 解析不出 event_type，会落到原样透传。这里统一拦截抛异常，
+            # 避免 error/usage/[DONE] 三帧被整段透传给客户端。语义对齐 responses 直通。
+            if isinstance(payload, dict) and payload.get("error"):
+                self._raise_upstream_error(payload.get("error"))
             if event_type == "message_start":
                 msg = payload.get("message", {}) if isinstance(payload, dict) else {}
                 if isinstance(msg, dict):
@@ -762,14 +946,17 @@ class CustomProvider(BaseProvider):
     async def _anthropic_passthrough_nonstream(self, model_id: str, body: dict, **kwargs) -> dict:
         """同协议原始 JSON 直通（非流式）。返回上游响应 dict 与转换后的 usage。"""
         data = dict(body) if isinstance(body, dict) else {}
-        data = sanitize_anthropic_tool_ids_in_body(data)
+        data = sanitize_anthropic_request_body(data)
+        data = self._apply_system_type(data, kwargs)
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = False
         await self.record_router_request_body(data, kwargs)
         request_headers = self._anthropic_headers(data, kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        chat_url = self._chat_url(kwargs)
+        await self.record_router_request_path(chat_url, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
+            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -832,7 +1019,7 @@ class CustomProvider(BaseProvider):
                 else:
                     raise
 
-        async for event in self.send_sse_request("POST", self._chat_url(), self._anthropic_headers(data, kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
+        async for event in self.send_sse_request("POST", self._chat_url(kwargs), self._anthropic_headers(data, kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_path_callback=kwargs.get("router_request_path_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if not started:
                 started = True
                 yield {}
@@ -840,6 +1027,11 @@ class CustomProvider(BaseProvider):
             if event_type == "error":
                 err = payload.get("error") if isinstance(payload, dict) else None
                 self._raise_upstream_error(err or payload)
+            # 兜底：上游返回 OpenAI 式顶层 error 帧（{"error":...}，无 type 字段），
+            # parse_sse_type 解析不出 event_type，会落到原样透传。这里统一拦截抛异常，
+            # 避免 error/usage/[DONE] 三帧被整段透传给客户端。语义对齐 responses 直通。
+            if isinstance(payload, dict) and payload.get("error"):
+                self._raise_upstream_error(payload.get("error"))
             if event_type == "message_start":
                 msg = payload.get("message", {}) if isinstance(payload, dict) else {}
                 upstream_usage = msg.get("usage") if isinstance(msg, dict) else None
@@ -891,8 +1083,10 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_body(data, kwargs)
         request_headers = self._anthropic_headers(data, kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        chat_url = self._chat_url(kwargs)
+        await self.record_router_request_path(chat_url, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
+            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -964,6 +1158,7 @@ class CustomProvider(BaseProvider):
                 json=data,
                 response_headers_callback=kwargs.get("response_headers_callback"),
                 router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+                router_request_path_callback=kwargs.get("router_request_path_callback"),
                 router_response_body_callback=kwargs.get("router_response_body_callback"),
             ):
                 if not started:
@@ -1002,6 +1197,7 @@ class CustomProvider(BaseProvider):
         url = self._gemini_chat_url(model_id, False)
         request_headers = self._headers("gemini", apply_preset=False, kwargs=kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        await self.record_router_request_path(url, kwargs)
         try:
             async with self._make_session() as session:
                 async with session.post(url, headers=request_headers, json=data, proxy=self.proxy) as response:
@@ -1042,7 +1238,7 @@ class CustomProvider(BaseProvider):
         data = dict(body) if isinstance(body, dict) else {}
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = True
-        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"))
+        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), client_preset_override=kwargs.get("client_preset"))
         await self.record_router_request_body(data, kwargs)
         cumulative_usage = {}
         response_id = None
@@ -1055,10 +1251,11 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers("responses", kwargs=kwargs), json=data,
+            "POST", self._chat_url(kwargs), self._headers("responses", kwargs=kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+            router_request_path_callback=kwargs.get("router_request_path_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -1087,12 +1284,14 @@ class CustomProvider(BaseProvider):
         data = dict(body) if isinstance(body, dict) else {}
         data["model"] = self._upstream_model_id(model_id)
         data["stream"] = False
-        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"))
+        data = self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), client_preset_override=kwargs.get("client_preset"))
         await self.record_router_request_body(data, kwargs)
         request_headers = self._headers("responses", kwargs=kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        chat_url = self._chat_url(kwargs)
+        await self.record_router_request_path(chat_url, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
+            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -1130,10 +1329,11 @@ class CustomProvider(BaseProvider):
                 await self.on_response_headers_failed(dict(headers or {}), model_id, kwargs, e)
 
         async for event in self.send_sse_request(
-            "POST", self._chat_url(), self._headers("responses", kwargs=kwargs), json=data,
+            "POST", self._chat_url(kwargs), self._headers("responses", kwargs=kwargs), json=data,
             on_headers=_on_headers,
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_request_headers_callback=kwargs.get("router_request_headers_callback"),
+            router_request_path_callback=kwargs.get("router_request_path_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback"),
         ):
             if not started:
@@ -1187,8 +1387,10 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_body(data, kwargs)
         request_headers = self._headers("responses", kwargs=kwargs)
         await self.record_router_request_headers(request_headers, kwargs)
+        chat_url = self._chat_url(kwargs)
+        await self.record_router_request_path(chat_url, kwargs)
         async with self._make_session() as session:
-            async with session.post(self._chat_url(), headers=request_headers, json=data, proxy=self.proxy) as response:
+            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
                 headers_with_status = dict(response.headers)
                 headers_with_status[":status"] = str(response.status)
                 await self.record_response_headers(headers_with_status, kwargs)
@@ -1210,9 +1412,11 @@ class CustomProvider(BaseProvider):
         from providers.base import validate_upstream_context_budget
         validate_upstream_context_budget(model_id, payload, kwargs.get("model_info") or {})
 
-    def _effective_client_preset(self, endpoint: str | None = None) -> str:
-        if self.client_preset and self.client_preset != "none":
-            return self.client_preset
+    def _effective_client_preset(self, endpoint: str | None = None, override: str | None = None) -> str:
+        # 优先级：渠道模型 per-call override > 渠道 client_preset > 协议默认。
+        eff = override or self.client_preset
+        if eff and eff != "none":
+            return eff
         endpoint = (endpoint or self.protocol or "openai").lower()
         if endpoint == "anthropic":
             return "claude-code"
@@ -1229,6 +1433,7 @@ class CustomProvider(BaseProvider):
         markers = {
             "claude-code": "You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent that helps users with software engineering tasks. ",
             "codex-cli": "",
+            "codex-openai": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
             # opencode 的标题生成 system message 只属于它自身的会话命名请求，不能作为
             # OpenAI 协议默认上游 system 注入，否则会把正常任务误导成“只生成标题”。
             "opencode": "",
@@ -1298,10 +1503,6 @@ class CustomProvider(BaseProvider):
         defaults = self.PROTOCOL_DEFAULTS.get(endpoint) or {}
         return self._deep_missing_merge(payload, defaults)
 
-    # 思考等级 / 搜索相关的默认字段：仅在显式模拟客户端时注入。
-    # 非模拟（未显式配置 client_preset，回退到协议默认 preset）不注入默认思考等级 / 搜索。
-    _SIMULATED_THINKING_KEYS = ("reasoning", "reasoning_effort", "thinking", "auto_search", "auto_thinking")
-
     @staticmethod
     def _simulated_client_body_defaults(defaults: dict) -> dict:
         """在模拟客户端默认值上叠加系统配置的思考等级 / 搜索开关。
@@ -1320,74 +1521,82 @@ class CustomProvider(BaseProvider):
             defaults["auto_search"] = True
         return defaults
 
-    def _is_explicit_simulated_preset(self) -> bool:
+    def _is_explicit_simulated_preset(self, override: str | None = None) -> bool:
         """是否显式配置了 client_preset（模拟客户端）。
 
         未配置或为 "none" 时，_effective_client_preset 会回退到协议默认 preset，
         此种回退场景不算模拟，不注入任何默认思考等级 / 搜索。
+        override 优先于 self.client_preset（渠道模型 per-call 配置）。
         """
-        return bool(self.client_preset) and self.client_preset != "none"
+        eff = override or self.client_preset
+        return bool(eff) and eff != "none"
 
-    def _simulated_target_protocol(self, endpoint: str | None = None) -> str | None:
+    def _simulated_target_protocol(self, endpoint: str | None = None, override: str | None = None) -> str | None:
         """伪装客户端实际使用的目标协议。
 
-        显式配置了 client_preset 时，返回该 preset 真实模拟的客户端协议
+        显式配置了 client_preset（含 per-call override）时，返回该 preset 真实模拟的客户端协议
         （codex-cli→responses, claude-code→anthropic, opencode→openai …）。
         未显式配置（none / 协议默认回退）时返回 None，沿用渠道自身 protocol。
 
         endpoint 传入用于解析协议默认回退后的 preset（如 anthropic→claude-code）。
         """
-        if not self._is_explicit_simulated_preset():
+        if not self._is_explicit_simulated_preset(override):
             return None
-        preset_name = self._effective_client_preset(endpoint)
+        preset_name = self._effective_client_preset(endpoint, override)
         return self.PRESET_TARGET_PROTOCOL.get(preset_name)
 
-    def _resolve_build_endpoint(self, endpoint: str | None = None) -> str:
+    def _resolve_build_endpoint(self, endpoint: str | None = None, override: str | None = None) -> str:
         """决定上游 payload 构造使用的协议 endpoint。
 
         伪装客户端时按 preset 目标协议构造（如 protocol=openai + client_preset=codex-cli
         实际发 Responses 形态），避免把伪装客户端的协议字段发错。
+        override 为渠道模型 per-call client_preset 配置，优先级高于 self.client_preset。
         """
         endpoint = (endpoint or self.protocol or "openai").lower()
-        target = self._simulated_target_protocol(endpoint)
+        target = self._simulated_target_protocol(endpoint, override)
         if target and target != endpoint:
             return target
         return endpoint
 
-    def _apply_client_body_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
-        preset_name = self._effective_client_preset(endpoint)
+    # 思考等级 / 搜索相关的默认字段：仅在显式模拟客户端时注入。
+    # 非模拟（未显式配置 client_preset，回退到协议默认 preset）不注入默认思考等级 / 搜索。
+    _SIMULATED_THINKING_KEYS = ("reasoning", "reasoning_effort", "thinking", "auto_search", "auto_thinking")
+
+    def _apply_client_body_defaults(self, payload: dict, endpoint: str, client_type: str | None = None, override: str | None = None) -> dict:
+        preset_name = self._effective_client_preset(endpoint, override)
         if client_type == preset_name:
             return payload
         # 伪装客户端的 body defaults 按 preset 目标协议取，而非渠道自身 protocol。
-        target_protocol = self._simulated_target_protocol(endpoint) or endpoint
+        target_protocol = self._simulated_target_protocol(endpoint, override) or endpoint
         defaults = (self.CLIENT_BODY_DEFAULTS.get(preset_name) or {}).get(target_protocol) or {}
-        if not self._is_explicit_simulated_preset():
-            # 非模拟：剥离思考 / 搜索默认，仅保留伪装 preset 的其余字段（marker、max_tokens 等）。
+        if not self._is_explicit_simulated_preset(override):
+            # 非模拟：剥离思考 / 搜索默认，仅保留协议默认 preset 的其余字段（marker、instructions 等）。
             defaults = {k: v for k, v in defaults.items() if k not in self._SIMULATED_THINKING_KEYS}
         else:
             defaults = self._simulated_client_body_defaults(defaults)
         return self._deep_missing_merge(payload, defaults)
 
-    def _apply_protocol_and_client_defaults(self, payload: dict, endpoint: str, client_type: str | None = None) -> dict:
+    def _apply_protocol_and_client_defaults(self, payload: dict, endpoint: str, client_type: str | None = None, override: str | None = None) -> dict:
         payload = self._apply_protocol_defaults(payload, endpoint)
-        return self._apply_client_body_defaults(payload, endpoint, client_type)
+        return self._apply_client_body_defaults(payload, endpoint, client_type, override)
 
-    def _apply_client_preset_body(self, payload: dict, endpoint: str, client_type: str | None = None, apply_defaults: bool = True) -> dict:
+    def _apply_client_preset_body(self, payload: dict, endpoint: str, client_type: str | None = None, apply_defaults: bool = True, client_preset_override: str | None = None) -> dict:
         """应用客户端 preset：headers + system message 标记注入。
 
         body defaults 由 _apply_protocol_defaults 和 _apply_client_body_defaults 单独处理（apply_defaults=True 时）。
+        client_preset_override 为渠道模型 per-call client_preset，优先级高于 self.client_preset。
         """
-        preset_name = self._effective_client_preset(endpoint)
+        preset_name = self._effective_client_preset(endpoint, client_preset_override)
         marker = self._client_marker(preset_name)
         if not isinstance(payload, dict):
             return payload
         if apply_defaults:
-            payload = self._apply_protocol_and_client_defaults(payload, endpoint, client_type)
+            payload = self._apply_protocol_and_client_defaults(payload, endpoint, client_type, client_preset_override)
         if endpoint == "responses" and "tools" in payload:
             payload = dict(payload)
             payload["tools"] = normalize_responses_tools(payload.get("tools"))
         if not marker or client_type == preset_name or self._body_has_client_marker(payload, marker, endpoint):
-            return payload
+            return self._drop_tool_choice_without_tools(payload)
         payload = dict(payload)
         if endpoint == "anthropic":
             payload["system"] = self._prepend_system_text(payload.get("system"), marker)
@@ -1406,7 +1615,23 @@ class CustomProvider(BaseProvider):
                 payload["tools"] = normalize_responses_tools(payload.get("tools"))
         else:
             payload["messages"] = self._prepend_system_message(payload.get("messages") or [], marker)
-        return payload
+        return self._drop_tool_choice_without_tools(payload)
+
+    @staticmethod
+    def _drop_tool_choice_without_tools(payload: dict) -> dict:
+        # 部分上游校验：'tool_choice' is only allowed when 'tools' are specified。
+        # 当 outbound payload 没有有效 tools（缺省/None/空列表）时，移除注入或透传的 tool_choice，
+        # 避免非模拟客户端/纯透传场景下渠道报错。parallel_tool_calls 保留（与真实 codex 客户端行为一致）。
+        if not isinstance(payload, dict):
+            return payload
+        tools = payload.get("tools")
+        if isinstance(tools, list) and tools:
+            return payload
+        if "tool_choice" not in payload:
+            return payload
+        out = dict(payload)
+        out.pop("tool_choice", None)
+        return out
 
     @staticmethod
     def _copy_present(source: dict, target: dict, keys: tuple[str, ...], key_map: dict | None = None) -> None:
@@ -1433,14 +1658,130 @@ class CustomProvider(BaseProvider):
         return headers
 
     def _upstream_stream_enabled(self) -> bool:
+        # 优先用当前请求选中的对话协议行（仅 chat 有效）
+        active = self._active_chat_protocol()
+        if active is not None and active.get("upstream_stream") is not None:
+            return active.get("upstream_stream") is not False
         return self.upstream_stream is not False
+
+    # ==================== 多 endpoint 配置 ====================
+    # chat_protocols：对话协议列表（无 kind 字段，仅服务 chat）。
+    # 结构：{id,enabled,protocol,path,upstream_stream,client_preset,header_template,models}。
+    # 旧渠道无 chat_protocols 时按顶层旧字段兜底成单行；旧 endpoint_configs（含 kind）只保留 kind=chat 行。
+
+    def _all_chat_protocols(self) -> list[dict]:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.all_chat_protocols()
+        raw = getattr(self, "chat_protocols", None)
+        if isinstance(raw, list):
+            return [c for c in raw if isinstance(c, dict)]
+        return []
+
+    @staticmethod
+    def _normalize_chat_protocols(raw) -> list[dict]:
+        """规范化 chat_protocols 列表（写入与运行时读取都调用）。"""
+        if not isinstance(raw, list):
+            return []
+        seen_ids: set[str] = set()
+        result: list[dict] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            protocol = str(item.get("protocol") or "openai").lower()
+            path = str(item.get("path") or "").strip()
+            cp_id = str(item.get("id") or "").strip()
+            if not cp_id:
+                cp_id = f"{protocol}-chat-{idx}"
+            while cp_id in seen_ids:
+                cp_id = f"{cp_id}-{idx}"
+            seen_ids.add(cp_id)
+            models = item.get("models")
+            if not isinstance(models, list):
+                models = []
+            else:
+                models = [str(m) for m in models if isinstance(m, str) and m.strip()]
+            client_preset = str(item.get("client_preset") or "none").lower()
+            header_template = str(item.get("header_template") or "").strip()
+            upstream_stream = item.get("upstream_stream")
+            if upstream_stream is None:
+                upstream_stream = True
+            result.append({
+                "id": cp_id,
+                "enabled": bool(item.get("enabled", True)),
+                "protocol": protocol,
+                "path": path,
+                "upstream_stream": upstream_stream,
+                "client_preset": client_preset,
+                "header_template": header_template,
+                "models": models,
+            })
+        return result
+
+    def _chat_protocols_for(self, model_id: str | None = None,
+                             protocol: str | None = None) -> list[dict]:
+        """筛出 enabled + 模型匹配 + 协议匹配的聊天协议行，按列表原顺序。"""
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.chat_protocols_for(model_id, protocol)
+        result: list[dict] = []
+        for cp in self._all_chat_protocols():
+            if not cp.get("enabled", True):
+                continue
+            if protocol and cp.get("protocol") != protocol:
+                continue
+            models = cp.get("models") or []
+            if model_id and models and model_id not in models:
+                continue
+            result.append(cp)
+        return result
+
+    def _select_chat_protocol(self, model_id: str | None = None,
+                              request_protocol: str | None = None) -> dict | None:
+        """为当前 chat 请求选择协议行：同协议优先，其次任意可服务行。"""
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.select_chat_protocol(model_id, request_protocol)
+        if request_protocol:
+            same = self._chat_protocols_for(model_id, request_protocol)
+            if same:
+                return same[0]
+        rest = self._chat_protocols_for(model_id)
+        if rest:
+            return rest[0]
+        return None
+
+    def _active_chat_protocol(self, kwargs: dict | None = None) -> dict | None:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.active_chat_protocol(kwargs)
+        kwargs = kwargs or {}
+        cp = kwargs.get("_endpoint_config")  # 兼容旧键名；新代码可用 _chat_protocol
+        if not isinstance(cp, dict):
+            cp = kwargs.get("_chat_protocol")
+        if isinstance(cp, dict):
+            return cp
+        return None
+
+    def get_chat_protocol_candidates(self, model_id: str | None = None,
+                                     request_protocol: str | None = None) -> list[dict]:
+        """供 ModelClientPool 收集 provider/account/chat_protocol 候选。同协议优先在前。"""
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.get_chat_protocol_candidates(model_id, request_protocol)
+        configs = self._chat_protocols_for(model_id)
+        if request_protocol:
+            same = [c for c in configs if c.get("protocol") == request_protocol]
+            other = [c for c in configs if c.get("protocol") != request_protocol]
+            return same + other
+        return configs
 
     def _build_protocol_payload(self, endpoint: str, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         # raw body / explicit conversion paths already chose the target endpoint.
         # Otherwise, explicit client spoofing may require a different outbound protocol
         # (e.g. protocol=openai + client_preset=codex-cli -> Responses payload).
         if not (kwargs.get("_raw_responses_body") or kwargs.get("_raw_anthropic_body") or kwargs.get("_from_responses") or kwargs.get("_from_anthropic") or kwargs.get("_from_openai")):
-            endpoint = self._resolve_build_endpoint(endpoint)
+            endpoint = self._resolve_build_endpoint(endpoint, kwargs.get("client_preset"))
         else:
             endpoint = (endpoint or self.protocol or "openai").lower()
         if endpoint in ("openai", "chat"):
@@ -1466,23 +1807,34 @@ class CustomProvider(BaseProvider):
         else:
             payload_keys = self.OPENAI_PAYLOAD_KEYS
         self._copy_present(kwargs, payload, payload_keys)
-        # tools 是默认必须传递的字段：上游 OpenAI 协议即使无工具调用也要求显式携带 tools（空数组）。
-        if payload.get("tools") is None and not (kwargs.get("_from_anthropic") or kwargs.get("_from_responses")):
-            payload["tools"] = []
+        # tools 默认值不在转换层注入：非伪装客户端纯透传客户端字段（未传 tools 则不发 tools）；
+        # 伪装客户端由后续默认值补全层（_apply_client_body_defaults / CLIENT_BODY_DEFAULTS）按 preset 决定是否补 tools。
         if kwargs.get("_skip_client_preset_body"):
             return payload
         if kwargs.get("_from_anthropic") or kwargs.get("_from_responses"):
             return payload
-        return self._apply_client_preset_body(payload, "chat", kwargs.get("client_type"))
+        payload = self._apply_client_preset_body(payload, "chat", kwargs.get("client_type"), client_preset_override=kwargs.get("client_preset"))
+        preset_name = self._effective_client_preset("chat", kwargs.get("client_preset"))
+        if preset_name == "codex-openai" and "input" not in payload:
+            payload = dict(payload)
+            payload["input"] = openai_messages_to_responses_payload(
+                payload.get("model") or self._upstream_model_id(model_id),
+                payload.get("messages") or messages,
+                stream,
+                {},
+            ).get("input", [])
+        return payload
 
     def _build_responses_payload(self, model_id: str, messages: list[dict], stream: bool, **kwargs) -> dict:
         raw_body = kwargs.get("_raw_responses_body")
         if isinstance(raw_body, dict) and raw_body.get("input") is not None:
             data = {k: v for k, v in raw_body.items() if k not in ("stream", "model")}
+            if isinstance(data.get("input"), list):
+                data["input"] = normalize_responses_input(data.get("input"))
             data["model"] = self._upstream_model_id(model_id)
             data["stream"] = stream
             client_type = kwargs.get("client_type")
-            return self._apply_client_preset_body(data, "responses", client_type, apply_defaults=True)
+            return self._apply_client_preset_body(data, "responses", client_type, apply_defaults=True, client_preset_override=kwargs.get("client_preset"))
         if kwargs.get("_from_anthropic"):
             payload_kwargs = {k: kwargs[k] for k in self.RESPONSES_FROM_ANTHROPIC_PAYLOAD_KEYS if kwargs.get(k) is not None}
         elif kwargs.get("_from_openai"):
@@ -1490,7 +1842,7 @@ class CustomProvider(BaseProvider):
         else:
             payload_kwargs = kwargs
         data = openai_messages_to_responses_payload(self._upstream_model_id(model_id), messages, stream, payload_kwargs)
-        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=True)
+        return self._apply_client_preset_body(data, "responses", kwargs.get("client_type"), apply_defaults=True, client_preset_override=kwargs.get("client_preset"))
 
     def _openai_request_to_anthropic(self, payload: dict) -> dict:
         try:
@@ -1522,25 +1874,33 @@ class CustomProvider(BaseProvider):
         if payload.get("stop") is not None:
             data["stop_sequences"] = payload["stop"] if isinstance(payload["stop"], list) else [payload["stop"]]
         if payload.get("tools"):
-            data["tools"] = [self._openai_tool_to_anthropic(t) for t in payload["tools"] if t.get("type") == "function"]
+            data["tools"] = [
+                self._openai_tool_to_anthropic(t)
+                for t in payload["tools"]
+                if isinstance(t, dict) and t.get("type") == "function"
+            ]
         if payload.get("tool_choice") is not None:
             data["tool_choice"] = self._openai_tool_choice_to_anthropic(payload["tool_choice"])
-        # 跨协议 thinking 映射：OpenAI reasoning_effort → Anthropic thinking
+        # 跨协议 thinking 映射：OpenAI reasoning_effort → Anthropic thinking (+ output_config.effort)
+        # effort 值域对齐：OpenAI 的 xhigh ↔ Anthropic 的 max，其余原样。
         if payload.get("thinking") is None:
             effort = payload.get("reasoning_effort")
             if effort in ("minimal", "none"):
                 data["thinking"] = {"type": "disabled"}
-            elif effort in ("low", "medium", "high"):
+            elif effort in ("low", "medium", "high", "xhigh"):
                 data["thinking"] = {"type": "enabled", "budget_tokens": payload.get("thinking_budget") or 1024}
+                data["output_config"] = {"effort": "max" if effort == "xhigh" else effort}
         if payload.get("_skip_client_preset_body"):
-            return data
-        return self._apply_client_preset_body(data, "anthropic", payload.get("client_type"))
+            return self._drop_tool_choice_without_tools(data)
+        return self._apply_client_preset_body(data, "anthropic", payload.get("client_type"), client_preset_override=payload.get("client_preset"))
 
     @staticmethod
     def _openai_tool_to_anthropic(tool: dict) -> dict:
-        fn = tool.get("function", {})
+        fn = tool.get("function") or {}
+        if not isinstance(fn, dict):
+            fn = {}
         return {
-            "name": fn.get("name", ""),
+            "name": fn.get("name") or "tool",
             "description": fn.get("description", ""),
             "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
         }
@@ -1600,9 +1960,12 @@ class CustomProvider(BaseProvider):
             headers["Authorization"] = f"Bearer {self.api_key}"
         if not apply_preset:
             return headers
-        preset_name = self._effective_client_preset(endpoint if isinstance(endpoint, str) else None)
+        preset_name = self._effective_client_preset(endpoint if isinstance(endpoint, str) else None, kwargs.get("client_preset"))
+        active = self._active_chat_protocol(kwargs)
+        if active and active.get("client_preset"):
+            preset_name = str(active.get("client_preset") or "none").lower()
         preset = dict(self.CLIENT_PRESETS.get(preset_name) or {})
-        if preset_name == "codex-cli":
+        if preset_name == "codex-cli" or preset_name == "codex-openai":
             preset = self._codex_headers(preset)
         for k, v in preset.items():
             if k.lower() == "anthropic-beta" and headers.get("anthropic-beta"):
@@ -1629,6 +1992,19 @@ class CustomProvider(BaseProvider):
                 headers.setdefault("x-session-id", str(client_session_id))
         if client_request_id:
             headers["x-client-request-id"] = str(client_request_id)
+        # 协议行 header 模板覆盖（最后合并，优先级最高，仅键值对覆盖，不删协议鉴权头）。
+        # 模板 headers 由运行时异步解析系统 header 模板库；解析失败或模板不存在时不覆盖。
+        header_template_id = active.get("header_template") if active else None
+        if header_template_id:
+            try:
+                template_headers = _resolve_header_template_sync(header_template_id)
+            except Exception:
+                template_headers = None
+            if isinstance(template_headers, dict):
+                for k, v in template_headers.items():
+                    if v is None:
+                        continue
+                    headers[str(k)] = v
         return headers
 
     @staticmethod
@@ -1675,7 +2051,7 @@ class CustomProvider(BaseProvider):
         self._copy_present(kwargs, payload, (
             "size", "quality", "n", "response_format", "style", "user", "image", "input_image", "input_image_mime_type",
         ))
-        return await self._post_media(self._image_url(), payload, "image", kwargs)
+        return await self._post_media(self._image_url(kwargs), payload, "image", kwargs)
 
     async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
         if not self.supports_video_generation:
@@ -1688,7 +2064,7 @@ class CustomProvider(BaseProvider):
             "size", "duration", "seconds", "fps", "resolution", "quality", "n", "response_format", "user",
             "image", "input_image", "input_image_mime_type",
         ))
-        return await self._post_media(self._video_url(), payload, "video", kwargs)
+        return await self._post_media(self._video_url(kwargs), payload, "video", kwargs)
 
     async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
         if not self.supports_tts:
@@ -1700,12 +2076,13 @@ class CustomProvider(BaseProvider):
         self._copy_present(kwargs, payload, (
             "voice", "response_format", "speed", "instructions", "user",
         ))
-        return await self._post_media(self._speech_url(), payload, "tts", kwargs)
+        return await self._post_media(self._speech_url(kwargs), payload, "tts", kwargs)
 
     async def _post_media(self, url: str, payload: dict, endpoint: str, kwargs: dict) -> dict:
         headers = self._headers("openai", kwargs=kwargs)
         await self.record_router_request_headers(headers, kwargs)
         await self.record_router_request_body(payload, kwargs)
+        await self.record_router_request_path(url, kwargs)
         try:
             async with self._make_session() as session:
                 async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
@@ -1726,7 +2103,22 @@ class CustomProvider(BaseProvider):
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"{endpoint} generation upstream error: {format_aiohttp_error(e, url)}")
 
-    def _chat_url(self) -> str:
+    def _chat_url(self, kwargs: dict | None = None) -> str:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            active = channel.active_chat_protocol(kwargs)
+            if active and active.get("path"):
+                return self._url(active["path"])
+            if channel.chat_path:
+                return self._url(channel.chat_path)
+            if channel.protocol == "anthropic":
+                return self._url("/v1/messages")
+            if channel.protocol == "responses":
+                return self._url("/v1/responses")
+            return self._url("/v1/chat/completions")
+        active = self._active_chat_protocol(kwargs)
+        if active and active.get("path"):
+            return self._url(active["path"])
         if self.chat_path:
             return self._url(self.chat_path)
         if self.protocol == "anthropic":
@@ -1735,22 +2127,33 @@ class CustomProvider(BaseProvider):
             return self._url("/v1/responses")
         return self._url("/v1/chat/completions")
 
-    def _image_url(self) -> str:
+    def _image_url(self, kwargs: dict | None = None) -> str:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return self._url(channel.image_path or "/v1/images/generations")
         return self._url(self.image_path or "/v1/images/generations")
 
-    def _video_url(self) -> str:
+    def _video_url(self, kwargs: dict | None = None) -> str:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return self._url(channel.video_path or "/v1/videos/generations")
         return self._url(self.video_path or "/v1/videos/generations")
 
-    def _speech_url(self) -> str:
+    def _speech_url(self, kwargs: dict | None = None) -> str:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return self._url(channel.speech_path or "/v1/audio/speech")
         return self._url(self.speech_path or "/v1/audio/speech")
 
     def _url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):
             return path
-        return f"{self.base_url}/{path.lstrip("/")}"
+        return f"{self.base_url}/{path.lstrip('/')}"
 
     def _upstream_model_id(self, model_id: str) -> str:
-        # 重命名上移到 ModelClientPool.resolve_upstream_id；这里保持身份映射以兼容其它调用点。
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return channel.resolve_upstream_id(model_id)
         return model_id
 
     def _public_model_id(self, upstream_model_id: str) -> str:
@@ -1785,11 +2188,53 @@ class CustomProvider(BaseProvider):
         else:
             status = default_status
             detail = str(err)
+        if is_degraded_function_error(detail):
+            status = 503
+            detail = normalize_upstream_error_message(detail)
         raise HTTPException(status_code=status, detail=detail)
+
+    @staticmethod
+    def _extract_upstream_error(body) -> tuple[str, object] | None:
+        """从上游响应体抽出错误信息，兼容 OpenAI ``error`` 与 Cloudflare ``errors`` 等形状。
+
+        返回 (message, code) 或 None；code 可能为 None。
+        """
+        if not isinstance(body, dict):
+            return None
+        err = body.get("error")
+        if isinstance(err, dict):
+            message = err.get("message")
+            if message:
+                return str(message), (err.get("code") or err.get("status") or err.get("status_code"))
+        elif isinstance(err, str) and err:
+            return err, None
+        errors = body.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            if isinstance(first, dict) and first.get("message"):
+                return str(first.get("message")), (first.get("code") or first.get("status"))
+            if isinstance(first, str) and first:
+                return first, None
+        elif isinstance(errors, dict) and errors.get("message"):
+            return str(errors.get("message")), (errors.get("code") or errors.get("status"))
+        return None
+
+    @classmethod
+    def _raise_upstream_error_from_body(cls, body) -> None:
+        """识别 OpenAI ``error`` / Cloudflare ``errors`` 等错误形状并抛出 HTTPException。
+
+        非错误体（无 error/errors）则不抛。返回原始 body 便于链式调用。
+        """
+        extracted = cls._extract_upstream_error(body)
+        if extracted is None:
+            return
+        message, code = extracted
+        err = {"message": message} if code is None else {"message": message, "code": code}
+        cls._raise_upstream_error(err)
 
     @classmethod
     def _check_openai_sse_error(cls, event_str: str) -> None:
-        """检测 OpenAI 兼容 SSE 事件中的 `data: {"error": ...}`，命中即抛。"""
+        """检测 OpenAI 兼容 SSE 事件中的错误（``error`` 或 Cloudflare ``errors``），命中即抛。"""
         for line in event_str.strip().split("\n"):
             if not line.startswith("data:"):
                 continue
@@ -1800,8 +2245,8 @@ class CustomProvider(BaseProvider):
                 obj = json.loads(payload)
             except (json.JSONDecodeError, ValueError):
                 continue
-            if isinstance(obj, dict) and obj.get("error"):
-                cls._raise_upstream_error(obj["error"])
+            if isinstance(obj, dict) and (obj.get("error") or obj.get("errors")):
+                cls._raise_upstream_error_from_body(obj)
 
     @property
     def invitation_interval(self):

@@ -64,6 +64,7 @@ def test_create_llm_config_calls_db_and_masks(monkeypatch):
         "create_agent_llm_config",
         AsyncMock(return_value=_row(name="new", api_key="sk-1234567890")),
     )
+    monkeypatch.setattr(lca, "_sync_config_models", AsyncMock(return_value=None))
     client = TestClient(app)
 
     resp = client.post(
@@ -79,6 +80,8 @@ def test_create_llm_config_calls_db_and_masks(monkeypatch):
     call_kwargs = lca.PostgresClient.create_agent_llm_config.await_args.kwargs
     assert call_kwargs["name"] == "new"
     assert call_kwargs["models"] == ["m1"]
+    assert call_kwargs["timeout_seconds"] == 600
+    assert call_kwargs["max_retries"] == 2
 
 
 def test_create_llm_config_duplicate_name_returns_409(monkeypatch):

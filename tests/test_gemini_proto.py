@@ -22,6 +22,7 @@ from providers.gemini_proto import (
     gemini_nonstream_url,
     gemini_models_url,
     gemini_model_name,
+    _tool_message_to_part,
 )
 
 
@@ -177,6 +178,20 @@ def test_normalize_gemini_models():
     assert models[0]["name"] == "Gemini 2.5 Pro"
     assert models[0]["owned_by"] == "qoder"
     assert models[1]["id"] == "gemini-2.5-flash"
+
+
+def test_tool_message_to_part_uses_name_not_id():
+    """role=tool 缺 name 时，functionResponse.name 应兜底为 "tool"，
+    绝不能把 tool_call_id 当函数名上报（会与 functionCall.name 错配）。"""
+    part = _tool_message_to_part({"tool_call_id": "call_x", "content": "ok"})
+    assert part["functionResponse"]["name"] == "tool"
+    assert part["functionResponse"]["name"] != "call_x"
+
+
+def test_tool_message_to_part_prefers_explicit_name():
+    """带 name 时优先用真实工具名。"""
+    part = _tool_message_to_part({"tool_call_id": "call_x", "name": "search", "content": "ok"})
+    assert part["functionResponse"]["name"] == "search"
 
 
 if __name__ == "__main__":

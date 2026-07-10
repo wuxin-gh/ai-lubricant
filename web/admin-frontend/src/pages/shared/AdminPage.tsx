@@ -19,40 +19,61 @@ const { Title, Paragraph } = Typography
 // ============================================================================
 
 interface AdminPageProps {
-  title: string
-  description?: string
+  title?: ReactNode
+  description?: ReactNode
   actions?: ReactNode
   children: ReactNode
+  contentStyle?: CSSProperties
 }
 
-export function AdminPage({ title, description, actions, children }: AdminPageProps) {
+export function AdminPage({ title, description, actions, children, contentStyle }: AdminPageProps) {
+  const showHeader = (title !== undefined && title !== null && title !== '') || description || actions
+  const fill = contentStyle !== undefined
   return (
-    <div style={{ padding: '20px 24px 32px', overflow: 'auto', height: '100%' }}>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          marginBottom: 18,
-          gap: 16,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <Title level={3} style={{ margin: 0 }}>
-            {title}
-          </Title>
-          {description ? (
-            <Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 13 }}>
-              {description}
-            </Paragraph>
-          ) : null}
+    <div
+      style={{
+        padding: '20px 24px 32px',
+        overflow: fill ? 'hidden' : 'auto',
+        height: '100%',
+        ...(fill ? { display: 'flex', flexDirection: 'column' } : null),
+      }}
+    >
+      {showHeader ? (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'flex-start',
+            marginBottom: 18,
+            gap: 16,
+            flexWrap: 'wrap',
+            flex: '0 0 auto',
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {title !== undefined && title !== null && title !== '' ? (
+              <Title level={3} style={{ margin: 0 }}>
+                {title}
+              </Title>
+            ) : null}
+            {description ? (
+              <Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 13 }}>
+                {description}
+              </Paragraph>
+            ) : null}
+          </div>
+          {actions ? <Space wrap>{actions}</Space> : null}
         </div>
-        {actions ? <Space wrap>{actions}</Space> : null}
-      </div>
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        {children}
-      </Space>
+      ) : null}
+      {fill ? (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', ...contentStyle }}>
+          {children}
+        </div>
+      ) : (
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          {children}
+        </Space>
+      )}
     </div>
   )
 }

@@ -191,6 +191,8 @@ class CreateAgentRequest(BaseModel):
     guardian_enabled: bool = False
     guardian_interval: int = 300
     autonomous_enabled: bool = False
+    thinking_enabled: bool = False
+    reasoning_effort: str = ""
     llm_config_id: int | None = None
     main_llm_model_id: int | None = None
     subagent_llm_model_id: int | None = None
@@ -214,6 +216,8 @@ class UpdateAgentRequest(BaseModel):
     guardian_enabled: bool | None = None
     guardian_interval: int | None = None
     autonomous_enabled: bool | None = None
+    thinking_enabled: bool | None = None
+    reasoning_effort: str | None = None
     llm_config_id: int | None = None
     main_llm_model_id: int | None = None
     subagent_llm_model_id: int | None = None
@@ -270,12 +274,14 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                     name, display_name, description, api_key, model, system_prompt, max_turns,
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled, llm_config_id
-                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19)
+                    guardian_enabled, guardian_interval, autonomous_enabled,
+                    thinking_enabled, reasoning_effort, llm_config_id
+                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21)
                 RETURNING id, name, display_name, description, api_key, model, system_prompt, max_turns,
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled, llm_config_id,
+                    guardian_enabled, guardian_interval, autonomous_enabled,
+                    thinking_enabled, reasoning_effort, llm_config_id,
                     created_at, updated_at
                 """,
                 request.name, request.display_name or request.name, request.description,
@@ -284,6 +290,7 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                 request.scheduler_enabled, json.dumps(request.mcp_servers, ensure_ascii=False),
                 request.workspace_root, request.allowed_roots, request.denied_patterns,
                 request.guardian_enabled, request.guardian_interval, request.autonomous_enabled,
+                request.thinking_enabled, request.reasoning_effort,
                 llm_config_id,
             )
         except Exception as e:
@@ -365,6 +372,7 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
         "skill_auto_learn": bool, "scheduler_enabled": bool, "workspace_root": str,
         "allowed_roots": list, "denied_patterns": list, "guardian_enabled": bool,
         "guardian_interval": int, "autonomous_enabled": bool, "llm_config_id": int,
+        "thinking_enabled": bool, "reasoning_effort": str,
     }
     for field_name, field_type in field_map.items():
         value = getattr(request, field_name, None)
@@ -577,6 +585,7 @@ def _stream_headers() -> dict[str, str]:
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
+        "X-Agent-SSE-Version": "2",
     }
 
 
@@ -687,8 +696,29 @@ async def send_message(conv_id: str, request: SendMessageRequest):
         await PostgresClient.update_conversation(conv_id, title=title)
 
     queue: asyncio.Queue = asyncio.Queue()
+    collected_tool_calls: list[dict[str, Any]] = []
+    collected_tool_results: list[Any] = []
 
     async def on_event(event: dict):
+        # 主 agent 工具调用落库，供历史回放显示；子 agent 事件只实时展示，不混入主轮次。
+        etype = event.get("type")
+        if etype == "tool_call":
+            collected_tool_calls.append({
+                "name": event.get("name"),
+                "args": event.get("args"),
+                "status": "running",
+            })
+        elif etype == "tool_result":
+            idx = event.get("index")
+            result = event.get("data")
+            if isinstance(idx, int):
+                while len(collected_tool_results) <= idx:
+                    collected_tool_results.append(None)
+                collected_tool_results[idx] = result
+                if 0 <= idx < len(collected_tool_calls):
+                    collected_tool_calls[idx]["status"] = "done"
+            else:
+                collected_tool_results.append(result)
         await queue.put(event)
 
     async def run_agent():
@@ -715,6 +745,9 @@ async def send_message(conv_id: str, request: SendMessageRequest):
                         agent_system_prompt = agent_row["system_prompt"]
                     if agent_row.get("max_turns"):
                         config.max_turns = agent_row["max_turns"]
+                    # agent 级思考模式
+                    config.thinking_enabled = bool(agent_row.get("thinking_enabled", False))
+                    config.reasoning_effort = agent_row.get("reasoning_effort") or ""
             # system_prompt：对话级覆盖优先，否则用 Agent 当前配置
             effective_system_prompt = conv.get("system_prompt") or agent_system_prompt or ""
 
@@ -747,11 +780,18 @@ async def send_message(conv_id: str, request: SendMessageRequest):
                         "api_key": model_row.get("api_key"),
                         "protocol": model_row.get("protocol"),
                         "enabled": model_row.get("config_enabled"),
+                        "timeout_seconds": model_row.get("timeout_seconds"),
+                        "max_retries": model_row.get("max_retries"),
+                        # agent 级思考模式（LLMBridge 只认 llm_config dict）
+                        "thinking_enabled": getattr(config, "thinking_enabled", False),
+                        "reasoning_effort": getattr(config, "reasoning_effort", ""),
                     },
                     model_row["model_name"],
                 )
 
             agent = GenericAgent(config, agent_id=agent_id, llm=llm_override, tools=_build_tool_registry())
+            # 注入事件出口：子 agent spawn 时把 subagent_* 事件透传回主对话 SSE 流。
+            agent.set_event_sink(on_event)
             llm = await agent._ensure_llm()
             tools = await agent._ensure_tools()
             handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns)
@@ -769,8 +809,14 @@ async def send_message(conv_id: str, request: SendMessageRequest):
             ):
                 final_content = item.get("data", final_content)
 
-            # 更新 assistant 消息为完成状态
-            await PostgresClient.update_message(assistant_msg_id, content=final_content, status="done")
+            # 更新 assistant 消息为完成状态，并持久化工具调用供历史回放。
+            await PostgresClient.update_message(
+                assistant_msg_id,
+                content=final_content,
+                tool_calls=collected_tool_calls or None,
+                tool_results=collected_tool_results or None,
+                status="done",
+            )
             await queue.put({"type": "end"})
         except asyncio.CancelledError:
             await PostgresClient.update_message(assistant_msg_id, status="error", error="已中止")
@@ -804,6 +850,105 @@ async def abort_conversation(conv_id: str) -> dict:
         task.cancel()
         return {"aborted": True}
     return {"aborted": False, "detail": "no running task"}
+
+
+# ── 聊天页（操练场/聊天）对话管理 ──────────────────────────────────────
+# 复用 agent_conversations/agent_messages，以 kind='chat' 与 Agent 会话隔离。
+# 仅做持久化 CRUD；流式发送由前端直连 /v1/* 端点，不跑 agent_runner_loop。
+
+class CreateChatConversationRequest(BaseModel):
+    title: str = "新对话"
+    system_prompt: str = ""
+    model: str = ""
+    chat_settings: dict | None = None
+
+
+class UpdateChatConversationRequest(BaseModel):
+    title: str | None = None
+    system_prompt: str | None = None
+    model: str | None = None
+    chat_settings: dict | None = None
+
+
+class AppendChatMessageRequest(BaseModel):
+    role: str = Field(..., min_length=1)
+    content: str = ""
+    status: str = "done"
+    error: str | None = None
+    media: list | None = None
+
+
+async def _get_chat_conversation_or_404(conv_id: str) -> dict:
+    from db import PostgresClient
+    conv = await PostgresClient.get_conversation(conv_id)
+    if not conv or conv.get("kind") != "chat":
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return conv
+
+
+@router.post("/chat/conversations")
+async def create_chat_conversation(request: CreateChatConversationRequest) -> dict:
+    from db import PostgresClient
+    return await PostgresClient.create_conversation(
+        title=request.title,
+        system_prompt=request.system_prompt,
+        model=request.model,
+        kind="chat",
+        chat_settings=request.chat_settings,
+    )
+
+
+@router.get("/chat/conversations")
+async def list_chat_conversations(limit: int = 50) -> list[dict]:
+    from db import PostgresClient
+    return await PostgresClient.list_conversations(limit=limit, kind="chat")
+
+
+@router.get("/chat/conversations/{conv_id}")
+async def get_chat_conversation(conv_id: str) -> dict:
+    from db import PostgresClient
+    conv = await _get_chat_conversation_or_404(conv_id)
+    messages = await PostgresClient.get_messages(conv_id)
+    return {"conversation": conv, "messages": messages}
+
+
+@router.delete("/chat/conversations/{conv_id}")
+async def delete_chat_conversation(conv_id: str) -> dict:
+    from db import PostgresClient
+    await _get_chat_conversation_or_404(conv_id)
+    deleted = await PostgresClient.delete_conversation(conv_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return {"deleted": True}
+
+
+@router.patch("/chat/conversations/{conv_id}")
+async def update_chat_conversation(conv_id: str, request: UpdateChatConversationRequest) -> dict:
+    from db import PostgresClient
+    await _get_chat_conversation_or_404(conv_id)
+    fields = {k: v for k, v in request.model_dump(exclude_none=True).items()}
+    if not fields:
+        raise HTTPException(status_code=400, detail="no fields to update")
+    conv = await PostgresClient.update_conversation(conv_id, **fields)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return conv
+
+
+@router.post("/chat/conversations/{conv_id}/messages")
+async def append_chat_message(conv_id: str, request: AppendChatMessageRequest) -> dict:
+    from db import PostgresClient
+    conv = await _get_chat_conversation_or_404(conv_id)
+    msg = await PostgresClient.add_message(
+        conv_id, request.role, request.content, status=request.status, error=request.error,
+        media=request.media,
+    )
+    await PostgresClient.touch_conversation(conv_id)
+    # 首条用户消息自动取标题
+    if conv.get("title") == "新对话" and request.role == "user" and request.content:
+        title = request.content[:30] + ("..." if len(request.content) > 30 else "")
+        await PostgresClient.update_conversation(conv_id, title=title)
+    return msg
 
 
 # ── 定时任务管理 ─────────────────────────────────────────────────────

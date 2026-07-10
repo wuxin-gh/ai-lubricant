@@ -11,7 +11,7 @@ CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
-DEFAULT_SELECTION_STRATEGY = "sequential"
+DEFAULT_SELECTION_STRATEGY = "intelligent"
 DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
     "status_codes": [413],
     "types": [],
@@ -122,10 +122,6 @@ class Config:
 
     # ==================== Model Routing ====================
     @classmethod
-    async def get_model_routes(cls) -> list[dict]:
-        return await PostgresClient.list_model_routes()
-
-    @classmethod
     async def get_model_groups(cls) -> dict:
         return await PostgresClient.list_model_groups()
 
@@ -137,81 +133,98 @@ class Config:
         }
 
     @classmethod
+    async def get_model_group_index(cls) -> dict:
+        """名字（组主名 + 别名）→ 组配置 的扁平索引。
+
+        组按创建时间升序遍历（list_model_groups 已 ORDER BY created_at ASC），
+        重名时先创建者胜；组主名与别名同等对待，同一命名空间。
+        允许组名/别名与真实模型名重名——命中组时组优先（调用方先查这里）。
+        """
+        index: dict = {}
+        for group in (await cls.get_enabled_model_groups()).values():
+            name = group.get("name")
+            if isinstance(name, str) and name and name not in index:
+                index[name] = group
+            for alias in group.get("aliases", []) or []:
+                if isinstance(alias, str) and alias and alias not in index:
+                    index[alias] = group
+        return index
+
+    @classmethod
+    async def resolve_model_group(cls, model: str) -> dict | None:
+        """按组主名或别名解析出自定义模型；未命中返回 None。"""
+        if not model:
+            return None
+        return (await cls.get_model_group_index()).get(model)
+
+    @classmethod
     async def is_model_group(cls, model: str) -> bool:
-        return model in await cls.get_enabled_model_groups()
+        return (await cls.resolve_model_group(model)) is not None
 
     @classmethod
     async def get_model_group_models(cls, model: str) -> list[str]:
-        groups = await cls.get_enabled_model_groups()
-        group = groups.get(model) or {}
-        return [m for m in group.get("models", []) if isinstance(m, str) and m and m not in groups]
+        """返回组内成员（真实模型名）。
+
+        不再以「不是组名」为过滤条件——允许成员名与别的组名/别名重名，
+        成员始终指向真实模型；是否真的可用由下游按 _model_routes/元数据二次过滤。
+        """
+        group = await cls.resolve_model_group(model) or {}
+        return [m for m in group.get("models", []) if isinstance(m, str) and m]
 
     @classmethod
     async def get_model_group_remark(cls, model: str) -> str:
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
+        group = await cls.resolve_model_group(model) or {}
         return str(group.get("remark") or group.get("display_name") or "").strip()
 
     @classmethod
     async def get_model_group_response_model(cls, model: str) -> str:
         """返回自定义模型配置的「返回模型名」。
 
-        空串表示按自定义模型名（客户端请求名）返回；非空表示用该值覆盖响应 model 字段。
-        仅自定义模型（model group）有此配置；直连专线返回空串。
+        空串表示按客户端请求名（组主名或别名原样）返回；非空表示用该值覆盖响应 model 字段。
+        仅自定义模型（model group）有此配置；直连真实模型返回空串。
         """
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
+        group = await cls.resolve_model_group(model) or {}
         return str(group.get("response_model") or "").strip()
-
-    @classmethod
-    async def get_model_group_strategy(cls, model: str) -> str:
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
-        raw = str(group.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
-        if raw not in SELECTION_STRATEGIES:
-            return DEFAULT_SELECTION_STRATEGY
-        return raw
 
     @classmethod
     async def get_model_group_backup(cls, model: str) -> str:
         """返回主组配置的备份组名（已启用且非自身）。不存在时返回空串。"""
-        groups = await cls.get_enabled_model_groups()
-        if model not in groups:
+        group = await cls.resolve_model_group(model)
+        if not group:
             return ""
-        backup = str(groups.get(model, {}).get("backup_group") or "").strip()
-        if not backup or backup == model:
+        primary = group.get("name")
+        backup = str(group.get("backup_group") or "").strip()
+        if not backup or backup == primary:
             return ""
-        if backup not in groups:
+        if not await cls.resolve_model_group(backup):
             return ""
         return backup
 
     @classmethod
     async def list_model_group_backup_chain(cls, model: str) -> list[str]:
         """按主组 → 备份组 → 备份组的备份组… 展开成有序链。环由 visited 集合检测。"""
-        groups = await cls.get_enabled_model_groups()
         chain: list[str] = []
         seen: set[str] = set()
         current = model
-        while current and current in groups and current not in seen:
-            seen.add(current)
+        while current:
+            group = await cls.resolve_model_group(current)
+            if not group:
+                break
+            primary = group.get("name")
+            if primary in seen:
+                break
+            seen.add(primary)
             chain.append(current)
-            backup = str(groups.get(current, {}).get("backup_group") or "").strip()
-            if not backup or backup == current or backup in seen or backup not in groups:
+            backup = str(group.get("backup_group") or "").strip()
+            if not backup or backup == primary or backup in seen:
                 break
             current = backup
         return chain
 
     @classmethod
-    async def model_group_hidden_in_admin(cls, model: str) -> bool:
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
-        return bool(group.get("hidden_in_admin") or group.get("extra_cache"))
-
-    @classmethod
-    async def is_extra_cache_model_group(cls, model: str) -> bool:
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
-        return bool(group.get("extra_cache"))
-
-    @classmethod
     async def get_model_group_provider_filter(cls, model: str) -> tuple[set[str], set[str]]:
         """返回 (whitelist, blacklist) 集合；空集合表示该方向不限制。"""
-        group = (await cls.get_enabled_model_groups()).get(model) or {}
+        group = await cls.resolve_model_group(model) or {}
         whitelist = {p for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p}
         blacklist = {p for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p}
         return whitelist, blacklist
@@ -225,47 +238,35 @@ class Config:
             return False
         return True
 
+    # ==================== API Key 策略 / 模型访问控制 ====================
     @classmethod
-    async def _api_key_scope_matches(cls, scoped: dict, api_key: str | None = None, api_key_name: str | None = None) -> bool:
-        if scoped.get("use_all_api_keys") is True:
-            return True
-
+    async def get_api_key_strategy(cls, api_key: str | None) -> str:
+        """选择策略已从组/专线收敛到 API Key：返回该 key 的策略，缺省 sequential。"""
         key_config = await cls.get_api_key_config(api_key) if api_key else None
-        api_key_id = key_config.get("id") if key_config else None
-        names = {str(x) for x in scoped.get("api_key_names", []) if x is not None}
-        ids = {str(x) for x in scoped.get("api_key_ids", []) if x is not None}
-        keys = {str(x) for x in scoped.get("api_keys", []) if x is not None}
+        raw = str((key_config or {}).get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
+        return raw if raw in SELECTION_STRATEGIES else DEFAULT_SELECTION_STRATEGY
 
-        legacy_api_key = scoped.get("api_key")
-        legacy_api_key_name = scoped.get("api_key_name")
-        has_scope = bool(names or ids or keys or legacy_api_key or legacy_api_key_name)
-        if not has_scope:
+    @classmethod
+    async def get_api_key_model_filter(cls, api_key: str | None) -> tuple[set[str], set[str]]:
+        """返回 (whitelist, blacklist)，空集合表示不限制。匿名/未知 key 返回 (set(), set())。"""
+        if not api_key:
+            return set(), set()
+        key_config = await cls.get_api_key_config(api_key)
+        if not key_config:
+            return set(), set()
+        whitelist = {m for m in (key_config.get("model_whitelist") or []) if isinstance(m, str) and m}
+        blacklist = {m for m in (key_config.get("model_blacklist") or []) if isinstance(m, str) and m}
+        return whitelist, blacklist
+
+    @classmethod
+    async def api_key_allows_model(cls, api_key: str | None, model: str) -> bool:
+        """按 API Key 的模型白/黑名单判断是否放行请求的模型名（组主名/别名/真实模型名均按请求名匹配）。"""
+        whitelist, blacklist = await cls.get_api_key_model_filter(api_key)
+        if whitelist and model not in whitelist:
             return False
-
-        if api_key and (legacy_api_key == api_key or api_key in keys):
-            return True
-        if api_key_name and (legacy_api_key_name == api_key_name or api_key_name in names or api_key_name in keys):
-            return True
-        if api_key_id is not None and str(api_key_id) in ids:
-            return True
-        if key_config and key_config.get("name") and str(key_config.get("name")) in names:
-            return True
-        return False
-
-    @classmethod
-    async def model_group_allows_api_key(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> bool:
-        group = (await cls.get_enabled_model_groups()).get(model)
-        return bool(group and await cls._api_key_scope_matches(group, api_key, api_key_name))
-
-    @classmethod
-    async def resolve_model_routes(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> list[dict]:
-        routes = [r for r in await cls.get_model_routes() if isinstance(r, dict) and r.get("enabled", True) and r.get("model") == model]
-        return [dict(route) for route in routes if await cls._api_key_scope_matches(route, api_key, api_key_name)]
-
-    @classmethod
-    async def resolve_model_route(cls, model: str, api_key: str | None = None, api_key_name: str | None = None) -> dict | None:
-        routes = await cls.resolve_model_routes(model, api_key, api_key_name)
-        return routes[0] if routes else None
+        if blacklist and model in blacklist:
+            return False
+        return True
 
     @classmethod
     def get_tokenizer_rules(cls) -> list[dict]:

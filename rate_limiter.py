@@ -15,6 +15,7 @@ from loguru import logger
 
 import config
 from db import PostgresClient
+from channel import Channel
 from limit_policy_store import get_effective_provider_policy, get_effective_provider_policy_sync, match_freeze_rules, normalize_freeze_policy
 from limits import LimitManager
 from limits.backend import RedisLimitBackend
@@ -464,16 +465,17 @@ class RateLimiter:
 class AccountClient:
     """单个账号客户端"""
 
-    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0, balance: float | None = None, balance_threshold: float = 0, is_frozen: bool = False):
+    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0, balance: float | None = None, balance_threshold: float = 0, is_frozen: bool = False, disabled: bool = False, disable_reason: str = ""):
         self.provider = provider
         self.rpm_limit = rpm_limit
         self.tpm_limit = tpm_limit
         self.concurrent_limit = concurrent_limit
         self._in_flight = 0
-        self.priority = priority
-        self.weight = max(1, weight)
-        self.disabled = False
-        self.disable_reason = ""
+        # 仅用于池外/测试 stub：正式运行账号会 attach Channel，priority/weight 从渠道读取。
+        self._legacy_priority = int(priority or 0)
+        self._legacy_weight = max(1, int(weight or 1))
+        self.disabled = bool(disabled)
+        self.disable_reason = disable_reason
         self._requests: list[float] = []
         self._token_usages: list[tuple[float, int]] = []
         self._limit_leases = []
@@ -499,6 +501,12 @@ class AccountClient:
         # Consecutive-failure penalty: 成功清零；连续账号级失败指数降权 + 秒级熔断
         self._consecutive_failures: int = 0
         self._failure_cooldown_until: float = 0  # 连续失败熔断到期时间戳；>now 则评分短路为 0
+        # Consecutive-success rotation: 失败清零；连续成功超过 grace 后指数让权，
+        # 把流量主动让给其它健康渠道，避免一直粘在同一个成功账号上。
+        self._consecutive_successes: int = 0
+        # Windowed-failure circuit：独立窗口（FAILURE_WINDOW_SECONDS）累计账号级失败次数，用于短冷却判定。
+        # 与 _recent_failure（60s 错误率窗口）分离——后者会被 _account_error_rate 裁剪到 60s，不能承载 5 分钟熔断。
+        self._circuit_failures: list[float] = []
 
     async def _generic_available_locked(self, now: float) -> bool:
         decision = await self.provider.check_limits(context={"account_client": self})
@@ -635,6 +643,21 @@ class AccountClient:
     def username(self) -> str:
         return self.provider.username
 
+    @property
+    def channel(self):
+        """所属渠道领域对象（由 ProviderPool 注入的共享 Channel）。"""
+        return getattr(self.provider, "_channel", None)
+
+    @property
+    def priority(self) -> int:
+        ch = self.channel
+        return getattr(ch, "priority", self._legacy_priority) if ch else self._legacy_priority
+
+    @property
+    def weight(self) -> int:
+        ch = self.channel
+        return max(1, getattr(ch, "weight", self._legacy_weight)) if ch else self._legacy_weight
+
 
 class ProviderPool:
     """单个提供商的账号池"""
@@ -646,9 +669,19 @@ class ProviderPool:
         self._current_index = 0
         self._lock = asyncio.Lock()
         self.event = asyncio.Event()
+        # 渠道领域对象：承载渠道级配置与行为，所有账号共享同一实例。
+        self.channel: Channel = Channel(provider_name)
+
+    @property
+    def enabled(self) -> bool:
+        """渠道是否启用（正式发送/定时任务读这个；手动测试/拉模型列表 bypass）。"""
+        return getattr(self.channel, "enabled", True)
+
     def add_accounts(self, accounts: list[dict], rpm_limit: int, provider_extra: dict = None):
         """添加账号"""
-        provider_extra = provider_extra or {}
+        provider_extra = dict(provider_extra or {})
+        # 先建/更新共享 Channel：把渠道级配置（含 enabled/priority/weight/billing_mode/协议/路径/能力）原子快照到渠道对象。
+        self.channel.update(provider_extra)
         rate_limit = provider_extra.get("rate_limit", {})
         policy = provider_extra.get("limit_policy") or {}
         policy_enabled = policy.get("enabled", True) is not False
@@ -661,11 +694,16 @@ class ProviderPool:
             concurrent_limit = int(policy.get("account_concurrent", rate_limit.get("concurrent_per_account", 0)) or 0)
             rpm_limit = int(policy.get("account_rpm", rpm_limit) or 0)
         for acc in accounts:
-            if acc.get('switch') is False:
-                continue
+            # 账号禁用（switch=False）只软跳过发送消息路由；账号依旧加载，保证可测试/拉模型列表/认证。
+            is_disabled = acc.get("switch") is False
 
-            extra = dict(provider_extra)
-            extra.update({k: v for k, v in acc.items() if k not in ("username", "password", "proxy", "switch")})
+            # 账号级配置只保留凭证/代理/账号覆盖；渠道级字段由 self.channel 提供。
+            account_only_keys = ("username", "password", "proxy", "switch", "balance", "balance_threshold",
+                                 "tpm_limit", "tpm_per_account", "concurrent_limit", "concurrent_per_account",
+                                 "is_frozen", "priority", "weight", "account_priority", "account_weight",
+                                 "enabled", "rate_limit", "limit_policy")
+            extra = {k: v for k, v in provider_extra.items() if k not in account_only_keys}
+            extra.update({k: v for k, v in acc.items() if k not in account_only_keys})
 
             provider = self.client_class(
                 username=acc["username"],
@@ -673,17 +711,19 @@ class ProviderPool:
                 proxy=acc.get("proxy"),
                 **extra
             )
+            # 同渠道账号共享同一 Channel 实例；attach 后 provider 的渠道级 property 直接读它。
+            provider.attach_channel(self.channel)
             account_rpm_limit = rpm_limit if getattr(provider, "USES_ACCOUNT_RPM", True) else 0
             self.clients.append(AccountClient(
                 provider,
                 account_rpm_limit,
-                int(acc.get("priority", provider_extra.get("account_priority", 0)) or 0),
-                int(acc.get("weight", provider_extra.get("account_weight", 1)) or 1),
-                int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
-                int(acc.get("concurrent_limit", acc.get("concurrent_per_account", concurrent_limit)) or 0),
+                tpm_limit=int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
+                concurrent_limit=int(acc.get("concurrent_limit", acc.get("concurrent_per_account", concurrent_limit)) or 0),
                 balance=float(acc.get("balance") or 0) if acc.get("balance") is not None else None,
                 balance_threshold=float(acc.get("balance_threshold") or 0),
                 is_frozen=bool(acc.get("is_frozen") or False),
+                disabled=bool(is_disabled),
+                disable_reason="switch_off" if is_disabled else "",
             ))
             logger.info(f"添加({self.provider_name}) 账号: {acc['username']}")
 
@@ -804,21 +844,42 @@ class ProviderPool:
         """
         if not username:
             return ""
-        try:
-            policy = get_effective_provider_policy_sync(self.provider_name)
-        except Exception:
-            return ""
-        matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code)
+        # 冻结决策交给渠道领域对象（规则本就是渠道级）；池外/无渠道时兜底旧路径。
+        channel = getattr(self, "channel", None)
+        if channel is not None:
+            matched = channel.match_freeze(status_code=status_code, headers=headers, exception=exception, error_code=error_code)
+        else:
+            try:
+                policy = get_effective_provider_policy_sync(self.provider_name)
+            except Exception:
+                return ""
+            matched = match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code)
         if not matched:
             return ""
         scope = matched["scope"]
         seconds = matched["seconds"]
         freeze_mode = matched["freeze_mode"]
         freeze_reason = summarize_freeze_reason(reason) or f"freeze_policy:{freeze_mode}"
-        # 若是 model scope 但 model_id 缺失，降级为 account scope
+        # 若是 model scope 但 model_id 缺失，降级到更宽的 scope（account_model→account，channel_model→channel）
+        if scope == "channel_model" and not model_id:
+            scope = "channel"
         if scope == "account_model" and not model_id:
             scope = "account"
-        if scope == "account_model":
+
+        if scope == "channel_model":
+            # 渠道-模型固定时长：冻结本渠道所有账号的该模型（不冻结账号本身）
+            for client in self.clients:
+                asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(
+                    self.provider_name, client.username, model_id, seconds, freeze_reason))
+            logger.warning(f"[{self.provider_name}] 渠道所有账号模型 {model_id} 已冻结 {seconds} 秒，原因: {freeze_reason}")
+        elif scope == "channel":
+            # 渠道固定时长：冻结本渠道所有账号
+            for client in self.clients:
+                client.set_cooldown(seconds, freeze_reason)
+                asyncio.create_task(RedisLimitBackend.set_account_cooldown(
+                    self.provider_name, client.username, seconds, freeze_reason))
+            logger.warning(f"[{self.provider_name}] 渠道所有账号已冻结 {seconds} 秒，原因: {freeze_reason}")
+        elif scope == "account_model":
             asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(self.provider_name, username, model_id, seconds, freeze_reason))
             logger.warning(f"[{self.provider_name}] 账号 {username} 模型 {model_id} 已冻结 {seconds} 秒，原因: {freeze_reason}")
         else:
@@ -861,7 +922,17 @@ class ProviderPool:
             self.event.set()
             logger.info(f"{self.provider_name} 账号池初始化完成")
             return
+        # 定时/后台初始化路径（Path B）：渠道禁用时整体跳过 init_auth，仅置位事件避免等待者挂起。
+        if self.channel is not None and not self.channel.enabled:
+            self.event.set()
+            logger.info(f"{self.provider_name} 渠道已禁用，跳过账号初始化")
+            return
         for c in self.clients:
+            # 账号 switch off（Path B）：跳过定时初始化，账号仍留在池中供手动测试/拉模型。
+            if c.disabled:
+                if not self.event.is_set():
+                    self.event.set()
+                continue
             try:
                 await asyncio.wait_for(c.provider.init_auth(True), timeout=30)
                 c.auth_ok = True
@@ -896,11 +967,21 @@ class ProviderPool:
             await asyncio.sleep(c.provider.invitation_interval)
 
     async def check_account(self):
+        # 定时/后台校验路径（Path B）：渠道禁用整体跳过；账号 switch off 单个跳过。
+        if self.channel is not None and not self.channel.enabled:
+            logger.info(f"{self.provider_name} 渠道已禁用，跳过账号状态检查")
+            return
+        health_cfg = getattr(self.channel, "health_check", {}) if self.channel is not None else {}
+        if isinstance(health_cfg, dict) and health_cfg.get("enabled") is False:
+            logger.debug(f"{self.provider_name} health_check.enabled=false，跳过账号状态检查")
+            return
         is_not_auth_list = {}
         for c in self.clients:
+            if c.disabled:
+                continue
             try:
                 if c.provider.is_init():
-                    is_auth = await c.provider.check_auth()
+                    is_auth = await c.provider.health_check()
                     c.auth_ok = is_auth
                     c.auth_checked_at = time.time()
                     c.auth_error = "" if is_auth else "认证已失效"
@@ -934,27 +1015,77 @@ class ModelClientPool:
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
     _provider_billing_mode: dict[str, str] = {}  # provider_name -> "token" | "request"
+    # Header 模板库缓存：id -> headers(dict)；由 admin 写入后失效，provider 运行时读
+    _header_templates: dict[str, dict] = {}
+    _header_templates_loaded: bool = False
     # Per-model per-provider daily quota remaining (from upstream response headers)
     _model_provider_quota: dict[str, dict[str, int]] = {}  # model_id -> {provider_name: remaining}
+    _provider_recent_picks: dict[str, list[float]] = {}  # provider_name -> reserve 成功时间戳（渠道级频率惩罚）
+    _provider_pick_history: list[tuple[float, str]] = []  # 最近成功 reserve 的 (时间戳, provider_name) 序列，用于连续同渠道惩罚
     # Intelligent routing tuning constants
-    PICK_WINDOW_SECONDS = 20   # 频率惩罚滑窗长度
-    PICK_SOFT_CAP = 3          # 窗口内选中次数达到此值开始降权
+    PICK_WINDOW_SECONDS = 180  # 账号级频率惩罚滑窗长度（3 分钟）
+    PICK_SOFT_CAP = 5          # 账号级线性惩罚软上限（窗口内命中 ≤ 此值不降权）
     ERROR_WINDOW_SECONDS = 60  # 账号级错误率滑窗长度
-    # Consecutive-failure circuit breaker
-    CONSECUTIVE_CIRCUIT_THRESHOLD = 5  # 连续失败达到此值触发秒级熔断
-    CONSECUTIVE_CIRCUIT_BASE = 30      # 熔断基础冷却秒数
-    CONSECUTIVE_CIRCUIT_STEP = 15      # 每多 1 次失败递增的冷却秒数
-    CONSECUTIVE_CIRCUIT_MAX = 120      # 熔断冷却上限
+    # Channel-level frequency penalty (exponential): 3 分钟内该渠道命中越多, factor 越低
+    PROVIDER_PICK_THRESHOLD = 5     # 达到此值开始降权（第 5 次 0.55、第 6 次 0.30、第 8 次触底）
+    PROVIDER_PICK_DECAY_BASE = 0.55 # 指数降权底数：(0.55)^(n-5+1)
+    PROVIDER_PICK_FLOOR = 0.10      # 渠道级因子封底，避免完全饿死
+    # Recent provider usage bucket penalty: 最近 10 分钟内的最近 20 次选择，用多的 provider 降到概率档
+    PROVIDER_USAGE_HISTORY_WINDOW_SECONDS = 600  # 只看最近 10 分钟内的成功选择
+    PROVIDER_USAGE_HISTORY_MAX_ROUNDS = 20       # 最多保留最近 20 轮成功选择
+    PROVIDER_USAGE_5_COUNT = 3                   # 最近 5 轮命中 >=3：权重打折
+    PROVIDER_USAGE_5_FACTOR = 0.65
+    PROVIDER_USAGE_10_COUNT = 5                  # 最近 10 轮命中 >=5：进入低概率池
+    PROVIDER_USAGE_10_FACTOR = 0.45
+    PROVIDER_USAGE_10_MEDIAN_CAP = 0.35
+    PROVIDER_USAGE_20_COUNT = 8                  # 最近 20 轮命中 >=8：极小概率池
+    PROVIDER_USAGE_20_FACTOR = 0.25
+    PROVIDER_USAGE_20_MEDIAN_CAP = 0.12
+    # Consecutive-failure decay（仅用于 error_score 指数降权；一次成功即清零）
     CONSECUTIVE_DECAY_INTELLIGENT = 0.8   # intelligent: error_score *= 0.8^n
     CONSECUTIVE_DECAY_FAST = 0.7          # fast_intelligent: 对失败更不宽容
+    # Windowed-failure circuit breaker：近期窗口累计失败即短冷却，不再要求"连续"。
+    # 间歇性失败（10 次错 5 次但不连续）也会触发，避免老在重试 flaky 账号。
+    FAILURE_WINDOW_SECONDS = 300          # 窗口长度（5 分钟）
+    WINDOW_CIRCUIT_THRESHOLD = 2          # 窗口内账号级失败达此值即短冷却（1-2 次就降权）
+    WINDOW_CIRCUIT_BASE = 15              # 基础冷却秒数
+    WINDOW_CIRCUIT_STEP = 15              # 每多 1 次窗口失败递增的冷却秒数
+    WINDOW_CIRCUIT_MAX = 120              # 冷却上限
+    # Daily reliability factor（Redis 日级成功/失败计数，跨重启）
+    RELIABILITY_MIN_SAMPLES = 5           # 当天样本不足此值返回中性 1.0，不压新账号
+    RELIABILITY_FLOOR = 0.2               # 可靠性下限，避免单候选被完全饿死
+    # Exploration：带权随机中给次优候选留极小概率，避免一味死磕最快那一条
+    EXPLORE_EPSILON = 0.05
     # Session affinity / anti-affinity
     SESSION_AFFINITY_TTL = 600   # session 成功亲和 10 分钟内有效
+    SESSION_AFFINITY_FACTOR = 1.3   # session 成功复用升权（与 upstream 亲和同量级，二者取最大值，不再连乘）
     SESSION_FAILURE_TTL = 300    # session 失败反亲和 5 分钟内有效
     SESSION_FAILURE_EXCLUDE = 4  # session 内某账号连续失败达此值，该 session 直接排除该账号
+    # 连续成功让权：成功 streak 超过 grace 后指数衰减让权，失败即清零。
+    # 与连续失败衰减对称，避免流量长期粘在同一个持续成功的账号上。
+    CONSECUTIVE_SUCCESS_GRACE = 3    # 连续成功 ≤ 此值不让权
+    CONSECUTIVE_SUCCESS_DECAY = 0.8  # 每超 1 次 ×0.8
+    CONSECUTIVE_SUCCESS_FLOOR = 0.3  # 让权地板，避免完全饿死（与频率地板一致）
+    # 同上游模型亲和：全局（跨 session）按 upstream_model_id 记录最近成功命中的账号，
+    # 复用同一上游账号+同模型才有 prompt cache 命中收益，故同 account+upstream 时升权。
+    UPSTREAM_MODEL_AFFINITY_TTL = 600   # 10 分钟内成功过的同模型同账号亲和升权
+    UPSTREAM_MODEL_AFFINITY_FACTOR = 1.3
+    # 短期成功率/响应均衡窗口：4 分钟内最近 10 次请求。
+    # 报错后短期内偏向高成功率账号；某次响应远超自身历史均值则短期降权，均衡到响应短的账号。
+    SHORT_WINDOW_SECONDS = 240
+    SHORT_WINDOW_MAX_SAMPLES = 10
+    SHORT_TERM_SUCCESS_BOOST = 1.2   # 窗口内全成功（且有失败记录）时的最高升权
+    SHORT_TERM_SUCCESS_FLOOR = 0.6   # 窗口内全失败时的最低降权
+    SHORT_TERM_LATENCY_OVERSHOOT = 1.8  # 最近一次耗时 > 中位×此值视为远超均值
+    SHORT_TERM_LATENCY_PENALTY = 0.6    # 远超均值时短期降权因子
     # session_id -> {account_key, last_success_ts, model}
     _session_affinity: dict[str, dict] = {}
     # session_id -> {account_key -> {count, last_ts}}
     _session_failures: dict[str, dict[str, dict]] = {}
+    # upstream_model_id -> {account_key, last_success_ts}（全局同模型亲和，跨 session）
+    _upstream_model_affinity: dict[str, dict] = {}
+    # account_key -> list[{ts, success, duration_ms}]（短期窗口成功/失败/耗时）
+    _short_term_outcomes: dict[str, list[dict]] = {}
     _lock = asyncio.Lock()
     _rr_lock = asyncio.Lock()
     _refresh_task: Optional[asyncio.Task] = None
@@ -979,7 +1110,7 @@ class ModelClientPool:
             provider_config = (await config.Config.get_providers()).get(provider_name, {})
             cls._provider_billing_mode[provider_name] = provider_config.get("billing_mode", "token")
             policy = await get_effective_provider_policy(provider_name)
-            provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "enabled", "rate_limit")}
+            provider_extra = {k: v for k, v in provider_config.items() if k not in ("accounts", "rate_limit")}
             provider_extra.update({
                 "rate_limit": provider_config.get("rate_limit", {}),
                 "limit_policy": policy,
@@ -1163,23 +1294,33 @@ class ModelClientPool:
                 logger.error(f"_hourly_stats_loop 异常: {e}")
 
     @classmethod
-    def stop(cls):
-        """停止定时刷新"""
-        if cls._refresh_task:
-            cls._refresh_task.cancel()
-            cls._refresh_task = None
-        if cls._delete_task:
-            cls._delete_task.cancel()
-            cls._delete_task = None
-        if cls._clean_response_task:
-            cls._clean_response_task.cancel()
-            cls._clean_response_task = None
-        if cls._check_task:
-            cls._check_task.cancel()
-            cls._check_task = None
-        if cls._hourly_stats_task:
-            cls._hourly_stats_task.cancel()
-            cls._hourly_stats_task = None
+    async def stop(cls):
+        """停止定时刷新，并关闭各 provider 复用的长连接 aiohttp session。
+
+        每个 BaseProvider 在流式转发时复用 self._session（仅当 closed 才重建，
+        见 providers/base.py），进程退出若不主动关闭，解释器回收时会由 aiohttp
+        打印 "Unclosed client session" 警告。这里在 shutdown 阶段统一收尾。
+        """
+        for task_attr in ("_refresh_task", "_delete_task", "_clean_response_task", "_check_task", "_hourly_stats_task"):
+            task = getattr(cls, task_attr, None)
+            if task:
+                task.cancel()
+                setattr(cls, task_attr, None)
+
+        # 关闭各 provider 实例复用的长连接 session
+        for pool in cls._provider_pools.values():
+            for account_client in pool.clients:
+                provider = getattr(account_client, "provider", None)
+                if provider is None:
+                    continue
+                try:
+                    close = getattr(provider, "close", None)
+                    if close is not None:
+                        result = close()
+                        if asyncio.iscoroutine(result):
+                            await result
+                except Exception as e:
+                    logger.warning(f"关闭 provider session 失败 provider={getattr(provider, 'PROVIDER_NAME', '?')}: {e}")
 
     @classmethod
     def _metadata_for_model(cls, model_id: str, by_id: dict, groups_by_id: dict, default: dict) -> tuple[dict, bool]:
@@ -1207,11 +1348,10 @@ class ModelClientPool:
         except (TypeError, ValueError):
             default_max = 0
         groups_by_id: dict = {}
-        group_names = set(enabled_groups or {})
         for name, group in (enabled_groups or {}).items():
             best_record = None
             best_max = None
-            members = [m for m in group.get("models", []) if isinstance(m, str) and m and m not in group_names]
+            members = [m for m in group.get("models", []) if isinstance(m, str) and m]
             for member in members:
                 record = by_id.get(member)
                 if not record:
@@ -1225,6 +1365,11 @@ class ModelClientPool:
                     best_max = eff
             if best_record is not None:
                 groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
+            # 别名继承同组 same best_record
+            for alias in group.get("aliases", []) or []:
+                if isinstance(alias, str) and alias and alias != name and alias not in groups_by_id:
+                    if best_record is not None:
+                        groups_by_id[alias] = {k: v for k, v in best_record.items() if k != "model_id"}
         return groups_by_id
 
     @classmethod
@@ -1274,6 +1419,7 @@ class ModelClientPool:
         }
         groups_by_id = cls._groups_index_from_loaded_data(by_id, default, enabled_groups)
 
+        emitted_ids = set()
         for model_id in cls._model_routes:
             if model_id not in by_id:
                 continue
@@ -1285,17 +1431,24 @@ class ModelClientPool:
             }
             cls._apply_metadata_from_indices(item, by_id, groups_by_id, default)
             model_list.append(item)
+            emitted_ids.add(model_id)
 
-        group_names = set(enabled_groups)
-        for group_name, group in enabled_groups.items():
-            if group_name in cls._model_routes or group_name not in groups_by_id:
+        # 自定义模型（组主名 + 别名）条目：解析索引按创建时间建，重名时先创建者胜。
+        group_index = await config.Config.get_model_group_index()
+        custom_emitted = set()
+        for display_id, group in group_index.items():
+            if display_id in custom_emitted:
                 continue
-            group_models = [m for m in group.get("models", []) if isinstance(m, str) and m and m not in group_names]
-            members = [m for m in group_models if m in by_id and cls._model_routes.get(m)]
+            members = [m for m in group.get("models", []) if isinstance(m, str) and m and m in by_id and cls._model_routes.get(m)]
             if not members:
                 continue
+            custom_emitted.add(display_id)
+            # 如有同名真实模型条目，用自定义条目替换（组优先）。
+            if display_id in emitted_ids:
+                model_list[:] = [m for m in model_list if m.get("id") != display_id]
+                emitted_ids.discard(display_id)
             item = {
-                "id": group_name,
+                "id": display_id,
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "model-group",
@@ -1316,6 +1469,36 @@ class ModelClientPool:
         cls._models = await cls._build_models_from_routes()
 
     @classmethod
+    async def _ensure_header_templates_loaded(cls) -> None:
+        if cls._header_templates_loaded:
+            return
+        cls._header_templates_loaded = True
+        cls._header_templates = {}
+        try:
+            templates = await PostgresClient.get_header_templates()
+        except Exception:
+            return
+        for t in templates:
+            tid = str(t.get("id") or "")
+            headers = t.get("headers")
+            if tid and isinstance(headers, dict):
+                cls._header_templates[tid] = headers
+
+    @classmethod
+    async def get_header_template(cls, template_id: str | None) -> dict:
+        """按模板 id 取一组 header 覆盖。不存在或空 id 返回 {}。"""
+        if not template_id:
+            return {}
+        await cls._ensure_header_templates_loaded()
+        return dict(cls._header_templates.get(template_id) or {})
+
+    @classmethod
+    async def invalidate_header_template_cache(cls) -> None:
+        """admin 写入 header 模板后调用，下次读取时重新加载。"""
+        cls._header_templates_loaded = False
+        cls._header_templates = {}
+
+    @classmethod
     async def get_models_response(cls) -> dict:
         """获取 OpenAI 格式模型列表。列表由 refresh/rebuild 路径维护，请求时不做重建。"""
         return {
@@ -1325,12 +1508,10 @@ class ModelClientPool:
 
     @classmethod
     async def get_admin_models_response(cls) -> dict:
+        # 管理端模型广场只展示真实模型；自定义模型（组主名/别名）不进列表。
         return {
             "object": "list",
-            "data": [
-                m for m in cls._models
-                if not (m.get("type") == "model_group" and await config.Config.model_group_hidden_in_admin(m.get("id")))
-            ]
+            "data": [m for m in cls._models if m.get("type") != "model_group"],
         }
 
     @classmethod
@@ -1351,7 +1532,7 @@ class ModelClientPool:
         for group_name, group in sorted((groups or {}).items()):
             if not group_name or group_name in route_model_ids:
                 continue
-            if not isinstance(group, dict) or group.get("hidden_in_admin") or group.get("extra_cache"):
+            if not isinstance(group, dict):
                 continue
             members = [m for m in group.get("models", []) if isinstance(m, str) and m in route_model_ids]
             if not members:
@@ -1416,8 +1597,13 @@ class ModelClientPool:
         if not models:
             fetch_err = getattr(client, "_last_fetch_models_error", "") or ""
             if fetch_err:
+                # 上游真的请求失败（网络/HTTP 错误）：502
                 logger.warning(f"[{provider_name}] 上游模型列表获取失败: {fetch_err}")
                 raise HTTPException(status_code=502, detail=f"上游模型列表获取失败: {fetch_err}")
+            # 上游返回 200 但无可导入模型（例如全部被策略过滤、或上游列表为空）：
+            # 返回空列表给前端，不报错，由前端提示“无可用模型”。
+            logger.info(f"[{provider_name}] 上游返回 200 但模型列表为空，返回空列表给前端")
+            return {"provider": provider_name, "upstream_models": []}
 
         existing_rows = await PostgresClient.list_provider_models(provider_name)
         # provider_models 行以 upstream_model_id 为键
@@ -1509,26 +1695,6 @@ class ModelClientPool:
                 for uid in to_remove:
                     await PostgresClient.delete_provider_model(provider_name, uid)
 
-                # 新增模型自动加入专用线路 entries
-                for uid in to_add:
-                    model_id = upstream_map[uid]
-                    try:
-                        all_routes = await config.Config.get_model_routes()
-                        for rt in all_routes:
-                            if not isinstance(rt, dict) or not rt.get("enabled"):
-                                continue
-                            if rt.get("model") != model_id:
-                                continue
-                            entries = rt.get("entries") or []
-                            if any(e.get("provider") == provider_name for e in entries):
-                                continue
-                            entries.append({"provider": provider_name, "account": ""})
-                            rt["entries"] = entries
-                            await PostgresClient.upsert_model_route(rt["id"], rt)
-                            logger.info(f"[自动加入] 渠道 {provider_name} 新增模型 {model_id}，已自动加入专用线路 {rt['id']}")
-                    except Exception as e:
-                        logger.warning(f"[自动加入] 检查专用线路失败: {e}")
-
                 logger.debug(
                     f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
                     f"新增 {len(to_add)} 个，更新映射 {len(to_update)} 个，删除失效渠道模型 {len(to_remove)} 个，表中原有 {len(existing_ids)} 个"
@@ -1550,6 +1716,7 @@ class ModelClientPool:
                 "thinking_max_tokens": int(r.get("thinking_max_tokens") or r.get("max_thinking_tokens") or 0),
                 "max_thinking_tokens": int(r.get("max_thinking_tokens") or r.get("thinking_max_tokens") or 0),
                 "extra_config": r.get("extra_config") if isinstance(r.get("extra_config"), dict) else {},
+                "client_preset": (r.get("extra_config") or {}).get("client_preset") if isinstance(r.get("extra_config"), dict) else None,
             })
             if provider not in by_model.setdefault(model_id, []):
                 by_model[model_id].append(provider)
@@ -1558,6 +1725,15 @@ class ModelClientPool:
         cls._model_routes = routes
         cls._model_providers = by_model
         cls._model_upstream_map = upstream_map
+        # 把 (public_model_id -> upstream_model_id) 映射按渠道推送到 Channel，供渠道级模型映射 accessor 使用。
+        channel_routes: dict[str, dict[str, str]] = defaultdict(dict)
+        for (provider, model_id), upstream_model_id in upstream_map.items():
+            channel_routes[provider][model_id] = upstream_model_id
+        for provider_name in cls.get_provider_names():
+            pool = cls._provider_pools.get(provider_name)
+            channel = getattr(pool, "channel", None) if pool else None
+            if channel is not None:
+                channel.register_routes(channel_routes.get(provider_name, {}))
         await cls.rebuild_model_response_cache()
 
     @classmethod
@@ -1649,8 +1825,7 @@ class ModelClientPool:
 
     @classmethod
     def _score_enabled(cls, provider_name: str) -> bool:
-        pool = cls._provider_pools.get(provider_name)
-        return bool(pool and pool.client_class.__name__ == "CustomProvider")
+        return bool(cls._provider_pools.get(provider_name))
 
     @classmethod
     def get_channel_score(cls, provider_name: str) -> float:
@@ -1682,6 +1857,10 @@ class ModelClientPool:
             "error_rate": error_rate,
             "updated_at": time.time(),
         }
+        # 同步渠道领域对象的 TTFT/评分（渠道级统计归位）。
+        pool = cls._provider_pools.get(provider_name)
+        if pool and pool.channel is not None:
+            pool.channel.record_ttft(ewma)
 
     @classmethod
     def record_channel_failure(cls, provider_name: str | None, username: str | None, reason: str = "") -> None:
@@ -1708,6 +1887,10 @@ class ModelClientPool:
             "error_rate": error_rate,
             "updated_at": time.time(),
         }
+        # 同步渠道领域对象的失败降权。
+        pool = cls._provider_pools.get(provider_name)
+        if pool and pool.channel is not None:
+            pool.channel.record_failure()
 
     @classmethod
     def _find_account_client(cls, provider_name: str | None, username: str | None) -> AccountClient | None:
@@ -1743,36 +1926,104 @@ class ModelClientPool:
         return True
 
     @classmethod
-    def record_account_success(cls, provider_name: str | None, username: str | None, model_id: str | None = None, session_id: str | None = None) -> None:
+    def record_account_success(cls, provider_name: str | None, username: str | None, model_id: str | None = None, session_id: str | None = None, upstream_model_id: str | None = None, duration_ms: int = 0) -> None:
         """记录一次账号级成功（流式/非流式均计），用于账号级错误率分母。
         与 record_channel_ttft 职责分离：TTFT 仍只在首 token 记，本方法记全量成功。
-        成功清零连续失败计数，并记录 session 亲和。"""
+        成功清零连续失败计数，并记录 session 亲和与全局同上游模型亲和。"""
         if cls._score_enabled(provider_name):
             client = cls._find_account_client(provider_name, username)
             if client is not None:
                 client._recent_success.append(time.time())
                 client._consecutive_failures = 0
+                client._consecutive_successes += 1  # 连续成功让权计数：成功 streak +1
+        cls._incr_daily_outcome(provider_name, username, success=True)
         cls.record_session_success(session_id, provider_name, username, model_id)
+        cls.record_upstream_model_affinity(upstream_model_id, provider_name, username)
+        cls.record_short_term_outcome(provider_name, username, success=True, duration_ms=duration_ms)
 
     @classmethod
     def record_account_failure(cls, provider_name: str | None, username: str | None, reason: str = "", session_id: str | None = None) -> None:
         """记录一次账号级失败，用于账号级错误率分子。渠道级冻结逻辑仍由 record_channel_failure 处理。
-        账号级失败累加连续计数并触发秒级熔断；session 级记录反亲和。"""
+        账号级失败累加连续计数并触发秒级熔断；session 级记录反亲和；短期窗口记失败。"""
         if cls._score_enabled(provider_name):
             client = cls._find_account_client(provider_name, username)
             if client is not None:
                 client._recent_failure.append(time.time())
+                client._consecutive_successes = 0  # 任意失败即清零成功 streak（连续成功让权）
                 if cls._is_account_level_failure(reason):
                     client._consecutive_failures += 1
-                    n = client._consecutive_failures
-                    if n >= cls.CONSECUTIVE_CIRCUIT_THRESHOLD:
+                    # 窗口式短冷却：5 分钟内账号级失败累计 >= 2 即降权冷却，间歇性失败也能触发
+                    now = time.time()
+                    client._circuit_failures = [t for t in client._circuit_failures if now - t < cls.FAILURE_WINDOW_SECONDS]
+                    client._circuit_failures.append(now)
+                    window_n = len(client._circuit_failures)
+                    if window_n >= cls.WINDOW_CIRCUIT_THRESHOLD:
                         seconds = min(
-                            cls.CONSECUTIVE_CIRCUIT_MAX,
-                            cls.CONSECUTIVE_CIRCUIT_BASE + (n - cls.CONSECUTIVE_CIRCUIT_THRESHOLD) * cls.CONSECUTIVE_CIRCUIT_STEP,
+                            cls.WINDOW_CIRCUIT_MAX,
+                            cls.WINDOW_CIRCUIT_BASE + (window_n - cls.WINDOW_CIRCUIT_THRESHOLD) * cls.WINDOW_CIRCUIT_STEP,
                         )
                         client._failure_cooldown_until = time.time() + seconds
-                        client.set_cooldown(seconds, reason=f"consecutive_failures={n}")
+                        client.set_cooldown(seconds, reason=f"windowed_failures={window_n}")
+        cls._incr_daily_outcome(provider_name, username, success=False)
         cls.record_session_failure(session_id, provider_name, username)
+        cls.record_short_term_outcome(provider_name, username, success=False, duration_ms=0)
+
+    @classmethod
+    def _incr_daily_outcome(cls, provider_name: str | None, username: str | None, success: bool) -> None:
+        """异步累加 Redis 当天成功/失败计数（每渠道×账号一 key），用于长期可靠性因子。失败静默降级。"""
+        if not provider_name or not username:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        kind = "success" if success else "failure"
+        loop.create_task(RedisLimitBackend.incr_calendar_count(
+            f"routing:daily:{provider_name}:{username}:{kind}", "day", 1,
+        ))
+
+    @classmethod
+    async def _account_daily_reliability(cls, provider_name: str | None, username: str | None) -> float:
+        """从 Redis 当天计数读长期可靠性（success / max(success+failure, min_samples)）。
+        样本不足返回中性 1.0；Redis 不可用返回 1.0。钳到 [RELIABILITY_FLOOR, 1.0]。"""
+        if not provider_name or not username:
+            return 1.0
+        succ, fail = await asyncio.gather(
+            RedisLimitBackend.get_calendar_count(f"routing:daily:{provider_name}:{username}:success", "day"),
+            RedisLimitBackend.get_calendar_count(f"routing:daily:{provider_name}:{username}:failure", "day"),
+        )
+        succ = int(succ or 0)
+        fail = int(fail or 0)
+        total = succ + fail
+        if total < cls.RELIABILITY_MIN_SAMPLES:
+            return 1.0
+        reliability = succ / total
+        return max(cls.RELIABILITY_FLOOR, min(1.0, reliability))
+
+    @classmethod
+    async def _candidate_reliability(cls, candidates: list[dict]) -> dict[tuple[str, str], float]:
+        """批量取候选 (provider, username) 当天可靠性，避免逐个 await。"""
+        keys: dict[tuple[str, str], None] = {}
+        for c in candidates:
+            keys.setdefault((c["provider_name"], c["account_client"].username), None)
+        if not keys:
+            return {}
+        tasks = [cls._account_daily_reliability(p, u) for p, u in keys]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        out: dict[tuple[str, str], float] = {}
+        for (key, res) in zip(keys.keys(), results):
+            out[key] = float(res) if isinstance(res, (int, float)) else 1.0
+        return out
+
+    @classmethod
+    def _candidate_ttft_min(cls, candidates: list[dict]) -> float | None:
+        """候选集中最快 ttft_ewma；用于相对速度排名。无任何 ttft 数据返回 None。"""
+        ttft_values = []
+        for c in candidates:
+            ewma = cls._channel_scores.get(c["provider_name"], {}).get("ttft_ewma_ms")
+            if ewma and ewma > 0:
+                ttft_values.append(float(ewma))
+        return min(ttft_values) if ttft_values else None
 
     @classmethod
     def _account_key(cls, provider_name: str | None, username: str | None) -> str:
@@ -1804,24 +2055,56 @@ class ModelClientPool:
         sess[key] = rec
 
     @classmethod
-    def _session_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient) -> float:
-        """session 维度系数：反亲和（连续失败降权/排除）× 亲和（成功复用升权）。无 session 或无记录返回 1.0。"""
+    def _session_anti_affinity_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient) -> float:
+        """session 反亲和：连续失败降权/排除。无 session 或无失败记录返回 1.0。"""
         if not session_id:
             return 1.0
-        factor = 1.0
         now = time.time()
         account_key = cls._account_key(provider_name, account_client.username)
-        # 反亲和
         fail_rec = cls._session_failures.get(session_id, {}).get(account_key)
         if fail_rec and now - fail_rec["last_ts"] < cls.SESSION_FAILURE_TTL:
             if fail_rec["count"] >= cls.SESSION_FAILURE_EXCLUDE:
                 return 0.0  # 该 session 直接排除此账号
-            factor *= 0.3 ** fail_rec["count"]
-        # 亲和
+            return 0.3 ** fail_rec["count"]
+        return 1.0
+
+    @classmethod
+    def _session_affinity_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient) -> float:
+        """session 亲和：成功复用升权（1.3）。无 session 或未命中返回 1.0。"""
+        if not session_id:
+            return 1.0
+        now = time.time()
+        account_key = cls._account_key(provider_name, account_client.username)
         aff = cls._session_affinity.get(session_id)
         if aff and now - aff["last_success_ts"] < cls.SESSION_AFFINITY_TTL and aff["account_key"] == account_key:
-            factor *= 1.3
-        return factor
+            return cls.SESSION_AFFINITY_FACTOR
+        return 1.0
+
+    @classmethod
+    def _session_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient) -> float:
+        """session 维度系数：反亲和（连续失败降权/排除）× 亲和（成功复用升权）。无 session 或无记录返回 1.0。
+        保留组合语义供历史调用/测试；评分主链路改用 _session_anti_affinity_factor × _reuse_affinity_factor
+        （亲和与 upstream 亲和取最大值，不再连乘）。"""
+        return cls._session_anti_affinity_factor(session_id, provider_name, account_client) * cls._session_affinity_factor(session_id, provider_name, account_client)
+
+    @classmethod
+    def _reuse_affinity_factor(cls, session_id: str | None, provider_name: str, account_client: AccountClient, upstream_model_id: str | None = None) -> float:
+        """复用升权因子：session 亲和与 upstream 模型亲和取最大值（不再连乘）。
+        二者目标高度重叠（都是"最近成功的继续用"），取最大保留复用收益但不放大概率达 >1.6 的叠加粘性。"""
+        account_key = cls._account_key(provider_name, account_client.username)
+        session_aff = cls._session_affinity_factor(session_id, provider_name, account_client)
+        upstream_aff = cls._upstream_model_affinity_factor(upstream_model_id, provider_name, account_key)
+        return max(session_aff, upstream_aff)
+
+    @classmethod
+    def _success_rotation_factor(cls, account_client: AccountClient) -> float:
+        """连续成功让权：成功 streak 超过 grace 后指数衰减让权，把流量让给其它健康渠道。
+        ≤ grace → 1.0；超 1 次 → ×0.8，依此衰减到 CONSECUTIVE_SUCCESS_FLOOR 封底。失败清零回到 1.0。"""
+        n = account_client._consecutive_successes
+        if n <= cls.CONSECUTIVE_SUCCESS_GRACE:
+            return 1.0
+        excess = n - cls.CONSECUTIVE_SUCCESS_GRACE
+        return max(cls.CONSECUTIVE_SUCCESS_FLOOR, cls.CONSECUTIVE_SUCCESS_DECAY ** excess)
 
     @classmethod
     def cleanup_session_state(cls) -> None:
@@ -1839,6 +2122,112 @@ class ModelClientPool:
                     recs.pop(key, None)
             if not recs:
                 cls._session_failures.pop(sid, None)
+        # 同上游模型亲和：TTL 外删除
+        expired_model_aff = [
+            umid for umid, rec in cls._upstream_model_affinity.items()
+            if now - rec.get("last_success_ts", 0) > cls.UPSTREAM_MODEL_AFFINITY_TTL
+        ]
+        for umid in expired_model_aff:
+            cls._upstream_model_affinity.pop(umid, None)
+        # 短期窗口：裁剪每个账号窗口外样本，空列表回收
+        for key in list(cls._short_term_outcomes.keys()):
+            recs = cls._short_term_outcomes[key]
+            recs[:] = [r for r in recs if now - r.get("ts", 0) < cls.SHORT_WINDOW_SECONDS]
+            if not recs:
+                cls._short_term_outcomes.pop(key, None)
+
+    @classmethod
+    def record_upstream_model_affinity(cls, upstream_model_id: str | None, provider_name: str | None, username: str | None) -> None:
+        """记录全局同上游模型亲和：该 upstream_model_id 最近被哪个账号成功命中。
+        选路时候选若同 upstream_model_id 且同 account，获亲和升权（prompt cache 复用前提）。"""
+        if not upstream_model_id:
+            return
+        cls._upstream_model_affinity[upstream_model_id] = {
+            "account_key": cls._account_key(provider_name, username),
+            "last_success_ts": time.time(),
+        }
+
+    @classmethod
+    def _upstream_model_affinity_factor(cls, upstream_model_id: str | None, provider_name: str, account_key: str) -> float:
+        """同上游模型亲和因子：候选的 upstream_model_id 最近被本账号成功命中过且在 TTL 内 → UPSTREAM_MODEL_AFFINITY_FACTOR；
+        upstream_model_id 未命中或 account 不同 → 1.0（cache 命中要同账号同模型才有效，account 不同不升权）。"""
+        if not upstream_model_id:
+            return 1.0
+        rec = cls._upstream_model_affinity.get(upstream_model_id)
+        if not rec:
+            return 1.0
+        if time.time() - rec.get("last_success_ts", 0) >= cls.UPSTREAM_MODEL_AFFINITY_TTL:
+            return 1.0
+        if rec.get("account_key") == account_key:
+            return cls.UPSTREAM_MODEL_AFFINITY_FACTOR
+        return 1.0
+
+    @classmethod
+    def record_short_term_outcome(cls, provider_name: str | None, username: str | None, success: bool, duration_ms: int = 0) -> None:
+        """记录短期窗口（4分钟/10次）内的成功/失败/耗时样本，供短期成功率偏好与响应均衡因子读取。"""
+        if not provider_name or not username:
+            return
+        key = cls._account_key(provider_name, username)
+        now = time.time()
+        recs = cls._short_term_outcomes.setdefault(key, [])
+        recs[:] = [r for r in recs if now - r.get("ts", 0) < cls.SHORT_WINDOW_SECONDS]
+        recs.append({"ts": now, "success": bool(success), "duration_ms": int(duration_ms or 0)})
+        # 只保留最近 SHORT_WINDOW_MAX_SAMPLES 条
+        if len(recs) > cls.SHORT_WINDOW_MAX_SAMPLES:
+            del recs[: len(recs) - cls.SHORT_WINDOW_MAX_SAMPLES]
+
+    @classmethod
+    def _short_term_samples(cls, account_key: str) -> list[dict]:
+        """读取并就地裁剪账号短期窗口样本到窗口内，返回列表（不截断到 10 条，读取侧按需取最近 N 条）。"""
+        recs = cls._short_term_outcomes.get(account_key)
+        if not recs:
+            return []
+        now = time.time()
+        recs[:] = [r for r in recs if now - r.get("ts", 0) < cls.SHORT_WINDOW_SECONDS]
+        if not recs:
+            cls._short_term_outcomes.pop(account_key, None)
+            return []
+        return recs
+
+    @classmethod
+    def _short_term_success_factor(cls, account_key: str) -> float:
+        """短期成功率偏好因子（4分钟/10次窗口）。
+        窗口内有失败记录时（报错触发），成功率越高因子越高（[FLOOR, BOOST]）；
+        窗口内无失败记录时返回 1.0（正常基线，不额外扰动）。"""
+        recs = cls._short_term_samples(account_key)
+        if not recs:
+            return 1.0
+        recent = recs[-cls.SHORT_WINDOW_MAX_SAMPLES:]
+        total = len(recent)
+        failures = sum(1 for r in recent if not r.get("success"))
+        if failures == 0:
+            return 1.0
+        success_rate = (total - failures) / total
+        return cls.SHORT_TERM_SUCCESS_FLOOR + (cls.SHORT_TERM_SUCCESS_BOOST - cls.SHORT_TERM_SUCCESS_FLOOR) * success_rate
+
+    @classmethod
+    def _short_term_latency_factor(cls, account_key: str) -> float:
+        """短期响应均衡因子：取该账号窗口内最近 10 次成功的中位耗时，
+        最近一次成功耗时若 > 中位×OVERSHOOT（远超均值）则短期降权；否则 1.0。
+        样本不足（<2 条成功）返回 1.0。"""
+        recs = cls._short_term_samples(account_key)
+        if not recs:
+            return 1.0
+        recent = recs[-cls.SHORT_WINDOW_MAX_SAMPLES:]
+        success_durations = [int(r.get("duration_ms") or 0) for r in recent if r.get("success") and r.get("duration_ms")]
+        if len(success_durations) < 2:
+            return 1.0
+        last_duration = success_durations[-1]
+        sorted_d = sorted(success_durations[:-1])  # 历史样本（不含本次）做中位基准
+        if not sorted_d:
+            return 1.0
+        mid = len(sorted_d) // 2
+        median = float(sorted_d[mid])
+        if median <= 0:
+            return 1.0
+        if last_duration > median * cls.SHORT_TERM_LATENCY_OVERSHOOT:
+            return cls.SHORT_TERM_LATENCY_PENALTY
+        return 1.0
 
     @classmethod
     def _quota_factor(cls, account_client: AccountClient, model_id: str, provider_name: str | None = None) -> float:
@@ -1863,7 +2252,8 @@ class ModelClientPool:
 
         # 余量联动保护：按次计费账号日额度快耗尽（<20%）时强制让出，避免被大请求打爆。
         if provider_name and daily_limit and daily_limit > 0 and daily_remaining is not None:
-            billing_mode = cls._provider_billing_mode.get(provider_name, "token")
+            channel = getattr(account_client, "channel", None)
+            billing_mode = getattr(channel, "billing_mode", cls._provider_billing_mode.get(provider_name, "token"))
             if billing_mode == "request" and daily_remaining / daily_limit < 0.2:
                 result *= 0.3
 
@@ -1893,17 +2283,112 @@ class ModelClientPool:
         return sum(factors) / len(factors) if factors else 1.0
 
     @classmethod
-    def _frequency_factor(cls, account_client: AccountClient) -> float:
-        """短期滑窗频率惩罚：窗口内被选中次数越多分越低。
+    def _pick_window_factor(cls, picks: list[float], now: float) -> tuple[float, list[float]]:
+        """账号级滑窗计数 → 频率因子（线性）。返回 (factor, 清理后的近期时间戳)。
         0~SOFT_CAP 次为 1.0（不惩罚）；之后线性衰减到 0.3 封底，避免饿死。"""
-        now = time.time()
-        picks = [t for t in account_client._recent_picks if now - t < cls.PICK_WINDOW_SECONDS]
-        account_client._recent_picks = picks  # 顺手清理过期时间戳
-        n = len(picks)
+        recent = [t for t in picks if now - t < cls.PICK_WINDOW_SECONDS]
+        n = len(recent)
         if n <= cls.PICK_SOFT_CAP:
-            return 1.0
+            return 1.0, recent
         excess = n - cls.PICK_SOFT_CAP
-        return max(0.3, 1.0 - excess * 0.15)
+        return max(0.3, 1.0 - excess * 0.15), recent
+
+    @classmethod
+    def _provider_pick_window_factor(cls, picks: list[float], now: float) -> tuple[float, list[float]]:
+        """渠道级滑窗计数 → 频率因子（指数）。返回 (factor, 清理后的近期时间戳)。
+        命中 < PROVIDER_PICK_THRESHOLD 不降权；达到阈值起按指数衰减到 PROVIDER_PICK_FLOOR 封底。
+        指数衰减比线性更激进，避免高分渠道在被高频命中后仍持续垄断。"""
+        recent = [t for t in picks if now - cls.PICK_WINDOW_SECONDS < t <= now]
+        n = len(recent)
+        if n < cls.PROVIDER_PICK_THRESHOLD:
+            return 1.0, recent
+        exponent = n - cls.PROVIDER_PICK_THRESHOLD + 1
+        factor = cls.PROVIDER_PICK_DECAY_BASE ** exponent
+        return max(cls.PROVIDER_PICK_FLOOR, factor), recent
+
+    @classmethod
+    def _clean_provider_pick_history(cls, now: float) -> list[tuple[float, str]]:
+        """清理 provider pick history：只保留最近 10 分钟内的最近 20 轮成功选择。"""
+        cutoff = now - cls.PROVIDER_USAGE_HISTORY_WINDOW_SECONDS
+        recent = [(t, p) for (t, p) in cls._provider_pick_history if t >= cutoff]
+        if len(recent) > cls.PROVIDER_USAGE_HISTORY_MAX_ROUNDS:
+            recent = recent[-cls.PROVIDER_USAGE_HISTORY_MAX_ROUNDS:]
+        cls._provider_pick_history = recent
+        return recent
+
+    @classmethod
+    def _last_used_provider(cls, now: float | None = None) -> str | None:
+        """最近一次成功 reserve 的渠道名；用于非智能策略相邻两轮避让同渠道。"""
+        history = cls._clean_provider_pick_history(now if now is not None else time.time())
+        return history[-1][1] if history else None
+
+    @classmethod
+    def _avoid_last_provider(cls, candidates: list[dict]) -> list[dict]:
+        """排除上一次命中的渠道；若排除后为空则回退原候选，避免单渠道被饿死。"""
+        if not candidates:
+            return candidates
+        last_provider = cls._last_used_provider()
+        if not last_provider:
+            return candidates
+        filtered = [c for c in candidates if c.get("provider_name") != last_provider]
+        return filtered or candidates
+
+    @classmethod
+    def _provider_recent_usage_counts(cls, provider_name: str, history: list[tuple[float, str]] | None = None) -> dict[int, int]:
+        """统计 provider 在最近 3/5/10/20 轮成功选择中的出现次数。"""
+        if history is None:
+            history = cls._provider_pick_history
+        providers = [p for _t, p in history]
+        return {
+            3: sum(1 for p in providers[-3:] if p == provider_name),
+            5: sum(1 for p in providers[-5:] if p == provider_name),
+            10: sum(1 for p in providers[-10:] if p == provider_name),
+            20: sum(1 for p in providers[-20:] if p == provider_name),
+        }
+
+    @classmethod
+    def _provider_recent_usage_score(cls, provider_name: str, base_score: float, median_score: float, now: float | None = None) -> float:
+        """按最近轮次使用频率把 provider 权重降到概率档。
+
+        最近 3 轮保持基本正常；最近 5/10/20 轮命中过多时逐级降档。
+        高频档用 min(base_score * factor, median_score * cap) 限制高分渠道继续碾压。"""
+        if base_score <= 0 or not provider_name:
+            return max(0.0, base_score)
+        history = cls._clean_provider_pick_history(now if now is not None else time.time())
+        counts = cls._provider_recent_usage_counts(provider_name, history)
+        cap_base = median_score if median_score > 0 else base_score
+
+        if counts[20] >= cls.PROVIDER_USAGE_20_COUNT:
+            return min(base_score * cls.PROVIDER_USAGE_20_FACTOR, cap_base * cls.PROVIDER_USAGE_20_MEDIAN_CAP)
+        if counts[10] >= cls.PROVIDER_USAGE_10_COUNT:
+            return min(base_score * cls.PROVIDER_USAGE_10_FACTOR, cap_base * cls.PROVIDER_USAGE_10_MEDIAN_CAP)
+        if counts[5] >= cls.PROVIDER_USAGE_5_COUNT:
+            return base_score * cls.PROVIDER_USAGE_5_FACTOR
+        return base_score
+
+    @classmethod
+    def _frequency_factor(cls, account_client: AccountClient, provider_name: str | None = None) -> float:
+        """短期滑窗频率惩罚：账号级（线性） + 渠道级（指数），任一维度高频都会降权。
+
+        账号级：该账号窗口内被选中次数过多 → 降权（打破单账号粘性）。
+        渠道级：该 provider 窗口内被选中次数过多 → 指数降权（打破同渠道多账号轮转绕过账号级惩罚的粘性）。
+        取两者更严一方，避免相乘跌破封底饿死。"""
+        now = time.time()
+
+        account_factor, account_picks = cls._pick_window_factor(account_client._recent_picks, now)
+        account_client._recent_picks = account_picks  # 顺手清理过期时间戳
+
+        if not provider_name:
+            return account_factor
+
+        provider_picks = cls._provider_recent_picks.get(provider_name, [])
+        provider_factor, provider_picks = cls._provider_pick_window_factor(provider_picks, now)
+        if provider_picks:
+            cls._provider_recent_picks[provider_name] = provider_picks  # 顺手清理过期时间戳
+        else:
+            cls._provider_recent_picks.pop(provider_name, None)  # 清空则移除 key，避免长期积累空列表
+
+        return min(account_factor, provider_factor)
 
     @classmethod
     def _account_error_rate(cls, account_client: AccountClient) -> float:
@@ -1946,26 +2431,96 @@ class ModelClientPool:
         return candidates[-1]
 
     @classmethod
-    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None) -> dict:
-        """智能评分：多维度加权（速度、错误率、余额、优先级、权重）。"""
+    def _provider_first_weighted_pick(cls, candidates: list[dict]) -> dict | None:
+        """provider-first 带权随机：先按 provider 聚合选渠道，再在该渠道内选账号。
+
+        - provider 聚合用该渠道内候选的最大分（max），不按账号数线性放大渠道中奖率。
+        - 最近 10 分钟内的最近 20 轮里使用频繁的 provider 会进入概率降档，不再完全靠高分碾压。
+        - 用降档后的 provider 权重带权随机选 provider；选中后在其候选内再用 `_weighted_pick` 选账号。
+        - 只有一个 provider 时仍会选中它，避免误伤可用性。
+        """
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+
+        now = time.time()
+        # 1) 按 provider 分组
+        groups: dict[str, list[dict]] = {}
+        for c in candidates:
+            groups.setdefault(c["provider_name"], []).append(c)
+
+        # 2) 每个 provider 聚合分数 = max(候选 score)，避免同 provider 多账号/多模型候选放大中奖率
+        base_scores: dict[str, float] = {}
+        for provider_name, members in groups.items():
+            base_scores[provider_name] = max(max(0.0, m["route_info"]["score"]) for m in members)
+        sorted_scores = sorted(base_scores.values())
+        mid = len(sorted_scores) // 2
+        median_score = sorted_scores[mid] if len(sorted_scores) % 2 else (sorted_scores[mid - 1] + sorted_scores[mid]) / 2
+
+        # 3) 最近轮次使用过多的 provider 降到概率档
+        summaries: list[dict] = []
+        for provider_name, members in groups.items():
+            base_score = base_scores[provider_name]
+            adjusted_score = cls._provider_recent_usage_score(provider_name, base_score, median_score, now)
+            summaries.append({"provider_name": provider_name, "weight": adjusted_score, "members": members})
+
+        # 3.5) Exploration：给每个 provider 权重一个相对全局最高分的 epsilon 下限，
+        # 让最快那条大概率命中，但偶尔（约 EXPLORE_EPSILON）轮转给次优候选，避免一味死磕。
+        top_weight = max((s["weight"] for s in summaries), default=0.0)
+        if top_weight > 0:
+            floor = top_weight * cls.EXPLORE_EPSILON
+            for s in summaries:
+                if s["weight"] < floor:
+                    s["weight"] = floor
+
+        # 4) 带权随机选 provider
+        total = sum(s["weight"] for s in summaries)
+        if total <= 0:
+            chosen_provider = random.choice(summaries)
+        else:
+            target = random.uniform(0, total)
+            cursor = 0.0
+            chosen_provider = summaries[-1]
+            for s in summaries:
+                cursor += s["weight"]
+                if cursor >= target:
+                    chosen_provider = s
+                    break
+
+        # 5) 在选中 provider 内带权随机选账号
+        return cls._weighted_pick(chosen_provider["members"])
+
+    @classmethod
+    def _speed_score(cls, provider_name: str, ttft_min: float | None) -> float:
+        """速度分：给了候选集 ttft_min 时按相对排名（最快=1.0，慢的按比例衰减，下限 0.1）；
+        否则退化为旧的绝对值曲线（向后兼容同步测试）。无 ttft 数据给中位 0.5。"""
+        ttft_ewma = cls._channel_scores.get(provider_name, {}).get("ttft_ewma_ms")
+        if not ttft_ewma or ttft_ewma <= 0:
+            return 0.5
+        if ttft_min and ttft_min > 0:
+            return min(1.0, max(0.1, ttft_min / ttft_ewma))
+        return min(1.0, max(0.0, 1000 / ttft_ewma / 10))
+
+    @classmethod
+    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None) -> dict:
+        """智能评分：多维度加权（速度、错误率、余额、优先级、权重）× 长期可靠性。
+
+        reliability_factor / ttft_min 由异步选择器传入（读 Redis 日级成功率 + 候选集最快 ttft）；
+        缺省 1.0 / None 时退化为旧行为，供同步单测直接调用。"""
         # Check frozen
         if account_client.is_frozen:
             return {"score": 0, "frozen": True}
-        # 连续失败秒级熔断：熔断期内不参与选择
+        # 近期窗口失败短冷断：冷却期内不参与选择
         if account_client._failure_cooldown_until > time.time():
             return {"score": 0, "consecutive_cooldown": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
             if account_client.balance < account_client.balance_threshold:
                 return {"score": 0, "frozen": True, "balance_low": True}
-        # Speed score (0-1)
-        channel_data = cls._channel_scores.get(provider_name, {})
-        ttft_ewma = channel_data.get("ttft_ewma_ms")
-        if ttft_ewma and ttft_ewma > 0:
-            speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
-        else:
-            speed_score = 0.5
-        # Error score (0-1) — 账号级错误率，修复分母不对称 + 时间窗口过期
+        # Speed score (0-1) — 相对排名（有 ttft_min 时）
+        speed_score = cls._speed_score(provider_name, ttft_min)
+        # Error score (0-1) — 账号级即时错误率（60s 窗口，瞬时波动信号）
         error_rate = cls._account_error_rate(account_client)
         # 连续失败指数降权：连续报错比间隔报错惩罚更重
         consecutive_factor = cls.CONSECUTIVE_DECAY_INTELLIGENT ** account_client._consecutive_failures
@@ -1982,18 +2537,27 @@ class ModelClientPool:
         # Quota and headroom
         quota_score = cls._quota_factor(account_client, model_id, provider_name)
         headroom_score = cls._headroom_factor(account_client)
-        # Frequency penalty — 用多了降权（短期滑窗），打破粘性
-        frequency_score = cls._frequency_factor(account_client)
-        # Session 维度：亲和（成功复用升权）/ 反亲和（连续失败降权/排除）
-        session_score = cls._session_factor(session_id, provider_name, account_client)
-        # Total score — priority 提到 25%，用多了/接近限流的账号被乘性因子压低
+        # Frequency penalty — 用多了降权（短期滑窗），打破粘性（账号级 + 渠道级）
+        frequency_score = cls._frequency_factor(account_client, provider_name)
+        # Session 维度拆分：反亲和（失败降权/排除）单独乘；亲和与 upstream 亲和取最大值（见 reuse_factor）
+        session_anti_score = cls._session_anti_affinity_factor(session_id, provider_name, account_client)
+        account_key = cls._account_key(provider_name, account_client.username)
+        # 复用升权：session 亲和 × upstream 亲和 → 取最大值，不再连乘（避免 1.3×1.3 叠加粘性）
+        reuse_score = cls._reuse_affinity_factor(session_id, provider_name, account_client, upstream_model_id)
+        upstream_model_score = cls._upstream_model_affinity_factor(upstream_model_id, provider_name, account_key)
+        short_term_success_score = cls._short_term_success_factor(account_key)
+        short_term_latency_score = cls._short_term_latency_factor(account_key)
+        # 连续成功让权：成功 streak 超过 grace 后指数衰减，主动把流量让给其它健康渠道
+        success_rotation_score = cls._success_rotation_factor(account_client)
+        # Total score — priority 提到 25%，用多了/接近限流的账号被乘性因子压低；
+        # reliability_factor 把"当天长期失败率"作为乘性因子叠加（解冻 ≠ 回满血）
         total_score = (
             speed_score * 0.20 +
             error_score * 0.25 +
             balance_score * 0.15 +
             priority_score * 0.25 +
             weight_score * 0.15
-        ) * quota_score * headroom_score * frequency_score * session_score
+        ) * quota_score * headroom_score * frequency_score * session_anti_score * reuse_score * reliability_factor * short_term_success_score * short_term_latency_score * success_rotation_score
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -2006,31 +2570,35 @@ class ModelClientPool:
             "frequency_score": frequency_score,
             "consecutive_failures": account_client._consecutive_failures,
             "consecutive_factor": consecutive_factor,
-            "session_score": session_score,
+            "session_score": cls._session_factor(session_id, provider_name, account_client),
+            "session_anti_affinity_score": session_anti_score,
+            "reuse_score": reuse_score,
+            "reliability_factor": reliability_factor,
+            "upstream_model_score": upstream_model_score,
+            "short_term_success_score": short_term_success_score,
+            "short_term_latency_score": short_term_latency_score,
+            "success_rotation_score": success_rotation_score,
             "frozen": False,
         }
 
     @classmethod
-    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None) -> dict:
-        """快速智能评分：速度权重 0.7，其他维度 0.3。"""
+    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None) -> dict:
+        """快速智能评分：速度 × 可靠性 乘性主导（快但 flaky 会被可靠性直接压下去），辅以少量加性微调。
+
+        reliability_factor / ttft_min 由异步选择器传入；缺省退化为旧行为供同步单测直接调用。"""
         # Check frozen
         if account_client.is_frozen:
             return {"score": 0, "frozen": True}
-        # 连续失败秒级熔断：熔断期内不参与选择
+        # 近期窗口失败短冷断：冷却期内不参与选择
         if account_client._failure_cooldown_until > time.time():
             return {"score": 0, "consecutive_cooldown": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
             if account_client.balance < account_client.balance_threshold:
                 return {"score": 0, "frozen": True, "balance_low": True}
-        # Speed score (0-1)
-        channel_data = cls._channel_scores.get(provider_name, {})
-        ttft_ewma = channel_data.get("ttft_ewma_ms")
-        if ttft_ewma and ttft_ewma > 0:
-            speed_score = min(1.0, max(0.0, 1000 / ttft_ewma / 10))
-        else:
-            speed_score = 0.5
-        # Error score (0-1) — 账号级错误率
+        # Speed score (0-1) — 相对排名（有 ttft_min 时）
+        speed_score = cls._speed_score(provider_name, ttft_min)
+        # Error score (0-1) — 账号级即时错误率
         error_rate = cls._account_error_rate(account_client)
         # 连续失败指数降权：速度优先策略对失败更不宽容，衰减更激进
         consecutive_factor = cls.CONSECUTIVE_DECAY_FAST ** account_client._consecutive_failures
@@ -2047,18 +2615,26 @@ class ModelClientPool:
         # Quota and headroom
         quota_score = cls._quota_factor(account_client, model_id, provider_name)
         headroom_score = cls._headroom_factor(account_client)
-        # Frequency penalty
-        frequency_score = cls._frequency_factor(account_client)
-        # Session 维度：亲和 / 反亲和
-        session_score = cls._session_factor(session_id, provider_name, account_client)
-        # Total score: speed 主导（0.67），priority 微调到 0.08
-        total_score = (
-            speed_score * 0.67 +
+        # Frequency penalty — 用多了降权（短期滑窗），打破粘性（账号级 + 渠道级）
+        frequency_score = cls._frequency_factor(account_client, provider_name)
+        # Session 维度拆分：反亲和单独乘；亲和与 upstream 亲和取最大值（见 reuse_score）
+        session_anti_score = cls._session_anti_affinity_factor(session_id, provider_name, account_client)
+        account_key = cls._account_key(provider_name, account_client.username)
+        reuse_score = cls._reuse_affinity_factor(session_id, provider_name, account_client, upstream_model_id)
+        upstream_model_score = cls._upstream_model_affinity_factor(upstream_model_id, provider_name, account_key)
+        short_term_success_score = cls._short_term_success_factor(account_key)
+        short_term_latency_score = cls._short_term_latency_factor(account_key)
+        # 连续成功让权：成功 streak 超过 grace 后指数衰减，主动把流量让给其它健康渠道
+        success_rotation_score = cls._success_rotation_factor(account_client)
+        # Total score：速度 × 可靠性 乘性主导（快但 flaky 不再碾压稳定渠道）；
+        # 其余维度降为小权重加性微调，避免完全忽略 priority/balance。
+        base = (
             error_score * 0.10 +
             balance_score * 0.10 +
             priority_score * 0.08 +
             weight_score * 0.05
-        ) * quota_score * headroom_score * frequency_score * session_score
+        )
+        total_score = (speed_score * 0.67 + base) * reliability_factor * quota_score * headroom_score * frequency_score * session_anti_score * reuse_score * short_term_success_score * short_term_latency_score * success_rotation_score
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -2071,7 +2647,14 @@ class ModelClientPool:
             "frequency_score": frequency_score,
             "consecutive_failures": account_client._consecutive_failures,
             "consecutive_factor": consecutive_factor,
-            "session_score": session_score,
+            "session_score": cls._session_factor(session_id, provider_name, account_client),
+            "session_anti_affinity_score": session_anti_score,
+            "reuse_score": reuse_score,
+            "reliability_factor": reliability_factor,
+            "upstream_model_score": upstream_model_score,
+            "short_term_success_score": short_term_success_score,
+            "short_term_latency_score": short_term_latency_score,
+            "success_rotation_score": success_rotation_score,
             "frozen": False,
         }
 
@@ -2114,13 +2697,38 @@ class ModelClientPool:
         entries = route.get("entries")
         if isinstance(entries, list) and entries:
             return [
-                {"provider": (entry.get("provider") or "").strip(), "account": (entry.get("account") or entry.get("username") or "").strip()}
-                for entry in entries if isinstance(entry, dict) and (entry.get("provider") or "").strip()
+                {
+                    "provider": (entry.get("provider") or "").strip(),
+                    "accounts": cls._entry_accounts(entry),
+                }
+                for entry in entries
+                if isinstance(entry, dict) and (entry.get("provider") or "").strip()
             ]
         provider = (route.get("provider") or "").strip()
         if not provider:
             return []
-        return [{"provider": provider, "account": (route.get("account") or route.get("username") or "").strip()}]
+        return [{"provider": provider, "accounts": cls._entry_accounts(route)}]
+
+    @staticmethod
+    def _entry_accounts(entry: dict) -> list[str]:
+        """解析专用线路 entry 允许的账号：兼容老式单数 account/username 和新式 accounts 数组。
+
+        accounts 为空表示该 provider 下所有账号都允许（兼容旧配置）。
+        """
+        accounts = entry.get("accounts")
+        if isinstance(accounts, str):
+            accounts = [accounts]
+        if not isinstance(accounts, (list, tuple)):
+            accounts = []
+        names: list[str] = []
+        for name in accounts:
+            name = (str(name) or "").strip()
+            if name and name not in names:
+                names.append(name)
+        single = (entry.get("account") or entry.get("username") or "").strip()
+        if single and single not in names:
+            names.append(single)
+        return names
 
     @classmethod
     def _operation_spec(cls, operation: str | None) -> dict | None:
@@ -2173,11 +2781,13 @@ class ModelClientPool:
             "group_provider_filtered": "模型组 provider 白/黑名单过滤",
             "api_key_provider_filtered": "API Key provider 白/黑名单过滤",
             "provider_quota_limited": "provider 模型配额不足",
-            "provider_pool_missing": "provider 未启用或账号池不存在",
+            "provider_disabled": "provider 已禁用（仅跳过发送消息）",
+            "provider_pool_missing": "provider 未注册或账号池不存在",
             "provider_method_missing": "provider 未实现媒体生成方法",
             "system_model_unsupported": "provider 不支持该模型",
             "entry_account_mismatch": "专用线路账号不匹配",
             "excluded_account": "账号已在重试中排除",
+            "account_disabled": "账号已禁用（仅跳过发送消息）",
             "account_unavailable": "账号限流、冷却、未初始化或不可接收请求",
             "candidate_score_zero": "候选账号权重或余量为 0",
         }
@@ -2249,6 +2859,7 @@ class ModelClientPool:
         key_blacklist: set,
         route: dict | None = None,
         restrict_to_entries: list[dict] | None = None,
+        request_protocol: str | None = None,
     ) -> tuple[list[dict], list[str], dict[str, int]]:
         """收集所有可用候选（provider, account）。
 
@@ -2261,10 +2872,29 @@ class ModelClientPool:
         tpm_limited_models = []
         skip_reasons: dict[str, int] = defaultdict(int)
 
-        # 专用线路 provider 集合（用于过滤）
+        # 专用线路 provider/account 集合（用于过滤）。账号集合为空表示该 provider 下所有账号可用。
         route_provider_set = None
+        route_account_map: dict[str, set[str]] = {}
         if restrict_to_entries:
-            route_provider_set = {e.get("provider") for e in restrict_to_entries if e.get("provider")}
+            route_provider_set = set()
+            for entry in restrict_to_entries:
+                provider = (entry.get("provider") or "").strip()
+                if not provider:
+                    continue
+                route_provider_set.add(provider)
+                accounts = entry.get("accounts")
+                if isinstance(accounts, str):
+                    accounts = [accounts]
+                if not isinstance(accounts, (list, tuple, set)):
+                    accounts = []
+                account_set = route_account_map.setdefault(provider, set())
+                for account in accounts:
+                    account = (str(account) or "").strip()
+                    if account:
+                        account_set.add(account)
+                account = (entry.get("account") or entry.get("username") or "").strip()
+                if account:
+                    account_set.add(account)
 
         for routed_model in candidate_models:
             routes = cls._model_routes.get(routed_model) or []
@@ -2287,6 +2917,8 @@ class ModelClientPool:
                 if route_provider_set and provider_name not in route_provider_set:
                     skip_reasons["entry_provider_missing"] += 1
                     continue
+                # 专用线路账号白名单：accounts 非空表示只允许这些账号；为空表示整 provider 全量账号（兼容旧配置）
+                route_allowed_accounts = route_account_map.get(provider_name) if route_provider_set is not None else None
                 # 模型组白名单/黑名单
                 if group_whitelist and provider_name not in group_whitelist:
                     skip_reasons["group_provider_filtered"] += 1
@@ -2308,6 +2940,23 @@ class ModelClientPool:
                 if not pool:
                     skip_reasons["provider_pool_missing"] += 1
                     continue
+                # 渠道启用开关软跳过：禁用渠道不参与发送消息，但账号仍可被测试/拉模型列表。
+                channel = getattr(pool, "channel", None)
+                if channel is not None and not channel.enabled:
+                    skip_reasons["provider_disabled"] += 1
+                    continue
+
+                # 协议候选按渠道取一次，池内账号复用（媒体操作不走对话协议行）。
+                operation_kind = {
+                    "image_generation": "image",
+                    "video_generation": "video",
+                    "tts_generation": "speech",
+                }.get(operation or "", "chat")
+                channel_protocol_candidates = None
+                if operation_kind == "chat" and channel is not None:
+                    channel_protocol_candidates = channel.get_chat_protocol_candidates(routed_model, request_protocol)
+                if not channel_protocol_candidates:
+                    channel_protocol_candidates = [None]
 
                 for account_client in pool.clients:
                     if not cls._provider_supports_operation(account_client.provider, provider_name, operation):
@@ -2317,10 +2966,17 @@ class ModelClientPool:
                     if supports_system_model and not supports_system_model(routed_model):
                         skip_reasons["system_model_unsupported"] += 1
                         continue
+                    # 专用线路账号过滤：accounts 白名单非空时只允许指定账号，空集合表示全量（兼容旧配置）
+                    if route_allowed_accounts is not None and account_client.username not in route_allowed_accounts:
+                        skip_reasons["entry_account_missing"] += 1
+                        continue
                     if (provider_name, account_client.username) in exclude_accounts:
                         skip_reasons["excluded_account"] += 1
                         continue
-                    # 选择阶段过滤：冻结 + 冷却 + RPM + TPM（不含并发，并发在 reserve 时检查）
+                    # 选择阶段过滤：禁用 + 冻结 + 冷却 + RPM + TPM（不含并发，并发在 reserve 时检查）
+                    if account_client.disabled:
+                        skip_reasons["account_disabled"] += 1
+                        continue
                     if account_client.is_frozen:
                         skip_reasons["account_frozen"] += 1
                         continue
@@ -2338,35 +2994,89 @@ class ModelClientPool:
                             skip_reasons["account_tpm_limited"] += 1
                             continue
 
-                    route_info = {
-                        "provider": provider_name,
-                        "account": account_client.username,
-                        "requested_model": model_id,
-                        "routed_model": routed_model,
-                        "public_model_id": routed_model,
-                        "upstream_model_id": upstream_model_id,
-                        "route_type": route_type,
-                        "operation": operation or "chat",
-                        "score": 1.0,
-                    }
-                    if route:
-                        route_info["route_id"] = route.get("id")
-                    candidates.append({
-                        "provider_name": provider_name,
-                        "account_client": account_client,
-                        "routed_model": routed_model,
-                        "upstream_model_id": upstream_model_id,
-                        "route_info": route_info,
-                    })
+                    for endpoint_config in channel_protocol_candidates:
+                        endpoint_protocol = None
+                        if isinstance(endpoint_config, dict):
+                            endpoint_protocol = endpoint_config.get("protocol")
+                        endpoint_protocol = endpoint_protocol or getattr(account_client.provider, "protocol", None) or getattr(account_client.provider, "channel_protocol", None) or "openai"
+                        route_info = {
+                            "provider": provider_name,
+                            "account": account_client.username,
+                            "requested_model": model_id,
+                            "routed_model": routed_model,
+                            "public_model_id": routed_model,
+                            "upstream_model_id": upstream_model_id,
+                            "route_type": route_type,
+                            "operation": operation or "chat",
+                            "protocol": str(endpoint_protocol).lower(),
+                            "same_protocol": bool(request_protocol and str(endpoint_protocol).lower() == str(request_protocol).lower()),
+                            "score": 1.0,
+                        }
+                        if isinstance(endpoint_config, dict):
+                            route_info["endpoint_config"] = endpoint_config
+                            route_info["endpoint_config_id"] = endpoint_config.get("id")
+                            route_info["endpoint_path"] = endpoint_config.get("path")
+                            if endpoint_config.get("client_preset"):
+                                route_info["client_preset"] = endpoint_config.get("client_preset")
+                        if route:
+                            route_info["route_id"] = route.get("id")
+                        if model_route.get("client_preset"):
+                            route_info["client_preset"] = model_route.get("client_preset")
+                        candidates.append({
+                            "provider_name": provider_name,
+                            "account_client": account_client,
+                            "routed_model": routed_model,
+                            "upstream_model_id": upstream_model_id,
+                            "route_info": route_info,
+                        })
         return candidates, tpm_limited_models, dict(skip_reasons)
+
+    @staticmethod
+    def _prefer_same_protocol_candidates(candidates: list[dict], request_protocol: str | None) -> list[dict]:
+        if not request_protocol:
+            return candidates
+        same = [c for c in candidates if (c.get("route_info") or {}).get("same_protocol")]
+        return same or candidates
+
+    @classmethod
+    def _prefer_same_upstream_model_candidates(cls, candidates: list[dict], strategy: str | None = None) -> list[dict]:
+        """全策略同上游模型亲和。
+        非评分策略（sequential/random_*）不读 score，命中亲和时收缩候选集提升 prompt cache 命中率；
+        intelligent/fast_intelligent 已通过 reuse_score 软升权表达同模型优先，不能硬收缩，否则连续成功让权无处切换。"""
+        if strategy in {"intelligent", "fast_intelligent"}:
+            return candidates
+        if not candidates:
+            return candidates
+        now = time.time()
+        best_ts = 0.0
+        preferred: list[dict] = []
+        for c in candidates:
+            upstream_model_id = c.get("upstream_model_id") or (c.get("route_info") or {}).get("upstream_model_id")
+            rec = cls._upstream_model_affinity.get(upstream_model_id)
+            if not rec:
+                continue
+            last_ts = float(rec.get("last_success_ts") or 0)
+            if now - last_ts >= cls.UPSTREAM_MODEL_AFFINITY_TTL:
+                continue
+            account_client = c.get("account_client")
+            account_key = cls._account_key(c.get("provider_name"), getattr(account_client, "username", None))
+            if rec.get("account_key") != account_key:
+                continue
+            if last_ts > best_ts:
+                best_ts = last_ts
+                preferred = [c]
+            elif last_ts == best_ts:
+                preferred.append(c)
+        return preferred or candidates
 
     # ── 6 种选择策略（每种一个独立方法）──────────────────────
 
     @classmethod
     async def _select_sequential(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """顺序：按优先级从小到大，同优先级按权重从大到小，取第一个。"""
+        """顺序：先避让上一轮命中的渠道（相邻两轮尽量交叉），再按优先级从小到大、同优先级按权重从大到小取第一个。"""
         if not candidates:
             return None
+        candidates = cls._avoid_last_provider(candidates)
         sorted_candidates = sorted(
             candidates,
             key=lambda c: (c["account_client"].priority, -c["account_client"].weight)
@@ -2375,9 +3085,10 @@ class ModelClientPool:
 
     @classmethod
     async def _select_channel_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """渠道随机：先随机一个渠道（provider），取该渠道第一个候选。"""
+        """渠道随机：先避让上一轮命中的渠道，再随机一个渠道（provider），取该渠道第一个候选。"""
         if not candidates:
             return None
+        candidates = cls._avoid_last_provider(candidates)
         by_provider: dict[str, list[dict]] = defaultdict(list)
         for c in candidates:
             by_provider[c["provider_name"]].append(c)
@@ -2391,7 +3102,7 @@ class ModelClientPool:
 
     @classmethod
     async def _select_model_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """模型随机：先随机一个模型，在该模型内走渠道随机。"""
+        """模型随机：先随机一个模型，在该模型内走渠道随机（渠道交叉由 _select_channel_random 负责，避免双重过滤）。"""
         if not candidates:
             return None
         by_model: dict[str, list[dict]] = defaultdict(list)
@@ -2407,9 +3118,10 @@ class ModelClientPool:
 
     @classmethod
     async def _select_all_random(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """全部随机：随机选一个。"""
+        """全部随机：先避让上一轮命中的渠道，再随机选一个。"""
         if not candidates:
             return None
+        candidates = cls._avoid_last_provider(candidates)
         return random.choice(candidates)
 
     @classmethod
@@ -2435,7 +3147,9 @@ class ModelClientPool:
         request 计费账号：请求越大越划算 → 偏好随 token 上升而上升（0.8 → 2.0）
         取代旧的硬编码阈值分档（<1000 / >4000 / 中间 1.0 死区）。
         """
-        billing_mode = cls._provider_billing_mode.get(provider_name, "token")
+        pool = cls._provider_pools.get(provider_name)
+        channel = getattr(pool, "channel", None) if pool else None
+        billing_mode = getattr(channel, "billing_mode", cls._provider_billing_mode.get(provider_name, "token"))
         if not messages:
             return 1.0
         estimated_tokens = cls._estimate_prompt_tokens(messages, model_id)
@@ -2447,39 +3161,51 @@ class ModelClientPool:
 
     @classmethod
     async def _select_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """智能选择：多维度评分，速度 25% + 错误率 25% + 余额 20% + 优先级 15% + 权重 15%。"""
+        """智能选择：多维度评分（速度 25% + 错误率 25% + 余额 15% + 优先级 25% + 权重 15%）× 长期可靠性。"""
         if not candidates:
             return None
+        reliability = await cls._candidate_reliability(candidates)
+        ttft_min = cls._candidate_ttft_min(candidates)
         for c in candidates:
-            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id)
+            rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
+            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"))
             billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
         if not valid:
             return None
-        return cls._close_score_random_pick(valid)
+        return cls._provider_first_weighted_pick(valid)
 
     @classmethod
     async def _select_fast_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """智能快速选择：速度优先（70%），没有速度数据的也有机会。"""
+        """智能快速选择：速度 × 可靠性 乘性主导（最快 + 低失败率），无速度数据给中位分。"""
         if not candidates:
             return None
+        reliability = await cls._candidate_reliability(candidates)
+        ttft_min = cls._candidate_ttft_min(candidates)
         for c in candidates:
-            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id)
+            rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
+            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"))
             billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
         if not valid:
             return None
-        return cls._close_score_random_pick(valid)
+        return cls._provider_first_weighted_pick(valid)
 
     @classmethod
     async def _try_reserve(cls, candidate: dict, messages: list[dict] | None) -> tuple[BaseProvider, str, AccountClient] | None:
         """尝试占位，成功返回 (provider, provider_name, account_client)。"""
         if await candidate["account_client"].reserve(candidate["routed_model"], messages):
-            candidate["account_client"].last_route_info = candidate["route_info"]
-            candidate["account_client"]._recent_picks.append(time.time())  # 频率惩罚：记录被选中
-            return candidate["account_client"].provider, candidate["provider_name"], candidate["account_client"]
+            now = time.time()
+            account_client = candidate["account_client"]
+            provider_name = candidate["provider_name"]
+            account_client.last_route_info = candidate["route_info"]
+            account_client._recent_picks.append(now)  # 频率惩罚：记录账号级被选中
+            cls._provider_recent_picks.setdefault(provider_name, []).append(now)  # 频率惩罚：记录渠道级被选中（打破同渠道多账号轮转粘性）
+            cls._provider_pick_history.append((now, provider_name))  # 最近轮次概率降档：记录实际成功命中的 provider 序列
+            cls._clean_provider_pick_history(now)
+            return account_client.provider, provider_name, account_client
         return None
 
     # ── 主选择方法（重构后）──────────────────────
@@ -2494,18 +3220,14 @@ class ModelClientPool:
         api_key: str | None = None,
         operation: str | None = None,
         session_id: str | None = None,
+        request_protocol: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型的可用客户端及提供商名称"""
         exclude_accounts = exclude_accounts or []
         is_group = await config.Config.is_model_group(model_id)
 
-        # 1. 判断模型类型，确定策略
-        if route:
-            strategy = route.get("selection_strategy", "sequential")
-        elif is_group:
-            strategy = await config.Config.get_model_group_strategy(model_id)
-        else:
-            strategy = "sequential"
+        # 1. 选择策略已收敛到 API Key（不再挂在组/专线上）。
+        strategy = await config.Config.get_api_key_strategy(api_key)
 
         # 2. 解析候选模型
         candidate_models = await cls._candidate_models(model_id, route)
@@ -2540,19 +3262,28 @@ class ModelClientPool:
                 candidates, tpm_limited, reasons = await cls._collect_candidates(
                     model_id, candidate_models, exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
-                    route=route, restrict_to_entries=[entry],
+                    route=route, restrict_to_entries=[entry], request_protocol=request_protocol,
                 )
                 for k, v in reasons.items():
                     merged_reasons[k] += v
                 tpm_limited_all.extend(tpm_limited)
                 if not candidates:
                     continue
+                candidates = cls._prefer_same_protocol_candidates(candidates, request_protocol)
+                candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
                 selected = await select_fn(candidates, messages, session_id)
                 if selected:
                     reserved = await cls._try_reserve(selected, messages)
                     if reserved:
                         return reserved
-            entries_desc = ", ".join(f"{e.get('provider')}/{e.get('account') or '*'}" for e in route_entries) or "*"
+            def _entry_label(e: dict) -> str:
+                accounts = e.get("accounts") or []
+                if isinstance(accounts, str):
+                    accounts = [accounts]
+                accounts = [a for a in (accounts or []) if str(a).strip()]
+                acct = ",".join(accounts) if accounts else "*"
+                return f"{e.get('provider')}/{acct}"
+            entries_desc = ", ".join(_entry_label(e) for e in route_entries) or "*"
             prefix = f"模型 '{model_id}' 专用线路不可用: {entries_desc}"
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons), prefix))
 
@@ -2565,11 +3296,14 @@ class ModelClientPool:
                 candidates, _, reasons = await cls._collect_candidates(
                     model_id, [member_model], exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+                    request_protocol=request_protocol,
                 )
                 for k, v in reasons.items():
                     merged_reasons[k] += v
                 if not candidates:
                     continue
+                candidates = cls._prefer_same_protocol_candidates(candidates, request_protocol)
+                candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
                 selected = await cls._select_channel_random(candidates, messages)
                 if selected:
                     reserved = await cls._try_reserve(selected, messages)
@@ -2586,6 +3320,7 @@ class ModelClientPool:
                 candidates, tpm_limited, reasons = await cls._collect_candidates(
                     model_id, [member_model], exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+                    request_protocol=request_protocol,
                 )
                 all_candidates.extend(candidates)
                 tpm_limited_all.extend(tpm_limited)
@@ -2597,6 +3332,8 @@ class ModelClientPool:
                     raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
                 raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
 
+            all_candidates = cls._prefer_same_protocol_candidates(all_candidates, request_protocol)
+            all_candidates = cls._prefer_same_upstream_model_candidates(all_candidates, strategy)
             selected = await select_fn(all_candidates, messages, session_id)
             if selected:
                 reserved = await cls._try_reserve(selected, messages)
@@ -2608,18 +3345,21 @@ class ModelClientPool:
         candidates, tpm_limited, reasons = await cls._collect_candidates(
             model_id, candidate_models, exclude_accounts, messages, operation,
             group_whitelist, group_blacklist, key_whitelist, key_blacklist,
+            request_protocol=request_protocol,
         )
         if not candidates:
             if tpm_limited and len(tpm_limited) == len(candidate_models):
                 raise NoAvailableAccountError(status_code=429, detail=f"模型 '{model_id}' 达到 TPM 限制")
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, reasons))
 
+        candidates = cls._prefer_same_protocol_candidates(candidates, request_protocol)
+        candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
         selected = await select_fn(candidates, messages, session_id)
         if selected:
             reserved = await cls._try_reserve(selected, messages)
             if reserved:
                 return reserved
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol)
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
@@ -2645,9 +3385,10 @@ class ModelClientPool:
         api_key: str | None = None,
         operation: str | None = None,
         session_id: str | None = None,
+        request_protocol: str | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型客户端并保留账号并发占用，调用方需 release"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id)
+        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol)
 
     @classmethod
     async def get_model_group_available_members(cls, model_id: str) -> list[str]:

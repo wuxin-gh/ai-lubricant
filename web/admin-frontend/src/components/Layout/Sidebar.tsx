@@ -12,8 +12,21 @@ type NavItem = {
 
 const navItems: NavItem[] = [
   {
+    page: 'data-dashboard',
+    label: '数据看板',
+    color: '#0ea5e9',
+    icon: (
+      <>
+        <path d="M3 3v18h18" />
+        <rect x="7" y="12" width="3" height="5" />
+        <rect x="12" y="8" width="3" height="9" />
+        <rect x="17" y="5" width="3" height="12" />
+      </>
+    ),
+  },
+  {
     page: 'test-model',
-    label: '操练场',
+    label: '聊天',
     color: '#f43f5e',
     icon: <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />,
   },
@@ -67,7 +80,7 @@ const navItems: NavItem[] = [
   },
   {
     page: 'model-routing',
-    label: '自定义模型/模型线路',
+    label: '自定义模型',
     color: '#ec4899',
     icon: (
       <>
@@ -110,19 +123,6 @@ const navItems: NavItem[] = [
         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
         <path d="M14 2v6h6" />
         <path d="M8 13h8M8 17h8M8 9h2" />
-      </>
-    ),
-  },
-  {
-    page: 'data-dashboard',
-    label: '数据看板',
-    color: '#0ea5e9',
-    icon: (
-      <>
-        <path d="M3 3v18h18" />
-        <rect x="7" y="12" width="3" height="5" />
-        <rect x="12" y="8" width="3" height="9" />
-        <rect x="17" y="5" width="3" height="12" />
       </>
     ),
   },

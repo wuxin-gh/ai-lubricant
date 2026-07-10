@@ -2,6 +2,9 @@ import request from "./client";
 import type {
   AccountDailyUsageResponse,
   BuiltinProviderInfo,
+  ChatProtocolConfig,
+  CreateProviderResponse,
+  HeaderTemplate,
   OkResponse,
   ProviderAccount,
   ProviderAccountPayload,
@@ -418,7 +421,7 @@ export async function checkProviderAccounts(
  */
 export async function testProviderAccounts(
   id: string,
-  payload: { username?: string; model?: string; test_type?: string },
+  payload: { username?: string; model?: string; test_type?: string; protocol?: string },
 ): Promise<ProviderAccountsTestResponse> {
   const response = await request.post<ProviderAccountsTestResponse>(
     `/admin/providers/${encodeURIComponent(id)}/accounts/test`,
@@ -508,26 +511,55 @@ export async function createCustomProvider(payload: {
   name?: string;
   remark?: string;
   builtin_type?: string;
+  enabled?: boolean;
   protocol?: string;
   base_url?: string;
   chat_path?: string;
   models_path?: string;
   image_path?: string;
   video_path?: string;
+  speech_path?: string;
   timeout?: number;
   client_preset?: string;
-  upstream_stream?: boolean;
   auto_update_models?: boolean;
   account_priority?: number;
   account_weight?: number;
   accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
+  chat_protocols?: ChatProtocolConfig[];
   models?: Array<string | ProviderModelEntry>;
-}): Promise<OkResponse> {
-  const response = await request.post<OkResponse>(
+}): Promise<CreateProviderResponse> {
+  const response = await request.post<CreateProviderResponse>(
     "/admin/custom-providers",
     payload,
   );
   return response.data;
+}
+
+// ==================== Header 模板库（系统配置） ====================
+
+/**
+ * 获取 header 模板库
+ * GET /admin/header-templates
+ */
+export async function getHeaderTemplates(): Promise<HeaderTemplate[]> {
+  const response = await request.get<{ templates: HeaderTemplate[] }>(
+    "/admin/header-templates",
+  );
+  return response.data.templates || [];
+}
+
+/**
+ * 整体保存 header 模板库
+ * PUT /admin/header-templates
+ */
+export async function saveHeaderTemplates(
+  templates: HeaderTemplate[],
+): Promise<HeaderTemplate[]> {
+  const response = await request.put<{ templates: HeaderTemplate[] }>(
+    "/admin/header-templates",
+    { templates },
+  );
+  return response.data.templates || [];
 }
 
 /**
@@ -553,6 +585,7 @@ export async function previewCustomProviderModels(payload: {
   base_url: string;
   api_key?: string;
   accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
+  chat_protocols?: ChatProtocolConfig[];
 }): Promise<ProviderUpstreamModelsResponse> {
   const response = await request.post<ProviderUpstreamModelsResponse>(
     "/admin/custom-providers/upstream-models",

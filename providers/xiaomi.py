@@ -43,6 +43,8 @@ class XiaomiProvider(BaseProvider):
     @staticmethod
     def _raise_sse_error(event_data: dict, conversation_id: str):
         content = event_data.get("content") or event_data.get("message") or event_data.get("error") or json.dumps(event_data, ensure_ascii=False)
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
         logger.warning(f"[Xiaomi.error] conv_id={conversation_id}, content={content[:200]!r}")
         raise HTTPException(status_code=400, detail=content)
 
@@ -249,6 +251,7 @@ class XiaomiProvider(BaseProvider):
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_request_body_callback=kwargs.get("router_request_body_callback"),
+            router_request_path_callback=kwargs.get("router_request_path_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback")
         ):
             if chunk_count == 0:
@@ -260,7 +263,9 @@ class XiaomiProvider(BaseProvider):
                     error_data = json.loads(message.strip())
                     logger.warning(f"[Xiaomi._do_stream_chat] conv_id={conversation_id}, "
                                     f"error_code={error_data.get('code')}, msg={error_data.get('message', '')[:80]}")
-                    continue
+                    # 非 SSE JSON 错误帧应当作异常抛出，复用 _chat_with_retry 的账号级重试，
+                    # 而不是 continue 吞掉导致下游空响应或误判成功。
+                    self._raise_sse_error(error_data, conversation_id)
                 except json.JSONDecodeError:
                     pass
 
@@ -354,6 +359,7 @@ class XiaomiProvider(BaseProvider):
             response_headers_callback=kwargs.get("response_headers_callback"),
             router_request_headers_callback=kwargs.get("router_request_headers_callback"),
             router_request_body_callback=kwargs.get("router_request_body_callback"),
+            router_request_path_callback=kwargs.get("router_request_path_callback"),
             router_response_body_callback=kwargs.get("router_response_body_callback")
         ):
 
@@ -362,7 +368,9 @@ class XiaomiProvider(BaseProvider):
                 try:
                     error_data = json.loads(message.strip())
                     logger.warning(f"Xiaomi error response: code={error_data.get('code')}, msg={error_data.get('message', '')[:100]}")
-                    continue
+                    # 非流式 JSON 错误帧也应当作异常抛出，避免被 continue 吞掉
+                    # 后拼出一个空响应返回给客户端（误判成功）。
+                    self._raise_sse_error(error_data, conversation_id)
                 except json.JSONDecodeError:
                     pass
 

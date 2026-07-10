@@ -14,7 +14,6 @@
 - [Xiaomi 渠道](./xiaomi.md)
 - [EaiChat 渠道](./eaichat.md)
 - [Jiekou 渠道](./jiekou.md)
-- [Zenmux 渠道](./zenmux.md)
 - [Puter 渠道](./puter.md)
 - [Gemini 渠道](./gemini.md)
 - [Tabbit 渠道](./tabbit.md)

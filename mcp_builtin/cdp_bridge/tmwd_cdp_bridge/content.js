@@ -79,6 +79,62 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
   (document.body||document.documentElement).appendChild(d);
 })();
 
+// --- 网络监听顶部通栏横幅 ---
+(function(){
+  if (window.self !== window.top) return; // 仅顶层框架显示
+  const BANNER_ID = 'tmwd-net-capture-banner';
+
+  function ensureBannerStyle(){
+    if (document.getElementById(BANNER_ID + '-style')) return;
+    const s = document.createElement('style');
+    s.id = BANNER_ID + '-style';
+    s.textContent = `
+      #${BANNER_ID}{position:fixed;top:0;left:0;right:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;gap:10px;height:34px;padding:0 14px;background:linear-gradient(90deg,#b32020,#d13333);color:#fff;font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:.2px;box-shadow:0 2px 10px rgba(179,32,32,.35);transform:translateY(-100%);transition:transform .2s ease;}
+      #${BANNER_ID}.is-visible{transform:translateY(0);}
+      #${BANNER_ID} .tmwd-net-dot{width:9px;height:9px;border-radius:50%;background:#fff;box-shadow:0 0 0 0 rgba(255,255,255,.7);animation:tmwd-net-pulse 1.4s infinite;flex:0 0 auto;}
+      @keyframes tmwd-net-pulse{0%{box-shadow:0 0 0 0 rgba(255,255,255,.6);}70%{box-shadow:0 0 0 7px rgba(255,255,255,0);}100%{box-shadow:0 0 0 0 rgba(255,255,255,0);}}
+      #${BANNER_ID} .tmwd-net-count{font-variant-numeric:tabular-nums;opacity:.92;font-weight:500;}
+      #${BANNER_ID} .tmwd-net-stop{margin-left:6px;height:22px;padding:0 12px;border:1px solid rgba(255,255,255,.55);border-radius:999px;background:rgba(255,255,255,.14);color:#fff;font:600 12px/1 inherit;cursor:pointer;transition:background .15s ease,border-color .15s ease;}
+      #${BANNER_ID} .tmwd-net-stop:hover{background:rgba(255,255,255,.26);border-color:#fff;}
+    `;
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  function showBanner(count){
+    ensureBannerStyle();
+    let b = document.getElementById(BANNER_ID);
+    if (!b){
+      b = document.createElement('div');
+      b.id = BANNER_ID;
+      b.setAttribute('role', 'status');
+      b.innerHTML = '<span class="tmwd-net-dot"></span>'
+        + '<span class="tmwd-net-label">正在监听网络请求</span>'
+        + '<span class="tmwd-net-count"></span>'
+        + '<button type="button" class="tmwd-net-stop">停止监听</button>';
+      (document.body || document.documentElement).appendChild(b);
+      b.querySelector('.tmwd-net-stop').addEventListener('click', () => {
+        b.querySelector('.tmwd-net-stop').textContent = '停止中…';
+        chrome.runtime.sendMessage({ cmd: 'net_stop' }).catch(() => {});
+      });
+    }
+    b.querySelector('.tmwd-net-count').textContent = '· 已捕获 ' + (count || 0) + ' 条';
+    requestAnimationFrame(() => b.classList.add('is-visible'));
+  }
+
+  function hideBanner(){
+    const b = document.getElementById(BANNER_ID);
+    if (!b) return;
+    b.classList.remove('is-visible');
+    setTimeout(() => b.remove(), 220);
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.cmd !== 'network_capture_banner') return;
+    if (msg.action === 'hide') hideBanner();
+    else showBanner(msg.count); // 'show' | 'update'
+  });
+})();
+
 new MutationObserver(muts => {
   for (const m of muts) for (const n of m.addedNodes) {
     if (n.id === TID || (n.querySelector && n.querySelector('#' + TID))) {

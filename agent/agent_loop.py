@@ -10,15 +10,26 @@ Enhanced with GenericAgent-aligned mechanisms:
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+import aiohttp
 from loguru import logger
 
 from agent.context_manager import compress_history, trim_messages
 from agent.hooks import hooks
+
+_NETWORK_EXC = (aiohttp.ClientError, asyncio.TimeoutError)
+_RETRY_BACKOFF_BASE_MS = 1000
+_RETRY_BACKOFF_CAP_MS = 8000
+
+
+def _backoff_delay_ms(attempt: int) -> int:
+    return min(_RETRY_BACKOFF_BASE_MS * (2 ** attempt), _RETRY_BACKOFF_CAP_MS)
 
 
 # 工具执行后若未显式给出 next_prompt，用此默认提示把工具结果喂回 LLM，
@@ -280,39 +291,121 @@ async def agent_runner_loop(
 
         # 先尝试流式；上游不支持 stream（报错或无 chunk）则 fallback 非流式，
         # 但事件格式保持统一：正文只走 content，done 只带 usage。
-        try:
-            async for chunk in client.stream_chat(messages=messages, tools=tools_schema):
-                streamed = True
-                if getattr(chunk, "content", ""):
-                    delta = chunk.content or ""
-                    content_parts.append(delta)
-                    if on_event:
-                        await on_event({"type": "content", "text": delta})
-                if getattr(chunk, "tool_calls", None):
-                    tool_calls = chunk.tool_calls or tool_calls
-                if getattr(chunk, "usage", None):
-                    usage = chunk.usage
-                if getattr(chunk, "finish_reason", None):
-                    finish_reason = chunk.finish_reason
-        except Exception as stream_err:
-            if content_parts or tool_calls:
-                # 已吐过部分内容才失败，不重试，直接抛给上层（避免重复回答）
-                raise
-            # 还没产出任何内容 → 退回非流式整段拉取
-            resp = await client.chat(messages=messages, tools=tools_schema)
-            _absorb_non_stream(resp)
-            did_fallback = True
-            if content_parts and on_event:
-                await on_event({"type": "content", "text": content_parts[-1]})
-            logger.debug(f"[agent_loop] stream fallback to non-stream: {stream_err}")
+        #
+        # 分层重试（与主系统 retry 体系完全独立）：
+        # - 网络异常（连接/超时/断流）已在 LLMBridge 内重试并发 retry 事件；
+        #   此处再收到网络异常即代表 bridge 已耗尽，直接抛。
+        # - 其他异常（HTTP 非 200、JSON 解析失败等）在此层重试：仅当本轮尚未
+        #   吐过任何 content/tool_call 时重试，否则直接抛（避免重复回答）。
+        client_max_retries = int(getattr(client, "max_retries", 0) or 0)
+        loop_max_retries = max(0, client_max_retries)
 
-        # 流式没报错但一个 chunk 都没解析出（上游把响应当整段 JSON 返回，非 SSE）→ 同样 fallback
-        if not did_fallback and not content_parts and not tool_calls:
-            resp = await client.chat(messages=messages, tools=tools_schema)
-            _absorb_non_stream(resp)
-            if content_parts and on_event:
-                await on_event({"type": "content", "text": content_parts[-1]})
-            logger.debug("[agent_loop] stream produced no output, fell back to non-stream")
+        async def _emit_loop_retry(attempt: int, reason: str, delay_ms: int) -> None:
+            if not on_event:
+                return
+            await on_event({
+                "type": "retry",
+                "attempt": attempt,
+                "max": loop_max_retries,
+                "reason": reason,
+                "scope": "stream",
+                "delay_ms": delay_ms,
+            })
+
+        def _supports_on_retry(method_name: str) -> bool:
+            """真 LLMBridge 的 stream_chat/chat 接受 on_retry；测试用假 client 不接受。
+            用签名探测，避免改动测试桩就能透传网络层重试事件。"""
+            method = getattr(client, method_name, None)
+            if method is None:
+                return False
+            try:
+                return "on_retry" in inspect.signature(method).parameters
+            except (ValueError, TypeError):
+                return False
+
+        stream_kwargs: dict[str, Any] = {}
+        if _supports_on_retry("stream_chat"):
+
+            async def _bridge_on_retry(info: dict) -> None:
+                if on_event:
+                    await on_event({"type": "retry", "scope": "network", **info})
+
+            stream_kwargs["on_retry"] = _bridge_on_retry
+        chat_kwargs: dict[str, Any] = {}
+        if _supports_on_retry("chat"):
+            chat_kwargs["on_retry"] = stream_kwargs.get("on_retry")
+
+        for attempt in range(loop_max_retries + 1):
+            content_parts.clear()
+            tool_calls[:] = []
+            usage = None
+            finish_reason = None
+            streamed = False
+            did_fallback = False
+
+            async def _retry_or_raise(err: Exception) -> bool:
+                """返回 True 表示已安排下一次重试；False 不会返回（直接 raise）。"""
+                if content_parts or tool_calls:
+                    raise err
+                if isinstance(err, _NETWORK_EXC):
+                    # 网络异常由 LLMBridge 负责重试；到这里说明已耗尽，本层不再 fallback/retry。
+                    raise err
+                if attempt >= loop_max_retries:
+                    raise err
+                delay_ms = _backoff_delay_ms(attempt)
+                await _emit_loop_retry(
+                    attempt + 1,
+                    f"{type(err).__name__}: {err}".strip(),
+                    delay_ms,
+                )
+                logger.debug(f"[agent_loop] retry {attempt + 1}/{loop_max_retries} after: {err}")
+                await asyncio.sleep(delay_ms / 1000)
+                return True
+
+            try:
+                async for chunk in client.stream_chat(messages=messages, tools=tools_schema, **stream_kwargs):
+                    streamed = True
+                    if getattr(chunk, "content", ""):
+                        delta = chunk.content or ""
+                        content_parts.append(delta)
+                        if on_event:
+                            await on_event({"type": "content", "text": delta})
+                    if getattr(chunk, "tool_calls", None):
+                        tool_calls = chunk.tool_calls or tool_calls
+                    if getattr(chunk, "usage", None):
+                        usage = chunk.usage
+                    if getattr(chunk, "finish_reason", None):
+                        finish_reason = chunk.finish_reason
+            except Exception as stream_err:
+                # 已吐过部分内容才失败 → 不重试，直接抛给上层（避免重复回答）。
+                # 网络异常也直接抛：它只归 LLMBridge 层处理。
+                if content_parts or tool_calls or isinstance(stream_err, _NETWORK_EXC):
+                    raise
+                # 还没产出任何内容 → 先退回非流式整段拉取（兼容不支持 stream 的上游）。
+                try:
+                    resp = await client.chat(messages=messages, tools=tools_schema, **chat_kwargs)
+                    _absorb_non_stream(resp)
+                    did_fallback = True
+                    if content_parts and on_event:
+                        await on_event({"type": "content", "text": content_parts[-1]})
+                    logger.debug(f"[agent_loop] stream fallback to non-stream: {stream_err}")
+                    break
+                except Exception as fallback_err:
+                    if await _retry_or_raise(fallback_err):
+                        continue
+            else:
+                # 流式没报错但一个 chunk 都没解析出（上游把响应当整段 JSON 返回，非 SSE）→ fallback 非流式。
+                if not did_fallback and not content_parts and not tool_calls:
+                    try:
+                        resp = await client.chat(messages=messages, tools=tools_schema, **chat_kwargs)
+                        _absorb_non_stream(resp)
+                        if content_parts and on_event:
+                            await on_event({"type": "content", "text": content_parts[-1]})
+                        logger.debug("[agent_loop] stream produced no output, fell back to non-stream")
+                    except Exception as fallback_err:
+                        if await _retry_or_raise(fallback_err):
+                            continue
+                break  # 本轮成功，跳出重试循环
 
         content = "".join(content_parts)
         _accumulate_usage(usage)

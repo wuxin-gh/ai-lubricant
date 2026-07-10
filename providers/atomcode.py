@@ -100,23 +100,6 @@ class AtomcodeProvider(CustomProvider):
         }
 
     def __init__(self, username: str, password: str = None, proxy: str = None, **kwargs):
-        # 兼容已保存的旧配置：早期 atomcode 渠道误配置为 Anthropic
-        # https://coding.atomgit.com/v1/messages。运行时强制迁移到
-        # atomcode CLI 实际使用的 OpenAI-compatible CodingPlan 网关。
-        legacy_base = str(kwargs.get("base_url") or "").rstrip("/")
-        legacy_chat_path = str(kwargs.get("chat_path") or "")
-        if kwargs.get("protocol") in (None, "anthropic"):
-            kwargs["protocol"] = "openai"
-        if not legacy_base or legacy_base == ATOMCODE_GATEWAY_BASE:
-            kwargs["base_url"] = ATOMCODE_LLM_BASE
-        if legacy_chat_path in ("", "/v1/messages", "v1/messages"):
-            kwargs["chat_path"] = "/chat/completions"
-        if str(kwargs.get("models_path") or "") in ("", "/v1/models", "v1/models"):
-            kwargs["models_path"] = ATOMCODE_MODELS_PATH
-        kwargs.setdefault("upstream_stream", True)
-        kwargs.setdefault("auto_update_models", True)
-        kwargs.setdefault("timeout", 600)
-        kwargs.setdefault("client_preset", "none")
         super().__init__(username, password, proxy, **kwargs)
 
         self.platform_base = kwargs.get("platform_base") or ATOMCODE_PLATFORM_BASE

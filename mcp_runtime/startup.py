@@ -26,10 +26,15 @@ async def restore_active_plugins() -> None:
         env = await mcp_plugin_store.get_service_env(service["id"])
         if not env:
             env = dict(service.get("env_template") or {})
+        auth = await mcp_plugin_store.get_service_auth(service["id"])
 
         if is_builtin:
             try:
-                plugin = await registry.activate_builtin(name, env=env)
+                plugin = await registry.activate_builtin(
+                    name, env=env,
+                    auth_enabled=auth["auth_enabled"],
+                    allowed_tokens=auth["allowed_tokens"],
+                )
                 tools_cache = [
                     {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
                     for t in plugin.tools
@@ -54,7 +59,11 @@ async def restore_active_plugins() -> None:
             continue
         code = version.get("code") or ""
         try:
-            plugin = await registry.activate_custom(name, code, env=env)
+            plugin = await registry.activate_custom(
+                name, code, env=env,
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
             tools_cache = [
                 {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
                 for t in plugin.tools

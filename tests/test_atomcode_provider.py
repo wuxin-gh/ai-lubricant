@@ -67,13 +67,15 @@ def test_atomcode_provider_init_defaults():
 
 
 def test_admin_builtin_provider_metadata_for_atomcode():
+    # atomcode 已从「快捷添加」下拉的内置渠道列表(_BUILTIN_PROVIDER_TYPES)中隐藏，
+    # 但渠道类与默认配置仍保留，已创建的 atomcode 渠道仍可服务/编辑。
     types = admin._BUILTIN_PROVIDER_TYPES
-    assert "atomcode" in types
-    assert types["atomcode"]["remark"] == "Atomcode (AtomGit)"
+    assert "atomcode" not in types
 
     cfg = admin._builtin_provider_default_config("atomcode")
-    assert cfg["protocol"] == "anthropic"
-    assert cfg["base_url"] == "https://coding.atomgit.com"
+    assert cfg["base_url"] == "https://llm-api.atomgit.com/v1"
+    assert cfg["chat_protocols"][0]["protocol"] == "openai"
+    assert cfg["chat_protocols"][0]["path"] == "/chat/completions"
 
     cls = admin._get_provider_class("atomcode")
     assert cls is AtomcodeProvider

@@ -133,7 +133,6 @@ flowchart LR
 | `xiaomi` | `XiaomiProvider` | `https://aistudio.xiaomimimo.com` | Cookie 认证、模型最大 Token 映射、会话生命周期。 |
 | `eaichat` | `EaiChatProvider` | 天翼 EAI Chat | 多阶段登录、ticket 授权、签名请求、上传、租户信息、会话删除。 |
 | `jiekou` | `JiekouProvider` | `https://jiekou.ai` | Token 认证、消息转换、工具转换、流式/非流式聊天。 |
-| `zenmux` | `ZenmuxProvider` | `https://zenmux.ai/api` | Token/Cookie/Header 认证、别名、白名单、上游 provider 过滤、图片生成。 |
 | `puter` | `PuterProvider` | `https://api.puter.com` | Token 认证、聊天、联网搜索能力判断、图片/视频/TTS 辅助方法。 |
 | `gemini` | `GeminiProvider` | `gemini_webapi` | Cookie 驱动的 Gemini Web 客户端、模型列表、提示词构造、会话清理。 |
 | `tabbit` | `TabbitProvider` | `https://web.tabbit-ai.com` | OAuth 类凭据、Token 持久化、模型别名、聊天会话创建。 |
@@ -354,7 +353,6 @@ Redis 用途：
 |   |-- xiaomi.py
 |   |-- eaichat.py
 |   |-- jiekou.py
-|   |-- zenmux.py
 |   |-- puter.py
 |   |-- gemini.py
 |   `-- tabbit.py

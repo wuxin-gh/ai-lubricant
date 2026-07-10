@@ -1,105 +1,295 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
-import { Alert, Button, Card, Col, DatePicker, Row, Segmented, Select, Space, Spin, Statistic, Tabs, Typography } from 'antd'
-import dayjs, { type Dayjs } from 'dayjs'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { ReactNode } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  DatePicker,
+  Popover,
+  Progress,
+  Row,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Table,
+  Tooltip,
+  Typography,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import type { Dayjs } from 'dayjs'
+import dayjs from 'dayjs'
+import {
+  FieldTimeOutlined,
+  ReloadOutlined,
+  BarChartOutlined,
+  LineChartOutlined,
+  ThunderboltFilled,
+  DatabaseFilled,
+  StarFilled,
+  CloudUploadOutlined,
+  CloudDownloadOutlined,
+  PercentageOutlined,
+  CheckOutlined,
+  CloseOutlined,
+  BulbOutlined,
+} from '@ant-design/icons'
 import { AdminPage } from '../shared/AdminPage'
 import { getDashboardStats } from '../../api/dashboard'
 import { getProviders } from '../../api/providers'
 import { getApiKeys } from '../../api/apiKeys'
-import type { ApiKey, DashboardStats, ProviderSummary } from '../../types/admin'
+import type { ApiKey, DashboardRankingItem, DashboardStats, ProviderSummary } from '../../types/admin'
 import { UsageChart } from '../shared/UsageCharts'
 import {
   type ChartType,
-  type Grain,
-  type RangeFilters,
   datetimeToUnix,
-  formatCount,
+  formatDuration,
+  formatPercent,
+  formatTokenWithUnit,
+  formatTokenScaled,
+  type TimeUnit,
+  autoGrain,
+  presetToRange,
+  rangeLabel,
   toDateTimeLocal,
 } from '../shared/chartUtils'
 
-interface QueryFilters extends RangeFilters {
+interface QueryFilters {
+  start: string
+  end: string
+  grain: 'hour' | 'day' | 'week'
   provider: string
+  apiKey: string
   model: string
 }
 
+const PRESET_KEYS = ['today', '1d', '7d', '14d', '30d', '90d'] as const
+type PresetKey = (typeof PRESET_KEYS)[number] | 'custom'
+
 function defaultFilters(): QueryFilters {
-  const end = new Date()
-  const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
-  return {
-    start: toDateTimeLocal(start),
-    end: toDateTimeLocal(end),
-    grain: 'hour',
-    provider: '',
-    model: '',
+  const { start, end } = presetToRange('today')
+  return { start, end, grain: autoGrain(start, end), provider: '', apiKey: '', model: '' }
+}
+
+function getSelectedPreset(start: string, end: string): PresetKey {
+  for (const key of PRESET_KEYS) {
+    const preset = presetToRange(key)
+    if (preset.start === start && preset.end === end) return key
   }
+  return 'custom'
 }
 
-function emptySeries(stats: DashboardStats | null | undefined) {
-  return stats?.series ?? {}
-}
-
-function ChartTypeSwitch({ value, onChange }: { value: ChartType; onChange: (value: ChartType) => void }) {
+function MetricValue({ children }: { children: ReactNode }) {
   return (
-    <Segmented
-      size="small"
-      value={value}
-      onChange={(v) => onChange(v as ChartType)}
-      options={[
-        { label: '柱状图', value: 'bar' },
-        { label: '折线图', value: 'line' },
-      ]}
-    />
+    <div style={{ width: '100%', flex: 1, minHeight: 20, display: 'flex', alignItems: 'center', lineHeight: 1.1, fontSize: 18, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+      {children}
+    </div>
   )
 }
 
-function MetricGrid({ stats, filters, scope, chartType }: { stats: DashboardStats | null; filters: RangeFilters; scope: 'summary' | 'provider' | 'api_key'; chartType: ChartType }) {
-  const series = emptySeries(stats)
+function MetricTile({
+  icon,
+  iconColor,
+  label,
+  value,
+  extra,
+  inlineValue,
+  valueGap,
+  labelGap,
+  valueColor,
+}: {
+  icon: ReactNode
+  iconColor: string
+  label: ReactNode
+  value: ReactNode
+  extra?: ReactNode
+  inlineValue?: boolean
+  valueGap?: number
+  labelGap?: number
+  valueColor?: string
+}) {
   return (
-    <Row gutter={[12, 12]}>
-      <Col xs={24} xl={12}>
-        <UsageChart title="区间 Token 消耗" metric="token" scope={scope} series={series} filters={filters} chartType={chartType} />
-      </Col>
-      <Col xs={24} xl={12}>
-        <UsageChart title="区间请求次数" metric="calls" scope={scope} series={series} filters={filters} chartType={chartType} />
-      </Col>
-      <Col xs={24} xl={12}>
-        <UsageChart title="区间模型消耗" metric="modelToken" scope={scope} series={series} filters={filters} chartType={chartType} />
-      </Col>
-      <Col xs={24} xl={12}>
-        <UsageChart title="区间成功 / 失败" metric="successFail" scope={scope} series={series} filters={filters} chartType={chartType} />
-      </Col>
-      <Col xs={24}>
-        <UsageChart title="区间响应耗时" metric="duration" scope={scope} series={series} filters={filters} chartType={chartType} />
-      </Col>
-    </Row>
+    <Card size="small" styles={{ body: { padding: '8px 12px', minHeight: 64 } }} style={{ height: '100%' }}>
+      <Space direction="vertical" size={2} style={{ width: '100%', height: '100%' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, lineHeight: 1 }}>
+          <Space size={labelGap ?? 4} align="center" style={{ lineHeight: 1 }}>
+            <span style={{ color: iconColor, display: 'inline-flex', alignItems: 'center' }}>{icon}</span>
+            <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1 }}>{label}</Typography.Text>
+          </Space>
+          {inlineValue ? (
+            <span style={{ fontSize: 16, fontWeight: 600, lineHeight: 1, whiteSpace: 'nowrap', color: valueColor }}>{value}</span>
+          ) : null}
+        </div>
+        {inlineValue ? null : <div style={{ marginTop: valueGap ?? 0, width: '100%', flex: 1, display: 'flex' }}><MetricValue><span style={{ color: valueColor }}>{value}</span></MetricValue></div>}
+        {extra ? <div style={{ minHeight: 12 }}>{extra}</div> : null}
+      </Space>
+    </Card>
+  )
+}
+
+type RankingMetric = 'tokens' | 'requests' | 'success_rate' | 'failure_rate' | 'avg_duration_ms' | 'cache_hit_rate'
+
+type RankingRow = DashboardRankingItem & { displayName: string }
+
+function RankingTable({
+  title,
+  rows,
+  metric,
+  timeUnit,
+  nameOf,
+  compact,
+}: {
+  title: string
+  rows?: DashboardRankingItem[]
+  metric: RankingMetric
+  timeUnit: TimeUnit
+  nameOf?: (name: string) => string
+  compact?: boolean
+}) {
+  const data: RankingRow[] = (rows ?? []).map((row) => ({ ...row, displayName: nameOf ? nameOf(row.name) : row.name }))
+  const valueOf = (row: DashboardRankingItem) => {
+    if (metric === 'tokens') return formatTokenScaled(row.tokens ?? 0, timeUnit)
+    if (metric === 'requests') return Number(row.requests ?? 0).toLocaleString('zh-CN')
+    if (metric === 'success_rate') return formatPercent(row.success_rate ?? 0)
+    if (metric === 'failure_rate') return formatPercent(row.failure_rate ?? 0)
+    if (metric === 'avg_duration_ms') return formatDuration(row.avg_duration_ms ?? 0)
+    return formatPercent(row.cache_hit_rate ?? 0)
+  }
+  // 成功率/失败率/响应时间/缓存命中率：数值本身就是占比或派生指标，不再额外显示"占比"列。
+  const showShare = metric === 'tokens' || metric === 'requests'
+  const shareOf = (row: DashboardRankingItem) => metric === 'requests' ? row.request_share ?? 0 : row.token_share ?? 0
+
+  const columns: ColumnsType<RankingRow> = [
+    { title: '#', width: 42, render: (_v, _r, index) => index + 1 },
+    { title: '名称', dataIndex: 'displayName', ellipsis: true, render: (v) => v },
+    { title: '数值', width: 110, align: 'right' as const, render: (_v, row) => valueOf(row) },
+  ]
+  if (showShare) {
+    columns.push({
+      title: '占比',
+      width: 120,
+      render: (_v, row) => {
+        const share = shareOf(row)
+        return (
+          <Space direction="vertical" size={0} style={{ width: '100%' }}>
+            <Typography.Text style={{ fontSize: 12 }}>{formatPercent(share)}</Typography.Text>
+            <Progress percent={share * 100} size="small" showInfo={false} />
+          </Space>
+        )
+      },
+    })
+  }
+
+  return (
+    <Card size="small" title={title} styles={{ body: { padding: compact ? 8 : 12 } }}>
+      <Table<RankingRow>
+        size="small"
+        rowKey={(row) => row.name}
+        dataSource={data}
+        pagination={false}
+        columns={columns}
+      />
+    </Card>
+  )
+}
+
+const RANK_MEDAL_COLORS = ['#f59e0b', '#94a3b8', '#d97706']
+
+function MiniRanking({
+  title,
+  icon,
+  iconColor,
+  rows,
+  metric,
+  timeUnit,
+  nameOf,
+}: {
+  title: string
+  icon?: ReactNode
+  iconColor?: string
+  rows?: DashboardRankingItem[]
+  metric: RankingMetric
+  timeUnit: TimeUnit
+  nameOf?: (name: string) => string
+}) {
+  const data = (rows ?? []).slice(0, 3)
+  const valueOf = (row: DashboardRankingItem) => {
+    if (metric === 'tokens') return formatTokenScaled(row.tokens ?? 0, timeUnit)
+    if (metric === 'requests') return Number(row.requests ?? 0).toLocaleString('zh-CN')
+    if (metric === 'success_rate') return formatPercent(row.success_rate ?? 0)
+    if (metric === 'failure_rate') return formatPercent(row.failure_rate ?? 0)
+    if (metric === 'avg_duration_ms') return formatDuration(row.avg_duration_ms ?? 0)
+    return formatPercent(row.cache_hit_rate ?? 0)
+  }
+  // 仅使用量/请求次数榜显示占比；其它派生指标本身即占比，不再叠加。
+  const showShare = metric === 'tokens' || metric === 'requests'
+  const shareOf = (row: DashboardRankingItem) => metric === 'requests' ? row.request_share ?? 0 : row.token_share ?? 0
+  const cardTitle = icon ? (
+    <Space size={6} align="center">
+      <span style={{ color: iconColor, display: 'inline-flex', alignItems: 'center' }}>{icon}</span>
+      <span>{title}</span>
+    </Space>
+  ) : title
+  return (
+    <Card size="small" title={cardTitle} styles={{ body: { padding: '8px 12px' } }}>
+      {data.length === 0 ? (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>暂无数据</Typography.Text>
+      ) : (
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          {data.map((row, index) => (
+            <div key={row.name} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
+              <Space size={6} align="center" style={{ overflow: 'hidden' }}>
+                <Typography.Text style={{ flex: '0 0 auto', fontWeight: 700, color: RANK_MEDAL_COLORS[index] ?? '#94a3b8' }}>{index + 1}</Typography.Text>
+                <Typography.Text ellipsis style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{nameOf ? nameOf(row.name) : row.name}</Typography.Text>
+              </Space>
+              <Space size={8} align="center" style={{ flex: '0 0 auto' }}>
+                <Typography.Text style={{ fontWeight: 600, color: iconColor ?? '#0ea5e9' }}>{valueOf(row)}</Typography.Text>
+                {showShare ? (
+                  <Typography.Text style={{ fontSize: 12, minWidth: 44, textAlign: 'right', color: '#10b981' }}>{formatPercent(shareOf(row))}</Typography.Text>
+                ) : null}
+              </Space>
+            </div>
+          ))}
+        </Space>
+      )}
+    </Card>
   )
 }
 
 export function DataDashboard() {
   const initialFilters = useMemo(() => defaultFilters(), [])
-  const [draftFilters, setDraftFilters] = useState<QueryFilters>(initialFilters)
   const [queryFilters, setQueryFilters] = useState<QueryFilters>(initialFilters)
+  const [providerDraft, setProviderDraft] = useState('')
+  const [apiKeyDraft, setApiKeyDraft] = useState('')
+  const [modelDraft, setModelDraft] = useState('')
+  const [tempStart, setTempStart] = useState(initialFilters.start)
+  const [tempEnd, setTempEnd] = useState(initialFilters.end)
+  const [tempPreset, setTempPreset] = useState<PresetKey>('today')
+  const [stats, setStats] = useState<DashboardStats | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
   const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
-  const [loading, setLoading] = useState(true)
   const [providerLoading, setProviderLoading] = useState(true)
   const [apiKeyLoading, setApiKeyLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [stats, setStats] = useState<DashboardStats | null>(null)
-  const [providerStats, setProviderStats] = useState<DashboardStats | null>(null)
-  const [apiKeyStats, setApiKeyStats] = useState<DashboardStats | null>(null)
-  const [providerStatsLoading, setProviderStatsLoading] = useState(false)
-  const [apiKeyStatsLoading, setApiKeyStatsLoading] = useState(false)
-  const [selectedProvider, setSelectedProvider] = useState('')
-  const [selectedApiKey, setSelectedApiKey] = useState('')
-  const [summaryChartType, setSummaryChartType] = useState<ChartType>('bar')
-  const [providerChartType, setProviderChartType] = useState<ChartType>('bar')
-  const [apiKeyChartType, setApiKeyChartType] = useState<ChartType>('bar')
+  const [chartType, setChartType] = useState<ChartType>('line')
+  const [timeUnit, setTimeUnit] = useState<TimeUnit>('auto')
+  const [timePopoverOpen, setTimePopoverOpen] = useState(false)
+  const [datePanelOpen, setDatePanelOpen] = useState(false)
 
-  const rangeFilters: RangeFilters = useMemo(() => ({
+  const providerOptions = useMemo(() => providers.map((p) => ({ value: p.name, label: p.remark || p.name })).filter((item) => item.value).sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN')), [providers])
+  const apiKeyOptions = useMemo(() => apiKeys.map((k) => ({ value: k.name, label: k.name })).filter((item) => item.value).sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN')), [apiKeys])
+  const modelOptions = useMemo(() => {
+    const sourceProviders = providerDraft ? providers.filter((p) => p.name === providerDraft) : providers
+    return [...new Set(sourceProviders.flatMap((p) => p.models ?? []))].filter(Boolean).sort()
+  }, [providerDraft, providers])
+
+  const rangeFilters = useMemo(() => ({
     start: queryFilters.start,
     end: queryFilters.end,
     grain: queryFilters.grain,
-  }), [queryFilters.start, queryFilters.end, queryFilters.grain])
+  }), [queryFilters])
 
   const fetchStats = useCallback(async () => {
     setLoading(true)
@@ -110,6 +300,8 @@ export function DataDashboard() {
         end: datetimeToUnix(queryFilters.end),
         grain: queryFilters.grain,
         section: 'all',
+        provider: queryFilters.provider,
+        api_key: queryFilters.apiKey,
         model: queryFilters.model,
       })
       setStats(data)
@@ -120,55 +312,7 @@ export function DataDashboard() {
     }
   }, [queryFilters])
 
-  const fetchProviderStats = useCallback(async () => {
-    if (!selectedProvider) {
-      setProviderStats(null)
-      return
-    }
-    setProviderStatsLoading(true)
-    try {
-      const data = await getDashboardStats({
-        start: datetimeToUnix(queryFilters.start),
-        end: datetimeToUnix(queryFilters.end),
-        grain: queryFilters.grain,
-        section: 'all',
-        provider: selectedProvider,
-        model: queryFilters.model,
-      })
-      setProviderStats(data)
-    } catch {
-      setProviderStats(null)
-    } finally {
-      setProviderStatsLoading(false)
-    }
-  }, [queryFilters, selectedProvider])
-
-  const fetchApiKeyStats = useCallback(async () => {
-    if (!selectedApiKey) {
-      setApiKeyStats(null)
-      return
-    }
-    setApiKeyStatsLoading(true)
-    try {
-      const data = await getDashboardStats({
-        start: datetimeToUnix(queryFilters.start),
-        end: datetimeToUnix(queryFilters.end),
-        grain: queryFilters.grain,
-        section: 'all',
-        api_key: selectedApiKey,
-        model: queryFilters.model,
-      })
-      setApiKeyStats(data)
-    } catch {
-      setApiKeyStats(null)
-    } finally {
-      setApiKeyStatsLoading(false)
-    }
-  }, [queryFilters, selectedApiKey])
-
   useEffect(() => { void fetchStats() }, [fetchStats])
-  useEffect(() => { void fetchProviderStats() }, [fetchProviderStats])
-  useEffect(() => { void fetchApiKeyStats() }, [fetchApiKeyStats])
 
   useEffect(() => {
     let cancelled = false
@@ -195,171 +339,359 @@ export function DataDashboard() {
     return () => { cancelled = true }
   }, [])
 
-  const providerOptions = useMemo(() => providers.map((provider) => provider.name).filter(Boolean).sort(), [providers])
-  const apiKeyOptions = useMemo(() => apiKeys.map((key) => key.name).filter(Boolean).sort(), [apiKeys])
-  const modelOptions = useMemo(() => {
-    const sourceProviders = draftFilters.provider
-      ? providers.filter((provider) => provider.name === draftFilters.provider)
-      : providers
-    return [...new Set(sourceProviders.flatMap((provider) => provider.models ?? []))].filter(Boolean).sort()
-  }, [draftFilters.provider, providers])
-
   const summary = stats?.summary
+  const totalTokens = summary?.total_tokens ?? 0
+  const requests = summary?.requests ?? 0
+  const inputTokens = summary?.prompt_tokens ?? 0
+  const outputTokens = summary?.completion_tokens ?? 0
+  const cacheRead = summary?.cached_tokens ?? 0
+  const cacheWrite = summary?.cache_creation_tokens ?? 0
+  const reasoningTokens = summary?.reasoning_tokens ?? 0
+  const reasoningRate = summary?.reasoning_request_rate ?? 0
+  const rankings = stats?.rankings
+  const hasProviderFilter = Boolean(queryFilters.provider)
+  const hasModelFilter = Boolean(queryFilters.model)
+  const showRankings = !(hasProviderFilter && hasModelFilter)
+  const showModelRankings = showRankings && !hasModelFilter
+  const showProviderRankings = showRankings && !hasProviderFilter
+  const providerRemarkByName = useMemo(() => Object.fromEntries(providers.map((p) => [p.name, p.remark || p.name])), [providers])
+  const modelLabel = useCallback((name: string) => name, [])
+  const providerLabel = useCallback((name: string) => providerRemarkByName[name] || name, [providerRemarkByName])
+  const hitRate = inputTokens > 0 ? cacheRead / inputTokens : 0
 
-  const updateDraft = (patch: Partial<QueryFilters>) => {
-    setDraftFilters((current) => ({ ...current, ...patch }))
-  }
-
-  const handleProviderChange = (provider: string) => {
-    const nextProvider = provider
-    const models = nextProvider
-      ? providers.find((item) => item.name === nextProvider)?.models ?? []
-      : providers.flatMap((item) => item.models ?? [])
-    updateDraft({
-      provider: nextProvider,
-      model: models.includes(draftFilters.model) ? draftFilters.model : '',
+  const updateProvider = useCallback((v: string | undefined) => {
+    const provider = v ?? ''
+    setProviderDraft(provider)
+    setQueryFilters((cur) => {
+      if (provider) {
+        const keepModels = providers.find((p) => p.name === provider)?.models ?? []
+        const model = cur.model && !keepModels.includes(cur.model) ? '' : cur.model
+        setModelDraft(model)
+        return { ...cur, provider, model }
+      }
+      return { ...cur, provider }
     })
-    setSelectedProvider(nextProvider)
-  }
+  }, [providers])
 
-  const applyFilters = () => {
-    setQueryFilters(draftFilters)
-    if (draftFilters.provider) setSelectedProvider(draftFilters.provider)
-  }
+  const updateApiKey = useCallback((v: string | undefined) => {
+    setApiKeyDraft(v ?? '')
+    setQueryFilters((cur) => ({ ...cur, apiKey: v ?? '' }))
+  }, [])
 
-  const filterBar = (
-    <Card size="small" title="筛选" extra={<Typography.Text type="secondary">按时间、颗粒、渠道和模型查询数据</Typography.Text>}>
-      <Row gutter={[12, 12]} align="bottom">
-        <Col xs={24} sm={12} lg={5}>
-          <div style={{ marginBottom: 6 }}><Typography.Text type="secondary" style={{ fontSize: 12 }}>开始时间</Typography.Text></div>
-          <DatePicker showTime value={draftFilters.start ? dayjs(draftFilters.start) : null} onChange={(d: Dayjs | null) => updateDraft({ start: d ? d.format('YYYY-MM-DDTHH:mm') : '' })} style={{ width: '100%' }} />
-        </Col>
-        <Col xs={24} sm={12} lg={5}>
-          <div style={{ marginBottom: 6 }}><Typography.Text type="secondary" style={{ fontSize: 12 }}>结束时间</Typography.Text></div>
-          <DatePicker showTime value={draftFilters.end ? dayjs(draftFilters.end) : null} onChange={(d: Dayjs | null) => updateDraft({ end: d ? d.format('YYYY-MM-DDTHH:mm') : '' })} style={{ width: '100%' }} />
-        </Col>
-        <Col xs={24} sm={12} lg={3}>
-          <div style={{ marginBottom: 6 }}><Typography.Text type="secondary" style={{ fontSize: 12 }}>时间颗粒</Typography.Text></div>
-          <Select value={draftFilters.grain} onChange={(v: Grain) => updateDraft({ grain: v })} style={{ width: '100%' }} options={[{ value: 'hour', label: '小时' }, { value: 'day', label: '天' }, { value: 'week', label: '周' }]} />
-        </Col>
-        <Col xs={24} sm={12} lg={4}>
-          <div style={{ marginBottom: 6 }}><Typography.Text type="secondary" style={{ fontSize: 12 }}>渠道</Typography.Text></div>
-          <Select value={draftFilters.provider || undefined} onChange={(v) => handleProviderChange(v ?? '')} disabled={providerLoading} style={{ width: '100%' }} allowClear placeholder="全部" options={providerOptions.map((provider) => ({ value: provider, label: provider }))} />
-        </Col>
-        <Col xs={24} sm={12} lg={5}>
-          <div style={{ marginBottom: 6 }}><Typography.Text type="secondary" style={{ fontSize: 12 }}>模型</Typography.Text></div>
-          <Select value={draftFilters.model || undefined} onChange={(v) => updateDraft({ model: v ?? '' })} disabled={providerLoading} style={{ width: '100%' }} allowClear placeholder="全部" showSearch options={modelOptions.map((model) => ({ value: model, label: model }))} />
-        </Col>
-        <Col xs={24} sm={12} lg={2}>
-          <Button type="primary" loading={loading} onClick={applyFilters} block>查询</Button>
+  const updateModel = useCallback((v: string | undefined) => {
+    setModelDraft(v ?? '')
+    setQueryFilters((cur) => ({ ...cur, model: v ?? '' }))
+  }, [])
+
+  const refresh = useCallback(() => {
+    setQueryFilters((cur) => ({ ...cur }))
+  }, [])
+
+  const openTimePopover = useCallback(() => {
+    setTempStart(queryFilters.start)
+    setTempEnd(queryFilters.end)
+    setTempPreset(getSelectedPreset(queryFilters.start, queryFilters.end))
+    setDatePanelOpen(false)
+    setTimePopoverOpen(true)
+  }, [queryFilters])
+
+  const applyTime = useCallback(() => {
+    const grain = autoGrain(tempStart, tempEnd)
+    setQueryFilters((cur) => ({ ...cur, start: tempStart, end: tempEnd, grain }))
+    setTimePopoverOpen(false)
+  }, [tempEnd, tempStart])
+
+  const currentTimeLabel = useMemo(() => {
+    const preset = getSelectedPreset(queryFilters.start, queryFilters.end)
+    return rangeLabel(queryFilters.start, queryFilters.end, preset)
+  }, [queryFilters.end, queryFilters.start])
+
+  const timePopoverContent = useMemo(() => (
+    <Space direction="vertical" size={12} style={{ width: 380 }}>
+      <Segmented
+        block
+        value={(tempPreset as string) === 'custom' ? '自定义' : tempPreset}
+        onChange={(value) => {
+          const raw = String(value)
+          if (raw === '自定义') return
+          const preset = raw as PresetKey
+          if (preset === 'custom') return
+          const { start, end } = presetToRange(preset)
+          setTempStart(start)
+          setTempEnd(end)
+          setTempPreset(preset)
+        }}
+        options={[
+          { label: '当天', value: 'today' },
+          { label: '1d', value: '1d' },
+          { label: '7d', value: '7d' },
+          { label: '14d', value: '14d' },
+          { label: '30d', value: '30d' },
+          { label: '90d', value: '90d' },
+        ]}
+      />
+      <Row gutter={12} align="stretch">
+        <Col span={12}>
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>开始时间</Typography.Text>
+              <DatePicker
+                showTime
+                value={tempStart ? dayjs(tempStart) : null}
+                onChange={(d: Dayjs | null) => {
+                  if (!d) return
+                  const nextStart = toDateTimeLocal(d.toDate())
+                  setTempStart(nextStart)
+                  setTempPreset(getSelectedPreset(nextStart, tempEnd))
+                }}
+                style={{ width: '100%' }}
+              />
+            </div>
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>结束时间</Typography.Text>
+              <DatePicker
+                showTime
+                value={tempEnd ? dayjs(tempEnd) : null}
+                onChange={(d: Dayjs | null) => {
+                  if (!d) return
+                  const nextEnd = toDateTimeLocal(d.toDate())
+                  setTempEnd(nextEnd)
+                  setTempPreset(getSelectedPreset(tempStart, nextEnd))
+                }}
+                style={{ width: '100%' }}
+              />
+            </div>
+          </Space>
         </Col>
       </Row>
-    </Card>
-  )
+      <Space style={{ justifyContent: 'flex-end', width: '100%' }}>
+        <Button icon={<CloseOutlined />} onClick={() => setTimePopoverOpen(false)}>取消</Button>
+        <Button type="primary" icon={<CheckOutlined />} onClick={applyTime}>确认</Button>
+      </Space>
+    </Space>
+  ), [applyTime, datePanelOpen, tempEnd, tempStart, tempPreset])
 
   if (loading && !stats) {
     return (
-      <AdminPage title="数据仪表盘" description="按汇总、渠道和 API Key 分层查看运行数据">
-        {filterBar}
-        <Card size="small" title="加载中" extra={<Typography.Text type="secondary">正在获取数据...</Typography.Text>}>
-          <div style={{ padding: '40px', textAlign: 'center' }}><Spin /></div>
-        </Card>
+      <AdminPage>
+        <div style={{ padding: 40, textAlign: 'center' }}><Spin /></div>
       </AdminPage>
     )
   }
 
   if (error) {
     return (
-      <AdminPage title="数据仪表盘" description="按汇总、渠道和 API Key 分层查看运行数据">
-        {filterBar}
-        <Alert type="error" showIcon message="加载失败" description={error} action={<Button size="small" onClick={() => void fetchStats()}>重试</Button>} />
+      <AdminPage>
+        <Alert type="error" showIcon message="加载失败" description={error} action={<Button size="small" onClick={fetchStats}>重试</Button>} />
       </AdminPage>
     )
   }
 
   return (
-    <AdminPage title="数据仪表盘" description="按汇总、渠道和 API Key 分层查看运行数据">
-      {filterBar}
+    <AdminPage>
+      {/* 第一排：使用统计标题 + 说明；渠道 / 图表类型 / 单位 / 时间 / 刷新在同一列 */}
+      <Card size="small" styles={{ body: { padding: 16, minHeight: 116 } }}>
+        <Row gutter={[16, 12]} align="middle" wrap={false}>
+          <Col flex="auto">
+            <Space direction="vertical" size={2}>
+              <Typography.Title level={4} style={{ margin: 0 }}>使用统计</Typography.Title>
+              <Typography.Text type="secondary" style={{ fontSize: 13 }}>查看 AI 模型的使用情况和成本统计</Typography.Text>
+            </Space>
+          </Col>
+          <Col>
+            <Card size="small" styles={{ body: { padding: 8, height: '100%' } }} style={{ height: '100%' }}>
+              <Space size={6}>
+                <Select
+                  value={providerDraft || undefined}
+                  onChange={updateProvider}
+                  disabled={providerLoading}
+                  allowClear
+                  placeholder="全部渠道"
+                  style={{ width: 150 }}
+                  options={providerOptions.map((p) => ({ value: p.value, label: p.label }))}
+                />
+                <Select
+                  value={apiKeyDraft || undefined}
+                  onChange={updateApiKey}
+                  disabled={apiKeyLoading}
+                  allowClear
+                  placeholder="全部 API Key"
+                  style={{ width: 170 }}
+                  options={apiKeyOptions.map((k) => ({ value: k.value, label: k.label }))}
+                />
+                <Select
+                  value={modelDraft || undefined}
+                  onChange={updateModel}
+                  allowClear
+                  placeholder="全部模型"
+                  style={{ width: 150 }}
+                  options={modelOptions.map((m) => ({ value: m, label: m }))}
+                />
+              </Space>
+            </Card>
+          </Col>
+          <Col>
+            <Card size="small" styles={{ body: { padding: 6, height: '100%' } }} style={{ height: '100%' }}>
+              <Segmented
+                value={chartType}
+                onChange={(v) => setChartType(v as ChartType)}
+                options={[
+                  { label: '柱状图', value: 'bar', icon: <BarChartOutlined /> },
+                  { label: '驼峰图', value: 'line', icon: <LineChartOutlined /> },
+                ]}
+              />
+            </Card>
+          </Col>
+          <Col>
+            <Card size="small" styles={{ body: { padding: 6, height: '100%' } }} style={{ height: '100%' }}>
+              <Segmented
+                value={timeUnit}
+                onChange={(v) => setTimeUnit(v as TimeUnit)}
+                options={[
+                  { label: 'M', value: 'M' },
+                  { label: '万', value: '万' },
+                  { label: '亿', value: '亿' },
+                  { label: 'auto', value: 'auto' },
+                ]}
+              />
+            </Card>
+          </Col>
+          <Col>
+            <Space size={8} style={{ height: '100%' }}>
+              <Popover
+                trigger="click"
+                open={timePopoverOpen}
+                onOpenChange={setTimePopoverOpen}
+                placement="bottomRight"
+                content={timePopoverContent}
+              >
+                <Button color="blue" variant="outlined" icon={<FieldTimeOutlined />} onClick={openTimePopover}>{currentTimeLabel}</Button>
+              </Popover>
+              <Button color="green" variant="solid" icon={<ReloadOutlined />} onClick={refresh} loading={loading}>刷新</Button>
+            </Space>
+          </Col>
+        </Row>
+      </Card>
 
-      <Row gutter={12}>
-        <Col xs={24} md={8}>
-          <Card size="small" style={{ borderLeft: '3px solid var(--blue)' }}>
-            <Statistic title="请求与Token" value={`${formatCount(summary?.requests)} · ${formatCount(summary?.total_tokens)} tokens`} valueStyle={{ fontSize: 20 }} />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {`入 ${formatCount(summary?.prompt_tokens)} · 出 ${formatCount(summary?.completion_tokens)} · 读 ${formatCount(summary?.cached_tokens)} · 写 ${formatCount(summary?.cache_creation_tokens)}`}
-            </Typography.Text>
+      {/* 第二排：左卡片（真实消耗 + 关键指标 + 明细） + 右卡片（Top3 榜单） */}
+      <Row gutter={[12, 12]} align="stretch">
+        <Col xs={24} lg={16}>
+          <Card size="small" styles={{ body: { padding: 16, height: '100%', display: 'flex', flexDirection: 'column' } }} style={{ height: '100%' }}>
+            {/* 前两排：真实消耗跨两排在左（占约三卡片宽），右侧上排思考占比/缓存命中率，下排总请求数/平均响应 */}
+            <Row gutter={[8, 8]} align="stretch" style={{ flex: 2 }}>
+              <Col xs={24} md={13} lg={14}>
+                {/* 真实消耗：左侧、无卡片边框，跨两排，icon 前置为独立小图标块 */}
+                <div style={{ height: '100%', display: 'flex', alignItems: 'center', gap: 14, padding: '4px 4px' }}>
+                  <div style={{ flex: '0 0 auto', width: 44, height: 44, borderRadius: 10, background: 'rgba(14,165,233,0.12)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <ThunderboltFilled style={{ color: '#0ea5e9', fontSize: 22 }} />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1 }}>真实消耗 Tokens</Typography.Text>
+                    <Space size={6} align="baseline" style={{ lineHeight: 1.1, marginTop: 10 }}>
+                      <Typography.Text style={{ fontSize: 34, fontWeight: 600, lineHeight: 1, color: '#0ea5e9' }}>{Math.round(totalTokens).toLocaleString('zh-CN')}</Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 11, fontWeight: 400, lineHeight: 1 }}>≈</Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 11, fontWeight: 400, lineHeight: 1 }}>{formatTokenWithUnit(totalTokens, timeUnit).split('≈')[1]?.trim()}</Typography.Text>
+                    </Space>
+                  </div>
+                </div>
+              </Col>
+              <Col xs={24} md={11} lg={10}>
+                <Row gutter={[8, 8]} align="stretch" style={{ height: '100%' }}>
+                  {/* 第一排右侧：思考占比、缓存命中率 */}
+                  <Col xs={12} lg={12}>
+                    <MetricTile icon={<PercentageOutlined />} iconColor="#7c3aed" label="思考占比" inlineValue valueColor="#7c3aed" value={formatPercent(reasoningRate)}
+                      extra={<Progress percent={reasoningRate * 100} size="small" showInfo={false} strokeColor="#8b5cf6" />} />
+                  </Col>
+                  <Col xs={12} lg={12}>
+                    <MetricTile icon={<PercentageOutlined />} iconColor="#06b6d4" label="缓存命中率" inlineValue valueColor="#06b6d4" value={formatPercent(hitRate)}
+                      extra={<Progress percent={hitRate * 100} size="small" showInfo={false} strokeColor="#22c55e" />} />
+                  </Col>
+                  {/* 第二排右侧：总请求数、平均响应 */}
+                  <Col xs={12} lg={12}>
+                    <Card size="small" styles={{ body: { padding: '8px 12px', height: '100%' } }} style={{ height: '100%' }}>
+                      <Space direction="vertical" size={2} style={{ width: '100%', height: '100%', justifyContent: 'center' }}>
+                        <Space size={4} align="center" style={{ lineHeight: 1 }}>
+                          <ThunderboltFilled style={{ color: '#10b981' }} />
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>总请求数</Typography.Text>
+                        </Space>
+                        <Typography.Text style={{ fontSize: 18, fontWeight: 600, marginTop: 8, color: '#10b981' }}>{requests.toLocaleString('zh-CN')}</Typography.Text>
+                      </Space>
+                    </Card>
+                  </Col>
+                  <Col xs={12} lg={12}>
+                    <MetricTile icon={<FieldTimeOutlined />} iconColor="#0ea5e9" label="平均响应" valueColor="#0ea5e9" value={formatDuration(summary?.avg_duration_ms ?? 0)} valueGap={8} />
+                  </Col>
+                </Row>
+              </Col>
+            </Row>
+            {/* 第三排：输入 / 输出 / 缓存创建 / 缓存命中 / 思考（icon 与项名拉开间距、值加色） */}
+            <Row gutter={[8, 8]} style={{ marginTop: 10, flex: 1 }} align="stretch">
+              <Col xs={12} md={6} lg={5}><MetricTile icon={<CloudDownloadOutlined />} iconColor="#3b82f6" label="输入" valueColor="#3b82f6" value={formatTokenScaled(inputTokens, timeUnit)} valueGap={6} labelGap={8} /></Col>
+              <Col xs={12} md={6} lg={5}><MetricTile icon={<CloudUploadOutlined />} iconColor="#10b981" label="输出" valueColor="#10b981" value={formatTokenScaled(outputTokens, timeUnit)} valueGap={6} labelGap={8} /></Col>
+              <Col xs={12} md={6} lg={5}><MetricTile icon={<DatabaseFilled />} iconColor="#8b5cf6" label={<Tooltip title="缓存创建是输入 token 的明细，已经计入输入，不应再与输入相加。">缓存创建</Tooltip>} valueColor="#8b5cf6" value={formatTokenScaled(cacheWrite, timeUnit)} valueGap={6} labelGap={8} /></Col>
+              <Col xs={12} md={6} lg={5}><MetricTile icon={<StarFilled />} iconColor="#f59e0b" label={<Tooltip title="缓存命中是输入 token 的明细，已经计入输入，不应再与输入相加。">缓存命中</Tooltip>} valueColor="#f59e0b" value={formatTokenScaled(cacheRead, timeUnit)} valueGap={6} labelGap={8} /></Col>
+              <Col xs={12} md={6} lg={4}><MetricTile icon={<BulbOutlined />} iconColor="#a855f7" label="思考" valueColor="#a855f7" value={formatTokenScaled(reasoningTokens, timeUnit)} valueGap={6} labelGap={8} /></Col>
+            </Row>
           </Card>
         </Col>
-        <Col xs={24} md={8}>
-          <Card size="small" style={{ borderLeft: '3px solid var(--green)' }}>
-            <Statistic title="平均TPM" value={formatCount(summary?.avg_tpm)} valueStyle={{ fontSize: 20 }} />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>每分钟平均 Token 消耗</Typography.Text>
-          </Card>
-        </Col>
-        <Col xs={24} md={8}>
-          <Card size="small" style={{ borderLeft: '3px solid var(--yellow)' }}>
-            <Statistic title="平均耗时" value={`${((summary?.avg_duration_ms ?? 0) / 1000).toFixed(2)}s`} valueStyle={{ fontSize: 20 }} />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>{`错误 ${formatCount(summary?.error_count)} · 重试 ${formatCount(summary?.retry_count)}`}</Typography.Text>
-          </Card>
+        <Col xs={24} lg={8}>
+          <Space direction="vertical" size={12} style={{ width: '100%', height: '100%' }}>
+            <MiniRanking title="模型 Top3" icon={<BarChartOutlined />} iconColor="#3b82f6" rows={rankings?.model_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={modelLabel} />
+            <MiniRanking title="渠道 Top3" icon={<DatabaseFilled />} iconColor="#8b5cf6" rows={rankings?.provider_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={providerLabel} />
+          </Space>
         </Col>
       </Row>
 
-      <Card size="small" title="数据分析">
-        <Tabs
-          items={[
-            {
-              key: 'summary',
-              label: '汇总趋势',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <ChartTypeSwitch value={summaryChartType} onChange={setSummaryChartType} />
-                  </div>
-                  <MetricGrid stats={stats} filters={rangeFilters} scope="summary" chartType={summaryChartType} />
-                </Space>
-              ),
-            },
-            {
-              key: 'provider',
-              label: '渠道层级',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Space wrap>
-                    <Select value={selectedProvider || undefined} onChange={(v) => setSelectedProvider(v ?? '')} disabled={providerLoading} allowClear showSearch placeholder="选择渠道" style={{ minWidth: 220 }} options={providerOptions.map((provider) => ({ value: provider, label: provider }))} />
-                    <ChartTypeSwitch value={providerChartType} onChange={setProviderChartType} />
-                  </Space>
-                  {!selectedProvider ? (
-                    <Alert type="info" showIcon message="请选择一个渠道查看该渠道的分层统计。" />
-                  ) : providerStatsLoading ? (
-                    <div style={{ padding: 40, textAlign: 'center' }}><Spin /></div>
-                  ) : (
-                    <MetricGrid stats={providerStats} filters={rangeFilters} scope="provider" chartType={providerChartType} />
-                  )}
-                </Space>
-              ),
-            },
-            {
-              key: 'api-key',
-              label: 'API Key 层级',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Space wrap>
-                    <Select value={selectedApiKey || undefined} onChange={(v) => setSelectedApiKey(v ?? '')} disabled={apiKeyLoading} allowClear showSearch placeholder="选择 API Key" style={{ minWidth: 220 }} options={apiKeyOptions.map((key) => ({ value: key, label: key }))} />
-                    <ChartTypeSwitch value={apiKeyChartType} onChange={setApiKeyChartType} />
-                  </Space>
-                  {!selectedApiKey ? (
-                    <Alert type="info" showIcon message="请选择一个 API Key 查看该 Key 的分层统计。" />
-                  ) : apiKeyStatsLoading ? (
-                    <div style={{ padding: 40, textAlign: 'center' }}><Spin /></div>
-                  ) : (
-                    <MetricGrid stats={apiKeyStats} filters={rangeFilters} scope="api_key" chartType={apiKeyChartType} />
-                  )}
-                </Space>
-              ),
-            },
-          ]}
-        />
+      <Card size="small" title="使用趋势">
+        <UsageChart metric="tokenTrend" scope="summary" series={stats?.series ?? {}} filters={rangeFilters} chartType={chartType} />
       </Card>
+      <Card size="small" title="请求次数">
+        <UsageChart metric="calls" scope="summary" series={stats?.series ?? {}} filters={rangeFilters} chartType={chartType} />
+      </Card>
+      <Card size="small" title="失败率">
+        <UsageChart metric="failureRate" scope="summary" series={stats?.series ?? {}} filters={rangeFilters} chartType={chartType} />
+      </Card>
+      <Card size="small" title="响应时间">
+        <UsageChart metric="duration" scope="summary" series={stats?.series ?? {}} filters={rangeFilters} chartType={chartType} />
+      </Card>
+
+      {showRankings && (
+        <Card size="small" title="排行榜">
+          {showModelRankings && (
+            <>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>模型排行榜</Typography.Text>
+              <Row gutter={[12, 12]} style={{ marginTop: 6, marginBottom: 16 }}>
+                <Col xs={24} lg={12}><RankingTable title="使用量前 10 模型" rows={rankings?.model_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={modelLabel} /></Col>
+                <Col xs={24} lg={12}><RankingTable title="请求次数前 10 模型" rows={rankings?.model_requests_top} metric="requests" timeUnit={timeUnit} nameOf={modelLabel} /></Col>
+              </Row>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>模型指标排行</Typography.Text>
+              <Row gutter={[12, 12]} style={{ marginTop: 6 }}>
+                <Col xs={24} lg={8}><RankingTable title="响应最快前 10 模型" rows={rankings?.model_speed_top} metric="avg_duration_ms" timeUnit={timeUnit} nameOf={modelLabel} compact /></Col>
+                <Col xs={24} lg={8}><RankingTable title="缓存命中率前 10 模型" rows={rankings?.model_cache_hit_top} metric="cache_hit_rate" timeUnit={timeUnit} nameOf={modelLabel} compact /></Col>
+                <Col xs={24} lg={8}><RankingTable title="失败率前 10 模型" rows={rankings?.model_failure_rate_top} metric="failure_rate" timeUnit={timeUnit} nameOf={modelLabel} compact /></Col>
+              </Row>
+            </>
+          )}
+          {showProviderRankings && (
+            <>
+              <Typography.Text type="secondary" style={{ fontSize: 12, marginTop: 24, display: 'block' }}>渠道排行榜</Typography.Text>
+              <Row gutter={[12, 12]} style={{ marginTop: 6, marginBottom: 16 }}>
+                <Col xs={24} lg={12}><RankingTable title="使用量前 10 渠道" rows={rankings?.provider_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={providerLabel} /></Col>
+                <Col xs={24} lg={12}><RankingTable title="请求次数前 10 渠道" rows={rankings?.provider_requests_top} metric="requests" timeUnit={timeUnit} nameOf={providerLabel} /></Col>
+              </Row>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>渠道指标排行</Typography.Text>
+              <Row gutter={[12, 12]} style={{ marginTop: 6 }}>
+                <Col xs={24} lg={8}><RankingTable title="成功率前 10 渠道" rows={rankings?.provider_success_rate_top} metric="success_rate" timeUnit={timeUnit} nameOf={providerLabel} compact /></Col>
+                <Col xs={24} lg={8}><RankingTable title="响应最快前 10 渠道" rows={rankings?.provider_speed_top} metric="avg_duration_ms" timeUnit={timeUnit} nameOf={providerLabel} compact /></Col>
+                <Col xs={24} lg={8}><RankingTable title="缓存命中率前 10 渠道" rows={rankings?.provider_cache_hit_top} metric="cache_hit_rate" timeUnit={timeUnit} nameOf={providerLabel} compact /></Col>
+              </Row>
+              <Row gutter={[12, 12]} style={{ marginTop: 12 }}>
+                <Col xs={24} lg={8}><RankingTable title="失败率前 10 渠道" rows={rankings?.provider_failure_rate_top} metric="failure_rate" timeUnit={timeUnit} nameOf={providerLabel} compact /></Col>
+              </Row>
+            </>
+          )}
+        </Card>
+      )}
     </AdminPage>
   )
 }
