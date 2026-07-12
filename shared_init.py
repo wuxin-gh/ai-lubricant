@@ -11,16 +11,20 @@ from __future__ import annotations
 from loguru import logger
 
 
-async def init_shared_services() -> None:
+async def init_shared_services(lightweight: bool = False) -> None:
     """初始化 Postgres 连接池 + redis + config_store。
 
     供主系统 lifespan 与 agent_server lifespan 共用。
+
+    lightweight=True（MCP Runtime）：DB 只建表、跳过回填/规范化/主服务迁移
+    （见 PostgresClient.init）。连接池、config_store、redis 仍照常初始化，因为
+    MCP Runtime 需要插件存储、配置与鉴权依赖。主系统与 agent_server 用默认完整模式。
     """
     from db import PostgresClient
     import config
     from rd import JdbcClient
 
-    await PostgresClient.init()
+    await PostgresClient.init(lightweight=lightweight)
     logger.debug("[shared_init] postgres db init success")
     if hasattr(config.CONFIG_STORE, "init"):
         await config.CONFIG_STORE.init()

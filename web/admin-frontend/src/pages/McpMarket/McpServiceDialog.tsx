@@ -213,11 +213,14 @@ export function McpServiceDialog({ service, template, open, onClose, onSave }: P
                 <Select options={CATEGORY_OPTIONS} />
               </Form.Item>
             </Col>
-            <Col span={12}>
-              <Form.Item label="传输方式" name="transport">
-                <Select options={TRANSPORT_OPTIONS} />
-              </Form.Item>
-            </Col>
+            {/* 内置服务在进程内加载，无传输协议，隐藏传输方式 */}
+            {!service?.builtin && (
+              <Col span={12}>
+                <Form.Item label="传输方式" name="transport">
+                  <Select options={TRANSPORT_OPTIONS} />
+                </Form.Item>
+              </Col>
+            )}
             <Col span={12}>
               <Form.Item label="版本" name="version">
                 <Input placeholder="1.0.0" />
@@ -228,6 +231,7 @@ export function McpServiceDialog({ service, template, open, onClose, onSave }: P
 
         <Form.Item shouldUpdate={(prev, next) => prev.transport !== next.transport} noStyle>
           {({ getFieldValue }) => {
+            if (service?.builtin) return null
             const transport = getFieldValue('transport') || 'stdio'
             if (transport === 'stdio') {
               return (

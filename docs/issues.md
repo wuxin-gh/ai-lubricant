@@ -29,7 +29,7 @@
 
 来源：[docs/providers/eaichat.md](../docs/providers/eaichat.md)
 
-- `MODEL_ALIAS_MAP` 和 `_model_key_map` 是类级全局状态，多账号并发刷新模型时可能互相覆盖。
+- `_model_key_map` 是类级全局状态，多账号并发刷新模型时可能互相覆盖。
 - `generate_signature()` 相关签名逻辑部分被注释，当前依赖上游暂不强制签名，风险较高。
 - 多处异常只做宽松处理，非 JSON 响应会输出大量 header/data 到日志，需脱敏。
 - `clear_conversations()` 忽略 `max_age_hours`，实际是全量清理，应在管理端明确提示。

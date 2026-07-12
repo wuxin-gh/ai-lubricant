@@ -100,9 +100,13 @@ class TokenManager:
 
 
 class TMWebDriver:
-    def __init__(self, host: str = '127.0.0.1', port: int = 18765, multi_user: bool = False, allowed_tokens: Optional[List[str]] = None):
+    def __init__(self, host: str = '127.0.0.1', port: int = 18765, multi_user: bool = False, allowed_tokens: Optional[List[str]] = None, external_ws: bool = False):
         self.host, self.port = host, port
         self.multi_user = multi_user
+        # external_ws=True：WebSocket 由外部（runtime FastAPI）持有，driver 不自起
+        # simple-websocket-server / bottle，只保留会话/命令状态机，扩展消息经
+        # ingest_message 灌入、命令经 session.ws_client.send_message 回投。
+        self.external_ws = external_ws
 
         if multi_user:
             self.token_manager = TokenManager(allowed_tokens=allowed_tokens)
@@ -114,13 +118,17 @@ class TMWebDriver:
         # 由 configure_driver 在 runtime activate/reload 时热更新。
         self.session_grants: Dict[str, set] = {}
 
-        # Legacy attributes for backward compat (delegate to default context in single-user mode)
-        self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
-        if not self.is_remote:
-            self.start_ws_server()
-            self.start_http_server()
+        if external_ws:
+            # 外部 WS 模式：不监听任何本地端口。
+            self.is_remote = False
         else:
-            self.remote = f'http://{self.host}:{self.port+1}/link'
+            # Legacy attributes for backward compat (delegate to default context in single-user mode)
+            self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
+            if not self.is_remote:
+                self.start_ws_server()
+                self.start_http_server()
+            else:
+                self.remote = f'http://{self.host}:{self.port+1}/link'
 
     def set_session_grants(self, grants: Dict[str, set]) -> None:
         """热更新会话分配快照：{requester_token: {session_id, ...}}。"""
@@ -293,48 +301,68 @@ class TMWebDriver:
         ctx = self.get_context(token)
         ctx.clean_sessions()
 
+    def ingest_message(self, raw, client) -> None:
+        """处理一条来自扩展的 WS 消息（raw 为 JSON 字符串）。
+
+        client 只需实现 send_message(str)，driver 后续用它把命令回投给扩展。
+        供旧 simple-websocket-server（client=WebSocket）与新 FastAPI WS
+        （client=适配器）复用；两条路径的会话/结果状态机完全一致。
+
+        token 记在 client._token 上（首次 ext_ready/tabs_update 时确定），
+        便于断连时按 token 定位 context。
+        """
+        try:
+            data = json.loads(raw)
+            if data.get('type') in ['ext_ready', 'tabs_update']:
+                token = data.get('token', '__default__') if self.multi_user else '__default__'
+                ctx = self.get_context(token)
+                setattr(client, '_token', token)
+                tabs = data.get('tabs', [])
+                current_tab_ids = {str(tab['id']) for tab in tabs}
+                _tlog(token, f"Received tabs update: {current_tab_ids}")
+                for sid in list(ctx.sessions.keys()):
+                    sess = ctx.sessions[sid]
+                    if sess.type == 'ext_ws' and sid not in current_tab_ids:
+                        sess.mark_disconnected()
+                for tab in tabs:
+                    session_id = str(tab['id'])
+                    session_info = {'url': tab.get('url'), 'title': tab.get('title', ''), 'connected_at': time.time(), 'type': 'ext_ws'}
+                    sess = ctx.sessions.get(session_id)
+                    if sess and sess.is_active(): sess.info = session_info
+                    else: self._register_client(session_id, client, session_info, token=token)
+            elif data.get('type') == 'ack':
+                token = getattr(client, '_token', '__default__')
+                ctx = self.get_context(token)
+                ctx.acks[data.get('id','')] = True
+            elif data.get('type') == 'result':
+                token = getattr(client, '_token', '__default__')
+                ctx = self.get_context(token)
+                ctx.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}
+            elif data.get('type') == 'error':
+                token = getattr(client, '_token', '__default__')
+                ctx = self.get_context(token)
+                ctx.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}
+            # 其它类型（如 ping）忽略
+        except ValueError as e:
+            # token 被拒（get_context 抛 ValueError）等：记录不崩。
+            _tlog(getattr(client, '_token', None), f"Rejected/invalid message: {e}")
+        except Exception as e:
+            _tlog(getattr(client, '_token', None), f"Error handling message: {e}")
+            if isinstance(raw, str): _tlog(getattr(client, '_token', None), raw)
+
+    def unregister_client(self, client) -> None:
+        """扩展 WS 断开：按身份把对应 session 标记断开。供内外部 WS 复用。"""
+        self._unregister_client(client)
+
     def start_ws_server(self) -> None:
         driver = self
         class JSExecutor(WebSocket):
             def handle(self) -> None:
-                try:
-                    data = json.loads(self.data)
-                    if data.get('type') in ['ext_ready', 'tabs_update']:
-                        token = data.get('token', '__default__') if driver.multi_user else '__default__'
-                        ctx = driver.get_context(token)
-                        self._token = token
-                        tabs = data.get('tabs', [])
-                        current_tab_ids = {str(tab['id']) for tab in tabs}
-                        _tlog(token, f"Received tabs update: {current_tab_ids}")
-                        for sid in list(ctx.sessions.keys()):
-                            sess = ctx.sessions[sid]
-                            if sess.type == 'ext_ws' and sid not in current_tab_ids:
-                                sess.mark_disconnected()
-                        for tab in tabs:
-                            session_id = str(tab['id'])
-                            session_info = {'url': tab.get('url'), 'title': tab.get('title', ''), 'connected_at': time.time(), 'type': 'ext_ws'}
-                            sess = ctx.sessions.get(session_id)
-                            if sess and sess.is_active(): sess.info = session_info
-                            else: driver._register_client(session_id, self, session_info, token=token)
-                    elif data.get('type') == 'ack':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.acks[data.get('id','')] = True
-                    elif data.get('type') == 'result':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}
-                    elif data.get('type') == 'error':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}
-                except Exception as e:
-                    _tlog(getattr(self, '_token', None), f"Error handling message: {e}")
-                    if hasattr(self, 'data'): _tlog(getattr(self, '_token', None), self.data)
+                driver.ingest_message(self.data, self)
             def connected(self): (f"New connection from {self.address}")
             def handle_close(self):
                 _tlog(getattr(self, '_token', None), f"WS Connection closed: {self.address}")
-                driver._unregister_client(self)
+                driver.unregister_client(self)
 
         self.server = WebSocketServer(self.host, self.port, JSExecutor)
         server_thread = threading.Thread(target=self.server.serve_forever)

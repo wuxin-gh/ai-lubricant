@@ -38,6 +38,10 @@ class AgentConfig:
     cdp_bridge_mode: str = "stdio"
     cdp_bridge_token: str = ""
 
+    # 绑定的 MCP 用户（cdp-bridge 客户端）id；空表示未绑定。
+    # 绑定后：agent 跑 cdp-bridge 工具用该用户 token（操作打开面板的那个浏览器会话）。
+    mcp_user_id: int | None = None
+
     # 安全
     workspace_root: str = "agent/workspace"
     allowed_roots: list[str] = field(default_factory=lambda: ["agent/workspace", "agent/temp"])
@@ -86,6 +90,7 @@ class AgentConfig:
             "reasoning_effort": self.reasoning_effort,
             "cdp_bridge_mode": self.cdp_bridge_mode,
             "cdp_bridge_token": self.cdp_bridge_token,
+            "mcp_user_id": self.mcp_user_id,
             "workspace_root": self.workspace_root,
             "allowed_roots": self.allowed_roots,
             "denied_patterns": self.denied_patterns,

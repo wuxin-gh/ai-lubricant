@@ -44,7 +44,12 @@ async def _service_session_grants(service: dict) -> dict[str, set[str]]:
 
 @router.post("/services/{service_id}/start")
 async def start_service(service_id: int, request: Request):
-    """启动一个 MCP 服务（builtin 走 adapter，custom 走 active version 热加载）。"""
+    """启动一个 MCP 服务。
+
+    - builtin：runtime 的一体部分，常驻运行；start 退化为幂等「确保已注册 + 配置已下发」，
+      不调用生命周期启停。工具恒在、扩展连接不断。
+    - custom：active version 热加载（要求 security_status=passed）。
+    """
     await _require_admin(request)
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
@@ -57,12 +62,21 @@ async def start_service(service_id: int, request: Request):
 
     try:
         if is_builtin:
-            plugin = await registry.activate_builtin(
-                name, env=env,
-                auth_enabled=auth["auth_enabled"],
-                allowed_tokens=auth["allowed_tokens"],
-                session_grants=session_grants,
-            )
+            existing = registry.get(name)
+            if existing is not None:
+                plugin = await registry.update_builtin_config(
+                    name, env=env,
+                    auth_enabled=auth["auth_enabled"],
+                    allowed_tokens=auth["allowed_tokens"],
+                    session_grants=session_grants,
+                )
+            else:
+                plugin = await registry.activate_builtin(
+                    name, env=env,
+                    auth_enabled=auth["auth_enabled"],
+                    allowed_tokens=auth["allowed_tokens"],
+                    session_grants=session_grants,
+                )
         else:
             version = await mcp_plugin_store.get_active_version(service_id)
             if not version:
@@ -90,9 +104,9 @@ async def start_service(service_id: int, request: Request):
         {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
         for t in plugin.tools
     ]
-    # builtin 没有 version_id，单独标记 runtime_status 即可
+    if not is_builtin:
+        await mcp_plugin_store.set_service_enabled(service_id, True)
     version_id = service.get("active_version_id")
-    await mcp_plugin_store.set_service_enabled(service_id, True)
     if version_id:
         await mcp_plugin_store.activate_version(int(version_id), tools_cache=tools_cache)
     else:
@@ -102,11 +116,17 @@ async def start_service(service_id: int, request: Request):
 
 @router.post("/services/{service_id}/stop")
 async def stop_service(service_id: int, request: Request):
-    """停止一个 MCP 服务（从 runtime 卸载，不改 enabled/版本）。"""
+    """停止一个 MCP 服务（从 runtime 卸载，不改 enabled/版本）。
+
+    builtin 不可停止——它是 runtime 的常驻部分；custom 正常 deactivate。
+    """
     await _require_admin(request)
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
         raise HTTPException(404, "service not found")
+    is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
+    if is_builtin:
+        raise HTTPException(400, "内置服务常驻运行，不可停止")
     await registry.deactivate(service["name"])
     await mcp_plugin_store.set_service_enabled(service_id, False)
     await mcp_plugin_store.mark_runtime_status(service_id, "stopped")
@@ -204,11 +224,10 @@ async def deactivate(service_id: int, request: Request):
 
 @router.post("/services/{service_id}/reload")
 async def reload_service(service_id: int, request: Request):
-    """热重载 MCP 服务配置：重新读取 DB 的 env / auth，用新参数重新 activate。
+    """更新 MCP 服务运行配置。
 
-    - builtin：adapter.register 会再次调用 configure_driver，driver 进程内只启动一次
-      WS/HTTP server，configure_driver 在已存在 driver 时走热更新分支
-      （multi_user / allowed_tokens 即时切换），不停服务、不断连接。
+    - builtin：常驻内置能力，不重建工具、不重新注册；仅把 env/auth/session_grants
+      原地下发给 live driver 与 PluginContext。
     - custom：用当前 active version 的代码重新 activate_custom，env/auth 即时生效。
     """
     await _require_admin(request)
@@ -221,13 +240,13 @@ async def reload_service(service_id: int, request: Request):
     session_grants = await _service_session_grants(service)
     is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
 
-    # 服务未在 runtime 中加载时，reload 退化为 start（重新激活）。
-    if registry.get(name) is None:
+    # 内置服务未注册（异常路径）→ 退化为 start（首次注册）。
+    if is_builtin and registry.get(name) is None:
         return await start_service(service_id, request)
 
     try:
         if is_builtin:
-            plugin = await registry.activate_builtin(
+            plugin = await registry.update_builtin_config(
                 name, env=env,
                 auth_enabled=auth["auth_enabled"],
                 allowed_tokens=auth["allowed_tokens"],

@@ -179,7 +179,7 @@ const PROVIDER_SORT_OPTIONS: { value: ProviderSortKey; label: string }[] = [
   { value: 'accounts', label: '账号数' },
   { value: 'models', label: '模型数' },
 ]
-type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts' | 'stats'
+type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts' | 'stats' | 'test'
 
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
   if (!provider.enabled) return 'disabled'
@@ -1051,14 +1051,11 @@ function BuiltinTypeTag({ builtinType }: { builtinType?: string | null }) {
 function AccountsTab({
   provider,
   active,
-  onRefresh,
 }: {
   provider: ProviderSummary | null
   active: boolean
-  onRefresh?: () => void
 }) {
   const [accounts, setAccounts] = useState<ProviderAccount[]>([])
-  const [rawConfig, setRawConfig] = useState<Record<string, unknown> | null>(null)
   const [proxies, setProxies] = useState<ProxyEntry[]>([])
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -1075,7 +1072,6 @@ function AccountsTab({
   const authPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const authStateRef = useRef<string | null>(null)
   const [refreshingAuth, setRefreshingAuth] = useState<Record<string, boolean>>({})
-  const [testModal, setTestModal] = useState<{ username: string } | null>(null)
   const [usageModal, setUsageModal] = useState<{ username: string; usage: AccountDailyUsageResponse | null; loading: boolean; error: string | null } | null>(null)
   const [initiating, setInitiating] = useState<Record<string, boolean>>({})
   const [thawing, setThawing] = useState<Record<string, boolean>>({})
@@ -1098,15 +1094,13 @@ function AccountsTab({
     setLoading(true)
     setError(null)
     try {
-      const [data, cfg, proxyList, schema, statusResp] = await Promise.all([
+      const [data, proxyList, schema, statusResp] = await Promise.all([
         getProviderAccounts(provider.id),
-        getProviderRawConfig(provider.id).catch(() => null),
         getProxies().catch(() => [] as ProxyEntry[]),
         getProviderAccountSchema(provider.id).catch(() => null),
         getProviderAccountStatus(provider.id).catch(() => null),
       ])
       setAccounts(mergeAccountStatuses(data, statusResp?.accounts ?? []))
-      setRawConfig(cfg)
       setProxies(proxyList)
       setAccountSchema(schema)
     } catch (err) {
@@ -1121,7 +1115,6 @@ function AccountsTab({
       void loadAccounts()
     } else {
       // 切到其他 tab 时不清空账号数据，避免来回切换时反复拉接口
-      setTestModal(null)
       setUsageModal(null)
     }
   }, [active, loadAccounts])
@@ -1322,34 +1315,6 @@ function AccountsTab({
       setUsageModal({ username, usage: null, loading: false, error: err instanceof Error ? err.message : '加载每日用量失败' })
     }
   }
-
-  const openTest = (username: string) => {
-    setTestModal({ username })
-  }
-
-  // 测试弹框协议下拉项：渠道自身配置的协议置首（作默认），再补齐后端支持的全集，
-  // 这样任意协议线都能被选来测试「走这条协议会怎样」，而不局限于渠道已配置的行。
-  const accountTestProtocolOptions = useMemo(() => {
-    const values: string[] = []
-    const push = (v: unknown) => {
-      const s = safeString(v).trim().toLowerCase()
-      if (s && !values.includes(s)) values.push(s)
-    }
-    // 1) 渠道自身配置的协议：主协议 + chat_protocols/supported_protocols 行，置首。
-    push(provider?.protocol)
-    const supported = (rawConfig as Record<string, unknown> | null)?.supported_protocols
-    if (Array.isArray(supported)) supported.forEach(push)
-    const cps = (rawConfig as Record<string, unknown> | null)?.chat_protocols
-    if (Array.isArray(cps)) {
-      cps.forEach((cp) => {
-        if (cp && typeof cp === 'object') push((cp as Record<string, unknown>).protocol)
-      })
-    }
-    // 2) 后端 test_provider_accounts 支持的协议全集：openai/anthropic/responses/gemini。
-    ;['openai', 'anthropic', 'responses', 'gemini'].forEach(push)
-    return values.length > 0 ? values : ['openai']
-  }, [rawConfig, provider?.protocol])
-  const defaultTestProtocol = accountTestProtocolOptions[0] || safeString(provider?.protocol) || 'openai'
 
   const proxyOptions = proxies.map((p) => (
     <option key={p.id} value={p.id}>{p.name || p.url}</option>
@@ -1839,7 +1804,6 @@ function AccountsTab({
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
                             <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
                               <button onClick={() => startEdit(a)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>编辑</button>
-                              <button onClick={() => openTest(a.username)} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>测试</button>
                               {a.auth !== true && (
                                 <button
                                   onClick={async () => {
@@ -1945,19 +1909,6 @@ function AccountsTab({
           </div>
         </div>
       </Modal>
-
-      {testModal && provider && (
-        <AccountTestModal
-          providerId={provider.id}
-          accounts={accounts}
-          defaultUsername={testModal.username}
-          protocolOptions={accountTestProtocolOptions}
-          defaultProtocol={defaultTestProtocol}
-          onRefresh={onRefresh}
-          onClose={() => setTestModal(null)}
-          reloadAccounts={loadAccounts}
-        />
-      )}
     </>
   )
 }
@@ -1972,58 +1923,90 @@ type AccountTestRow = {
   durationMs?: number
 }
 
-function AccountTestModal({
-  providerId,
-  accounts,
-  defaultUsername,
-  protocolOptions,
-  defaultProtocol,
-  onRefresh,
-  onClose,
-  reloadAccounts,
-}: {
-  providerId: string
-  accounts: ProviderAccount[]
-  defaultUsername: string
-  protocolOptions: string[]
-  defaultProtocol: string
-  onRefresh?: () => void
-  onClose: () => void
-  reloadAccounts: () => Promise<void>
-}) {
-  const enabledAccounts = accounts.filter((a) => a.switch !== false)
-  const accountList = enabledAccounts.length > 0 ? enabledAccounts : accounts
-  const initialUsername = accountList.some((a) => a.username === defaultUsername) ? defaultUsername : (accountList[0]?.username ?? '')
-  const [username, setUsername] = useState(initialUsername)
-  const [testType, setTestType] = useState<'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode'>('chat')
-  const [protocol, setProtocol] = useState(defaultProtocol || '')
+type AccountTestType = 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'image' | 'video' | 'tts' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode'
+
+function AccountTestTab({ provider, active }: { provider: ProviderSummary | null; active: boolean }) {
+  const providerId = provider?.id ?? ''
+  const [accounts, setAccounts] = useState<ProviderAccount[]>([])
+  const [rawConfig, setRawConfig] = useState<Record<string, unknown> | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [username, setUsername] = useState('')
+  const [testType, setTestType] = useState<AccountTestType>('chat')
+  const [protocol, setProtocol] = useState('')
   const [rows, setRows] = useState<AccountTestRow[]>([])
   const [running, setRunning] = useState(false)
   const [loadModelsError, setLoadModelsError] = useState<string | null>(null)
   const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
   const abortRef = useRef<AbortController | null>(null)
 
+  // 测试协议下拉项：渠道自身配置的协议置首（作默认），再补齐后端支持的全集，
+  // 这样任意协议线都能被选来测试「走这条协议会怎样」，而不局限于渠道已配置的行。
+  const protocolOptions = useMemo(() => {
+    const values: string[] = []
+    const push = (v: unknown) => {
+      const s = safeString(v).trim().toLowerCase()
+      if (s && !values.includes(s)) values.push(s)
+    }
+    // 1) 渠道自身配置的协议：主协议 + chat_protocols/supported_protocols 行，置首。
+    push(provider?.protocol)
+    const supported = (rawConfig as Record<string, unknown> | null)?.supported_protocols
+    if (Array.isArray(supported)) supported.forEach(push)
+    const cps = (rawConfig as Record<string, unknown> | null)?.chat_protocols
+    if (Array.isArray(cps)) {
+      cps.forEach((cp) => {
+        if (cp && typeof cp === 'object') push((cp as Record<string, unknown>).protocol)
+      })
+    }
+    // 2) 后端 test_provider_accounts 支持的协议全集：openai/anthropic/responses/gemini。
+    ;['openai', 'anthropic', 'responses', 'gemini'].forEach(push)
+    return values.length > 0 ? values : ['openai']
+  }, [rawConfig, provider?.protocol])
+
+  // 切进测试 Tab 时加载账号列表 + 渠道原始配置（协议下拉用）+ 模型白名单。
   useEffect(() => {
+    if (!active || !providerId) return
     let cancelled = false
+    setLoadError(null)
     setLoadModelsError(null)
     setRows([])
     setSelectedModels(new Set())
+    Promise.all([
+      getProviderAccounts(providerId),
+      getProviderRawConfig(providerId).catch(() => null),
+    ])
+      .then(([data, cfg]) => {
+        if (cancelled) return
+        setAccounts(data)
+        setRawConfig(cfg)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setLoadError(err instanceof Error ? err.message : '加载账号失败')
+      })
     getProviderModels(providerId)
       .then((models) => {
         if (cancelled) return
-        const list = (models || []).map((m) => safeString(m.upstream_model_id || m.model_id)).filter(Boolean)
-        if (list.length === 0) {
+        // 测试发送/展示都用系统模型名（model_id）：统一入口按系统名查路由再由
+        // resolve_upstream_id 转回该渠道的上游名；直接发上游名会 404「模型不存在」。
+        const seen = new Set<string>()
+        const next: AccountTestRow[] = []
+        for (const m of models || []) {
+          const systemId = safeString(m.model_id || m.upstream_model_id)
+          if (!systemId || seen.has(systemId)) continue
+          seen.add(systemId)
+          next.push({
+            model: systemId,
+            upstream: safeString(m.upstream_model_id || m.model_id),
+            display: systemId,
+            state: 'idle',
+            message: '',
+          })
+        }
+        if (next.length === 0) {
           setLoadModelsError('该渠道暂无可测试的模型（白名单为空）')
         }
-        const next = list.map((model) => ({
-          model,
-          upstream: model,
-          display: model,
-          state: 'idle' as const,
-          message: '',
-        }))
         setRows(next)
-        setSelectedModels(new Set(list))
+        setSelectedModels(new Set(next.map((r) => r.model)))
       })
       .catch((err) => {
         if (cancelled) return
@@ -2032,7 +2015,22 @@ function AccountTestModal({
     return () => {
       cancelled = true
     }
-  }, [providerId])
+  }, [active, providerId])
+
+  // 测试是诊断入口：不排除禁用/冻结/冷却账号（is_test 链路本就不排除），全部账号可选。
+  useEffect(() => {
+    if (accounts.length === 0) return
+    if (!accounts.some((a) => a.username === username)) {
+      setUsername(accounts[0]?.username ?? '')
+    }
+  }, [accounts, username])
+
+  useEffect(() => {
+    if (!protocol && protocolOptions.length > 0) setProtocol(protocolOptions[0])
+  }, [protocol, protocolOptions])
+
+  // 切走 Tab 卸载组件时终止批量测试循环，避免后台继续打测试请求。
+  useEffect(() => () => { abortRef.current?.abort() }, [])
 
   const updateRow = (model: string, patch: Partial<AccountTestRow>) => {
     setRows((prev) => prev.map((r) => (r.model === model ? { ...r, ...patch } : r)))
@@ -2082,12 +2080,6 @@ function AccountTestModal({
     }
     setRunning(false)
     abortRef.current = null
-    try {
-      await reloadAccounts()
-      onRefresh?.()
-    } catch {
-      /* ignore */
-    }
   }
 
   const stopRunning = () => {
@@ -2110,120 +2102,134 @@ function AccountTestModal({
   const checkedList = rows.map((r) => r.model).filter((m) => selectedModels.has(m))
 
   return (
-    <Modal open onClose={() => { stopRunning(); onClose() }} title={`账号模型测试 - ${providerId}`} maxWidth={920}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-          <div style={{ flex: 1, minWidth: 200 }}>
-            <label style={labelStyle}>测试账号</label>
-            <select value={username} onChange={(e) => setUsername(e.target.value)} style={selectStyle} disabled={accountList.length === 0}>
-              {accountList.length === 0 ? <option value="">该渠道暂无账号</option> : accountList.map((a) => (
-                <option key={a.username} value={a.username}>{a.username}{a.switch === false ? '（已禁用）' : ''}</option>
-              ))}
-            </select>
-          </div>
-          <div style={{ width: 160 }}>
-            <label style={labelStyle}>测试类型</label>
-            <select value={testType} onChange={(e) => setTestType(e.target.value as 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode')} style={selectStyle}>
-              <option value="chat">聊天</option>
-              <option value="stream">流式</option>
-              <option value="tool">工具</option>
-              <option value="thinking">思考</option>
-              <option value="multi">多messages</option>
-              <option value="claude-code">模拟: Claude Code</option>
-              <option value="codex">模拟: Codex</option>
-              <option value="codex-openai">模拟: Codex OpenAI</option>
-              <option value="opencode">模拟: OpenCode</option>
-            </select>
-          </div>
-          <div style={{ width: 150 }}>
-            <label style={labelStyle}>协议</label>
-            <select value={protocol} onChange={(e) => setProtocol(e.target.value)} style={selectStyle} title="选择测试时上游实际走的协议线">
-              {protocolOptions.length > 0 ? protocolOptions.map((p) => (
-                <option key={p} value={p}>{p}</option>
-              )) : <option value="">默认</option>}
-            </select>
-          </div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      <div style={{ fontSize: '12px', color: 'var(--text2)' }}>
+        测试请求走统一入口真实调用上游并记入请求日志；不排除冻结/禁用/冷却账号，失败不冻结、不影响健康度，且不重试。
+      </div>
+
+      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ flex: 1, minWidth: 200 }}>
+          <label style={labelStyle}>测试账号</label>
+          <select value={username} onChange={(e) => setUsername(e.target.value)} style={selectStyle} disabled={accounts.length === 0}>
+            {accounts.length === 0 ? <option value="">该渠道暂无账号</option> : accounts.map((a) => (
+              <option key={a.username} value={a.username}>
+                {a.username}{a.switch === false ? '（已禁用）' : ''}{a.cooldown ? '（冷却中）' : ''}
+              </option>
+            ))}
+          </select>
         </div>
-
-        {loadModelsError ? (
-          <div style={{ color: 'var(--red)', fontSize: '13px' }}>{loadModelsError}</div>
-        ) : null}
-
-        <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-            <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0, zIndex: 1 }}>
-              <tr>
-                <th style={{ padding: '8px 12px', textAlign: 'left', width: 40 }}>
-                  <input
-                    type="checkbox"
-                    checked={rows.length > 0 && selectedModels.size === rows.length}
-                    onChange={(e) => toggleSelectAll(e.target.checked)}
-                  />
-                </th>
-                <th style={{ padding: '8px 12px', textAlign: 'left' }}>模型</th>
-                <th style={{ padding: '8px 12px', textAlign: 'left' }}>测试结果</th>
-                <th style={{ padding: '8px 12px', textAlign: 'right', width: 80 }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.length === 0 ? (
-                <tr>
-                  <td colSpan={4} style={{ padding: '20px', textAlign: 'center', color: 'var(--text2)' }}>
-                    {loadModelsError ? '请先在「模型列表」中添加模型白名单' : '加载中...'}
-                  </td>
-                </tr>
-              ) : rows.map((r) => {
-                const isRunning = r.state === 'running'
-                const isOk = r.state === 'ok'
-                const isFail = r.state === 'fail'
-                const color = isRunning ? 'var(--text2)' : (isOk ? 'var(--green)' : isFail ? 'var(--red)' : 'var(--text2)')
-                const icon = isRunning ? '⏳' : isOk ? '✓' : isFail ? '✗' : '-'
-                const elapsed = r.durationMs != null ? ` · ${r.durationMs}ms` : ''
-                return (
-                  <tr key={r.model} style={{ borderTop: '1px solid var(--border)' }}>
-                    <td style={{ padding: '8px 12px' }}>
-                      <input
-                        type="checkbox"
-                        checked={selectedModels.has(r.model)}
-                        onChange={(e) => toggleModel(r.model, e.target.checked)}
-                      />
-                    </td>
-                    <td style={{ padding: '8px 12px', color: 'var(--text)' }}>{r.display}</td>
-                    <td style={{ padding: '8px 12px', color, wordBreak: 'break-word', fontSize: '12px' }}>
-                      <span style={{ marginRight: 6 }}>{icon}</span>
-                      {r.message ? `${r.message}${elapsed}` : (isRunning ? '正在测试...' : '—')}
-                    </td>
-                    <td style={{ padding: '8px 12px', textAlign: 'right' }}>
-                      <button
-                        disabled={isRunning || !username}
-                        onClick={() => void runOne(r.model)}
-                        style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px', opacity: isRunning ? 0.6 : 1 }}
-                      >
-                        测试
-                      </button>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+        <div style={{ width: 160 }}>
+          <label style={labelStyle}>测试类型</label>
+          <select value={testType} onChange={(e) => setTestType(e.target.value as AccountTestType)} style={selectStyle}>
+            <option value="chat">聊天</option>
+            <option value="stream">流式</option>
+            <option value="tool">工具</option>
+            <option value="thinking">思考</option>
+            <option value="multi">多messages</option>
+            <option value="image">图片生成</option>
+            <option value="video">视频生成</option>
+            <option value="tts">语音合成</option>
+            <option value="claude-code">模拟: Claude Code</option>
+            <option value="codex">模拟: Codex</option>
+            <option value="codex-openai">模拟: Codex OpenAI</option>
+            <option value="opencode">模拟: OpenCode</option>
+          </select>
         </div>
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
-          <div style={{ fontSize: '12px', color: 'var(--text2)' }}>
-            已选 {checkedList.length}/{rows.length}
-          </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            {running ? (
-              <button onClick={stopRunning} style={btnDanger}>终止测试</button>
-            ) : null}
-            <button onClick={() => void runMany(checkedList)} disabled={running || rows.length === 0 || !username} style={btnPrimary}>{running ? '测试中...' : '测试勾选'}</button>
-            <button onClick={() => void runMany(rows.map((r) => r.model))} disabled={running || rows.length === 0 || !username} style={btnGhost}>批量测试</button>
-            <button onClick={() => { stopRunning(); onClose() }} style={btnGhost}>关闭</button>
-          </div>
+        <div style={{ width: 150 }}>
+          <label style={labelStyle}>协议</label>
+          <select value={protocol} onChange={(e) => setProtocol(e.target.value)} style={selectStyle} title="选择测试时上游实际走的协议线">
+            {protocolOptions.length > 0 ? protocolOptions.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            )) : <option value="">默认</option>}
+          </select>
         </div>
       </div>
-    </Modal>
+
+      {loadError ? (
+        <div style={{ color: 'var(--red)', fontSize: '13px' }}>{loadError}</div>
+      ) : null}
+      {loadModelsError ? (
+        <div style={{ color: 'var(--red)', fontSize: '13px' }}>{loadModelsError}</div>
+      ) : null}
+
+      <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0, zIndex: 1 }}>
+            <tr>
+              <th style={{ padding: '8px 12px', textAlign: 'left', width: 40 }}>
+                <input
+                  type="checkbox"
+                  checked={rows.length > 0 && selectedModels.size === rows.length}
+                  onChange={(e) => toggleSelectAll(e.target.checked)}
+                />
+              </th>
+              <th style={{ padding: '8px 12px', textAlign: 'left' }}>模型</th>
+              <th style={{ padding: '8px 12px', textAlign: 'left' }}>测试结果</th>
+              <th style={{ padding: '8px 12px', textAlign: 'right', width: 80 }}>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={4} style={{ padding: '20px', textAlign: 'center', color: 'var(--text2)' }}>
+                  {loadModelsError ? '请先在「模型列表」中添加模型白名单' : '加载中...'}
+                </td>
+              </tr>
+            ) : rows.map((r) => {
+              const isRunning = r.state === 'running'
+              const isOk = r.state === 'ok'
+              const isFail = r.state === 'fail'
+              const color = isRunning ? 'var(--text2)' : (isOk ? 'var(--green)' : isFail ? 'var(--red)' : 'var(--text2)')
+              const icon = isRunning ? '⏳' : isOk ? '✓' : isFail ? '✗' : '-'
+              const elapsed = r.durationMs != null ? ` · ${r.durationMs}ms` : ''
+              return (
+                <tr key={r.model} style={{ borderTop: '1px solid var(--border)' }}>
+                  <td style={{ padding: '8px 12px' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedModels.has(r.model)}
+                      onChange={(e) => toggleModel(r.model, e.target.checked)}
+                    />
+                  </td>
+                  <td style={{ padding: '8px 12px', color: 'var(--text)' }}>
+                    {r.display}
+                    {r.upstream && r.upstream !== r.model ? (
+                      <span style={{ marginLeft: 6, fontSize: '12px', color: 'var(--text2)' }} title="该渠道实际请求的上游模型名">→ {r.upstream}</span>
+                    ) : null}
+                  </td>
+                  <td style={{ padding: '8px 12px', color, wordBreak: 'break-word', fontSize: '12px' }}>
+                    <span style={{ marginRight: 6 }}>{icon}</span>
+                    {r.message ? `${r.message}${elapsed}` : (isRunning ? '正在测试...' : '—')}
+                  </td>
+                  <td style={{ padding: '8px 12px', textAlign: 'right' }}>
+                    <button
+                      disabled={isRunning || !username}
+                      onClick={() => void runOne(r.model)}
+                      style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px', opacity: isRunning ? 0.6 : 1 }}
+                    >
+                      测试
+                    </button>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
+        <div style={{ fontSize: '12px', color: 'var(--text2)' }}>
+          已选 {checkedList.length}/{rows.length}
+        </div>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          {running ? (
+            <button onClick={stopRunning} style={btnDanger}>终止测试</button>
+          ) : null}
+          <button onClick={() => void runMany(checkedList)} disabled={running || rows.length === 0 || !username} style={btnPrimary}>{running ? '测试中...' : '测试勾选'}</button>
+          <button onClick={() => void runMany(rows.map((r) => r.model))} disabled={running || rows.length === 0 || !username} style={btnGhost}>批量测试</button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -2877,6 +2883,7 @@ export function UnifiedProviderModal({
     { key: 'limits', label: '冻结策略' },
     { key: 'accounts', label: '账号管理' },
     { key: 'stats', label: '数据统计' },
+    { key: 'test', label: '测试' },
   ]
 
   const title = provider ? `${provider.remark}` : '渠道'
@@ -3400,12 +3407,17 @@ export function UnifiedProviderModal({
 
             {/* 账号管理 */}
             {activeTab === 'accounts' && (
-              <AccountsTab provider={provider ?? null} active={open && activeTab === 'accounts'} onRefresh={onRefresh} />
+              <AccountsTab provider={provider ?? null} active={open && activeTab === 'accounts'} />
             )}
 
             {/* 数据统计 */}
             {activeTab === 'stats' && (
               <ProviderStatsTab providerName={provider?.name ?? ''} active={open && activeTab === 'stats'} />
+            )}
+
+            {/* 测试 */}
+            {activeTab === 'test' && (
+              <AccountTestTab provider={provider ?? null} active={open && activeTab === 'test'} />
             )}
           </>
         )}
@@ -3725,46 +3737,62 @@ function DropdownItem({ icon, label, color, badge, onClick }: {
 
 // ==================== 快捷添加弹窗 ====================
 
+type QuickAddPreset = { base_url: string; accounts: Array<{ api_key?: string; password?: string; username?: string }>; remark: string }
+
 function QuickAddModal({
   open,
   onClose,
   onDetected,
+  onAddedToExisting,
 }: {
   open: boolean
   onClose: () => void
-  onDetected: (preset: { base_url: string; accounts: Array<{ api_key?: string; password?: string; username?: string }>; remark: string }) => void
+  onDetected: (preset: QuickAddPreset) => void
+  onAddedToExisting?: (providerName: string) => void
 }) {
   const [raw, setRaw] = useState('')
   const [detecting, setDetecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // 命中同地址渠道时的二次确认态：并入 or 新建
+  const [pendingDup, setPendingDup] = useState<{ preset: QuickAddPreset; duplicates: Array<Record<string, string>> } | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [info, setInfo] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) {
       setRaw('')
       setDetecting(false)
       setError(null)
+      setPendingDup(null)
+      setAdding(false)
+      setInfo(null)
     }
   }, [open])
+
+  const buildPreset = (result: Record<string, unknown>): QuickAddPreset => ({
+    base_url: String(result.base_url || ''),
+    accounts: (result.accounts as Array<Record<string, string>> || []).map((a) => ({
+      api_key: a.password || a.api_key || a.key,
+      username: a.username,
+    })),
+    remark: String(result.remark || ''),
+  })
 
   const handleDetect = async () => {
     if (!raw.trim()) return
     setDetecting(true)
     setError(null)
+    setInfo(null)
     try {
       const result = await detectCustomProvider(raw.trim())
+      const preset = buildPreset(result)
       const duplicates = result.duplicate_providers as Array<Record<string, string>> | undefined
       if (duplicates && duplicates.length > 0) {
-        setError(`已存在相同地址的渠道: ${duplicates.map((d) => d.remark || d.name).join(', ')}`)
+        // 不再直接阻断，交给二次确认视图决定并入或新建
+        setPendingDup({ preset, duplicates })
         return
       }
-      onDetected({
-        base_url: String(result.base_url || ''),
-        accounts: (result.accounts as Array<Record<string, string>> || []).map((a) => ({
-          api_key: a.password || a.api_key || a.key,
-          username: a.username,
-        })),
-        remark: String(result.remark || ''),
-      })
+      onDetected(preset)
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '识别失败')
@@ -3773,9 +3801,111 @@ function QuickAddModal({
     }
   }
 
+  // 并入已有渠道：把识别到的 key 作为新账号逐条写入，跳过已存在的 key、避开 username 冲突
+  const handleAddToExisting = async () => {
+    if (!pendingDup) return
+    const target = pendingDup.duplicates[0]
+    const providerName = target?.name
+    if (!providerName) {
+      setError('无法定位目标渠道')
+      return
+    }
+    const candidates = pendingDup.preset.accounts
+      .map((a) => (a.api_key || '').trim())
+      .filter(Boolean)
+    if (candidates.length === 0) {
+      setError('没有可并入的 API Key')
+      return
+    }
+    setAdding(true)
+    setError(null)
+    setInfo(null)
+    try {
+      const existing = await getProviderAccounts(providerName)
+      const usedNames = new Set(existing.map((a) => String(a.username || '')))
+      const existingKeys = new Set(
+        existing.map((a) => String(a.api_key || a.password || a.key || '').trim()).filter(Boolean),
+      )
+      let nextIndex = 1
+      const nextUsername = () => {
+        let name = `key-${nextIndex}`
+        while (usedNames.has(name)) {
+          nextIndex += 1
+          name = `key-${nextIndex}`
+        }
+        usedNames.add(name)
+        return name
+      }
+      let added = 0
+      let skipped = 0
+      for (const key of candidates) {
+        if (existingKeys.has(key)) {
+          skipped += 1
+          continue
+        }
+        existingKeys.add(key)
+        await addProviderAccount(providerName, { username: nextUsername(), api_key: key, switch: true })
+        added += 1
+      }
+      if (added === 0) {
+        setInfo(`该渠道已存在相同 API Key，无需重复并入（跳过 ${skipped} 个）`)
+        return
+      }
+      onAddedToExisting?.(providerName)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '并入渠道失败')
+    } finally {
+      setAdding(false)
+    }
+  }
+
+  const handleCreateNew = () => {
+    if (!pendingDup) return
+    onDetected(pendingDup.preset)
+    onClose()
+  }
+
+  const handleBack = () => {
+    setPendingDup(null)
+    setError(null)
+    setInfo(null)
+  }
+
   return (
     <Modal open={open} title="快捷添加" onClose={onClose} maxWidth={720}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        {pendingDup ? (
+          <>
+            <div style={{ padding: '12px 14px', background: 'rgba(251, 191, 36, 0.08)', border: '1px solid var(--yellow)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--text)', lineHeight: 1.7 }}>
+              已存在相同地址的渠道：<b>{pendingDup.duplicates.map((d) => d.remark || d.name).join('、')}</b>
+              <div style={{ color: 'var(--text2)', fontSize: '12px', marginTop: '4px', fontFamily: 'var(--fontM)' }}>
+                {pendingDup.preset.base_url} · 识别到 {pendingDup.preset.accounts.filter((a) => (a.api_key || '').trim()).length} 个 API Key
+              </div>
+              <div style={{ color: 'var(--text2)', fontSize: '12px', marginTop: '4px' }}>
+                可将这些 Key 作为新账号并入「{pendingDup.duplicates[0]?.remark || pendingDup.duplicates[0]?.name}」（该渠道已存在的相同 Key 会自动跳过），也可以仍然创建一个新渠道。
+              </div>
+            </div>
+            {info && (
+              <div style={{ padding: '10px 14px', background: 'rgba(52, 211, 153, 0.1)', border: '1px solid var(--green)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--green)' }}>
+                {info}
+              </div>
+            )}
+            {error && (
+              <div style={{ padding: '10px 14px', background: 'rgba(251, 113, 133, 0.1)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', fontSize: '13px', color: 'var(--red)' }}>
+                {error}
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
+              <button onClick={handleBack} disabled={adding} style={btnGhost}>返回修改</button>
+              <button onClick={handleCreateNew} disabled={adding} style={btnGhost}>仍然新建渠道</button>
+              <button onClick={() => void handleAddToExisting()} disabled={adding} style={btnPrimary}>
+                {adding ? '并入中...' : `并入「${pendingDup.duplicates[0]?.remark || pendingDup.duplicates[0]?.name}」`}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
         <div style={{ fontSize: '13px', color: 'var(--text2)', lineHeight: 1.6 }}>
           粘贴上游地址和 API Key，自动识别并创建渠道。支持以下格式：
           <div style={{ marginTop: '6px', padding: '8px 12px', background: 'var(--bg2)', borderRadius: 'var(--radius)', fontFamily: 'var(--fontM)', fontSize: '12px', whiteSpace: 'pre-wrap' }}>
@@ -3810,6 +3940,8 @@ function QuickAddModal({
             {detecting ? '识别中...' : '识别'}
           </button>
         </div>
+          </>
+        )}
       </div>
     </Modal>
   )
@@ -4673,16 +4805,18 @@ export function Channels() {
     }
   }, [providerParam])
 
-  const loadProviders = useCallback(async () => {
+  const loadProviders = useCallback(async (): Promise<ProviderSummary[]> => {
     setLoading(true)
     setError(null)
     try {
       const data = await getProviders()
       setProviders(data)
       setLastRefreshTime(new Date())
+      return data
     } catch (err) {
       setError(err instanceof Error ? err.message : '获取渠道列表失败')
       setProviders([])
+      return []
     } finally {
       setLoading(false)
     }
@@ -5234,6 +5368,13 @@ export function Channels() {
           setQuickAddPreset(preset)
           setInitialBuiltinType('')
           setCreateModalOpen(true)
+        }}
+        onAddedToExisting={(providerName) => {
+          // 并入成功后刷新列表并直接打开该渠道的账号管理 tab
+          void loadProviders().then((list) => {
+            const target = list.find((p) => p.id === providerName || p.name === providerName)
+            if (target) openProviderModal(target, 'accounts')
+          })
         }}
       />
 

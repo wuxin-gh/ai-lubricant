@@ -336,6 +336,56 @@ async def test_call_tool_sse_failure_returns_error_toolresult(monkeypatch):
     assert "gateway 503" in result["msg"]
 
 
+@pytest.mark.asyncio
+async def test_collect_service_tokens_uses_bound_mcp_user_for_cdp_bridge(monkeypatch, tmp_path):
+    """绑定 mcp_user_id 的 agent 调 cdp-bridge 时应固定用该用户 token，不能任取。"""
+    from agent.agent_main import GenericAgent
+
+    monkeypatch.setattr(mps, "get_mcp_user", lambda uid, mask_token=True: _coro({
+        "id": uid,
+        "enabled": True,
+        "token": "mcpu_bound",
+    }))
+    monkeypatch.setattr(mps, "get_service_auth", lambda sid: _coro({
+        "auth_enabled": True,
+        "allowed_tokens": {"mcpu_other"},
+    }))
+
+    agent = GenericAgent(AgentConfig(
+        workspace_root=str(tmp_path / "ws"),
+        allowed_roots=[str(tmp_path / "ws"), str(tmp_path / "tmp")],
+        mcp_user_id=7,
+    ))
+    tokens = await agent._collect_service_tokens([
+        _svc("cdp-bridge", builtin=True, auth_enabled=True, svc_id=1),
+        _svc("custom", auth_enabled=True, svc_id=2),
+    ])
+
+    assert tokens["cdp-bridge"] == "mcpu_bound"
+    assert tokens["custom"] == "mcpu_other"
+
+
+@pytest.mark.asyncio
+async def test_collect_service_tokens_falls_back_when_agent_not_bound(monkeypatch, tmp_path):
+    """未绑定 MCP 用户的旧 agent 继续保持任取授权 token 的兼容逻辑。"""
+    from agent.agent_main import GenericAgent
+
+    monkeypatch.setattr(mps, "get_service_auth", lambda sid: _coro({
+        "auth_enabled": True,
+        "allowed_tokens": {"mcpu_allowed"},
+    }))
+
+    agent = GenericAgent(AgentConfig(
+        workspace_root=str(tmp_path / "ws"),
+        allowed_roots=[str(tmp_path / "ws"), str(tmp_path / "tmp")],
+    ))
+    tokens = await agent._collect_service_tokens([
+        _svc("cdp-bridge", builtin=True, auth_enabled=True, svc_id=1),
+    ])
+
+    assert tokens["cdp-bridge"] == "mcpu_allowed"
+
+
 # ── helpers ────────────────────────────────────────────────────────────────────
 
 async def _coro(value):

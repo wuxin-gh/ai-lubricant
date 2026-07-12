@@ -109,11 +109,17 @@ def test_refresh_models_adds_public_web_mapping(monkeypatch):
                 "model_id": "mimo-v2-pro-web",
             }]
 
+    from channel import Channel
+
     class _Pool:
         clients = [type("Client", (), {"provider": _Provider()})()]
+        # 渠道=内存对象：refresh_models 灌入 pool.channel.models（不再有全局 _model_routes）。
+        channel = Channel("xiaomi", {"provider_name": "xiaomi"})
 
         async def get_initialized_provider(self):
             return self.clients[0].provider
+
+    _pool_instance = _Pool()
 
     provider_rows = []
     upserts = []
@@ -131,7 +137,8 @@ def test_refresh_models_adds_public_web_mapping(monkeypatch):
         return True
 
     monkeypatch.setattr(ModelClientPool, "get_provider_names", classmethod(lambda cls: ["xiaomi"]))
-    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, provider: _Pool()))
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, provider: _pool_instance))
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"xiaomi": _pool_instance})
     monkeypatch.setattr(PostgresClient, "list_provider_models", classmethod(list_provider_models))
     monkeypatch.setattr(PostgresClient, "upsert_provider_model", classmethod(upsert_provider_model))
     monkeypatch.setattr(PostgresClient, "delete_provider_model", classmethod(delete_provider_model))
@@ -144,7 +151,7 @@ def test_refresh_models_adds_public_web_mapping(monkeypatch):
 
     assert upserts == [("xiaomi", "mimo-v2-pro", "mimo-v2-pro-web")]
     assert deletes == []
-    routes = ModelClientPool._model_routes["mimo-v2-pro-web"]
+    routes = ModelClientPool.get_model_routes("mimo-v2-pro-web")
     assert routes[0]["provider"] == "xiaomi"
     assert routes[0]["upstream_model_id"] == "mimo-v2-pro"
     assert ModelClientPool.resolve_upstream_id("xiaomi", "mimo-v2-pro-web") == "mimo-v2-pro"

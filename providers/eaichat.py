@@ -120,37 +120,19 @@ class EaiChatProvider(BaseProvider):
                     raise e
 
     # ==================== 模型列表 ====================
-    # 模型ID别名映射：将渠道返回的原始模型ID映射为友好的别名
-    MODEL_ALIAS_MAP: dict[str, str] = {
-        # DeepSeek 系列
-        "deepseek-v4-hw-api": "deepseek-v4-pro",
-        "deepseek-v4-api": "deepseek-v4-pro",
-        "sglang-deepseek-v4-self-api": "deepseek-v4-pro",
-        "deepseek-v4-ctyunmass-api": "deepseek-v4-pro",
-        "baidu-deepseek": "deepseek-v3.2",
-        "siliconflow-deepseek-reasoner": "deepseek-v3.2",
-        "hs-deepseek-r1": "deepseek-v3.2",
-        "ctyun-deepseek-v3.2": "deepseek-v3.2",
-        # GLM 系列
-        "glm-5": "glm-5",
-        "ctyun-glm5": "glm-5",
-        "ctyun-glm5-20260312-api": "glm-5",
-        # Qwen 系列
-        "qwen3.5-plus": "qwen3.5-plus",
-        "ctyun-qwen3.5": "qwen3.5-plus",
-        "ctyun-qwen3.5-plus": "qwen3.5-plus",
-        "qwen3:30b": "qwen3-32b",
-        "qwen3:32b": "qwen3-32b",
-    }
-
     async def fetch_upstream_model_list(self) -> list[dict]:
-        """获取模型列表"""
+        """获取模型列表
+
+        上游模型即渠道模型：直接使用 queryModels 返回的 data[].model 字段作为模型 ID，
+        不再做别名映射 / 拆分处理（别名映射由管理端 provider_models 负责）。
+        仅保留 model -> keyModel 映射，聊天时上游需要 keyModel。
+        """
         params = {'type': 'all'}
         resp = await self.send_request("GET", "/ai/portal/v2/openai/chat/queryModels", params)
         model_list = resp.get('data', [])
 
         models = []
-        seen_aliases = set()
+        seen = set()
         EaiChatProvider._model_key_map.clear()
 
         for m in model_list:
@@ -161,49 +143,32 @@ class EaiChatProvider(BaseProvider):
             if not raw_model:
                 continue
 
-            # 解析 model 字段: "id1,id2;weight1,weight2" -> 提取模型ID列表
-            model_ids = raw_model.split(';')[0].split(',') if ';' in raw_model else raw_model.split(',')
+            # model -> keyModel 映射（聊天时使用 keyModel），重复的 model 以首个为准
+            EaiChatProvider._model_key_map.setdefault(raw_model, key_model)
 
-            for mid in model_ids:
-                mid = mid.strip()
-                if not mid:
-                    continue
+            if raw_model in seen:
+                continue
+            seen.add(raw_model)
 
-                # 获取别名
-                alias = self.MODEL_ALIAS_MAP.get(mid, mid)
+            metadata = {}
+            try:
+                metadata = json.loads(m.get('metadata', '{}'))
+            except (json.JSONDecodeError, TypeError):
+                pass
 
-                if alias in seen_aliases:
-                    # 已存在，追加 keyModel 映射
-                    if mid not in EaiChatProvider._model_key_map:
-                        EaiChatProvider._model_key_map[mid] = key_model
-                    continue
-
-                seen_aliases.add(alias)
-                EaiChatProvider._model_key_map[mid] = key_model
-                # 别名也映射到同一个 keyModel
-                if alias != mid:
-                    EaiChatProvider._model_key_map[alias] = key_model
-
-                metadata = {}
-                try:
-                    metadata = json.loads(m.get('metadata', '{}'))
-                except (json.JSONDecodeError, TypeError):
-                    pass
-
-                model = {
-                    "id": alias,
-                    "alias": alias,
-                    "upstream_id": mid,
-                    "key_model": key_model,
-                    "name": model_name or alias,
-                    "owned_by": "eaichat",
-                    "created": int(time.time()),
-                    "object": "model",
-                    "auto_thinking": metadata.get('hasThinkMode', False),
-                    "capabilities": {},
-                    "raw": m,
-                }
-                models.append(model)
+            model = {
+                "id": raw_model,
+                "upstream_id": raw_model,
+                "key_model": key_model,
+                "name": model_name or raw_model,
+                "owned_by": "eaichat",
+                "created": int(time.time()),
+                "object": "model",
+                "auto_thinking": metadata.get('hasThinkMode', False),
+                "capabilities": {},
+                "raw": m,
+            }
+            models.append(model)
 
         logger.info(f"[EaiChat] 获取到 {len(models)} 个模型, keyModel映射: {EaiChatProvider._model_key_map}")
         return models

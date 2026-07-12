@@ -56,12 +56,21 @@ class MCPServerConfig:
                 raw_args = json.loads(raw_args)
             except Exception:
                 raw_args = [raw_args]
+        # env 可能是 asyncpg 返回的 JSONB 字符串，先解码再转 dict（否则 dict("...") 抛 ValueError）。
+        raw_env = data.get("env") or {}
+        if isinstance(raw_env, str):
+            try:
+                raw_env = json.loads(raw_env)
+            except Exception:
+                raw_env = {}
+        if not isinstance(raw_env, dict):
+            raw_env = {}
         return cls(
             name=data["name"],
             transport=data.get("transport") or "stdio",
             command=data.get("command"),
             args=list(raw_args),
-            env=dict(data.get("env") or {}),
+            env=dict(raw_env),
             url=data.get("url"),
             builtin=bool(data.get("builtin", False)),
         )

@@ -103,3 +103,48 @@ def test_client_config_tokenized(client):
     alice = next(u for u in body["users"] if u["name"] == "alice")
     assert alice["sse_url"].endswith("?token=mcpu_alice")
     assert alice["configs"]["claude_desktop"]["mcpServers"]["cdp-bridge"]["url"].endswith("?token=mcpu_alice")
+    # cdp-bridge 返回内置 WebSocket 接入地址（http→ws）
+    assert body["ws_session_url"] == "ws://host:8003/mcp/cdp-bridge/session"
+
+
+def test_list_tools_uses_cache(monkeypatch):
+    """tools 端点：命中 tools_cache 直接返回，env_template 为 JSON 字符串也不 500。"""
+    async def _fake_get_service(service_id):
+        # tools_cache 已由 service_row_to_dict 解码成 list；env_template 保持字符串
+        # 以复现旧 bug 场景（此路径命中缓存不会走 from_dict，故只要不 500 即可）。
+        return {
+            "id": service_id,
+            "name": CDP,
+            "builtin": True,
+            "transport": "stdio",
+            "env_template": '{"FOO": "bar"}',
+            "tools_cache": [
+                {"name": "browser_scan", "description": "scan", "input_schema": {"type": "object"}, "service_name": CDP},
+            ],
+        }
+
+    monkeypatch.setattr(mcp_api.mcp_plugin_store, "get_service", _fake_get_service)
+
+    app = FastAPI()
+    app.include_router(mcp_api.router)
+    c = TestClient(app)
+    r = c.get("/mcp/services/1/tools")
+    assert r.status_code == 200
+    tools = r.json()
+    assert len(tools) == 1
+    assert tools[0]["name"] == "browser_scan"
+    assert tools[0]["service_name"] == CDP
+
+
+def test_from_dict_decodes_jsonb_string_env():
+    """MCPServerConfig.from_dict：env/args 为 JSONB 字符串时不再抛 ValueError。"""
+    from agent.mcp_client import MCPServerConfig
+
+    cfg = MCPServerConfig.from_dict({
+        "name": "x",
+        "transport": "stdio",
+        "env": '{"A": "1"}',
+        "args": '["--flag"]',
+    })
+    assert cfg.env == {"A": "1"}
+    assert cfg.args == ["--flag"]

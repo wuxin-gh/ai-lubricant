@@ -150,7 +150,7 @@ function RankingTable({
   const data: RankingRow[] = (rows ?? []).map((row) => ({ ...row, displayName: nameOf ? nameOf(row.name) : row.name }))
   const valueOf = (row: DashboardRankingItem) => {
     if (metric === 'tokens') return formatTokenScaled(row.tokens ?? 0, timeUnit)
-    if (metric === 'requests') return Number(row.requests ?? 0).toLocaleString('zh-CN')
+    if (metric === 'requests') return Number(row.success_requests ?? row.requests ?? 0).toLocaleString('zh-CN')
     if (metric === 'success_rate') return formatPercent(row.success_rate ?? 0)
     if (metric === 'failure_rate') return formatPercent(row.failure_rate ?? 0)
     if (metric === 'avg_duration_ms') return formatDuration(row.avg_duration_ms ?? 0)
@@ -159,12 +159,43 @@ function RankingTable({
   // 成功率/失败率/响应时间/缓存命中率：数值本身就是占比或派生指标，不再额外显示"占比"列。
   const showShare = metric === 'tokens' || metric === 'requests'
   const shareOf = (row: DashboardRankingItem) => metric === 'requests' ? row.request_share ?? 0 : row.token_share ?? 0
+  const valueColumnTitle = metric === 'tokens' ? '总tokens'
+    : metric === 'requests' ? '成功请求数'
+    : metric === 'success_rate' ? '成功率'
+    : metric === 'failure_rate' ? '失败率'
+    : metric === 'avg_duration_ms' ? '平均响应'
+    : '命中率'
 
   const columns: ColumnsType<RankingRow> = [
     { title: '#', width: 42, render: (_v, _r, index) => index + 1 },
     { title: '名称', dataIndex: 'displayName', ellipsis: true, render: (v) => v },
-    { title: '数值', width: 110, align: 'right' as const, render: (_v, row) => valueOf(row) },
+    { title: valueColumnTitle, width: 110, align: 'right' as const, render: (_v, row) => valueOf(row) },
   ]
+  if (metric === 'avg_duration_ms') {
+    // 响应最快榜的均值已过滤失败请求，请求数展示同口径的成功请求数。
+    columns.push({
+      title: '请求数',
+      width: 90,
+      align: 'right' as const,
+      render: (_v, row) => Number(row.success_requests ?? row.requests ?? 0).toLocaleString('zh-CN'),
+    })
+  }
+  if (metric === 'success_rate' || metric === 'failure_rate') {
+    columns.push({
+      title: '请求数',
+      width: 90,
+      align: 'right' as const,
+      render: (_v, row) => Number(row.requests ?? 0).toLocaleString('zh-CN'),
+    })
+  }
+  if (metric === 'cache_hit_rate') {
+    columns.push({
+      title: '输入tokens',
+      width: 110,
+      align: 'right' as const,
+      render: (_v, row) => formatTokenScaled(row.prompt_tokens ?? 0, timeUnit),
+    })
+  }
   if (showShare) {
     columns.push({
       title: '占比',
@@ -216,7 +247,7 @@ function MiniRanking({
   const data = (rows ?? []).slice(0, 3)
   const valueOf = (row: DashboardRankingItem) => {
     if (metric === 'tokens') return formatTokenScaled(row.tokens ?? 0, timeUnit)
-    if (metric === 'requests') return Number(row.requests ?? 0).toLocaleString('zh-CN')
+    if (metric === 'requests') return Number(row.success_requests ?? row.requests ?? 0).toLocaleString('zh-CN')
     if (metric === 'success_rate') return formatPercent(row.success_rate ?? 0)
     if (metric === 'failure_rate') return formatPercent(row.failure_rate ?? 0)
     if (metric === 'avg_duration_ms') return formatDuration(row.avg_duration_ms ?? 0)
@@ -586,7 +617,7 @@ export function DataDashboard() {
                     <ThunderboltFilled style={{ color: '#0ea5e9', fontSize: 22 }} />
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1 }}>真实消耗 Tokens</Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1, display: 'block' }}>真实消耗 Tokens</Typography.Text>
                     <Space size={6} align="baseline" style={{ lineHeight: 1.1, marginTop: 10 }}>
                       <Typography.Text style={{ fontSize: 34, fontWeight: 600, lineHeight: 1, color: '#0ea5e9' }}>{Math.round(totalTokens).toLocaleString('zh-CN')}</Typography.Text>
                       <Typography.Text type="secondary" style={{ fontSize: 11, fontWeight: 400, lineHeight: 1 }}>≈</Typography.Text>
@@ -670,6 +701,14 @@ export function DataDashboard() {
                 <Col xs={24} lg={8}><RankingTable title="缓存命中率前 10 模型" rows={rankings?.model_cache_hit_top} metric="cache_hit_rate" timeUnit={timeUnit} nameOf={modelLabel} compact /></Col>
                 <Col xs={24} lg={8}><RankingTable title="失败率前 10 模型" rows={rankings?.model_failure_rate_top} metric="failure_rate" timeUnit={timeUnit} nameOf={modelLabel} compact /></Col>
               </Row>
+              {rankings?.custom_model_usage_top && rankings.custom_model_usage_top.length > 0 && (
+                <>
+                  <Typography.Text type="secondary" style={{ fontSize: 12, marginTop: 16, display: 'block' }}>自定义模型 / 模型组占用（次要）</Typography.Text>
+                  <Row gutter={[12, 12]} style={{ marginTop: 6 }}>
+                    <Col xs={24} lg={12}><RankingTable title="使用量前 10 自定义模型" rows={rankings.custom_model_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={modelLabel} /></Col>
+                  </Row>
+                </>
+              )}
             </>
           )}
           {showProviderRankings && (

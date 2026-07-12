@@ -11,19 +11,28 @@ def load_source(rel_path: str) -> str:
 def test_hourly_log_stats_table_exists_in_schema():
     db = load_source("db.py")
     assert "CREATE TABLE IF NOT EXISTS hourly_log_stats" in db
-    assert "PRIMARY KEY (hour, provider_name, model)" in db
+    assert "PRIMARY KEY (hour, provider_name, model, actual_model)" in db
 
 
 def test_hourly_dashboard_stats_table_exists_in_schema():
     db = load_source("db.py")
     assert "CREATE TABLE IF NOT EXISTS hourly_dashboard_stats" in db
-    assert "PRIMARY KEY (hour, provider_name, account_username, api_key_name, model)" in db
+    assert "PRIMARY KEY (hour, provider_name, account_username, api_key_name, model, actual_model)" in db
     assert "idx_hourly_dashboard_stats_api_key" in db
+
+
+def test_hourly_stats_tables_migrate_actual_model_column():
+    db = load_source("db.py")
+    # 旧库升级：加 actual_model 列并把主键扩展到新口径，幂等可重复执行。
+    assert "ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS actual_model" in db
+    assert "ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS actual_model" in db
+    assert "ALTER TABLE hourly_log_stats DROP CONSTRAINT IF EXISTS hourly_log_stats_pkey" in db
+    assert "ALTER TABLE hourly_dashboard_stats DROP CONSTRAINT IF EXISTS hourly_dashboard_stats_pkey" in db
 
 
 def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
     db = load_source("db.py")
-    assert "ON CONFLICT (hour, provider_name, model) DO NOTHING" in db
+    assert "ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING" in db
     assert "parent_log_id IS NULL" in db
 
 
@@ -33,11 +42,15 @@ def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
     assert "INSERT INTO hourly_dashboard_stats" in body
     assert "account_username" in body
     assert "api_key_name" in body
-    assert "coalesce(actual_model, model, 'unknown') AS model" in body
-    assert "GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(actual_model, model, 'unknown')" in body
-    assert "ON CONFLICT (hour, provider_name, account_username, api_key_name, model) DO UPDATE SET" in body
+    assert "coalesce(model, 'unknown') AS model" in body
+    # actual_model = 真实路由到的模型广场模型 ID；历史行为空时回退到 model。
+    assert "coalesce(nullif(actual_model, ''), model, 'unknown') AS actual_model" in body
+    assert "GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')" in body
+    assert "ON CONFLICT (hour, provider_name, account_username, api_key_name, model, actual_model) DO UPDATE SET" in body
     assert "status NOT IN ('ok','success','200')" in body
-    # 先删后插：避免旧主键口径（自定义模型名）行残留导致同一小时被重复统计
+    # 错误判定需排除空字符串 error，避免成功请求（error='' ）被误计为失败导致失败率 100%。
+    assert "(error IS NOT NULL AND error <> '')" in body
+    # 先删后插：避免旧主键口径行残留导致同一小时被重复统计
     assert "DELETE FROM hourly_log_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz" in body
     assert "DELETE FROM hourly_dashboard_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz" in body
 
@@ -131,6 +144,26 @@ def test_dashboard_stats_returns_reasoning_summary_and_rankings():
     assert "cache_hit_rate" in body
     assert "success_rate" in body
     assert "avg_duration_ms" in body
+
+
+def test_dashboard_stats_rankings_use_success_requests_and_actual_model():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    # 请求次数榜/响应最快榜展示成功请求数（requests - errors），并按其排序/过滤。
+    assert "sum(requests) - sum(errors)" in body
+    assert "AS success_requests" in body
+    # 失败/成功率的错误判定排除空字符串 error。
+    assert "(error IS NOT NULL AND error <> '')" in body
+    # 主统计模型维度使用 actual_model（真实路由到的模型广场模型 ID），
+    # 而非 model（客户端请求名/自定义别名）。
+    assert 'rank_select("actual_model")' in body
+    assert "actual_model AS name" in body
+    # 模型筛选按真实模型 ID 过滤：聚合段直接列过滤，实时/回退段带空值回退。
+    assert "actual_model = \" + arg(model_filter)" in body
+    assert "coalesce(nullif(actual_model, ''), model) = \" + arg(model_filter)" in body
+    # 自定义模型占用榜（次要）：按请求别名 model 聚合，且只统计别名流量。
+    assert "custom_model_usage_top" in body
+    assert "model <> actual_model" in body
 
 
 def test_config_get_log_retention_days_default_30():

@@ -27,33 +27,50 @@ mcp = _NoopMCP()
 
 current_token: ContextVar[str] = ContextVar("current_token", default="")
 
-from .TMWebDriver import TMWebDriver
+from .TMWebDriver import TMWebDriver, TokenManager, UserContext
 driver: TMWebDriver | None = None
 
 
-def configure_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> TMWebDriver:
+def init_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None, external_ws: bool = False) -> TMWebDriver:
+    """首次建立进程内 driver 单例（幂等）。已存在则原样返回，不重建。
+
+    driver 是进程级单例：WebSocket/HTTP server 只启动一次，扩展会话池长存。
+    配置变更走 apply_config()，不重建 driver。
+    """
     global driver
     if driver is None:
-        driver = TMWebDriver(port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens)
+        driver = TMWebDriver(port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens, external_ws=external_ws)
         if session_grants:
             driver.set_session_grants(session_grants)
-    else:
-        # Runtime 可在服务重启时切换 auth_enabled / allowed_tokens；driver 进程内
-        # 只启动一次 WebSocket/HTTP server，因此这里需要热更新鉴权状态。
-        if multi_user and not driver.multi_user:
-            from .TMWebDriver import TokenManager
-            driver.multi_user = True
-            driver.token_manager = TokenManager(allowed_tokens=allowed_tokens)
-        elif multi_user and driver.multi_user:
-            driver.token_manager.allowed_tokens = set(allowed_tokens) if allowed_tokens else None
-        elif not multi_user and driver.multi_user:
-            from .TMWebDriver import UserContext
-            driver.multi_user = False
-            driver._default_ctx = UserContext("__default__")
-        # 每次热更新都同步 session_grants 快照
-        if session_grants is not None:
-            driver.set_session_grants(session_grants)
     return driver
+
+
+def apply_config(multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> TMWebDriver:
+    """把新的鉴权/授权/会话分配下发给活着的 driver（热更新，不重建、不断连接）。
+
+    driver 尚未初始化时先 init 再下发（防御异常路径）。
+    """
+    d = driver if driver is not None else init_driver(multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants, external_ws=True)
+    if multi_user and not d.multi_user:
+        d.multi_user = True
+        d.token_manager = TokenManager(allowed_tokens=allowed_tokens)
+    elif multi_user and d.multi_user:
+        d.token_manager.allowed_tokens = set(allowed_tokens) if allowed_tokens else None
+    elif not multi_user and d.multi_user:
+        d.multi_user = False
+        d._default_ctx = UserContext("__default__")
+    if session_grants is not None:
+        d.set_session_grants(session_grants)
+    return d
+
+
+def configure_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None, external_ws: bool = False) -> TMWebDriver:
+    """兼容薄封装：首次建单例 + 下发配置。"""
+    first = driver is None
+    d = init_driver(websocket_port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants, external_ws=external_ws)
+    if not first:
+        apply_config(multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants)
+    return d
 
 def get_driver():
     return configure_driver()

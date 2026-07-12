@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from loguru import logger
 
 import config
+import runtime_sync
 from channel import default_config_with_chat_protocols
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, get_effective_provider_policy_sync, validate_cooldown_policy, validate_freeze_policy
 from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, AtomcodeProvider, TabbitProvider, QoderProvider, CopilotProvider, CodexProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider
@@ -387,6 +388,8 @@ async def _refresh_one_atomcode_account(name: str, cfg: dict, account: dict, ind
         merged.update({k: v for k, v in updates.items() if v is not None})
         merged = _normalize_account_proxy_ref(merged, _read_proxies())
         cfg.setdefault("accounts", [])[index] = merged
+        # 单账号窄写：只 UPSERT 该账号行 + 刷新内存 + 广播，不整份重写渠道。
+        await _persist_account(name, merged)
         _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
         logger.info(f"[atomcode-daily] {name}/{username} token 刷新成功")
         return True
@@ -412,18 +415,11 @@ async def _atomcode_daily_refresh_loop():
                 if _get_provider_class(name, cfg) is not AtomcodeProvider:
                     continue
                 accounts = cfg.get("accounts", []) or []
-                changed = False
                 for idx, acc in enumerate(accounts):
                     if not isinstance(acc, dict) or acc.get("switch") is False:
                         continue
-                    ok = await _refresh_one_atomcode_account(name, cfg, acc, idx)
-                    if ok:
-                        changed = True
-                if changed:
-                    try:
-                        await _write_provider_config(name, cfg)
-                    except Exception as e:
-                        logger.error(f"[atomcode-daily] {name} 写回配置失败: {e}")
+                    # _refresh_one_atomcode_account 内部按账号窄写落库 + 广播，无需整份回写。
+                    await _refresh_one_atomcode_account(name, cfg, acc, idx)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -735,7 +731,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
         "xiaomi": {
             "enabled": True,
             "type": "builtin",
-            "remark": "小米 AI",
+            "remark": "mimo studio",
             "protocol": "openai",
             "base_url": "https://aistudio.xiaomimimo.com",
             "chat_path": "/open-apis/bot/chat",
@@ -750,7 +746,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
         "eaichat": {
             "enabled": True,
             "type": "builtin",
-            "remark": "中国电信 EAI",
+            "remark": "云智助手",
             "protocol": "openai",
             "base_url": "https://eaichat.ctyun.cn",
             "chat_path": "/ai/portal/v3/openai/chat/completions",
@@ -1022,9 +1018,53 @@ async def _read_provider_base_config(name: str) -> dict:
     raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
 
 
+async def _publish_channel_event(name: str) -> None:
+    """广播渠道基础配置变更（其它实例据此从 DB 重读渠道行 + 更新 pool.channel）。"""
+    try:
+        await runtime_sync.publish(runtime_sync.EVENT_CHANNEL, name)
+    except Exception:
+        pass
+
+
+async def _publish_account_event(name: str, username: str) -> None:
+    """广播单账号变更（其它实例据此重读该账号 + 热加载入池）。"""
+    try:
+        await runtime_sync.publish(
+            runtime_sync.EVENT_ACCOUNT,
+            f"{name}:{username}",
+            extra={"provider": name, "username": username},
+        )
+    except Exception:
+        pass
+
+
 async def _write_provider_config(name: str, data: dict):
+    """整份写渠道配置（含 accounts 全量覆盖）+ 刷新本实例内存快照 + 广播 channel 事件。
+
+    仅用于创建/整体重建场景（create_custom_provider / relay 建渠道 / 后台批量刷新）；
+    账号增改删走 _persist_account/_remove_account_row 窄写，基础配置走 _write_provider_base。
+    """
     await CONFIG_STORE.write_provider_async(name, data)
-    await config.Config.reload_async()
+    await _publish_channel_event(name)
+
+
+async def _write_provider_base(name: str, cfg: dict, *, drop_accounts: bool = False):
+    """窄写渠道基础配置（只 UPSERT provider_configs 行，不碰 accounts 表）+ 广播 channel 事件。"""
+    await CONFIG_STORE.write_provider_base_async(name, cfg, drop_accounts=drop_accounts)
+    await _publish_channel_event(name)
+
+
+async def _persist_account(name: str, account: dict):
+    """窄写单账号行（UPSERT provider_accounts）+ 刷新内存快照 + 广播 account 事件。"""
+    await CONFIG_STORE.upsert_provider_account_async(name, account)
+    await _publish_account_event(name, account.get("username", ""))
+
+
+async def _remove_account_row(name: str, username: str) -> bool:
+    """窄写单账号删除（DELETE provider_accounts）+ 刷新内存快照 + 广播 account 事件。"""
+    removed = await CONFIG_STORE.delete_provider_account_async(name, username)
+    await _publish_account_event(name, username)
+    return removed
 
 
 def _provider_extra(name: str, cfg: dict) -> dict:
@@ -2072,6 +2112,7 @@ async def _validate_model_groups(groups: dict):
 
     provider_configs = await config.Config.get_providers()
     provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
+    real_model_ids: set[str] | None = None  # 惰性加载：仅当有组指定 metadata_model 时才拉取
     group_names = set(groups.keys())
     normalized_group_names = set()
 
@@ -2121,6 +2162,17 @@ async def _validate_model_groups(groups: dict):
                     cursor = str(nxt_raw or "").strip()
             group["backup_model_group"] = backup_name
             group.pop("backup_group", None)
+        metadata_model_raw = group.get("metadata_model")
+        if metadata_model_raw is not None:
+            if not isinstance(metadata_model_raw, str):
+                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_model 必须是字符串")
+            metadata_model = metadata_model_raw.strip()
+            if metadata_model:
+                if real_model_ids is None:
+                    real_model_ids = await _real_model_ids()
+                if metadata_model not in real_model_ids:
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_model '{metadata_model}' 不是有效的真实模型")
+            group["metadata_model"] = metadata_model
         _sanitize_model_group_provider_filters(group, provider_names, group_name)
 
 
@@ -2155,10 +2207,41 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
     }
 
 
+async def _after_metadata_write():
+    """模型元数据变更：本实例重建 /v1/models 缓存 + 广播 metadata 事件。"""
+    await ModelClientPool.rebuild_model_response_cache()
+    try:
+        await runtime_sync.publish(runtime_sync.EVENT_METADATA)
+    except Exception:
+        pass
+
+
+async def _reload_provider_models_local(name: str):
+    """渠道模型行变更：只重灌本渠道 Channel.models + 置脏 _models + 广播 model 事件。
+
+    不再全局 refresh_models（打上游 + 全站重拉）；其它实例经 model 事件重灌该渠道。
+    """
+    try:
+        rows = await PostgresClient.list_provider_models(name)
+        ModelClientPool.reload_channel_models(name, rows)
+    except Exception as exc:
+        logger.warning(f"[admin] 重灌渠道 {name} 模型失败: {exc}")
+    try:
+        await runtime_sync.publish(runtime_sync.EVENT_MODEL, name)
+    except Exception:
+        pass
+
+
 async def _after_model_routing_write():
     await config.Config.refresh_model_routing_cache()
     await _mm.invalidate_cache()
-    asyncio.create_task(ModelClientPool.refresh_models())
+    # 模型组变更只置脏 /v1/models 缓存（下次读惰性重建）+ 广播 group 事件，
+    # 不再全局 refresh_models（打上游 + 全站重拉）。
+    ModelClientPool._mark_models_dirty()
+    try:
+        await runtime_sync.publish(runtime_sync.EVENT_GROUP)
+    except Exception:
+        pass
 
 
 async def _validate_model_group_write(name: str, group: dict) -> dict:
@@ -2258,6 +2341,7 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "provider_blacklist": blacklist,
             "backup_model_group": backup_name,
             "response_model": (str(group.get("response_model")) if group.get("response_model") is not None else existing_group.get("response_model", "")).strip(),
+            "metadata_model": (str(group.get("metadata_model")) if group.get("metadata_model") is not None else existing_group.get("metadata_model", "")).strip(),
         }
 
     for name, group in normalized_groups.items():
@@ -2290,21 +2374,16 @@ def _provider_models(name: str) -> list[str]:
 
 
 def _build_provider_models_map() -> dict[str, list[str]]:
-    """单次遍历全量路由表，构建 {provider_name: [model_id, ...]} 映射。"""
+    """遍历各渠道 Channel.models，构建 {provider_name: [model_id, ...]} 映射。"""
     mapping: dict[str, list[str]] = {}
-    seen: dict[str, set[str]] = {}
-    for model_id, routes in ModelClientPool._model_routes.items():
-        if not model_id:
-            continue
-        for route in routes:
-            provider = route.get("provider")
-            if not provider:
-                continue
-            if provider not in seen:
-                seen[provider] = set()
-            if model_id not in seen[provider]:
-                seen[provider].add(model_id)
-                mapping.setdefault(provider, []).append(model_id)
+    for provider_name in ModelClientPool.get_provider_names():
+        model_ids = [
+            route.get("model_id")
+            for route in ModelClientPool.get_provider_routes(provider_name)
+            if route.get("model_id")
+        ]
+        if model_ids:
+            mapping[provider_name] = model_ids
     return mapping
 
 
@@ -2632,7 +2711,7 @@ async def delete_provider(name: str, token: str = Header(None, alias="Authorizat
         await config.Config.refresh_api_keys_cache()
 
     await CONFIG_STORE.delete_provider_async(name)
-    await config.Config.reload_async()
+    await _publish_channel_event(name)
     await _remove_provider_runtime(name)
     await _log_operation(token, "delete_provider", "provider", name, old_data, None)
     return {"ok": True}
@@ -2891,12 +2970,7 @@ async def account_auth_callback(name: str, request: Request):
         account = _account_from_auth_result(result)
         account, old_account = _upsert_account_in_config(cfg, account)
         account = _normalize_account_proxy_ref(account, _read_proxies())
-        # _normalize_account_proxy_ref 返回新 dict，写回最新列表。
-        for index, existing in enumerate(cfg.get("accounts", [])):
-            if isinstance(existing, dict) and existing.get("username") == account.get("username"):
-                cfg["accounts"][index] = account
-                break
-        await _write_provider_config(name, cfg)
+        await _persist_account(name, account)
         _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
         await _log_operation("", "account_auth_callback", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
         await _del_account_auth_state(state)
@@ -2967,11 +3041,7 @@ async def get_provider_account_auth_status(name: str, state: str, token: str = H
                 cfg = await _read_provider_config(name)
                 account, old_account = _upsert_account_in_config(cfg, account_data)
                 account = _normalize_account_proxy_ref(account, _read_proxies())
-                for index, existing in enumerate(cfg.get("accounts", [])):
-                    if isinstance(existing, dict) and existing.get("username") == account.get("username"):
-                        cfg["accounts"][index] = account
-                        break
-                await _write_provider_config(name, cfg)
+                await _persist_account(name, account)
                 _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
                 await _log_operation("", "device_code_auth_complete", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
                 logger.info(f"[admin] auth/status 落库成功 provider={name} state={state} username={account.get('username')!r}")
@@ -3058,8 +3128,7 @@ async def refresh_provider_account_auth(name: str, username: str, token: str = H
     merged = dict(target)
     merged.update({k: v for k, v in updates.items() if v is not None})
     merged = _normalize_account_proxy_ref(merged, _read_proxies())
-    accounts[target_index] = merged
-    await _write_provider_config(name, cfg)
+    await _persist_account(name, merged)
     _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
     await _log_operation(admin_token, "refresh_account_auth", "account", username, {"provider": name, "account": target}, {"provider": name, "account": merged})
     return {"ok": True, "username": merged.get("username", username)}
@@ -3343,8 +3412,8 @@ _BUILTIN_PROVIDER_TYPES: dict[str, dict] = {
     "copilot": {"remark": "GitHub Copilot", "description": "GitHub Copilot"},
     "codex": {"remark": "OpenAI Codex", "description": "OpenAI Codex (ChatGPT)"},
     "qwen": {"remark": "通义千问", "description": "通义千问 (Qwen)"},
-    "xiaomi": {"remark": "小米 AI", "description": "小米 AI Studio"},
-    "eaichat": {"remark": "中国电信 EAI", "description": "中国电信 EAI Chat"},
+    "xiaomi": {"remark": "mimo studio", "description": "小米 AI Studio"},
+    "eaichat": {"remark": "云智助手", "description": "中国电信 EAI Chat"},
     "jiekou": {"remark": "Jiekou AI", "description": "Jiekou AI"},
     "puter": {"remark": "Puter AI", "description": "Puter AI"},
     "gemini": {"remark": "Google Gemini", "description": "Google Gemini (gemini_webapi)"},
@@ -4027,7 +4096,7 @@ async def toggle_provider(name: str, enabled: bool, token: str = Header(None, al
     cfg = await _read_provider_config(name)
     old_cfg = dict(cfg)
     cfg["enabled"] = enabled
-    await _write_provider_config(name, cfg)
+    await _write_provider_base(name, cfg)
     # 只翻转渠道启用状态：运行池账号不重建，正式发送/定时任务从 pool.channel.enabled 读取。
     pool = ModelClientPool.get_provider_pool(name)
     if pool and pool.channel is not None:
@@ -4041,7 +4110,7 @@ async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     cfg["clear_conversation"] = {"enabled": enabled, "max_age_hours": max_age_hours}
-    await _write_provider_config(name, cfg)
+    await _write_provider_base(name, cfg)
     return {"ok": True}
 
 
@@ -4084,7 +4153,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
             "extra_config": item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {},
         })
     await PostgresClient.bulk_replace_provider_models(name, rows)
-    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
+    await _reload_provider_models_local(name)
     return {"ok": True, "count": len(rows)}
 
 
@@ -4106,7 +4175,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
         thinking_max_tokens=data.get("thinking_max_tokens"),
         extra_config=data.get("extra_config") if isinstance(data.get("extra_config"), dict) else {},
     )
-    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
+    await _reload_provider_models_local(name)
     return {"ok": True}
 
 
@@ -4114,7 +4183,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
 async def delete_provider_model_endpoint(name: str, upstream_model_id: str, authorization: Optional[str] = Header(None)):
     await _require_admin(authorization)
     ok = await PostgresClient.delete_provider_model(name, upstream_model_id)
-    asyncio.create_task(ModelClientPool.refresh_models(sync_upstream=False))
+    await _reload_provider_models_local(name)
     return {"ok": ok}
 
 
@@ -4197,36 +4266,50 @@ async def fetch_models_endpoint(data: dict, token: str = Header(None, alias="Aut
 @router.put("/providers/{name}/custom")
 async def update_custom_provider_config(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    cfg = await _read_provider_config(name)
-    if "supports_stream" in data and "upstream_stream" not in data:
-        data["upstream_stream"] = data["supports_stream"]
-    changed_keys: set[str] = set()
-    for key in (
-        "remark", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
-        "supports_image_generation", "supports_video_generation", "supports_tts",
-        "account_priority", "account_weight", "auto_update_models",
-        "timeout", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
-    ):
-        if key in data:
-            cfg[key] = data[key]
-            changed_keys.add(key)
-    if "chat_protocols" in changed_keys:
-        cfg["chat_protocols"] = _normalize_chat_protocols(cfg)
-        # 顶层 protocol/chat_path/upstream_stream/client_preset 不再写入；协议行才是真相源。
-        for legacy_key in ("protocol", "chat_path", "upstream_stream", "client_preset", "supports_stream"):
-            cfg.pop(legacy_key, None)
-    await _write_provider_config(name, cfg)
-    if "billing_mode" in changed_keys:
-        ModelClientPool._provider_billing_mode[name] = cfg.get("billing_mode", "token")
+    try:
+        cfg = await _read_provider_config(name)
+        if "supports_stream" in data and "upstream_stream" not in data:
+            data["upstream_stream"] = data["supports_stream"]
+        changed_keys: set[str] = set()
+        for key in (
+            "remark", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
+            "supports_image_generation", "supports_video_generation", "supports_tts",
+            "account_priority", "account_weight", "auto_update_models",
+            "timeout", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
+        ):
+            if key in data:
+                cfg[key] = data[key]
+                changed_keys.add(key)
+        if "chat_protocols" in changed_keys:
+            cfg["chat_protocols"] = _normalize_chat_protocols(cfg)
+            # 顶层 protocol/chat_path/upstream_stream/client_preset 不再写入；协议行才是真相源。
+            for legacy_key in ("protocol", "chat_path", "upstream_stream", "client_preset", "supports_stream"):
+                cfg.pop(legacy_key, None)
+        # 只改渠道基础字段，不碰 accounts 表——窄写 provider_configs 行。
+        await _write_provider_base(name, cfg)
+        if "billing_mode" in changed_keys:
+            ModelClientPool._provider_billing_mode[name] = cfg.get("billing_mode", "token")
 
-    # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池
-    # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态
-    if ModelClientPool.get_provider_pool(name):
-        _hot_update_custom_provider(name, cfg, changed_keys)
-    else:
-        # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
-        await _load_provider_runtime(name, cfg)
-    return {"ok": True}
+        # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池
+        # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态
+        if ModelClientPool.get_provider_pool(name):
+            _hot_update_custom_provider(name, cfg, changed_keys)
+        else:
+            # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
+            await _load_provider_runtime(name, cfg)
+        return {"ok": True}
+    except HTTPException as e:
+        # uvicorn 访问日志只记状态码，HTTPException.detail 只进响应体、不落控制台。
+        # 这里显式打印 detail + 提交字段，方便定位 400 具体原因。
+        logger.warning(
+            f"[update_custom_provider] name={name} 失败 {e.status_code}: {e.detail} | "
+            f"payload_keys={sorted(data.keys())} | "
+            f"chat_protocols={json.dumps(data.get('chat_protocols'), ensure_ascii=False)}"
+        )
+        raise
+    except Exception:
+        logger.exception(f"[update_custom_provider] name={name} 未预期异常 | payload_keys={sorted(data.keys())}")
+        raise
 
 
 # ==================== 账号操作 (热更新) ====================
@@ -4238,8 +4321,7 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     cfg = await _read_provider_config(name)
     data.setdefault("switch", True)
     data = _normalize_account_proxy_ref(data, _read_proxies())
-    cfg.setdefault("accounts", []).append(data)
-    await _write_provider_config(name, cfg)
+    await _persist_account(name, data)
 
     if ModelClientPool.get_provider_pool(name):
         _reload_account_into_pool(name, data, _provider_rpm(cfg), _provider_extra(name, cfg))
@@ -4285,11 +4367,11 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
             if proxy_was_explicitly_cleared:
                 merged.pop("proxy_id", None)
                 merged.pop("proxy", None)
-            cfg["accounts"][i] = merged
-            await _write_provider_config(name, cfg)
-
+            # 改名：先删旧账号行（DB + 内存 + 广播），再写新账号行。
             if merged.get("username") != username:
+                await _remove_account_row(name, username)
                 _remove_account_from_pool(name, username)
+            await _persist_account(name, merged)
             _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
@@ -4300,10 +4382,9 @@ async def delete_account(name: str, username: str, token: str = Header(None, ali
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     accounts = cfg.get("accounts", [])
-    cfg["accounts"] = [a for a in accounts if a.get("username") != username]
-    if len(cfg["accounts"]) == len(accounts):
+    if not any(a.get("username") == username for a in accounts):
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-    await _write_provider_config(name, cfg)
+    await _remove_account_row(name, username)
     _remove_account_from_pool(name, username)
     await _cleanup_account_routes(name, username)
     await _log_operation(token, "delete_account", "account", username, {"provider": name, "account": accounts}, None)
@@ -4322,7 +4403,7 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
             break
     if found is None:
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-    await _write_provider_config(name, cfg)
+    await _persist_account(name, found)
 
     # switch 只翻转账号发送门禁，不移除运行时账号；手动测试/拉模型仍可直接使用。
     if not _set_account_disabled(name, username, not switch):
@@ -4715,13 +4796,15 @@ def _build_test_body(test_type: str, protocol: str, model: str) -> tuple[list[di
 @router.post("/providers/{name}/accounts/test")
 async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
+    # main -> admin 是启动期导入，反向引用统一入口必须延迟导入，避免模块加载期循环依赖。
+    from main import dispatch_entry
+
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
     model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
-    upstream_model_id = ModelClientPool.resolve_upstream_id(name, model)
-    test_type = data.get("test_type", "chat")
+    test_type = (data.get("test_type") or "chat").strip().lower()
     provider_cfg = await _read_provider_config(name)
     # 前端可选指定 protocol 覆盖：按该协议选 chat_protocols 协议行下发 _endpoint_config，
     # 让上游真的走那条协议线（path/preset/header/payload 形态都跟着切）。未指定时沿用渠道主协议。
@@ -4739,186 +4822,165 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         same = [c for c in cps if str(c.get("protocol") or "").lower() == requested_protocol and c.get("enabled", True)]
         selected_endpoint_config = same[0] if same else None
     client_preset_for_test = _CLIENT_SIM_TEST_PRESET.get(test_type)
+    endpoint = f"/admin/providers/{name}/accounts/test"
     results = []
+
+    def _media_preview(value) -> str:
+        if isinstance(value, (bytes, bytearray)):
+            return f"audio bytes: {len(value)} bytes"
+        if isinstance(value, dict):
+            data_items = value.get("data")
+            if isinstance(data_items, list) and data_items:
+                first = data_items[0] if isinstance(data_items[0], dict) else {"value": data_items[0]}
+                for key in ("url", "b64_json", "revised_prompt"):
+                    if first.get(key):
+                        return str(first.get(key))[:1000]
+                return json.dumps(first, ensure_ascii=False)[:1000]
+            return json.dumps(value, ensure_ascii=False)[:1000]
+        return str(value)[:1000]
+
+    def _chat_method_for_protocol(proto: str) -> str:
+        if proto == "responses":
+            return "chat_responses"
+        if proto == "anthropic":
+            return "chat_anthropic"
+        return "chat"
+
     for c in pool.clients:
         if c.username not in usernames:
             continue
         start_time = time.time()
-        test_messages, body_extra = _build_test_body(test_type, protocol, model)
-        stream = test_type == "stream" or bool(data.get("stream", False))
-        test_request_body = {
-            "model": model,
-            "messages": test_messages,
-            "stream": stream,
-        }
-        test_request_body.update(body_extra)
-        if requested_protocol:
-            test_request_body["protocol"] = requested_protocol
-        log_data = {
-            "request_id": f"req_{uuid.uuid4().hex[:12]}",
-            "api_key_name": "admin-test",
-            "provider_name": name,
-            "account_username": c.username,
-            "model": model,
-            "actual_model": model,
-            "endpoint": f"/admin/providers/{name}/accounts/test",
-            "success": False,
-            "status": "error",
-            "stream": stream,
-            "request_body": test_request_body,
-        }
-        upstream_headers: dict = {}
-        upstream_request_headers: dict = {}
-        router_request_body: dict | None = None
-        router_response_body = None
-        first_token_ms: int | None = None
         try:
             # 手动测试属于 Path A：不看渠道 enabled / 账号 switch；但若定时 init 被跳过，这里按需强制初始化。
-            if not c.provider.is_init():
+            is_init = getattr(c.provider, "is_init", lambda: True)
+            if not is_init():
                 ok = await asyncio.wait_for(c.provider.init_auth(True), timeout=30)
                 c.auth_ok = bool(ok)
                 c.auth_checked_at = time.time()
                 c.auth_error = "" if ok else "初始化失败"
                 if not ok:
                     raise HTTPException(status_code=400, detail="账号初始化失败")
+
+            operation = None
+            stream = False
+            extra_kwargs: dict = {}
+            if selected_endpoint_config:
+                extra_kwargs["_endpoint_config"] = selected_endpoint_config
+            if client_preset_for_test:
+                extra_kwargs["client_preset"] = client_preset_for_test
+
+            if test_type in ("image", "image_generation"):
+                operation = "image"
+                test_request_body = {
+                    "model": model,
+                    "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
+                    "n": data.get("n") or 1,
+                    "size": data.get("size") or "1024x1024",
+                }
+            elif test_type in ("video", "video_generation"):
+                operation = "video"
+                test_request_body = {
+                    "model": model,
+                    "prompt": data.get("prompt") or "A short test video of ocean waves.",
+                }
+            elif test_type in ("tts", "tts_generation", "speech"):
+                operation = "tts_generation"
+                test_request_body = {
+                    "model": model,
+                    "input": data.get("input") or data.get("text") or "Hello, this is an account test.",
+                    "voice": data.get("voice") or "alloy",
+                    "response_format": data.get("response_format") or "mp3",
+                }
+            else:
+                test_messages, body_extra = _build_test_body(test_type, protocol, model)
+                stream = test_type == "stream" or bool(data.get("stream", False))
+                test_request_body = {
+                    "model": model,
+                    "messages": test_messages,
+                    "stream": stream,
+                }
+                test_request_body.update(body_extra)
+                if requested_protocol:
+                    test_request_body["protocol"] = requested_protocol
+
+            dispatch = await dispatch_entry(
+                endpoint=endpoint,
+                body=test_request_body,
+                headers={},
+                api_key=None,
+                api_key_name="admin-test",
+                provider_whitelist={name},
+                provider_blacklist=set(),
+                account_whitelist={c.username},
+                is_test=True,
+                request_protocol=protocol,
+                chat_method=_chat_method_for_protocol(protocol),
+                operation=operation,
+                client_type="admin-test",
+                extra_kwargs=extra_kwargs,
+            )
+
+            if operation:
+                result_payload = dispatch.get("result")
+                results.append({
+                    "username": c.username,
+                    "ok": True,
+                    "preview": _media_preview(result_payload),
+                    "duration_ms": int((time.time() - start_time) * 1000),
+                    "protocol": protocol,
+                    "test_type": test_type,
+                })
+                continue
+
             chunks = []
-            response_body = {"stream": stream, "events": []} if stream else None
             preview_full = False
             usage_info: dict | None = None
-            final_text = ""
-            # 协议无关的"是否收到真实输出"标志：覆盖 OpenAI/Anthropic/Responses/Gemini/
-            # reasoning/tool_calls。final_text 只累加 OpenAI delta.content，不能作为兜底判据，
-            # 否则非 OpenAI 协议（内容走 delta.text / output_text.delta / reasoning / tool_calls）
-            # 会被误判为零 completion 而抛 502。
+            accumulated_usage = {}
             stream_had_content = False
             nonstream_had_content = False
-
-            def _response_headers_callback(headers):
-                upstream_headers.clear()
-                if isinstance(headers, dict):
-                    upstream_headers.update(headers)
-                status = (headers or {}).get(":status") if isinstance(headers, dict) else None
-                if status:
-                    log_data["upstream_status"] = str(status)
-
-            def _router_request_headers_callback(headers):
-                upstream_request_headers.clear()
-                if isinstance(headers, dict):
-                    sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
-                    upstream_request_headers.update({
-                        str(k): "***" if any(part in str(k).lower() for part in sensitive_parts) else str(v)
-                        for k, v in headers.items()
-                    })
-
-            def _router_request_body_callback(payload):
-                nonlocal router_request_body
-                router_request_body = payload
-
-            def _router_response_body_callback(payload):
-                nonlocal router_response_body
-                if router_response_body is None:
-                    router_response_body = []
-                if isinstance(router_response_body, list):
-                    router_response_body.append(payload)
-                else:
-                    router_response_body = [router_response_body, payload]
-
-            chat_kwargs = {
-                "response_headers_callback": _response_headers_callback,
-                "router_request_headers_callback": _router_request_headers_callback,
-                "router_request_body_callback": _router_request_body_callback,
-                "router_response_body_callback": _router_response_body_callback,
-            }
-            if selected_endpoint_config:
-                chat_kwargs["_endpoint_config"] = selected_endpoint_config
-            # 客户端模拟测试类型：per-call client_preset override，触发模拟层注入 marker/协议默认。
-            if client_preset_for_test:
-                chat_kwargs["client_preset"] = client_preset_for_test
-            # 非模拟测试类型按协议传入特有字段（tools/thinking/reasoning 等）。
-            if body_extra:
-                chat_kwargs.update(body_extra)
-            accumulated_usage = {}
-            async for chunk in c.provider.chat(upstream_model_id, test_messages, stream=stream, **chat_kwargs):
+            response_body = None
+            async for chunk in dispatch["generator"]:
+                if isinstance(chunk, dict) and "_last_route_info" in chunk:
+                    continue
+                if isinstance(chunk, dict) and chunk.get("_passthrough_done"):
+                    if chunk.get("usage"):
+                        usage_info = merge_usage(usage_info, chunk["usage"])
+                    continue
                 chunk_has_content = _has_first_token_content(chunk)
                 if stream:
                     if chunk_has_content:
                         stream_had_content = True
-                    for data in _admin_stream_payloads(chunk):
-                        usage = _admin_extract_usage_payload(data)
+                    for payload in _admin_stream_payloads(chunk):
+                        usage = _admin_extract_usage_payload(payload)
                         if usage is not None:
                             accumulated_usage = merge_usage(accumulated_usage, usage)
+                            usage_info = merge_usage(usage_info, usage)
                 else:
                     if chunk_has_content:
                         nonstream_had_content = True
                     _admin_validate_upstream_usage_payload(chunk, had_content=nonstream_had_content)
-                upstream_model = _admin_extract_response_model(chunk)
-                if upstream_model:
-                    log_data["upstream_returned_model"] = upstream_model
-                if first_token_ms is None and chunk_has_content:
-                    first_token_ms = max(1, int((time.time() - start_time) * 1000))
-                if stream:
-                    response_body["events"].append(chunk)
-                    if not preview_full:
-                        chunks.append(str(chunk)[:500])
-                        if len(chunks) >= 3:
-                            preview_full = True
-                    if _has_first_token_content(chunk):
-                        final_text += " "
-                    if isinstance(chunk, str):
-                        for line in chunk.split("\n"):
-                            if not line.startswith("data:"):
-                                continue
-                            line_data = line[5:].strip()
-                            if not line_data or line_data == "[DONE]":
-                                continue
-                            try:
-                                evt = json.loads(line_data)
-                            except json.JSONDecodeError:
-                                continue
-                            if evt.get("usage"):
-                                usage_info = merge_usage(usage_info, evt["usage"])
-                            for choice in evt.get("choices", []) or []:
-                                delta = choice.get("delta") or {}
-                                if delta.get("content"):
-                                    final_text += delta["content"]
-                else:
-                    response_body = chunk
+                if not preview_full:
                     chunks.append(str(chunk)[:500])
-                    if isinstance(chunk, dict):
-                        if chunk.get("usage"):
-                            usage_info = merge_usage(usage_info, chunk["usage"])
-                        for choice in chunk.get("choices", []) or []:
-                            msg = choice.get("message") or {}
-                            if msg.get("content"):
-                                final_text += msg["content"]
-            # 有真实输出（任意协议：OpenAI/Anthropic/Responses/Gemini/reasoning/tool_calls）时，
-            # 零 completion usage 只是不可靠的上游统计，交给后续 normalize/估算兜底，不判失败。
+                    if len(chunks) >= 3:
+                        preview_full = True
+                response_body = chunk
+                if isinstance(chunk, dict) and chunk.get("usage"):
+                    usage_info = merge_usage(usage_info, chunk["usage"])
+            # 有真实输出时，零 completion usage 只是不可靠的上游统计；无真实输出才判失败。
             if stream and accumulated_usage and not stream_had_content:
                 normalized_acc = normalize_usage(accumulated_usage)
                 if normalized_acc["completion_tokens"] <= 0:
                     raise HTTPException(status_code=502, detail=UPSTREAM_ZERO_COMPLETION_MESSAGE)
-            result = {"username": c.username, "ok": True, "preview": "\n".join(chunks)[:1000], "duration_ms": int((time.time() - start_time) * 1000), "protocol": protocol}
+            result = {
+                "username": c.username,
+                "ok": True,
+                "preview": "\n".join(chunks)[:1000] if chunks else _media_preview(response_body),
+                "duration_ms": int((time.time() - start_time) * 1000),
+                "protocol": protocol,
+            }
             if usage_info:
                 result["usage"] = usage_info
             results.append(result)
-            log_data.update({"success": True, "status": "ok", "response_body": response_body})
-            if upstream_headers:
-                log_data["response_headers"] = dict(upstream_headers)
-            if upstream_request_headers:
-                log_data["router_request_headers"] = dict(upstream_request_headers)
-            if router_request_body is not None:
-                log_data["router_request_body"] = router_request_body
-            if router_response_body is not None:
-                log_data["router_response_body"] = router_response_body
-            if first_token_ms is not None:
-                log_data["first_token_ms"] = first_token_ms
-            if usage_info:
-                normalized_usage = normalize_usage(usage_info)
-                log_data.update(normalized_usage)
-                try:
-                    await ModelClientPool.record_token_usage(model, name, c.username, log_data["total_tokens"])
-                except Exception:
-                    pass
         except Exception as e:
             error_info = {"username": c.username, "ok": False}
             if hasattr(e, 'status_code'):
@@ -4931,20 +4993,6 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 error_info["error"] = _format_admin_error(str(e))
             error_info["duration_ms"] = int((time.time() - start_time) * 1000)
             results.append(error_info)
-            log_data.update({"response_body": error_info, "error": error_info.get("error"), "upstream_status": str(error_info.get("status_code")) if error_info.get("status_code") else log_data.get("upstream_status")})
-        finally:
-            log_data["duration_ms"] = int((time.time() - start_time) * 1000)
-            if upstream_headers and "response_headers" not in log_data:
-                log_data["response_headers"] = dict(upstream_headers)
-            if upstream_request_headers and "router_request_headers" not in log_data:
-                log_data["router_request_headers"] = dict(upstream_request_headers)
-            if router_request_body is not None and "router_request_body" not in log_data:
-                log_data["router_request_body"] = router_request_body
-            if router_response_body is not None and "router_response_body" not in log_data:
-                log_data["router_response_body"] = router_response_body
-            if first_token_ms is not None and "first_token_ms" not in log_data:
-                log_data["first_token_ms"] = first_token_ms
-            await PostgresClient.insert_request_log(log_data)
     return {"ok": True, "results": results}
 
 
@@ -5292,12 +5340,13 @@ async def batch_set_account_switch(name: str, data: dict, token: str = Header(No
     if not changed:
         return {"ok": True, "changed": 0}
 
-    await _write_provider_config(name, cfg)
     rpm = _provider_rpm(cfg)
     extra = _provider_extra(name, cfg)
     for item in changed:
+        raw = next((a for a in accounts if a.get("username") == item["username"]), None)
+        if raw:
+            await _persist_account(name, raw)  # 单账号窄写 switch 列 + 广播
         if not _set_account_disabled(name, item["username"], not item["switch"]):
-            raw = next((a for a in accounts if a.get("username") == item["username"]), None)
             if raw:
                 _reload_account_into_pool(name, raw, rpm, extra)
     await _log_operation(token, "batch_switch", "account", name, {"provider": name, "changed": changed}, None)
@@ -5590,7 +5639,7 @@ async def update_model_metadata_default(data: dict, token: str = Header(None, al
     await _require_admin(token)
     cleaned = _clean_metadata_payload(data)
     new_default = await _mm.update_default_async(cleaned)
-    await ModelClientPool.rebuild_model_response_cache()
+    await _after_metadata_write()
     await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
     return {"ok": True, "default": new_default}
 
@@ -5711,7 +5760,7 @@ async def sync_from_openrouter(data: dict, token: str = Header(None, alias="Auth
         results.append({"openrouter_id": openrouter_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    await ModelClientPool.rebuild_model_response_cache()
+    await _after_metadata_write()
     await _log_operation(token, "sync_model_metadata_openrouter", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -5784,7 +5833,7 @@ async def sync_from_modelsdev(data: dict, token: str = Header(None, alias="Autho
         results.append({"provider": provider_key, "source_id": source_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    await ModelClientPool.rebuild_model_response_cache()
+    await _after_metadata_write()
     await _log_operation(token, "sync_model_metadata_modelsdev", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -5797,7 +5846,7 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
         raise HTTPException(status_code=400, detail="model_id 必填")
     cleaned = _clean_metadata_payload(data)
     merged = await _mm.upsert_metadata_async(model_id, cleaned)
-    await ModelClientPool.rebuild_model_response_cache()
+    await _after_metadata_write()
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}
 
@@ -5808,7 +5857,7 @@ async def delete_model_metadata_entry(model_id: str, token: str = Header(None, a
     ok = await _mm.delete_metadata_async(model_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"模型 '{model_id}' 不存在")
-    await ModelClientPool.rebuild_model_response_cache()
+    await _after_metadata_write()
     await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
     return {"ok": True}
 

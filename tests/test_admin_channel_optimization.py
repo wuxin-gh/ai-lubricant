@@ -198,12 +198,13 @@ def test_custom_channel_creation_no_longer_posts_retry_count():
 def test_anthropic_messages_awaits_async_chat_validation():
     source = Path(admin.__file__).resolve().parent / "main.py"
     body = source.read_text(encoding="utf-8")
-    start = body.index("async def anthropic_messages")
-    end = body.index("# 转换 Anthropic 格式", start)
-    endpoint_body = body[start:end]
+    # 校验已收拢到统一入口 dispatch_entry 的 anthropic 分支（HTTP 端点改为薄封装）。
+    start = body.index("async def dispatch_entry")
+    end = body.index("@app.post(\"/v1/chat/completions\")", start)
+    entry_body = body[start:end]
 
-    assert "model, _ = await _validate_chat_request(body, api_key)" in endpoint_body
-    assert "model, _ = _validate_chat_request(body, api_key)" not in endpoint_body
+    assert "model, _ = await _validate_chat_request(body, api_key)" in entry_body
+    assert "model, _ = _validate_chat_request(body, api_key)" not in entry_body
 
 
 def test_custom_channel_preview_models_uses_unsaved_provider_endpoint():

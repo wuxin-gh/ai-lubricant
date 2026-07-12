@@ -2,7 +2,7 @@
 try { importScripts('config.js'); } catch (_) {}
 
 const DEFAULT_BRIDGE_CONFIG = {
-  bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:18765',
+  bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:8003/mcp/cdp-bridge/session',
   bridgeToken: typeof DEFAULT_BRIDGE_TOKEN !== 'undefined' ? DEFAULT_BRIDGE_TOKEN : '__default__',
   bridgeEnabled: true,
 };
@@ -143,7 +143,65 @@ async function handleExtMessage(msg, sender) {
       return { ok: true };
     } catch (e) { return { ok: false, error: e.message }; }
   }
+  // 网页侧对话面板：经已鉴权的 cdp WS 通道代理到服务端 agent。
+  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_abort') {
+    return await sendChatFrame(msg, sender);
+  }
+
   return { ok: false, error: 'Unknown cmd: ' + msg.cmd };
+}
+
+// --- 网页侧 Agent 对话面板（经 WS 通道代理） ---
+// reqId 关联请求与回帧；按 reqId → tabId 记录待投递目标，收到回帧时转发给对应标签页。
+const _chatReqs = new Map(); // reqId -> tabId
+
+function sendChatFrame(msg, sender) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return { ok: false, error: 'bridge websocket not connected' };
+  }
+  const reqId = String(msg.reqId || ('chat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
+  const tabId = msg.tabId != null ? msg.tabId : (sender.tab && sender.tab.id);
+  const frame = {
+    type: msg.cmd,
+    reqId,
+    tabId,
+    token: bridgeConfig.bridgeToken,
+    url: msg.url || (sender.tab && sender.tab.url) || '',
+    title: msg.title || (sender.tab && sender.tab.title) || '',
+  };
+  if (msg.cmd === 'chat_send') {
+    frame.agentId = msg.agentId;
+    frame.content = msg.content;
+    frame.conversationId = msg.conversationId || '';
+    frame.clientName = msg.clientName || '';
+    if (msg.maxTurns) frame.maxTurns = msg.maxTurns;
+  }
+  if (msg.cmd === 'chat_abort') {
+    frame.conversationId = msg.conversationId || '';
+  }
+  if (msg.cmd === 'chat_list_agents') {
+    // 仅取 agent 列表，无需 tabId。
+  }
+  _chatReqs.set(reqId, tabId);
+  // 清理过期 reqId（防止 SW 长跑后内存累积）。
+  if (_chatReqs.size > 200) {
+    const firstKey = _chatReqs.keys().next().value;
+    _chatReqs.delete(firstKey);
+  }
+  ws.send(JSON.stringify(frame));
+  return { ok: true, reqId };
+}
+
+function forwardChatFrameToTab(data) {
+  const tabId = _chatReqs.get(String(data.reqId));
+  if (tabId == null) return;
+  chrome.tabs.sendMessage(Number(tabId), { cmd: 'chat_frame', data }).catch(() => {
+    // 标签页可能已关闭/不可注入，清理即可。
+  });
+  if (data.type === 'chat_error' || data.type === 'chat_aborted' ||
+      (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
+    _chatReqs.delete(String(data.reqId));
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -650,6 +708,11 @@ async function connectWS() {
   ws.onmessage = async (event) => {
     try {
       const data = JSON.parse(event.data);
+      // 网页侧对话回帧：转发给发起该对话的标签页。
+      if (data && typeof data.type === 'string' && data.type.startsWith('chat_')) {
+        forwardChatFrameToTab(data);
+        return;
+      }
       if (data.id && data.code) {
         let code = data.code;
         // If code is a JSON string representing an object, parse it

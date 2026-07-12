@@ -196,6 +196,7 @@ class CreateAgentRequest(BaseModel):
     llm_config_id: int | None = None
     main_llm_model_id: int | None = None
     subagent_llm_model_id: int | None = None
+    mcp_user_id: int | None = None
 
 
 class UpdateAgentRequest(BaseModel):
@@ -221,6 +222,7 @@ class UpdateAgentRequest(BaseModel):
     llm_config_id: int | None = None
     main_llm_model_id: int | None = None
     subagent_llm_model_id: int | None = None
+    mcp_user_id: int | None = None
 
 
 async def _resolve_llm_model_with_config(model_id: int) -> dict:
@@ -275,13 +277,13 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
                     guardian_enabled, guardian_interval, autonomous_enabled,
-                    thinking_enabled, reasoning_effort, llm_config_id
-                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+                    thinking_enabled, reasoning_effort, llm_config_id, mcp_user_id
+                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
                 RETURNING id, name, display_name, description, api_key, model, system_prompt, max_turns,
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
                     guardian_enabled, guardian_interval, autonomous_enabled,
-                    thinking_enabled, reasoning_effort, llm_config_id,
+                    thinking_enabled, reasoning_effort, llm_config_id, mcp_user_id,
                     created_at, updated_at
                 """,
                 request.name, request.display_name or request.name, request.description,
@@ -291,7 +293,7 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                 request.workspace_root, request.allowed_roots, request.denied_patterns,
                 request.guardian_enabled, request.guardian_interval, request.autonomous_enabled,
                 request.thinking_enabled, request.reasoning_effort,
-                llm_config_id,
+                llm_config_id, request.mcp_user_id,
             )
         except Exception as e:
             if "unique" in str(e).lower() or "duplicate" in str(e).lower():
@@ -385,6 +387,12 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
     if request.mcp_servers is not None:
         updates.append(f"mcp_servers=${param_idx}::jsonb")
         params.append(json.dumps(request.mcp_servers, ensure_ascii=False))
+        param_idx += 1
+
+    # mcp_user_id：显式出现在请求里才更新（允许传 null 解绑）。
+    if "mcp_user_id" in request.model_fields_set:
+        updates.append(f"mcp_user_id=${param_idx}")
+        params.append(request.mcp_user_id)
         param_idx += 1
 
     # 允许仅更新角色映射（main_llm_model_id / subagent_llm_model_id）而无其他字段

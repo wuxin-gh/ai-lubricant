@@ -1,5 +1,5 @@
 const DEFAULT_CONFIG = {
-  bridgeUrl: 'ws://127.0.0.1:18765',
+  bridgeUrl: 'ws://127.0.0.1:8003/mcp/cdp-bridge/session',
   bridgeToken: '__default__',
   bridgeEnabled: true,
 };
@@ -8,7 +8,6 @@ const WS_RE = /^wss?:\/\/.+/i;
 
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('saveBridge').addEventListener('click', saveBridgeConfig);
-  document.getElementById('genToken').addEventListener('click', generateToken);
   document.getElementById('bridgeUrl').addEventListener('input', updatePreview);
   document.getElementById('bridgeEnabled').addEventListener('change', updatePreview);
   loadBridgeConfig();
@@ -65,11 +64,4 @@ async function saveBridgeConfig() {
   }
   if (state) state.textContent = config.bridgeEnabled ? 'Bridge 连接已保存并重连' : 'Bridge 连接已断开';
   updatePreview();
-}
-
-function generateToken() {
-  const arr = new Uint8Array(12);
-  crypto.getRandomValues(arr);
-  const token = Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
-  document.getElementById('bridgeToken').value = token;
 }

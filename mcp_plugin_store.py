@@ -425,7 +425,7 @@ async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
         return []
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, name, token, enabled, description, created_at, updated_at FROM mcp_users ORDER BY id"
+            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users ORDER BY id"
         )
     return [_mcp_user_to_dict(r, mask_token=mask_token) for r in rows]
 
@@ -437,7 +437,7 @@ async def get_mcp_user(user_id: int, *, mask_token: bool = True) -> dict | None:
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, name, token, enabled, description, created_at, updated_at FROM mcp_users WHERE id=$1",
+            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users WHERE id=$1",
             user_id,
         )
     return _mcp_user_to_dict(row, mask_token=mask_token) if row else None
@@ -449,6 +449,7 @@ async def create_mcp_user(
     token: str | None = None,
     description: str = "",
     enabled: bool = True,
+    chat_enabled: bool = False,
 ) -> dict:
     from db import PostgresClient
 
@@ -458,14 +459,15 @@ async def create_mcp_user(
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            INSERT INTO mcp_users(name, token, description, enabled)
-            VALUES($1, $2, $3, $4)
-            RETURNING id, name, token, enabled, description, created_at, updated_at
+            INSERT INTO mcp_users(name, token, description, enabled, chat_enabled)
+            VALUES($1, $2, $3, $4, $5)
+            RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at
             """,
             name.strip(),
             token,
             description or "",
             enabled,
+            chat_enabled,
         )
     # 创建后返回真实 token，方便管理员立刻复制。
     return _mcp_user_to_dict(row, mask_token=False)
@@ -478,6 +480,7 @@ async def update_mcp_user(
     token: str | None = None,
     description: str | None = None,
     enabled: bool | None = None,
+    chat_enabled: bool | None = None,
 ) -> dict | None:
     """局部更新 MCP 用户。传入的字段才更新；token 传空串不覆盖（走 rotate 接口重置）。"""
     from db import PostgresClient
@@ -495,6 +498,8 @@ async def update_mcp_user(
         sets.append(f"description=${idx}"); params.append(description); idx += 1
     if enabled is not None:
         sets.append(f"enabled=${idx}"); params.append(enabled); idx += 1
+    if chat_enabled is not None:
+        sets.append(f"chat_enabled=${idx}"); params.append(chat_enabled); idx += 1
     if not sets:
         return await get_mcp_user(user_id, mask_token=False)
     sets.append("updated_at=now()")
@@ -502,7 +507,7 @@ async def update_mcp_user(
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
-            "RETURNING id, name, token, enabled, description, created_at, updated_at",
+            "RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at",
             *params,
         )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
@@ -518,12 +523,47 @@ async def rotate_mcp_user_token(user_id: int) -> dict | None:
         row = await conn.fetchrow(
             """
             UPDATE mcp_users SET token=$2, updated_at=now() WHERE id=$1
-            RETURNING id, name, token, enabled, description, created_at, updated_at
+            RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at
             """,
             user_id,
             _gen_token(),
         )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
+
+
+async def get_mcp_user_by_token(token: str) -> dict | None:
+    """按 token 精确查用户（走 idx_mcp_users_token）。返回含真实 token 的行。
+
+    供 cdp-bridge 聊天链路做「会话 token → 用户 → chat_enabled/绑定 agent」解析；
+    仅服务端内部调用，不对外透出。
+    """
+    from db import PostgresClient
+
+    token = (token or "").strip()
+    if not token or not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at "
+            "FROM mcp_users WHERE token=$1",
+            token,
+        )
+    return _mcp_user_to_dict(row, mask_token=False) if row else None
+
+
+async def list_agents_for_mcp_user(user_id: int) -> list[dict]:
+    """该 MCP 用户绑定且 enabled 的 agent 概要（网页面板的可选 agent 列表）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, name, display_name, description FROM agents "
+            "WHERE mcp_user_id=$1 AND enabled=TRUE ORDER BY id",
+            user_id,
+        )
+    return [dict(r) for r in rows]
 
 
 async def delete_mcp_user(user_id: int) -> bool:

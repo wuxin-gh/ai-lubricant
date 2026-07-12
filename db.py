@@ -40,18 +40,35 @@ class PostgresClient:
     pool = None
 
     @classmethod
-    async def init(cls):
+    async def init(cls, lightweight: bool = False):
+        """初始化 Postgres 连接池并建表。
+
+        lightweight=True（MCP Runtime 等轻量进程）：只建表（全部幂等，含 mcp_* 表），
+        跳过 _normalize_legacy_usage_tokens / backfill_hourly_dashboard_stats 和各类
+        主服务专属迁移。这些是主服务的启动期一次性数据维护（回填仪表盘小时聚合、
+        配置/限流/路由迁移），会随 request_logs 增长而变慢，不属于 MCP Runtime 的启动
+        关键路径——MCP Runtime 只需连接池存取插件元数据。把它们塞进 MCP 启动路径会
+        拖慢启动并增加被 supervisor 健康检查误判重启的概率。回填另有独立脚本
+        （script/backfill_hourly_stats.py）作为运维任务。
+
+        init 幂等：进程首次调用决定是否执行重活；已初始化（cls.pool 存在）直接返回，
+        因此后续 CONFIG_STORE.init() 再次调用 init() 不会重复执行。
+        """
         if cls.pool:
             return
         logger.debug("import asyncpg")
         import asyncpg
         logger.debug("asyncpg import success")
         cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
+        # 建表全部幂等，轻量与完整模式都要执行（mcp_* 表在 create_multi_agent_tables 里）。
         await cls.create_tables()
-        await cls._normalize_legacy_usage_tokens()
-        await cls.backfill_hourly_dashboard_stats()
         await cls.create_agent_tables()
         await cls.create_multi_agent_tables()
+        if lightweight:
+            logger.info("postgres 连接成功 (lightweight: 跳过回填/规范化/迁移)")
+            return
+        await cls._normalize_legacy_usage_tokens()
+        await cls.backfill_hourly_dashboard_stats()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
@@ -181,6 +198,7 @@ class PostgresClient:
                     hour TIMESTAMPTZ NOT NULL,
                     provider_name TEXT NOT NULL,
                     model TEXT NOT NULL,
+                    actual_model TEXT NOT NULL DEFAULT 'unknown',
                     requests INTEGER NOT NULL DEFAULT 0,
                     prompt_tokens BIGINT NOT NULL DEFAULT 0,
                     completion_tokens BIGINT NOT NULL DEFAULT 0,
@@ -191,12 +209,17 @@ class PostgresClient:
                     reasoning_requests INTEGER NOT NULL DEFAULT 0,
                     errors INTEGER NOT NULL DEFAULT 0,
                     total_duration_ms BIGINT NOT NULL DEFAULT 0,
-                    PRIMARY KEY (hour, provider_name, model)
+                    PRIMARY KEY (hour, provider_name, model, actual_model)
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_log_stats_hour ON hourly_log_stats(hour DESC)")
             await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS reasoning_requests INTEGER NOT NULL DEFAULT 0")
+            # actual_model：请求真正路由到的模型广场模型 ID（区别于 model = 客户端请求名/自定义别名）。
+            # 主统计维度使用 actual_model；旧行没有该列，默认 'unknown'，随启动回填被重建为真实值。
+            await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS actual_model TEXT NOT NULL DEFAULT 'unknown'")
+            await conn.execute("ALTER TABLE hourly_log_stats DROP CONSTRAINT IF EXISTS hourly_log_stats_pkey")
+            await conn.execute("ALTER TABLE hourly_log_stats ADD PRIMARY KEY (hour, provider_name, model, actual_model)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS hourly_dashboard_stats (
                     hour TIMESTAMPTZ NOT NULL,
@@ -204,6 +227,7 @@ class PostgresClient:
                     account_username TEXT NOT NULL DEFAULT '',
                     api_key_name TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT 'unknown',
+                    actual_model TEXT NOT NULL DEFAULT 'unknown',
                     requests INTEGER NOT NULL DEFAULT 0,
                     prompt_tokens BIGINT NOT NULL DEFAULT 0,
                     completion_tokens BIGINT NOT NULL DEFAULT 0,
@@ -214,7 +238,7 @@ class PostgresClient:
                     reasoning_requests INTEGER NOT NULL DEFAULT 0,
                     errors INTEGER NOT NULL DEFAULT 0,
                     total_duration_ms BIGINT NOT NULL DEFAULT 0,
-                    PRIMARY KEY (hour, provider_name, account_username, api_key_name, model)
+                    PRIMARY KEY (hour, provider_name, account_username, api_key_name, model, actual_model)
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_dashboard_stats_hour ON hourly_dashboard_stats(hour DESC)")
@@ -223,6 +247,11 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_dashboard_stats_model ON hourly_dashboard_stats(model)")
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_requests INTEGER NOT NULL DEFAULT 0")
+            # actual_model 迁移同 hourly_log_stats：加列 + 重建主键，旧行由启动回填重建。
+            await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS actual_model TEXT NOT NULL DEFAULT 'unknown'")
+            await conn.execute("ALTER TABLE hourly_dashboard_stats DROP CONSTRAINT IF EXISTS hourly_dashboard_stats_pkey")
+            await conn.execute("ALTER TABLE hourly_dashboard_stats ADD PRIMARY KEY (hour, provider_name, account_username, api_key_name, model, actual_model)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_dashboard_stats_actual_model ON hourly_dashboard_stats(actual_model)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS notifications (
                     id BIGSERIAL PRIMARY KEY,
@@ -360,6 +389,7 @@ class PostgresClient:
                     selection_strategy TEXT NOT NULL DEFAULT 'intelligent',
                     backup_group TEXT NOT NULL DEFAULT '',
                     response_model TEXT NOT NULL DEFAULT '',
+                    metadata_model TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
@@ -374,6 +404,9 @@ class PostgresClient:
             )
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS response_model TEXT NOT NULL DEFAULT ''"
+            )
+            await conn.execute(
+                "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata_model TEXT NOT NULL DEFAULT ''"
             )
             # 自定义模型的 API Key 范围收敛到 API Key 侧（模型白/黑名单），废弃组上的相关列。
             await conn.execute("ALTER TABLE model_groups DROP COLUMN IF EXISTS use_all_api_keys")
@@ -747,6 +780,12 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_enabled ON agents(enabled)")
+            # mcp_user_id：把 agent 绑定到某个 MCP 用户（cdp-bridge 客户端）。
+            # 绑定后：该用户的浏览器会话面板可选到此 agent；agent 跑 cdp 工具用该用户 token
+            # （操作打开面板的那个浏览器），而非 _collect_service_tokens 的任取。
+            # mcp_users 建表在后面，用 IF NOT EXISTS ADD COLUMN 而非内联外键，避免建表顺序耦合。
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS mcp_user_id INTEGER")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_mcp_user ON agents(mcp_user_id)")
 
             # ── mcp_services 表 ──
             await conn.execute("""
@@ -851,6 +890,21 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_users_token ON mcp_users(token)")
+            # agents 在 mcp_users 之前建表，故外键在此处补建；DO 块保证重启幂等。
+            await conn.execute("""
+                DO $$ BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = 'fk_agents_mcp_user'
+                    ) THEN
+                        ALTER TABLE agents
+                        ADD CONSTRAINT fk_agents_mcp_user
+                        FOREIGN KEY (mcp_user_id) REFERENCES mcp_users(id) ON DELETE SET NULL;
+                    END IF;
+                END $$;
+            """)
+            # chat_enabled：该客户端（token 持有者）是否允许在网页侧打开 agent 对话面板。
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS chat_enabled BOOLEAN NOT NULL DEFAULT FALSE")
 
             # mcp_service_users：服务 ↔ 用户 多对多授权表。
             await conn.execute("""
@@ -1476,6 +1530,83 @@ class PostgresClient:
             await cls._set_provider_config_conn(conn, name, data, delete_legacy=True)
 
     @classmethod
+    async def set_provider_base_config(cls, name: str, data: dict, *, drop_accounts: bool = False):
+        """窄写：只 UPSERT provider_configs 行（基础配置 + rate_limit），不碰 accounts 表。
+
+        供渠道基础类写入（toggle / clear-conversation / custom-config）使用，
+        避免旧的"DELETE 全表 + 全量重插"模式。drop_accounts=True 时才清空 accounts。
+        """
+        async with cls.pool.acquire() as conn:
+            base = cls._provider_base(data)
+            config = {k: v for k, v in base.items() if k not in (
+                "enabled", "rate_limit", "model_aliases", "model_whitelist", "custom_models", "billing_mode", "error_rate_threshold"
+            )}
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO provider_configs(name, enabled, rate_limit, config, billing_mode, error_rate_threshold, updated_at)
+                    VALUES($1, $2, $3::jsonb, $4::jsonb, $5, $6, now())
+                    ON CONFLICT(name) DO UPDATE SET
+                        enabled=EXCLUDED.enabled,
+                        rate_limit=EXCLUDED.rate_limit,
+                        config=EXCLUDED.config,
+                        billing_mode=EXCLUDED.billing_mode,
+                        error_rate_threshold=EXCLUDED.error_rate_threshold,
+                        updated_at=now()
+                    """,
+                    name,
+                    bool(base.get("enabled", True)),
+                    cls._dumps(base.get("rate_limit", {})),
+                    cls._dumps(config),
+                    str(base.get("billing_mode", "token")),
+                    float(base.get("error_rate_threshold", 0.3)),
+                )
+                if drop_accounts:
+                    await conn.execute("DELETE FROM provider_accounts WHERE provider_name=$1", name)
+
+    @classmethod
+    async def upsert_provider_account(cls, name: str, account: dict):
+        """窄写：单账号行 UPSERT。账号增/改/OAuth 落库使用，不碰其他账号。"""
+        username = str(account.get("username") or "").strip()
+        if not username:
+            raise ValueError("upsert_provider_account: username 必填")
+        account_extra = {k: v for k, v in account.items() if k not in ("username", "switch", "priority", "weight")}
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO provider_accounts(provider_name, username, switch, priority, weight, account, updated_at)
+                VALUES($1, $2, $3, $4, $5, $6::jsonb, now())
+                ON CONFLICT(provider_name, username) DO UPDATE SET
+                    switch=EXCLUDED.switch,
+                    priority=EXCLUDED.priority,
+                    weight=EXCLUDED.weight,
+                    account=EXCLUDED.account,
+                    updated_at=now()
+                """,
+                name,
+                username,
+                bool(account.get("switch", True)),
+                int(account.get("priority") or 0),
+                int(account.get("weight") or 1),
+                cls._dumps(account_extra),
+            )
+
+    @classmethod
+    async def delete_provider_account(cls, name: str, username: str) -> bool:
+        """窄写：单账号行删除。删除账号 / 改名先删后插使用。返回是否删到。"""
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM provider_accounts WHERE provider_name=$1 AND username=$2",
+                name,
+                username,
+            )
+            # asyncpg DELETE 返回形如 "DELETE 1"；解析行数
+            try:
+                return int((result or "").split()[-1]) > 0
+            except (ValueError, IndexError):
+                return False
+
+    @classmethod
     async def _set_provider_config_conn(cls, conn, name: str, data: dict, delete_legacy: bool = False):
         base = cls._provider_base(data)
         config = {k: v for k, v in base.items() if k not in (
@@ -1578,6 +1709,25 @@ class PostgresClient:
                 ORDER BY name
                 """
             )
+            # N+1 消除：一次性拉全部账号，按 provider 分组，避免每渠道一条 account 查询。
+            account_rows = await conn.fetch(
+                """
+                SELECT provider_name, username, switch, priority, weight, account
+                FROM provider_accounts
+                ORDER BY provider_name, id
+                """
+            )
+            accounts_by_provider: dict[str, list[dict]] = {}
+            for row in account_rows:
+                account = json.loads(row["account"]) if isinstance(row["account"], str) else dict(row["account"])
+                account.update({
+                    "username": row["username"],
+                    "switch": row["switch"],
+                    "priority": row["priority"],
+                    "weight": row["weight"],
+                })
+                accounts_by_provider.setdefault(row["provider_name"], []).append(account)
+
             providers = {}
             for row in rows:
                 base = json.loads(row["config"]) if isinstance(row["config"], str) else dict(row["config"])
@@ -1586,7 +1736,7 @@ class PostgresClient:
                     "rate_limit": json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else dict(row["rate_limit"]),
                     "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
                 })
-                providers[row["name"]] = cls._merge_provider(base, await cls._fetch_provider_accounts(conn, row["name"]))
+                providers[row["name"]] = cls._merge_provider(base, accounts_by_provider.get(row["name"], []))
         return providers
 
     @classmethod
@@ -1994,6 +2144,7 @@ class PostgresClient:
             "selection_strategy": strategy,
             "backup_model_group": str(group.get("backup_model_group") or group.get("backup_group") or "").strip(),
             "response_model": str(group.get("response_model") or "").strip(),
+            "metadata_model": str(group.get("metadata_model") or "").strip(),
         }
 
     @classmethod
@@ -2009,9 +2160,10 @@ class PostgresClient:
         d["selection_strategy"] = strategy
         d["backup_group"] = str(d.get("backup_group") or "").strip()
         d["response_model"] = str(d.get("response_model") or "").strip()
+        d["metadata_model"] = str(d.get("metadata_model") or "").strip()
         created = d.get("created_at")
         d["created_at"] = created.timestamp() if isinstance(created, datetime) else (created or 0)
-        return {k: d[k] for k in ("name", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "created_at")}
+        return {k: d[k] for k in ("name", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "metadata_model", "created_at")}
 
     @classmethod
     async def _refresh_model_routing_cache(cls):
@@ -2025,13 +2177,13 @@ class PostgresClient:
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, created_at FROM model_groups ORDER BY created_at ASC, name")
+            rows = await conn.fetch("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at FROM model_groups ORDER BY created_at ASC, name")
         return {row["name"]: cls._model_group_row(row) for row in rows}
 
     @classmethod
     async def get_model_group(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, created_at FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at FROM model_groups WHERE name=$1", name)
         return cls._model_group_row(row)
 
     @classmethod
@@ -2042,8 +2194,8 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, updated_at)
-                VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, now())
+                INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, updated_at)
+                VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, $11, now())
                 ON CONFLICT(name) DO UPDATE SET
                     enabled=EXCLUDED.enabled,
                     remark=EXCLUDED.remark,
@@ -2054,8 +2206,9 @@ class PostgresClient:
                     selection_strategy=EXCLUDED.selection_strategy,
                     backup_group=EXCLUDED.backup_group,
                     response_model=EXCLUDED.response_model,
+                    metadata_model=EXCLUDED.metadata_model,
                     updated_at=now()
-                RETURNING name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, created_at
+                RETURNING name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at
                 """,
                 normalized["name"],
                 normalized["enabled"],
@@ -2067,6 +2220,7 @@ class PostgresClient:
                 normalized["selection_strategy"],
                 normalized["backup_model_group"],
                 normalized["response_model"],
+                normalized["metadata_model"],
             )
             if normalized["name"] != name:
                 await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
@@ -2209,8 +2363,12 @@ class PostgresClient:
         """聚合指定小时区间内的顶层请求到小时统计表。
 
         每次聚合前先删除该区间内两张小时表的旧行，再重新 INSERT。
-        这样即使主键口径发生变化（例如 model 从自定义名改为系统名），
+        这样即使主键口径发生变化（例如新增 actual_model 维度），
         也不会出现新旧主键并存导致同一小时被重复统计的问题。
+
+        model 保留客户端请求名/自定义别名，actual_model 记录请求真正路由到的
+        模型广场模型 ID（route_info.public_model_id）。主统计走 actual_model，
+        自定义别名榜走 model。历史行 actual_model 为空时回退到 model。
         """
         if not cls.pool:
             return
@@ -2227,11 +2385,12 @@ class PostgresClient:
             )
             await conn.execute(
                 """
-                INSERT INTO hourly_log_stats (hour, provider_name, model, requests, prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, reasoning_requests, errors, total_duration_ms)
+                INSERT INTO hourly_log_stats (hour, provider_name, model, actual_model, requests, prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, reasoning_requests, errors, total_duration_ms)
                 SELECT
                     date_trunc('hour', created_at) AS hour,
                     coalesce(provider_name, 'unknown') AS provider_name,
-                    coalesce(actual_model, model, 'unknown') AS model,
+                    coalesce(model, 'unknown') AS model,
+                    coalesce(nullif(actual_model, ''), model, 'unknown') AS actual_model,
                     count(*) AS requests,
                     coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                     coalesce(sum(completion_tokens), 0) AS completion_tokens,
@@ -2240,14 +2399,14 @@ class PostgresClient:
                     coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
                     coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
-                    coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
+                    coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                     coalesce(sum(duration_ms), 0) AS total_duration_ms
                 FROM request_logs
                 WHERE created_at >= $1::timestamptz
                   AND created_at < $2::timestamptz
                   AND total_tokens > 0
-                GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(actual_model, model, 'unknown')
-                ON CONFLICT (hour, provider_name, model) DO NOTHING
+                GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
+                ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING
                 """,
                 from_hour,
                 to_hour,
@@ -2255,7 +2414,7 @@ class PostgresClient:
             await conn.execute(
                 """
                 INSERT INTO hourly_dashboard_stats (
-                    hour, provider_name, account_username, api_key_name, model,
+                    hour, provider_name, account_username, api_key_name, model, actual_model,
                     requests, prompt_tokens, completion_tokens, total_tokens,
                     cached_tokens, cache_creation_tokens, reasoning_tokens, reasoning_requests,
                     errors, total_duration_ms
@@ -2265,7 +2424,8 @@ class PostgresClient:
                     coalesce(provider_name, 'unknown') AS provider_name,
                     coalesce(account_username, '') AS account_username,
                     coalesce(api_key_name, '') AS api_key_name,
-                    coalesce(actual_model, model, 'unknown') AS model,
+                    coalesce(model, 'unknown') AS model,
+                    coalesce(nullif(actual_model, ''), model, 'unknown') AS actual_model,
                     count(*) AS requests,
                     coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                     coalesce(sum(completion_tokens), 0) AS completion_tokens,
@@ -2274,14 +2434,14 @@ class PostgresClient:
                     coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
                     coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
-                    coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
+                    coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                     coalesce(sum(duration_ms), 0) AS total_duration_ms
                 FROM request_logs
                 WHERE created_at >= $1::timestamptz
                   AND created_at < $2::timestamptz
                   AND total_tokens > 0
-                GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(actual_model, model, 'unknown')
-                ON CONFLICT (hour, provider_name, account_username, api_key_name, model) DO UPDATE SET
+                GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
+                ON CONFLICT (hour, provider_name, account_username, api_key_name, model, actual_model) DO UPDATE SET
                     requests = EXCLUDED.requests,
                     prompt_tokens = EXCLUDED.prompt_tokens,
                     completion_tokens = EXCLUDED.completion_tokens,
@@ -2330,9 +2490,9 @@ class PostgresClient:
     async def backfill_hourly_dashboard_stats(cls, batch_hours: int = 24):
         """启动时全量回填仪表盘小时聚合表，按天分批刷新，避免一次性大事务。
 
-        先清空 hourly_dashboard_stats / hourly_log_stats 再重建，确保 model 维度
-        从自定义模型名迁移到系统模型名（coalesce(actual_model, model)）时，
-        旧的脏行（按自定义名聚合）不会残留并与新行并存。
+        先清空 hourly_dashboard_stats / hourly_log_stats 再重建，确保新增的
+        actual_model 维度（真实路由模型 ID）被填充，旧行（无 actual_model、
+        或按旧口径聚合）不会残留并与新行并存。
         """
         if not cls.pool:
             return
@@ -2461,13 +2621,14 @@ class PostgresClient:
                 if api_key_filter:
                     where_parts.append("api_key_name = " + arg(api_key_filter))
                 if model_filter:
-                    where_parts.append("model = " + arg(model_filter))
+                    where_parts.append("actual_model = " + arg(model_filter))
                 parts.append("""
                     SELECT hour AS bucket_at,
                            provider_name,
                            account_username,
                            api_key_name,
                            model,
+                           actual_model,
                            requests,
                            prompt_tokens,
                            completion_tokens,
@@ -2502,14 +2663,15 @@ class PostgresClient:
                 if api_key_filter:
                     raw_where.append("api_key_name = " + arg(api_key_filter))
                 if model_filter:
-                    raw_where.append("coalesce(actual_model, model) = " + arg(model_filter))
+                    raw_where.append("coalesce(nullif(actual_model, ''), model) = " + arg(model_filter))
                 raw_where.extend(["total_tokens > 0"])
                 parts.append("""
                     SELECT date_trunc('hour', created_at) AS bucket_at,
                            coalesce(provider_name, 'unknown') AS provider_name,
                            coalesce(account_username, '') AS account_username,
                            coalesce(api_key_name, '') AS api_key_name,
-                           coalesce(actual_model, model, 'unknown') AS model,
+                           coalesce(model, 'unknown') AS model,
+                           coalesce(nullif(actual_model, ''), model, 'unknown') AS actual_model,
                            count(*) AS requests,
                            coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                            coalesce(sum(completion_tokens), 0) AS completion_tokens,
@@ -2518,11 +2680,11 @@ class PostgresClient:
                            coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
                            coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
-                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
+                           coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                            coalesce(sum(duration_ms), 0) AS total_duration_ms
                     FROM request_logs
                     WHERE {where}
-                    GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(actual_model, model, 'unknown')
+                    GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 """.format(where=' AND '.join(raw_where)))
 
             # 实时段：只覆盖当前小时及之后（预聚合段已覆盖 [aggregate_start, aggregate_end)，
@@ -2549,13 +2711,14 @@ class PostgresClient:
                 if api_key_filter:
                     fallback_where.append("api_key_name = " + arg(api_key_filter))
                 if model_filter:
-                    fallback_where.append("coalesce(actual_model, model) = " + arg(model_filter))
+                    fallback_where.append("coalesce(nullif(actual_model, ''), model) = " + arg(model_filter))
                 parts.append("""
                     SELECT date_trunc('hour', created_at) AS bucket_at,
                            coalesce(provider_name, 'unknown') AS provider_name,
                            coalesce(account_username, '') AS account_username,
                            coalesce(api_key_name, '') AS api_key_name,
-                           coalesce(actual_model, model, 'unknown') AS model,
+                           coalesce(model, 'unknown') AS model,
+                           coalesce(nullif(actual_model, ''), model, 'unknown') AS actual_model,
                            count(*) AS requests,
                            coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                            coalesce(sum(completion_tokens), 0) AS completion_tokens,
@@ -2564,11 +2727,11 @@ class PostgresClient:
                            coalesce(sum(cache_creation_tokens), 0) AS cache_creation_tokens,
                            coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
-                           coalesce(sum(CASE WHEN success=false OR error IS NOT NULL OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
+                           coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                            coalesce(sum(duration_ms), 0) AS total_duration_ms
                     FROM request_logs
                     WHERE {where}
-                    GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(actual_model, model, 'unknown')
+                    GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 """.format(where=' AND '.join(fallback_where)))
 
             combined_sql = " UNION ALL ".join(parts)
@@ -2616,8 +2779,8 @@ class PostgresClient:
             if section in {"all", "tables"}:
                 by_model = await conn.fetch(f"""
                     {combined_cte}
-                    SELECT model AS name, coalesce(sum(requests),0) AS requests, coalesce(sum(total_tokens),0) AS tokens
-                    FROM combined GROUP BY model ORDER BY requests DESC LIMIT 20
+                    SELECT actual_model AS name, coalesce(sum(requests),0) AS requests, coalesce(sum(total_tokens),0) AS tokens
+                    FROM combined GROUP BY actual_model ORDER BY requests DESC LIMIT 20
                 """, *combined_args)
                 result["by_model"] = [dict(r) for r in by_model]
 
@@ -2625,7 +2788,7 @@ class PostgresClient:
                     rows = await conn.fetch(f"{combined_cte}\n{sql}", *combined_args)
                     return [dict(r) for r in rows]
 
-                def rank_select(name_expr: str, extra: str = "") -> str:
+                def rank_select(name_expr: str, extra: str = "", where: str = "") -> str:
                     return f"""
                         SELECT {name_expr} AS name,
                                coalesce(sum(requests),0) AS requests,
@@ -2634,20 +2797,27 @@ class PostgresClient:
                                CASE WHEN coalesce(sum(sum(requests)) OVER (),0) = 0 THEN 0 ELSE sum(requests)::float / sum(sum(requests)) OVER () END AS request_share
                                {extra}
                         FROM combined
+                        {where}
                         GROUP BY {name_expr}
                     """
 
                 result["rankings"] = {
-                    "model_usage_top": await rank_rows(rank_select("model") + " ORDER BY tokens DESC, requests DESC LIMIT 10"),
+                    "model_usage_top": await rank_rows(rank_select("actual_model") + " ORDER BY tokens DESC, requests DESC LIMIT 10"),
                     "provider_usage_top": await rank_rows(rank_select("provider_name") + " ORDER BY tokens DESC, requests DESC LIMIT 10"),
-                    "model_requests_top": await rank_rows(rank_select("model") + " ORDER BY requests DESC, tokens DESC LIMIT 10"),
-                    "provider_requests_top": await rank_rows(rank_select("provider_name") + " ORDER BY requests DESC, tokens DESC LIMIT 10"),
+                    "model_requests_top": await rank_rows(rank_select(
+                        "actual_model",
+                        ", coalesce(sum(requests) - sum(errors), 0) AS success_requests"
+                    ) + " HAVING sum(requests) - sum(errors) > 0 ORDER BY success_requests DESC, tokens DESC LIMIT 10"),
+                    "provider_requests_top": await rank_rows(rank_select(
+                        "provider_name",
+                        ", coalesce(sum(requests) - sum(errors), 0) AS success_requests"
+                    ) + " HAVING sum(requests) - sum(errors) > 0 ORDER BY success_requests DESC, tokens DESC LIMIT 10"),
                     "provider_success_rate_top": await rank_rows(rank_select(
                         "provider_name",
                         ", CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE (sum(requests)-sum(errors))::float / sum(requests) END AS success_rate"
                     ) + " HAVING sum(requests) > 0 ORDER BY success_rate DESC, requests DESC LIMIT 10"),
                     "model_failure_rate_top": await rank_rows(rank_select(
-                        "model",
+                        "actual_model",
                         ", CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE sum(errors)::float / sum(requests) END AS failure_rate"
                     ) + " HAVING sum(requests) > 0 ORDER BY failure_rate DESC, sum(errors) DESC LIMIT 10"),
                     "provider_failure_rate_top": await rank_rows(rank_select(
@@ -2655,62 +2825,69 @@ class PostgresClient:
                         ", CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE sum(errors)::float / sum(requests) END AS failure_rate"
                     ) + " HAVING sum(requests) > 0 ORDER BY failure_rate DESC, sum(errors) DESC LIMIT 10"),
                     "model_speed_top": await rank_rows(rank_select(
-                        "model",
-                        ", CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS avg_duration_ms"
-                    ) + " HAVING sum(requests) > 0 ORDER BY avg_duration_ms ASC, requests DESC LIMIT 10"),
+                        "actual_model",
+                        ", coalesce(sum(requests) - sum(errors), 0) AS success_requests"
+                        ", CASE WHEN coalesce(sum(requests) - sum(errors), 0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors)) END AS avg_duration_ms"
+                    ) + " HAVING sum(requests) - sum(errors) > 0 ORDER BY avg_duration_ms ASC, success_requests DESC LIMIT 10"),
                     "provider_speed_top": await rank_rows(rank_select(
                         "provider_name",
-                        ", CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS avg_duration_ms"
-                    ) + " HAVING sum(requests) > 0 ORDER BY avg_duration_ms ASC, requests DESC LIMIT 10"),
+                        ", coalesce(sum(requests) - sum(errors), 0) AS success_requests"
+                        ", CASE WHEN coalesce(sum(requests) - sum(errors), 0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors)) END AS avg_duration_ms"
+                    ) + " HAVING sum(requests) - sum(errors) > 0 ORDER BY avg_duration_ms ASC, success_requests DESC LIMIT 10"),
                     "model_cache_hit_top": await rank_rows(rank_select(
-                        "model",
+                        "actual_model",
                         ", coalesce(sum(cached_tokens),0) AS cached_tokens, coalesce(sum(prompt_tokens),0) AS prompt_tokens, CASE WHEN coalesce(sum(prompt_tokens),0) = 0 THEN 0 ELSE sum(cached_tokens)::float / sum(prompt_tokens) END AS cache_hit_rate"
                     ) + " HAVING sum(prompt_tokens) > 0 ORDER BY cache_hit_rate DESC, cached_tokens DESC LIMIT 10"),
                     "provider_cache_hit_top": await rank_rows(rank_select(
                         "provider_name",
                         ", coalesce(sum(cached_tokens),0) AS cached_tokens, coalesce(sum(prompt_tokens),0) AS prompt_tokens, CASE WHEN coalesce(sum(prompt_tokens),0) = 0 THEN 0 ELSE sum(cached_tokens)::float / sum(prompt_tokens) END AS cache_hit_rate"
                     ) + " HAVING sum(prompt_tokens) > 0 ORDER BY cache_hit_rate DESC, cached_tokens DESC LIMIT 10"),
+                    # 自定义模型（客户端请求名/模型组别名）占用榜：只统计请求名与真实路由模型不同的流量。
+                    "custom_model_usage_top": await rank_rows(rank_select(
+                        "model",
+                        where="WHERE model <> actual_model"
+                    ) + " ORDER BY tokens DESC, requests DESC LIMIT 10"),
                 }
 
             series_queries = {
                 "model_call_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(requests),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(requests),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_token_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(total_tokens),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(total_tokens),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_input_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(prompt_tokens),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(prompt_tokens),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_output_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(completion_tokens),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(completion_tokens),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_cache_read_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(cached_tokens),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(cached_tokens),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_cache_write_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(cache_creation_tokens),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(cache_creation_tokens),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_failure_distribution": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name, coalesce(sum(errors),0) AS value
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name, coalesce(sum(errors),0) AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, int),
                 "model_response_average": (f"""
                     {combined_cte}
-                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, model AS name,
+                    SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name,
                            CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, float),

@@ -39,14 +39,20 @@ def test_cloudflare_extracts_nested_models_and_prefers_cf_model_ids():
     assert models[0]["cloudflare_id"] == "internal-id"
 
 
-def test_cloudflare_provider_maps_public_model_to_upstream_for_direct_account_tests():
-    old_map = dict(ModelClientPool._model_upstream_map)
-    try:
-        ModelClientPool._model_upstream_map = {("cloudflare", "kimi-k2.6"): "@cf/moonshotai/kimi-k2.6"}
-        provider = CloudflareProvider("user@example.com", "cf-token", account_id="acc123")
+def test_cloudflare_provider_maps_public_model_to_upstream_for_direct_account_tests(monkeypatch):
+    # 渠道=内存对象后不再有全局 _model_upstream_map；resolve_upstream_id 现读 Channel.models。
+    # 直接 patch 访问器等价覆盖单模型映射。
+    monkeypatch.setattr(
+        ModelClientPool,
+        "resolve_upstream_id",
+        classmethod(
+            lambda cls, provider, model_id: "@cf/moonshotai/kimi-k2.6"
+            if (provider, model_id) == ("cloudflare", "kimi-k2.6")
+            else model_id
+        ),
+    )
+    provider = CloudflareProvider("user@example.com", "cf-token", account_id="acc123")
 
-        payload = provider._build_openai_payload("kimi-k2.6", [{"role": "user", "content": "hi"}], False)
+    payload = provider._build_openai_payload("kimi-k2.6", [{"role": "user", "content": "hi"}], False)
 
-        assert payload["model"] == "@cf/moonshotai/kimi-k2.6"
-    finally:
-        ModelClientPool._model_upstream_map = old_map
+    assert payload["model"] == "@cf/moonshotai/kimi-k2.6"

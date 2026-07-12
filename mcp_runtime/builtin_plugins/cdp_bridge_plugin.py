@@ -13,20 +13,32 @@ plugin is cheap and does not require a connected browser.
 """
 from __future__ import annotations
 
+import json
+import os
 from typing import Any, Awaitable, Callable
 
 from mcp_runtime.plugin_loader import PluginContext, PluginLoadError, PluginRegistrar
 
+# 缓存一次 vendored cdp-bridge 的函数表；可选依赖缺失时置错误原因，register/apply 时抛出。
+_CDP_TOOLS: dict[str, Callable] | None = None
+_CDP_IMPORT_ERROR: str | None = None
 
-def _load_cdp_bridge_tools():
-    """Import vendored cdp-bridge only when this built-in service is started.
 
-    The registry must be able to import this adapter even if optional browser
-    bridge dependencies are not installed yet, otherwise the UI shows the
-    misleading "no built-in adapter registered" error.
+def _load_cdp_bridge_tools() -> dict[str, Callable]:
+    """Import vendored cdp-bridge once and cache it.
+
+    The registry imports this adapter at module load even if optional browser
+    bridge dependencies are missing (heavy deps only surface here). On missing
+    deps we raise PluginLoadError so the UI shows a clear reason.
     """
+    global _CDP_TOOLS, _CDP_IMPORT_ERROR
+    if _CDP_TOOLS is not None:
+        return _CDP_TOOLS
+    if _CDP_IMPORT_ERROR is not None:
+        raise PluginLoadError(_CDP_IMPORT_ERROR)
     try:
         from mcp_builtin.cdp_bridge.server import (
+            apply_config,
             browser_batch,
             browser_execute_js,
             browser_focus_tab,
@@ -39,15 +51,16 @@ def _load_cdp_bridge_tools():
             browser_screenshot,
             browser_switch_tab,
             browser_wait,
-            configure_driver,
+            init_driver,
         )
     except ModuleNotFoundError as exc:
         missing = exc.name or str(exc)
-        raise PluginLoadError(
+        _CDP_IMPORT_ERROR = (
             f"cdp-bridge 运行依赖缺失: {missing}. "
             "请安装 simple-websocket-server、bottle、beautifulsoup4 后再启动。"
-        ) from exc
-    return {
+        )
+        raise PluginLoadError(_CDP_IMPORT_ERROR) from exc
+    _CDP_TOOLS = {
         "browser_get_tabs": browser_get_tabs,
         "browser_scan": browser_scan,
         "browser_execute_js": browser_execute_js,
@@ -60,7 +73,24 @@ def _load_cdp_bridge_tools():
         "browser_network_start": browser_network_start,
         "browser_network_get": browser_network_get,
         "browser_network_stop": browser_network_stop,
-        "configure_driver": configure_driver,
+        "init_driver": init_driver,
+        "apply_config": apply_config,
+    }
+    return _CDP_TOOLS
+
+
+def _driver_config(env: dict | None, auth_enabled: bool, allowed_tokens, session_grants) -> dict:
+    """把 PluginContext / registrar 的鉴权快照换算成 driver 配置 kwargs。"""
+    env = env or {}
+    tokens_env = env.get("CDP_BRIDGE_TOKENS") or os.environ.get("CDP_BRIDGE_TOKENS", "")
+    env_tokens = {t.strip() for t in tokens_env.split(",") if t.strip()}
+    tokens = set(allowed_tokens or set()) | env_tokens
+    multi_user = bool(auth_enabled)
+    grants = {k: set(v) for k, v in (session_grants or {}).items()}
+    return {
+        "multi_user": multi_user,
+        "allowed_tokens": list(tokens) if multi_user else None,
+        "session_grants": grants,
     }
 
 
@@ -75,7 +105,6 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     此外把 runtime 通用 current_request_token 桥接到 cdp 的 current_token，
     使每个 MCP 用户的 token 成为浏览器会话池的隔离键。
     """
-    import json
     from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
     from mcp_runtime.plugin_loader import current_request_token
 
@@ -223,28 +252,35 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
 def register(reg: PluginRegistrar) -> None:
     """Register all cdp-bridge tools with the runtime registrar.
 
-    Also ensures the WebSocket bridge to the Chrome extension is configured
-    (idempotent — ``configure_driver`` only starts servers once).
+    Builtin cdp-bridge is part of the runtime: register() creates the process
+    driver once and registers static tool definitions. Later auth/grant changes
+    use apply_config(ctx) and do not rebuild tools or restart connections.
     """
-    import os
-
     tools = _load_cdp_bridge_tools()
+    # ws_port 仅遗留兼容；WS 现在由 runtime FastAPI 在 8003 上持有（external_ws=True）。
     ws_port = int((reg.env or {}).get("CDP_BRIDGE_WS_PORT") or os.environ.get("CDP_BRIDGE_WS_PORT", "18765"))
-    tokens_env = (reg.env or {}).get("CDP_BRIDGE_TOKENS") or os.environ.get("CDP_BRIDGE_TOKENS", "")
-    env_tokens = {t.strip() for t in tokens_env.split(",") if t.strip()}
-    allowed_tokens = set(reg.allowed_tokens or set()) | env_tokens
-    multi_user = bool(reg.auth_enabled)
-    # 会话分配快照：{requester_token: {session_id, ...}}。被分配的会话允许对应用户跨池控制。
-    session_grants = {k: set(v) for k, v in (getattr(reg, "session_grants", None) or {}).items()}
-    tools["configure_driver"](
+    cfg = _driver_config(reg.env, reg.auth_enabled, reg.allowed_tokens, getattr(reg, "session_grants", None))
+    tools["init_driver"](
         websocket_port=ws_port,
-        multi_user=multi_user,
-        allowed_tokens=list(allowed_tokens) if multi_user else None,
-        session_grants=session_grants,
+        multi_user=cfg["multi_user"],
+        allowed_tokens=cfg["allowed_tokens"],
+        session_grants=cfg["session_grants"],
+        external_ws=True,
     )
 
     for name, fn_key, description, params in _TOOLS:
         reg.tool(name=name, description=description, params=params)(_wrap(tools[fn_key]))
 
 
-__all__ = ["register"]
+def apply_config(ctx: PluginContext) -> None:
+    """Push updated auth/session config into the live cdp-bridge driver."""
+    tools = _load_cdp_bridge_tools()
+    cfg = _driver_config(ctx.env, ctx.auth_enabled, ctx.allowed_tokens, ctx.session_grants)
+    tools["apply_config"](
+        multi_user=cfg["multi_user"],
+        allowed_tokens=cfg["allowed_tokens"],
+        session_grants=cfg["session_grants"],
+    )
+
+
+__all__ = ["register", "apply_config"]

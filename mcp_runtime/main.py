@@ -23,7 +23,9 @@ _PUBLIC_PATHS = {"/mcp/health", "/docs", "/openapi.json", "/redoc"}
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await init_shared_services()
+    # lightweight=True：MCP Runtime 只需连接池/config/redis 存取插件元数据，
+    # 不跑主服务的回填/规范化/迁移——那些会拖慢启动、增加被 supervisor 误判重启的概率。
+    await init_shared_services(lightweight=True)
     from .startup import restore_active_plugins
     await restore_active_plugins()
     logger.info("[mcp-runtime] shared services initialized (db / redis / config_store)")

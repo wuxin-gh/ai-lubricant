@@ -63,6 +63,41 @@ class Config:
         return await CONFIG_STORE.read_main_async() if hasattr(CONFIG_STORE, "read_main_async") else cls._load()
 
     @classmethod
+    async def persist_account_fields(cls, provider_name: str, username: str, fields: dict) -> bool:
+        """窄写单账号字段（供 provider 运行时 token 轮换回写用）。
+
+        按 username 精确匹配到目标账号行，只 UPSERT 该行 + 刷新内存快照 + 广播
+        account 事件；绝不整份重写渠道或删空其它账号。找不到该账号返回 False。
+        """
+        try:
+            provider_cfg = await CONFIG_STORE.read_provider_async(provider_name)
+        except FileNotFoundError:
+            return False
+        if not provider_cfg:
+            return False
+        accounts = provider_cfg.get("accounts") or []
+        target = None
+        for acc in accounts:
+            if acc.get("username") == username:
+                target = acc
+                break
+        if target is None:
+            return False
+        merged = dict(target)
+        merged.update(fields)
+        await CONFIG_STORE.upsert_provider_account_async(provider_name, merged)
+        try:
+            import runtime_sync
+            await runtime_sync.publish(
+                runtime_sync.EVENT_ACCOUNT,
+                f"{provider_name}:{username}",
+                extra={"provider": provider_name, "username": username},
+            )
+        except Exception:
+            pass
+        return True
+
+    @classmethod
     async def refresh_api_keys_cache(cls) -> None:
         """API Key 现在直接读 DB；保留刷新入口供 admin/db 写路径调用。"""
         return None
@@ -362,7 +397,20 @@ class Config:
     # ==================== Providers ====================
     @classmethod
     async def get_providers(cls) -> dict:
-        return await PostgresClient.list_provider_configs()
+        """返回渠道配置内存快照（启动灌 + 写路径/pubsub 维护），不查库。
+
+        内存快照未就绪时（如极早期启动）才回退查库并灌入。强制刷库走
+        reload_from_db()（对账循环用）。
+        """
+        cache = getattr(CONFIG_STORE, "_providers_cache", None)
+        if cache is not None:
+            return cache
+        return await CONFIG_STORE.list_providers_async()
+
+    @classmethod
+    async def reload_from_db(cls) -> dict:
+        """强制从 DB 重灌渠道配置内存快照（对账循环 / 显式刷新用）。"""
+        return await CONFIG_STORE.list_providers_async()
 
     @classmethod
     async def get_provider_accounts(cls, provider: str) -> list[dict]:

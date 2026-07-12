@@ -116,16 +116,14 @@ class TabbitProvider(BaseProvider):
         if not self.access_token:
             return
         try:
-            from config import CONFIG_STORE
-            provider_cfg = await CONFIG_STORE.read_provider_async("tabbit")
-            for acc in provider_cfg.get("accounts", []):
-                if acc.get("username") == self.username:
-                    acc["access_token"] = self.access_token
-                    acc["expires_at"] = self._access_token_expires_at
-                    acc["user_id"] = self._user_id
-                    acc["refresh_token"] = self.refresh_token
-                    break
-            await CONFIG_STORE.write_provider_async("tabbit", provider_cfg)
+            import config
+            # 单账号窄写：按 username 精确匹配落库该账号行 + 广播，不整份重写渠道。
+            await config.Config.persist_account_fields("tabbit", self.username, {
+                "access_token": self.access_token,
+                "expires_at": self._access_token_expires_at,
+                "user_id": self._user_id,
+                "refresh_token": self.refresh_token,
+            })
             logger.debug(f"[Tabbit] auth 已保存到数据库: {self.username}")
         except Exception as e:
             logger.warning(f"[Tabbit] 保存 auth 到数据库失败: {e}")

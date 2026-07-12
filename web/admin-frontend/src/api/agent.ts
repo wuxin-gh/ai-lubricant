@@ -36,6 +36,7 @@ export interface AgentInstance {
   subagent_llm_model_id?: number | null;
   thinking_enabled?: boolean;
   reasoning_effort?: string;
+  mcp_user_id?: number | null;
   llm_role_mappings?: Record<string, AgentLlmRoleMapping>;
   created_at: string;
   updated_at: string;
@@ -72,6 +73,7 @@ export interface CreateAgentPayload {
   subagent_llm_model_id?: number | null;
   thinking_enabled?: boolean;
   reasoning_effort?: string;
+  mcp_user_id?: number | null;
 }
 
 export type UpdateAgentPayload = Partial<Omit<CreateAgentPayload, "name">>;

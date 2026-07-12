@@ -357,44 +357,28 @@ class AtomcodeProvider(CustomProvider):
         注意：授权完成时的落库由 admin /auth/status 统一处理（用真实渠道名），
         这里只在运行时自动刷新 token 的兜底场景使用，渠道名取 self.PROVIDER_NAME。
         """
-        provider_name = self.provider_name or self.PROVIDER_NAME or "atomcode"
+        provider_name = getattr(self, "provider_name", None) or self.PROVIDER_NAME or "atomcode"
         try:
             import config
             from rate_limiter import ModelClientPool
 
-            provider_cfg = await config.CONFIG_STORE.read_provider_async(provider_name)
-            if not provider_cfg:
-                return  # 配置不存在说明渠道未正式创建，不强制写入
-            accounts = provider_cfg.setdefault("accounts", [])
-            updated = False
-            for acc in accounts:
-                if acc.get("username") == self.username or (accounts and acc is accounts[0]):
-                    acc["password"] = self.refresh_token
-                    acc["refresh_token"] = self.refresh_token
-                    acc["access_token"] = self.access_token
-                    acc["account_id"] = self.account_id
-                    acc["user_login"] = self.user_login
-                    acc["user_email"] = self.user_email
-                    acc["user_name"] = self.user_name
-                    updated = True
-                    break
-            if not updated and accounts:
-                accounts[0].update({
-                    "password": self.refresh_token,
-                    "refresh_token": self.refresh_token,
-                    "access_token": self.access_token,
-                    "account_id": self.account_id,
-                    "user_login": self.user_login,
-                    "user_email": self.user_email,
-                    "user_name": self.user_name,
-                })
-            if updated or accounts:
-                await config.CONFIG_STORE.write_provider_async(provider_name, provider_cfg)
-                await config.Config.reload_async()
+            # 窄写：按 username 精确匹配单账号行落库（多账号渠道不会写错/删空其它账号）+ 广播。
+            await config.Config.persist_account_fields(provider_name, self.username, {
+                "password": self.refresh_token,
+                "refresh_token": self.refresh_token,
+                "access_token": self.access_token,
+                "access_token_expires_at_ms": self.access_token_expires_at_ms,
+                "account_id": self.account_id,
+                "user_login": self.user_login,
+                "user_email": self.user_email,
+                "user_name": self.user_name,
+            })
 
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
                 for client in pool.clients:
+                    if client.username != self.username:
+                        continue
                     p = client.provider
                     if isinstance(p, AtomcodeProvider):
                         p.refresh_token = self.refresh_token
@@ -453,7 +437,7 @@ class AtomcodeProvider(CustomProvider):
         # 不使用 super()._headers() 里的 self.api_key，因为账号 password 保存的是 refresh_token。
         return self._atomcode_api_headers()
 
-    def _chat_url(self) -> str:
+    def _chat_url(self, kwargs: dict | None = None) -> str:
         if self.chat_path:
             return self._url(self.chat_path)
         return f"{self.base_url.rstrip('/')}/chat/completions"

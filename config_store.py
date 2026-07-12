@@ -170,6 +170,51 @@ class PostgresConfigStore:
         if self._providers_cache is not None:
             self._providers_cache[name] = data
 
+    async def write_provider_base_async(self, name: str, data: dict, *, drop_accounts: bool = False) -> None:
+        """窄写渠道基础配置（不含 accounts 表写入）。
+
+        仅刷新内存快照的 base 部分；accounts 保持原样（除非 drop_accounts）。
+        """
+        await PostgresClient.set_provider_base_config(name, data, drop_accounts=drop_accounts)
+        if self._providers_cache is not None:
+            cached = self._providers_cache.get(name)
+            if cached is None or drop_accounts:
+                self._providers_cache[name] = data
+            else:
+                merged = dict(data)
+                merged["accounts"] = cached.get("accounts", [])
+                self._providers_cache[name] = merged
+
+    async def upsert_provider_account_async(self, name: str, account: dict) -> None:
+        """窄写单账号行：UPSERT provider_accounts；同时同步内存快照里的 accounts。"""
+        await PostgresClient.upsert_provider_account(name, account)
+        if self._providers_cache is not None:
+            cached = self._providers_cache.get(name)
+            if cached is None:
+                return
+            accounts = list(cached.get("accounts") or [])
+            username = account.get("username")
+            replaced = False
+            for i, acc in enumerate(accounts):
+                if acc.get("username") == username:
+                    accounts[i] = account
+                    replaced = True
+                    break
+            if not replaced:
+                accounts.append(account)
+            cached["accounts"] = accounts
+
+    async def delete_provider_account_async(self, name: str, username: str) -> bool:
+        """窄写单账号行：DELETE provider_accounts；同步从内存快照移除。"""
+        removed = await PostgresClient.delete_provider_account(name, username)
+        if self._providers_cache is not None:
+            cached = self._providers_cache.get(name)
+            if cached is not None:
+                cached["accounts"] = [
+                    a for a in (cached.get("accounts") or []) if a.get("username") != username
+                ]
+        return removed
+
     async def delete_provider_async(self, name: str) -> None:
         await PostgresClient.delete_provider_config(name)
         await RedisConfigCache.delete_provider_cache(name)

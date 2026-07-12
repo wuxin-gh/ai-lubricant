@@ -19,15 +19,6 @@
       "kind": "directory_zip",
       "source": "tmwd_cdp_bridge",
       "mime": "application/zip"
-    },
-    {
-      "id": "tmwebdriver-sop",
-      "label": "TMWebDriver 使用说明",
-      "file_name": "tmwebdriver_sop.md",
-      "description": "浏览器桥接、扩展配置和常见排查说明。",
-      "kind": "file",
-      "source": "sop/tmwebdriver_sop.md",
-      "mime": "text/markdown"
     }
   ],
   "help": {
@@ -43,7 +34,7 @@
       },
       {
         "heading": "3. 连接浏览器扩展（创建会话池）",
-        "body": "扩展通过 WebSocket 连接本服务的桥接端口。默认桥接地址为 ws://127.0.0.1:18765（端口由服务端环境变量 CDP_BRIDGE_WS_PORT 控制，若改过端口请同步修改扩展里的 Bridge 地址）。点浏览器右上角 CDP Bridge 扩展图标打开 popup：在「Bridge 地址」填上面的 ws 地址、在「MCP 用户 Token」填第 2 步保存的 token，保存。连接成功后 popup 显示「已连接」，这个浏览器就归属到该 token 名下的会话池——之后打开的每个标签页都是一个可被 MCP 工具操作的会话。"
+        "body": "桥接 WebSocket 已内置在 MCP 服务里，默认地址为 ws://127.0.0.1:8003/mcp/cdp-bridge/session（在「连接配置」面板可复制实际地址；若服务对外域名/端口不同请以那里为准）。点浏览器右上角 CDP Bridge 扩展图标打开 popup：在「Bridge 地址」填该 ws 地址、在「MCP 用户 Token」填第 2 步保存的 token，保存。连接成功后 popup 显示「已连接」，这个浏览器就归属到该 token 名下的会话池——之后打开的每个标签页都是一个可被 MCP 工具操作的会话。"
       },
       {
         "heading": "4. MCP 客户端连接方式",

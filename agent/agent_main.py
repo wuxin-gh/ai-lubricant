@@ -113,6 +113,7 @@ class GenericAgent:
             "thinking_enabled": d.get("thinking_enabled", False),
             "reasoning_effort": d.get("reasoning_effort", ""),
             "mcp_servers": _decode_json_list(d.get("mcp_servers")),
+            "mcp_user_id": d.get("mcp_user_id"),
         })
         return self.config
 
@@ -274,8 +275,24 @@ class GenericAgent:
 
         取不到 token 的鉴权服务不放进映射——调用时网关会 401，届时降级为该工具报错，
         但不阻断 agent 初始化。
+
+        cdp-bridge 特例：当 agent 绑定了 mcp_user_id 时，cdp-bridge 固定用该用户
+        的 token，而非任取。这样在该用户浏览器面板里发起的对话，agent 一定操作
+        「打开面板的那个浏览器会话池」，避免和其它客户端的会话串台。
         """
         import mcp_plugin_store
+
+        config = self.config or await self._ensure_config()
+        bound_user_id = getattr(config, "mcp_user_id", None)
+        bound_cdp_token = ""
+        if bound_user_id is not None:
+            try:
+                user = await mcp_plugin_store.get_mcp_user(int(bound_user_id), mask_token=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[mcp] get bound mcp_user failed user_id=%s: %s", bound_user_id, exc)
+                user = None
+            if user and user.get("enabled") and user.get("token"):
+                bound_cdp_token = user["token"]
 
         tokens: dict[str, str] = {}
         for svc in services:
@@ -284,6 +301,10 @@ class GenericAgent:
             name = svc.get("name")
             svc_id = svc.get("id")
             if not name or svc_id is None:
+                continue
+            # 绑定用户的 cdp-bridge 直接用该用户 token，跳过任取逻辑。
+            if name == "cdp-bridge" and bound_cdp_token:
+                tokens[name] = bound_cdp_token
                 continue
             try:
                 auth = await mcp_plugin_store.get_service_auth(int(svc_id))

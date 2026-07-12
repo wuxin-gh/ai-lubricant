@@ -224,6 +224,10 @@ class Channel:
     def __init__(self, provider_name: str, cfg: dict | None = None):
         self.provider_name = provider_name
         self.scoring = DEFAULT_SCORING
+        # 本渠道完整模型表：public_model_id -> row（provider_models 单行的运行时形态）。
+        # 这是"渠道具备哪些模型"的内存真相源，请求分发时被扫描（零查库）。
+        self.models: dict[str, dict] = {}
+        # public_model_id -> upstream_model_id 的映射子集，从 models 派生，供 resolve_upstream_id 快查。
         self._routes: dict[str, str] = {}
         self._ttft_ewma_ms: float | None = None
         self._channel_score: float = 1.0
@@ -452,9 +456,32 @@ class Channel:
             cp = kwargs.get("_chat_protocol")
         return cp if isinstance(cp, dict) else None
 
-    # ── 模型映射（渠道级）──
+    # ── 模型表（渠道级，内存真相源）──
+    def register_models(self, rows: dict[str, dict]) -> None:
+        """灌入本渠道完整模型表 public_model_id -> row，并派生 _routes 映射子集。
+
+        row 至少含 upstream_model_id，通常还带 max_tokens/thinking_mode/extra_config 等
+        （provider_models 单行字段）。请求分发通过 Channel.models 现找,不再走全局索引。
+        """
+        models = {mid: dict(row) for mid, row in (rows or {}).items() if mid}
+        self.models = models
+        self._routes = {
+            mid: (row.get("upstream_model_id") or mid)
+            for mid, row in models.items()
+        }
+
     def register_routes(self, routes: dict[str, str]) -> None:
-        self._routes = dict(routes or {})
+        """兼容旧调用：只更新 public->upstream 映射子集（不含完整 row）。
+
+        新代码应优先用 register_models。若只有映射（如从上游拉取的临时映射），
+        用它填充 _routes 与 models 的最小形态。
+        """
+        routes = dict(routes or {})
+        self._routes = routes
+        self.models = {
+            mid: {**(self.models.get(mid) or {}), "upstream_model_id": upstream}
+            for mid, upstream in routes.items()
+        }
 
     def resolve_upstream_id(self, model_id: str) -> str:
         return self._routes.get(model_id, model_id)
