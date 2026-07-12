@@ -62,12 +62,14 @@ def test_pick_operation_compatible_route_skips_default_chat_route(monkeypatch):
     chat_pool = type("Pool", (), {"clients": [type("Client", (), {"provider": ChatProvider()})()]})()
     image_pool = type("Pool", (), {"clients": [type("Client", (), {"provider": ImageProvider()})()]})()
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"chat": chat_pool, "image": image_pool})
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    # 渠道=内存对象后 pick_operation_compatible_route 读 get_model_routes（内存扫描）。
+    _routes = {
         "gpt-image-2": [
             {"provider": "chat", "extra_config": {"output_modalities": ["text"]}},
             {"provider": "image", "extra_config": {"output_modalities": ["image"]}},
         ]
-    })
+    }
+    monkeypatch.setattr(ModelClientPool, "get_model_routes", classmethod(lambda cls, m: [dict(r) for r in _routes.get(m, [])]))
 
     routes = [
         {"id": "default", "model": "gpt-image-2", "provider": "chat"},

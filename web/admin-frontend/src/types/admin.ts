@@ -667,6 +667,7 @@ export interface DashboardRankingItem {
   cache_hit_rate?: number;
   cached_tokens?: number;
   prompt_tokens?: number;
+  success_requests?: number;
 }
 
 export interface DashboardRankings {
@@ -681,6 +682,8 @@ export interface DashboardRankings {
   provider_speed_top?: DashboardRankingItem[];
   model_cache_hit_top?: DashboardRankingItem[];
   provider_cache_hit_top?: DashboardRankingItem[];
+  // 自定义模型（客户端请求名/模型组别名）占用榜，次要指标，可选展示。
+  custom_model_usage_top?: DashboardRankingItem[];
 }
 
 export interface DashboardStats {

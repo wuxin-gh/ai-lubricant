@@ -59,6 +59,27 @@ def _async_return(value):
     return _coro()
 
 
+def _install_routes(monkeypatch, routes: dict):
+    """把旧式 {model_id: [route,...]} 装成新的 iter_model_candidates/has_model_route。
+
+    渠道 = 内存对象后不再有全局 _model_routes；测试改为 patch 内存扫描访问器。
+    route dict 需含 provider/upstream_model_id；pool 从 _provider_pools 取（测试自行注入）。
+    """
+    from rate_limiter import ModelClientPool
+
+    def _iter(cls, model_id):
+        for route in routes.get(model_id, []) or []:
+            provider = route.get("provider")
+            pool = cls._provider_pools.get(provider)
+            if pool is not None:
+                yield provider, pool, route
+
+    monkeypatch.setattr(ModelClientPool, "iter_model_candidates", classmethod(_iter))
+    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, m: m in routes))
+    monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: set(routes)))
+    monkeypatch.setattr(ModelClientPool, "get_model_routes", classmethod(lambda cls, m: [dict(r) for r in routes.get(m, [])]))
+
+
 def test_get_api_key_strategy_falls_back_to_intelligent(monkeypatch):
     monkeypatch.setattr(config.Config, "get_api_key_config", classmethod(lambda cls, api_key, include_disabled=False: _async_return({"selection_strategy": ""})))
     import asyncio
@@ -110,11 +131,11 @@ def test_pick_start_index_falls_back_to_sequential_for_invalid_strategy():
 
 def test_collect_candidates_iter_rotates_by_start_index(monkeypatch):
     _patch_group(monkeypatch, "random_member")
-    ModelClientPool._model_routes = {
+    _install_routes(monkeypatch, {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
         "m3": [{"provider": "p1", "upstream_model_id": "m3"}],
-    }
+    })
     monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 1))
     members = ["m1", "m2", "m3"]
     start_idx = ModelClientPool._pick_start_index("random_member", len(members))
@@ -181,7 +202,7 @@ def _setup_two_members_two_accounts(monkeypatch, strategy):
     import rate_limiter
     monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
     monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    _install_routes(monkeypatch, {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p1", "upstream_model_id": "m2"}],
     })
@@ -205,7 +226,7 @@ def test_media_operation_filters_chat_only_provider(monkeypatch):
     import rate_limiter
     monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
     monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({"output_modalities": ["image"], "capabilities": {"image_generation": True}}, True)))
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    _install_routes(monkeypatch, {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p2", "upstream_model_id": "m2"}],
     })
@@ -247,7 +268,7 @@ def test_random_member_strategy_picks_different_start_member_across_calls(monkey
     import rate_limiter
     monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
     monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    _install_routes(monkeypatch, {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
         "m2": [{"provider": "p2", "upstream_model_id": "m2"}],
     })
@@ -295,7 +316,7 @@ def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatc
     monkeypatch.setattr(config.Config, "get_providers", classmethod(lambda cls: _async_return({})))
     # 该用例验证 sequential 分支不再套用旧的候选权重覆盖；默认策略已改为 intelligent，显式钉住 sequential。
     monkeypatch.setattr(config.Config, "get_api_key_strategy", classmethod(lambda cls, api_key: _async_return("sequential")))
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    _install_routes(monkeypatch, {
         "m1": [{"provider": "p1", "upstream_model_id": "m1"}],
     })
     pool = type("Pool", (), {})()
@@ -347,7 +368,7 @@ def _setup_group_provider_routes(monkeypatch, strategy, providers):
     import rate_limiter
     monkeypatch.setattr(rate_limiter, "has_explicit_metadata", lambda model: _async_return(True))
     monkeypatch.setattr(rate_limiter, "get_model_metadata", lambda model: _async_return(({}, False)))
-    monkeypatch.setattr(ModelClientPool, "_model_routes", {
+    _install_routes(monkeypatch, {
         member: [{"provider": provider, "upstream_model_id": member}]
         for member, provider in zip(members, providers)
     })

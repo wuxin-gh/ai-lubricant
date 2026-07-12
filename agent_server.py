@@ -52,9 +52,13 @@ agent_app.add_middleware(
 
 @agent_app.middleware("http")
 async def require_admin_middleware(request: Request, call_next):
-    """所有 /agent/* 请求复用 admin session token 鉴权（health 等公开路径除外）。"""
+    """所有 /agent/* 请求复用 admin session token 鉴权（health 等公开路径除外）。
+
+    /agent/client/* 走独立的「内部服务密钥 + cdp 用户 token」鉴权（供 mcp_runtime
+    代理网页侧对话面板调用），不在这里卡 admin session。
+    """
     path = request.url.path
-    if request.method == "OPTIONS" or path in _PUBLIC_PATHS:
+    if request.method == "OPTIONS" or path in _PUBLIC_PATHS or path.startswith("/agent/client/"):
         return await call_next(request)
     if path.startswith("/agent/"):
         from admin import _require_admin
@@ -67,6 +71,9 @@ async def require_admin_middleware(request: Request, call_next):
 
 agent_app.include_router(agent_router)
 agent_app.include_router(agent_llm_config_router)
+
+from agent.client_api import router as agent_client_router  # noqa: E402
+agent_app.include_router(agent_client_router)
 
 
 @agent_app.get("/agent/health")

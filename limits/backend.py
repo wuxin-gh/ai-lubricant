@@ -98,6 +98,63 @@ class RedisLimitBackend:
         except Exception:
             return None
 
+    # ==================== 固定窗口计数（触线即冻结用）====================
+    # 语义：INCR/INCRBY 累加，首次写时 EXPIRE 设窗口长；TTL 即剩余窗口秒数（也就是触线后应冻结的时长）。
+    # 与滑动窗口（events/*）分离：这套只服务"只要请求了就计数、越线冻结"的账号/API Key 限流。
+    # 用 eval 保证 INCR+EXPIRE 原子，且显式走 cls._key() 补前缀（eval 不经 RedisJdbc.get_key）。
+
+    @classmethod
+    async def incr_window(cls, key: str, ttl_seconds: int, amount: int = 1) -> tuple[int, int] | None:
+        """固定窗口累加。返回 (累加后的值, 当前 TTL 秒)；无 Redis 返回 None。
+
+        首次创建 key 时设 EXPIRE=ttl_seconds；后续 INCR 不重置 TTL（窗口从首个请求算起）。
+        """
+        redis = cls.redis()
+        if redis is None:
+            return None
+        redis_key = cls._key(f"limit:window:{key}")
+        script = """
+        local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+        if v == tonumber(ARGV[1]) then
+            redis.call('EXPIRE', KEYS[1], ARGV[2])
+        end
+        local ttl = redis.call('TTL', KEYS[1])
+        return {v, ttl}
+        """
+        try:
+            result = await redis.eval(script, 1, redis_key, amount, ttl_seconds)
+            count = int(result[0])
+            ttl = int(result[1])
+            # ttl 可能是 -1（无过期，异常）/-2（不存在）；兜底成窗口长，避免冻结时长算成负数
+            if ttl < 0:
+                ttl = ttl_seconds
+            return count, ttl
+        except Exception:
+            return None
+
+    @classmethod
+    async def incrby_window(cls, key: str, amount: int, ttl_seconds: int) -> tuple[int, int] | None:
+        """固定窗口按量累加（token 用）。语义同 incr_window。"""
+        if amount <= 0:
+            return None
+        return await cls.incr_window(key, ttl_seconds, amount)
+
+    @classmethod
+    async def get_window(cls, key: str) -> tuple[int, int]:
+        """读固定窗口当前 (值, 剩余TTL秒)；不存在返回 (0, 0)。仅用于展示，不建议放热路径。"""
+        redis = cls.redis()
+        if redis is None:
+            return 0, 0
+        redis_key = cls._key(f"limit:window:{key}")
+        try:
+            raw = await redis.get(f"limit:window:{key}")
+            value = int(raw) if raw is not None else 0
+            ttl = await redis.ttl(redis_key)
+            ttl = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
+            return value, ttl
+        except Exception:
+            return 0, 0
+
     @classmethod
     async def sum_events(cls, key: str, window_seconds: int) -> int | None:
         redis = cls.redis()
@@ -236,7 +293,7 @@ class RedisLimitBackend:
 
     @classmethod
     async def clear_account_cooldown(cls, provider: str, username: str) -> None:
-        """清除账号冷却状态（解冻）。"""
+        """清除账号冷却状态（解冻）——账号级 + 该账号所有模型级冷却键一并清除。"""
         redis = cls.redis()
         if redis is None:
             return
@@ -244,6 +301,25 @@ class RedisLimitBackend:
             await redis.delete(f"limit:cooldown:{provider}:{username}")
         except Exception:
             pass
+        # 一并清除该账号的模型级冷却键 limit:cooldown:{provider}:{username}:model:*
+        pattern = cls._key(f"limit:cooldown:{provider}:{username}:model:*")
+        try:
+            bare_keys: list[str] = []
+            async for key in redis.scan_iter(match=pattern, count=200):
+                if isinstance(key, bytes):
+                    key = key.decode("utf-8", errors="replace")
+                bare_keys.append(cls._bare_key(str(key)))
+            if bare_keys:
+                try:
+                    await redis.delete(*bare_keys)
+                except Exception:
+                    for k in bare_keys:
+                        try:
+                            await redis.delete(k)
+                        except Exception:
+                            pass
+        except Exception as exc:
+            logger.warning(f"[RedisLimitBackend] 清除 {provider}:{username} 模型级冷却失败: {exc}")
 
     @classmethod
     async def clear_all_provider_cooldowns(cls, provider: str) -> int:

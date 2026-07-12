@@ -359,13 +359,15 @@ def test_update_account_preserves_existing_secret_tokens(monkeypatch):
     async def fake_read_provider_config(name):
         return cfg
 
-    async def fake_write_provider_config(name, data):
+    # 账号更新现在走单账号窄写 _persist_account（只 UPSERT 该账号行 + 广播），
+    # 不再整份重写渠道配置。
+    async def fake_persist_account(name, account):
         written["name"] = name
-        written["data"] = data
+        written["account"] = account
 
     monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
     monkeypatch.setattr(admin, "_read_provider_config", fake_read_provider_config)
-    monkeypatch.setattr(admin, "_write_provider_config", fake_write_provider_config)
+    monkeypatch.setattr(admin, "_persist_account", fake_persist_account)
     monkeypatch.setattr(admin, "_read_proxies", lambda: [])
     monkeypatch.setattr(admin, "_reload_account_into_pool", lambda *a, **k: None)
     monkeypatch.setattr(admin, "_provider_rpm", lambda cfg: 0)
@@ -378,7 +380,7 @@ def test_update_account_preserves_existing_secret_tokens(monkeypatch):
         "rpm_limit": 9,
     }, token="Bearer admin"))
 
-    updated = written["data"]["accounts"][0]
+    updated = written["account"]
     assert updated["rpm_limit"] == 9
     assert updated["refresh_token"] == "rt-old"
     assert updated["access_token"] == "at-old"

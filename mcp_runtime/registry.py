@@ -12,22 +12,16 @@ from loguru import logger
 
 from .plugin_loader import PluginContext, ToolDef, load_plugin_source, PluginLoadError, PluginRegistrar
 
-
 # Built-in plugin adapters keyed by service name. Each adapter exposes a
 # ``register(reg)`` function compatible with PluginRegistrar and is imported
-# normally (no exec) — these are capabilities vendored into this repo.
-def _load_builtin_adapters() -> dict[str, Any]:
-    adapters: dict[str, Any] = {}
-    try:
-        from mcp_runtime.builtin_plugins import cdp_bridge_plugin
+# normally (no exec). These are capabilities vendored into this repo and are
+# part of the runtime itself — always-on, registered once at boot, no
+# enable/start/stop gating (that lifecycle belongs to stdio/custom plugins).
+# The adapter module's top level only depends on plugin_loader; heavy/optional
+# deps are imported lazily inside register(), so importing it here is safe.
+from mcp_runtime.builtin_plugins import cdp_bridge_plugin
 
-        adapters["cdp-bridge"] = cdp_bridge_plugin
-    except Exception as e:  # pragma: no cover - import errors surface at activate time
-        logger.warning(f"[mcp-registry] failed to import builtin cdp-bridge adapter: {e}")
-    return adapters
-
-
-_BUILTIN_ADAPTERS: dict[str, Any] = {}
+_BUILTIN_ADAPTERS: dict[str, Any] = {"cdp-bridge": cdp_bridge_plugin}
 
 
 class LoadedPlugin:
@@ -105,10 +99,10 @@ class MCPRegistry:
         与 activate_custom 不同：不走 exec，直接 import adapter 的 register(reg)。
         env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register，adapter 据此
         配置 driver（如 cdp-bridge 的 multi_user / allowed_tokens）。
+
+        内置服务由 register_builtins() 在 boot 时注册一次；配置变更走
+        update_builtin_config()（原地下发，不重建）。本方法仅作首次注册的实现体。
         """
-        global _BUILTIN_ADAPTERS
-        if not _BUILTIN_ADAPTERS:
-            _BUILTIN_ADAPTERS = _load_builtin_adapters()
         adapter = _BUILTIN_ADAPTERS.get(name)
         if adapter is None:
             raise PluginLoadError(f"no built-in adapter registered for service '{name}'")
@@ -143,6 +137,72 @@ class MCPRegistry:
             self._notify(name, "activated")
             logger.info(f"[mcp-registry] activated builtin plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
+
+    async def register_builtins(self, config_by_name: dict[str, dict] | None = None) -> dict[str, LoadedPlugin]:
+        """在 runtime 启动时把所有内置服务注册进注册表（一体、常驻）。
+
+        内置是 runtime 的组成部分，天生就在——不看 DB enabled，不走启停。这里对每个
+        内置 adapter 调一次 activate_builtin 建立常驻 LoadedPlugin。config_by_name 可
+        为每个服务传入首次配置（env / auth / grants）；缺省用空配置注册。
+
+        单个内置注册失败只记日志、不阻断其它内置与整个 runtime 启动。
+        """
+        config_by_name = config_by_name or {}
+        out: dict[str, LoadedPlugin] = {}
+        for name in _BUILTIN_ADAPTERS:
+            cfg = config_by_name.get(name) or {}
+            try:
+                out[name] = await self.activate_builtin(
+                    name,
+                    env=cfg.get("env"),
+                    auth_enabled=bool(cfg.get("auth_enabled", False)),
+                    allowed_tokens=cfg.get("allowed_tokens"),
+                    session_grants=cfg.get("session_grants"),
+                )
+            except Exception as e:
+                logger.error(f"[mcp-registry] register builtin '{name}' failed: {e}")
+        return out
+
+    async def update_builtin_config(
+        self, name: str, *,
+        env: dict | None = None,
+        auth_enabled: bool = False,
+        allowed_tokens: set[str] | None = None,
+        session_grants: dict[str, set[str]] | None = None,
+    ) -> LoadedPlugin:
+        """给常驻的内置服务下发新配置（鉴权 / 授权 token / 会话分配）。
+
+        原地更新 PluginContext（SSE gateway 每请求读它做鉴权），并让 adapter 把新配置
+        推给活着的 driver（如 cdp-bridge 的 multi_user / allowed_tokens / grants 热更新）。
+        不重建工具、不替换 LoadedPlugin —— 现有连接/会话池不受影响。
+
+        若该内置尚未注册（异常路径），退化为首次注册。
+        """
+        plugin = self._plugins.get(name)
+        if plugin is None:
+            return await self.activate_builtin(
+                name, env=env, auth_enabled=auth_enabled,
+                allowed_tokens=allowed_tokens, session_grants=session_grants,
+            )
+        adapter = _BUILTIN_ADAPTERS.get(name)
+        if adapter is None:
+            raise PluginLoadError(f"no built-in adapter registered for service '{name}'")
+        async with self._lock:
+            # 原地更新鉴权快照
+            if env is not None:
+                plugin.ctx.env = dict(env)
+            plugin.ctx.auth_enabled = auth_enabled
+            plugin.ctx.allowed_tokens = set(allowed_tokens or set())
+            plugin.ctx.session_grants = {k: set(v) for k, v in (session_grants or {}).items()}
+            # 让 adapter 把新配置推给活着的 driver（configure_driver 走热更新分支）
+            apply_cfg = getattr(adapter, "apply_config", None)
+            if callable(apply_cfg):
+                try:
+                    apply_cfg(plugin.ctx)
+                except Exception as e:
+                    raise PluginLoadError(f"builtin '{name}' apply_config failed: {type(e).__name__}: {e}") from e
+            logger.info(f"[mcp-registry] updated builtin config '{name}' auth={auth_enabled} tokens={len(plugin.ctx.allowed_tokens)}")
+            return plugin
 
     async def deactivate(self, name: str) -> bool:
         async with self._lock:

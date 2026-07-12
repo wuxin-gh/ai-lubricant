@@ -50,7 +50,7 @@ button:active{transform:translateY(1px);box-shadow:none}
       <label class="switch"><input type="checkbox" id="bridgeEnabled"><span class="slider"></span></label>
     </div>
     <div class="full"><label>Bridge 路径地址</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:18765"></div>
-    <div class="full"><label>MCP 用户 Token（开启访问控制时必填）</label><div style="display:flex;gap:6px;"><input id="bridgeToken" placeholder="mcpu_..." style="flex:1"><button id="genToken" style="width:auto;padding:0 10px;font-size:11px;background:#4f5d73;">随机</button></div></div>
+    <div class="full"><label>MCP 用户 Token（由管理端生成后粘贴）</label><input id="bridgeToken" placeholder="mcpu_..." style="width:100%"></div>
     <div id="wsPreview" class="preview">ws://127.0.0.1:18765</div>
     <button id="saveBridge" class="full">保存连接配置</button>
   </div>

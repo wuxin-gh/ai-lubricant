@@ -166,3 +166,233 @@ async function handle(el) {
   }
 }
 })();
+
+// --- 网页侧 Agent 对话面板 ---
+(function () {
+  if (window.self !== window.top) return; // 仅顶层框架挂面板
+
+  const PANEL_ID = 'tmwd-chat-panel';
+  const reqListeners = new Map(); // reqId -> callback(event)
+
+  // 接收 background 转发的对话回帧。
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.cmd !== 'chat_frame' || !msg.data) return;
+    const cb = reqListeners.get(String(msg.data.reqId));
+    if (cb) cb(msg.data);
+  });
+
+  function sendChat(cmd, payload, onEvent) {
+    return new Promise((resolve) => {
+      const reqId = 'chat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      let settled = false;
+      const done = (value) => { if (!settled) { settled = true; reqListeners.delete(reqId); resolve(value); } };
+      reqListeners.set(reqId, (frame) => {
+        if (frame.type === 'chat_event' && frame.event) {
+          onEvent(frame.event);
+          if (frame.event.type === 'done' || frame.event.type === 'error') done(frame.event);
+        } else if (frame.type === 'chat_error') {
+          onEvent({ type: 'error', message: frame.message || '对话出错' });
+          done({ type: 'error', message: frame.message });
+        } else if (frame.type === 'chat_aborted') {
+          onEvent({ type: 'aborted' });
+          done({ type: 'aborted' });
+        } else if (frame.type === 'chat_agents') {
+          done(frame.agents || []);
+        }
+      });
+      // 不带 tabId：background 用 sender.tab.id 即当前标签页。
+      chrome.runtime.sendMessage({ cmd, reqId, ...payload }, (resp) => {
+        if (!resp || !resp.ok) {
+          onEvent({ type: 'error', message: (resp && resp.error) || '桥接通道未连接，请检查 CDP Bridge 服务与 token' });
+          done({ type: 'error', message: (resp && resp.error) || 'channel unavailable' });
+        }
+      });
+    });
+  }
+
+  let state = {
+    open: false,
+    agents: [],
+    selectedAgent: null,
+    conversationId: '',
+    sending: false,
+    currentReqId: null,
+    messages: [], // {role:'user'|'assistant', content, toolCalls:[{name,args,status,result}], status}
+  };
+
+  // 懒加载面板 DOM（含 Shadow DOM 隔离页面样式）。
+  let host, shadow, els = {};
+  function ensurePanel() {
+    if (host) return;
+    host = document.createElement('div');
+    host.id = PANEL_ID;
+    host.style.cssText = 'all:initial;position:fixed;top:0;right:0;width:0;height:100vh;z-index:2147483646;';
+    shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        :host, *{box-sizing:border-box}
+        .wrap{position:fixed;top:0;right:0;height:100vh;width:380px;display:flex;flex-direction:column;background:#fff;border-left:1px solid rgba(18,24,38,.10);box-shadow:-12px 0 32px rgba(18,24,38,.12);transform:translateX(100%);transition:transform .22s ease;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#182033;}
+        .wrap.open{transform:translateX(0)}
+        header{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.08);background:#fbfcfd}
+        header .title{font-weight:650;font-size:14px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        header select{height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 6px;font:12px inherit;background:#fff;max-width:150px}
+        header .close{cursor:pointer;border:0;background:transparent;font-size:18px;color:#6b7280;padding:0 4px;line-height:1}
+        header .close:hover{color:#182033}
+        .body{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:#fff}
+        .msg{max-width:88%;padding:8px 11px;border-radius:11px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+        .msg.user{align-self:flex-end;background:#182033;color:#fff;border-bottom-right-radius:4px}
+        .msg.assistant{align-self:flex-start;background:#f1f3f5;color:#182033;border-bottom-left-radius:4px}
+        .msg.tool{align-self:flex-start;background:#eef8f3;color:#168456;font-size:11px;border-radius:8px;border:1px solid rgba(22,132,86,.18)}
+        .msg.system{align-self:center;background:#fff7ed;color:#9a3412;font-size:11px;border:1px solid rgba(154,52,18,.15)}
+        .msg.err{align-self:center;background:#fef2f2;color:#b32020;font-size:12px;border:1px solid rgba(179,32,32,.18)}
+        .empty{align-self:center;color:#9aa3af;font-size:12px;margin-top:24px;text-align:center}
+        .tool-name{font-weight:600}
+        .tool-args{color:#5f6b7a;font-family:ui-monospace,monospace;font-size:10px;display:block;max-height:60px;overflow:auto}
+        .tool-status{font-size:10px;opacity:.7}
+        footer{padding:10px 12px;border-top:1px solid rgba(18,24,38,.08);background:#fbfcfd}
+        .input-row{display:flex;gap:8px;align-items:flex-end}
+        textarea{flex:1;resize:none;height:60px;max-height:140px;border:1px solid rgba(18,24,38,.14);border-radius:9px;padding:8px 10px;font:13px inherit;background:#fff;color:#182033}
+        button{height:34px;border:0;border-radius:9px;padding:0 14px;background:#182033;color:#fff;font:600 12px inherit;cursor:pointer}
+        button:hover{background:#263047}
+        button:disabled{opacity:.5;cursor:not-allowed}
+        button.abort{background:#b32020}
+        .hint{font-size:11px;color:#9aa3af;margin-top:6px;text-align:center}
+      </style>
+      <div class="wrap" id="wrap">
+        <header>
+          <span class="title" id="title">网页 Agent 对话</span>
+          <select id="agentSelect" title="选择绑定的 Agent"></select>
+          <span class="close" id="close">&times;</span>
+        </header>
+        <div class="body" id="body"></div>
+        <footer>
+          <div class="input-row">
+            <textarea id="input" placeholder="描述你想让 Agent 在当前页面做的事…"></textarea>
+            <button id="send">发送</button>
+          </div>
+          <div class="hint" id="hint"></div>
+        </footer>
+      </div>`;
+    (document.body || document.documentElement).appendChild(host);
+    els.wrap = shadow.getElementById('wrap');
+    els.title = shadow.getElementById('title');
+    els.agentSelect = shadow.getElementById('agentSelect');
+    els.body = shadow.getElementById('body');
+    els.input = shadow.getElementById('input');
+    els.send = shadow.getElementById('send');
+    els.hint = shadow.getElementById('hint');
+    shadow.getElementById('close').addEventListener('click', () => togglePanel(false));
+    els.send.addEventListener('click', onSend);
+    els.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSend(); } });
+    els.agentSelect.addEventListener('change', () => { state.selectedAgent = Number(els.agentSelect.value) || null; });
+  }
+
+  function togglePanel(open) {
+    ensurePanel();
+    state.open = open !== undefined ? open : !state.open;
+    els.wrap.classList.toggle('open', state.open);
+    if (state.open) { refreshAgents(); setTimeout(() => els.input.focus(), 240); }
+  }
+
+  async function refreshAgents() {
+    const agents = await sendChat('chat_list_agents', {}, () => {});
+    state.agents = Array.isArray(agents) ? agents : [];
+    els.agentSelect.innerHTML = '';
+    if (!state.agents.length) {
+      const opt = document.createElement('option'); opt.value = ''; opt.textContent = '无可用 Agent'; els.agentSelect.appendChild(opt);
+      els.agentSelect.disabled = true;
+      els.hint.textContent = '该客户端未绑定 Agent，或未开启对话权限';
+      els.send.disabled = true;
+      return;
+    }
+    els.agentSelect.disabled = false; els.send.disabled = false; els.hint.textContent = '';
+    for (const a of state.agents) {
+      const opt = document.createElement('option');
+      opt.value = a.id; opt.textContent = a.display_name || a.name;
+      els.agentSelect.appendChild(opt);
+    }
+    if (state.selectedAgent && state.agents.some(a => a.id === state.selectedAgent)) {
+      els.agentSelect.value = String(state.selectedAgent);
+    } else {
+      state.selectedAgent = state.agents[0].id;
+      els.agentSelect.value = String(state.selectedAgent);
+    }
+  }
+
+  function renderMessages() {
+    els.body.innerHTML = '';
+    if (!state.messages.length) {
+      const empty = document.createElement('div'); empty.className = 'empty';
+      empty.textContent = '选择一个 Agent，告诉它要在当前页面做什么';
+      els.body.appendChild(empty); return;
+    }
+    for (const m of state.messages) {
+      const el = document.createElement('div'); el.className = 'msg ' + m.role;
+      if (m.role === 'assistant' && m.status === 'streaming') el.classList.add('streaming');
+      if (m.role === 'tool') {
+        el.innerHTML = `<span class="tool-name">🔧 ${escapeHtml(m.name)}</span>` +
+          `<span class="tool-args">${escapeHtml(m.args || '')}</span>` +
+          `<span class="tool-status">${m.status}${m.result ? ' · ' + escapeHtml(String(m.result).slice(0, 80)) : ''}</span>`;
+      } else {
+        el.textContent = m.content || (m.status === 'streaming' ? '…' : '');
+      }
+      els.body.appendChild(el);
+    }
+    els.body.scrollTop = els.body.scrollHeight;
+  }
+
+  function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+  async function onSend() {
+    const text = els.input.value.trim();
+    if (!text || state.sending || !state.selectedAgent) return;
+    state.messages.push({ role: 'user', content: text });
+    const assistant = { role: 'assistant', content: '', toolCalls: [], status: 'streaming' };
+    state.messages.push(assistant);
+    els.input.value = ''; els.send.disabled = true;
+    state.sending = true;
+    renderMessages();
+
+    const onEvent = (ev) => {
+      if (ev.type === 'conversation') { state.conversationId = ev.conversation_id || state.conversationId; return; }
+      if (ev.type === 'content') { assistant.content += ev.text || ''; renderMessages(); }
+      else if (ev.type === 'tool_call') {
+        assistant.toolCalls.push({ name: ev.name, args: typeof ev.args === 'string' ? ev.args : JSON.stringify(ev.args), status: 'running' });
+        renderMessages();
+      } else if (ev.type === 'tool_result') {
+        const tc = assistant.toolCalls[assistant.toolCalls.length - 1];
+        if (tc) { tc.status = 'done'; tc.result = ev.data; }
+        renderMessages();
+      } else if (ev.type === 'done') {
+        assistant.status = 'done'; state.sending = false; els.send.disabled = false; renderMessages();
+      } else if (ev.type === 'error') {
+        assistant.status = 'error'; assistant.content = (assistant.content || '') + (ev.message || '出错');
+        state.sending = false; els.send.disabled = false; renderMessages();
+      } else if (ev.type === 'aborted') {
+        assistant.status = 'error'; assistant.content = (assistant.content || '') + '（已中止）';
+        state.sending = false; els.send.disabled = false; renderMessages();
+      }
+    };
+    sendChat('chat_send', {
+      agentId: state.selectedAgent,
+      content: text,
+      conversationId: state.conversationId,
+      url: location.href,
+      title: document.title,
+    }, onEvent);
+  }
+
+  // 改写徽标点击：打开对话面板而非弹 notice（保留拖拽行为）。
+  // 通过监听 document 上的徽标 click——content.js 徽标在顶层框架创建于本脚本前段。
+  document.addEventListener('click', (e) => {
+    const ind = e.target && e.target.closest && e.target.closest('#ljq-ind');
+    if (!ind) return;
+    if (ind._preventClick) { ind._preventClick = false; return; } // 拖拽后不触发
+    e.preventDefault(); e.stopPropagation();
+    togglePanel();
+  }, true);
+
+  // 暴露给其它脚本/调试用。
+  window.__tmwdChatPanel = { toggle: togglePanel };
+})();
+

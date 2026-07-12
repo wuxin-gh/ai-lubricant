@@ -34,6 +34,7 @@ interface GroupDraft extends Record<string, unknown> {
   provider_blacklist: string[]
   backup_model_group: string
   response_model: string
+  metadata_model: string
 }
 
 type GroupModalState =
@@ -77,6 +78,7 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
       provider_blacklist: [],
       backup_model_group: '',
       response_model: '',
+      metadata_model: '',
     }
   }
 
@@ -90,6 +92,7 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
     provider_blacklist: stringList(raw.provider_blacklist),
     backup_model_group: textValue(raw.backup_model_group || raw.backup_group),
     response_model: textValue(raw.response_model),
+    metadata_model: textValue(raw.metadata_model),
   }
 }
 
@@ -104,6 +107,7 @@ function groupPayload(draft: GroupDraft): Record<string, unknown> {
     provider_blacklist: draft.provider_blacklist.map((s) => s.trim()).filter(Boolean),
     backup_model_group: draft.backup_model_group.trim() || null,
     response_model: draft.response_model.trim(),
+    metadata_model: draft.metadata_model.trim() || null,
   }
 }
 
@@ -397,6 +401,11 @@ export function ModelRouting() {
             <Tag color="geekblue">返回模型名：{draft.response_model}</Tag>
           </div>
         ) : null}
+        <div style={{ marginTop: draft.response_model ? '8px' : '12px' }}>
+          <Tag color={draft.metadata_model ? 'cyan' : 'default'}>
+            元数据：{draft.metadata_model || '最小值'}
+          </Tag>
+        </div>
         <Space wrap size={4} style={{ marginTop: '16px' }}>
           <button style={iconBtnStyle} onClick={() => openGroup(name, raw)}><EditOutlined /> 详情</button>
           <button style={iconBtnStyle} onClick={() => void copyGroup(name, raw)}><CopyOutlined /> 复制</button>
@@ -464,6 +473,17 @@ export function ModelRouting() {
           </Field>
           <Field label="返回模型名" hint="覆盖对外返回的模型名字段，留空表示按请求名原样返回">
             <Input value={draft.response_model} onChange={(event) => setGroupDraft((current) => ({ ...current, response_model: event.target.value }))} placeholder="留空 = 请求名原样返回" />
+          </Field>
+          <Field label="模型元数据" hint="选择一个真实模型，该自定义模型对外暴露的元数据（max_tokens、上下文、模态等）采用所选模型的元数据；留空则按成员最小值自动合成">
+            <Select
+              showSearch
+              allowClear
+              value={draft.metadata_model || undefined}
+              onChange={(value) => setGroupDraft((current) => ({ ...current, metadata_model: value ?? '' }))}
+              placeholder="留空 = 按成员最小值自动合成"
+              options={modelOptions.map((m) => ({ value: m, label: m }))}
+              style={{ width: '100%' }}
+            />
           </Field>
         </div>
         <div>

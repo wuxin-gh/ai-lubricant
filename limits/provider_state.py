@@ -31,9 +31,10 @@ class ProviderLimitState:
             if not model_id:
                 return LimitDecision(True)
             return LimitDecision(await self.provider.check_message(model_id, messages))
-        return await LimitManager.account_available_locked(account_client, model_id, messages)
+        return await LimitManager.account_available_locked(account_client, model_id, messages, is_test=bool((context or {}).get("is_test")))
 
     async def reserve(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+        is_test = bool((context or {}).get("is_test"))
         if not model_id:
             return None
         account_client = self._account_client(context)
@@ -42,7 +43,7 @@ class ProviderLimitState:
                 return None
             await self.provider.record_message(model_id, messages)
             return None
-        return await LimitManager.acquire_account_locked(account_client, model_id, messages)
+        return await LimitManager.acquire_account_locked(account_client, model_id, messages, is_test=is_test)
 
     async def release(self, lease=None, context: dict | None = None) -> None:
         account_client = self._account_client(context)

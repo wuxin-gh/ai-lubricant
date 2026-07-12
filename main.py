@@ -125,7 +125,16 @@ async def lifespan(_app: FastAPI):
 
     await init_shared_services()
 
+    # 先订阅、再全量加载：注册 pubsub handler + 启动订阅/对账，避免加载空窗期漏消息。
+    import runtime_sync
+    import runtime_handlers
+    runtime_handlers.register_all()
+    await runtime_sync.start()
+
     await model_metadata.init_cache()
+
+    # 灌渠道配置内存快照（get_providers 之后全部读内存，不再查库）。
+    await config.Config.reload_from_db()
 
     # 注册内置提供商
     ModelClientPool.register_provider("qwen", QwenProvider)
@@ -247,6 +256,8 @@ async def lifespan(_app: FastAPI):
         except Exception as e:
             logger.warning(f"[shutdown] {name} 失败: {e}")
 
+    import runtime_sync
+    await _shutdown_step("runtime_sync", runtime_sync.stop())
     await _shutdown_step("mcp_runtime_supervisor", stop_mcp_runtime_supervisor())
     await _shutdown_step("auth_scanner", stop_auth_scanner())
     await _shutdown_step("atomcode_daily_refresh", stop_atomcode_daily_refresh())
@@ -1994,6 +2005,186 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
     return model, openai_messages, kwargs
 
 
+async def dispatch_entry(
+    *,
+    endpoint: str,
+    body: dict,
+    headers: dict | None,
+    api_key: str | None,
+    api_key_name: str | None,
+    provider_whitelist: set[str] | None = None,
+    provider_blacklist: set[str] | None = None,
+    account_whitelist: set[str] | None = None,
+    is_test: bool = False,
+    request_protocol: str = "openai",
+    chat_method: str = "chat",
+    operation: str | None = None,
+    client_type: str = "unknown",
+    extra_kwargs: dict | None = None,
+) -> dict:
+    """统一入口：校验请求 → 组装 kwargs → 调对应 retry。
+
+    正常请求由 HTTP 端点校验 api key、提取渠道白/黑名单后调用；测试额外传
+    ``account_whitelist`` + ``is_test`` 直接调用。返回一个 dispatch 结果 dict：
+
+    - 对话（``operation`` 为 None/"chat"）：``{"kind": "chat", "stream": bool,
+      "generator": async-gen, "model": str, "parent_log_id": int|None,
+      "request_id": str, "start_time": float}``。调用方负责迭代生成器 + 包
+      Streaming/JSON + 统计。
+    - 媒体（``operation`` in image/video/tts_generation）：``{"kind": operation,
+      "result": dict|bytes, "model": str, "start_time": float}``。
+
+    职责：校验后到调 retry 之前的共性准备段（协议 kwargs 组装、模型 & modality
+    校验）。不含：api key 校验、白名单提取、限流、Response 包装 —— 这些留在 HTTP
+    端点，测试直接调本函数天然绕开。
+    """
+    provider_whitelist = provider_whitelist or set()
+    provider_blacklist = provider_blacklist or set()
+    extra_kwargs = extra_kwargs or {}
+    request_headers = _sanitize_headers(headers) if headers is not None else {}
+    start_time = time.time()
+
+    # ── 媒体分支：图片 / 视频 / TTS ─────────────────────────────
+    if operation in ("image", "image_generation", "video", "video_generation"):
+        kind = "image" if operation in ("image", "image_generation") else "video"
+        model = body.get("model")
+        if not model:
+            raise HTTPException(status_code=400, detail="缺少 model 参数")
+        prompt = body.get("prompt")
+        if not prompt:
+            raise HTTPException(status_code=400, detail="缺少 prompt 参数")
+        required_modality = "image" if kind == "image" else "video"
+        output_modalities = await _model_output_modalities(model)
+        if required_modality not in output_modalities:
+            raise HTTPException(status_code=400, detail=f"模型 {model} 不支持{required_modality}生成")
+        result = await _media_generation_with_retry(
+            kind=kind,
+            model=model,
+            prompt=prompt,
+            body=body,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=endpoint,
+            client_type=client_type,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist,
+            is_test=is_test,
+        )
+        return {"kind": kind, "result": result, "model": model, "start_time": start_time}
+
+    if operation in ("tts", "tts_generation", "speech"):
+        model = body.get("model")
+        if not model:
+            raise HTTPException(status_code=400, detail="缺少 model 参数")
+        text = body.get("input") or body.get("text")
+        if not text:
+            raise HTTPException(status_code=400, detail="缺少 input 参数")
+        result = await _tts_generation_with_retry(
+            model=model,
+            text=text,
+            body=body,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=endpoint,
+            client_type=client_type,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist,
+            is_test=is_test,
+        )
+        return {"kind": "tts_generation", "result": result, "model": model, "start_time": start_time}
+
+    # ── 对话分支：chat / responses / anthropic ─────────────────
+    proto = (request_protocol or "openai").lower()
+    if proto == "responses":
+        model, messages, full_kwargs = await _validate_responses_request(body, api_key)
+        if body.get("reasoning") is not None:
+            full_kwargs["_thinking_explicit"] = True
+        full_kwargs["_raw_responses_body"] = body
+        full_kwargs["_client_protocol"] = "responses"
+    elif proto == "anthropic":
+        model, _ = await _validate_chat_request(body, api_key)
+        await _validate_context_budget(model, body, "anthropic")
+        messages, conv_kwargs = anthropic_to_openai_messages(body)
+        full_kwargs = _build_protocol_kwargs(body, "openai", "anthropic")
+        full_kwargs.update(conv_kwargs)
+        _post_process_anthropic_kwargs(full_kwargs, body)
+        await _apply_global_request_defaults(model, full_kwargs)
+        full_kwargs["_raw_anthropic_body"] = body
+        full_kwargs["_client_protocol"] = "anthropic"
+    else:
+        model, messages = await _validate_chat_request(body, api_key)
+        full_kwargs = _build_protocol_kwargs(body, "openai", "openai")
+        await _apply_global_request_defaults(model, full_kwargs)
+
+    stream = _request_stream_enabled(body)
+    request_id = _new_request_id()
+    full_kwargs["request_id"] = request_id
+    full_kwargs.update(_extract_client_session_context(headers if headers is not None else {}))
+    full_kwargs["request_headers"] = request_headers
+    full_kwargs["client_request_path"] = endpoint
+    full_kwargs["client_type"] = client_type
+    full_kwargs["client_request_body"] = body
+    full_kwargs["request_protocol"] = proto
+    full_kwargs["provider_whitelist"] = provider_whitelist
+    full_kwargs["provider_blacklist"] = provider_blacklist
+    full_kwargs["account_whitelist"] = account_whitelist
+    full_kwargs["is_test"] = is_test
+    # 测试注入 client_preset / _endpoint_config 等
+    for k, v in extra_kwargs.items():
+        full_kwargs[k] = v
+
+    # responses 端点历史上会预建父日志，其它协议不建（首个渠道尝试即顶层日志）。
+    parent_log_id = None
+    if proto == "responses" and not is_test:
+        parent_log_id = await _log_request({
+            "request_id": request_id,
+            "created_at": start_time,
+            "api_key": api_key,
+            "api_key_name": api_key_name,
+            "provider_name": "",
+            "account_username": "",
+            "model": model,
+            "actual_model": model,
+            "upstream_returned_model": "",
+            "endpoint": endpoint,
+            "client_type": client_type,
+            "session_id": full_kwargs.get("session_id"),
+            "success": False,
+            "status": "requesting",
+            "stream": stream,
+            "duration_ms": 0,
+            "first_token_ms": None,
+            "request_body": body,
+            "request_headers": request_headers,
+            "response_body": None,
+            "error": "",
+            **_zero_usage(),
+        })
+        if parent_log_id:
+            full_kwargs["parent_log_id"] = parent_log_id
+
+    generator = _chat_with_retry(
+        model, messages, stream,
+        api_key=api_key, api_key_name=api_key_name, chat_method=chat_method,
+        **full_kwargs,
+    )
+    return {
+        "kind": "chat",
+        "stream": stream,
+        "generator": generator,
+        "model": model,
+        "messages": messages,
+        "kwargs": full_kwargs,
+        "parent_log_id": parent_log_id,
+        "request_id": request_id,
+        "start_time": start_time,
+    }
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
@@ -2031,24 +2222,27 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         body = mask_result.masked_body
         mask_restore_map = mask_result.restore_map
 
-    model, messages = await _validate_chat_request(body, api_key)
+    # 统一入口：校验 + kwargs 组装 + 建生成器（惰性，不触发上游）。白/黑名单由端点层显式提取。
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
+    api_key_name = await _api_key_name(api_key)
+    dispatch = await dispatch_entry(
+        endpoint=request.url.path,
+        body=body,
+        headers=request.headers,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        provider_whitelist=provider_whitelist,
+        provider_blacklist=provider_blacklist,
+        request_protocol="openai",
+        chat_method="chat",
+        client_type=client_type,
+    )
     await _acquire_api_key_limit(request, api_key)
 
-    stream = _request_stream_enabled(body)
-    kwargs = _build_protocol_kwargs(body, "openai", "openai")
-    await _apply_global_request_defaults(model, kwargs)
-
-    request_id = _new_request_id()
-    kwargs["request_id"] = request_id
-    kwargs.update(_extract_client_session_context(request.headers))
-    kwargs["request_headers"] = request_headers
-    kwargs["client_request_path"] = request.url.path
-    kwargs["client_type"] = client_type
-    kwargs["client_request_body"] = body
-    kwargs["request_protocol"] = "openai"
-    start_time = time.time()
-    api_key_name = await _api_key_name(api_key)
-    stream_gen = _chat_with_retry(model, messages, stream, api_key=api_key, api_key_name=api_key_name, **kwargs)
+    model = dispatch["model"]
+    stream = dispatch["stream"]
+    start_time = dispatch["start_time"]
+    stream_gen = dispatch["generator"]
 
     if stream:
         response_headers = _stream_response_headers()
@@ -2294,6 +2488,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     `model` 既可指向单一模型也可指向模型组（向后兼容，由 _chat_with_retry 编排）。
     """
     route = None
+    provider_whitelist = kwargs.pop("provider_whitelist", None) or set()
+    provider_blacklist = kwargs.pop("provider_blacklist", None) or set()
+    account_whitelist = kwargs.pop("account_whitelist", None)
+    is_test = bool(kwargs.pop("is_test", False))
     model_providers = ModelClientPool.get_model_providers(model)
     if not model_providers and await config.Config.is_model_group(model):
         for group_model in await config.Config.get_model_group_models(model):
@@ -2302,7 +2500,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 break
     retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
-    total_attempts = max_retries + 1
+    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
     tried_accounts = []
     last_error = None
     request_id = kwargs.get("request_id")
@@ -2332,7 +2530,11 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             first_attempt_log_task = None
         attempt_parent_log_id = first_attempt_log_id
         try:
-            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(model, tried_accounts, messages, route, api_key, session_id=session_id, request_protocol=request_protocol)
+            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
+                model, tried_accounts, messages, route, api_key, session_id=session_id, request_protocol=request_protocol,
+                provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
+                account_whitelist=account_whitelist, is_test=is_test,
+            )
             username = getattr(client, 'username', None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
             route_info.setdefault("provider", provider_name)
@@ -2482,7 +2684,8 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     _append_stream_summary(attempt_stream_summary, chunk)
                 if stream and not ttft_recorded and _has_first_token_content(chunk):
                     ttft_ms = _duration_ms(attempt_start)
-                    ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
+                    if not is_test:  # 测试不改健康度/速度统计
+                        ModelClientPool.record_channel_ttft(provider_name, username, public_model_id, ttft_ms)
                     route_info["ttft_ms"] = ttft_ms
                     ttft_recorded = True
                 if attempt_client_response_body is not None and isinstance(chunk, str):
@@ -2495,14 +2698,15 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             if attempt_stream_summary is not None and attempt_usage_body is None:
                 attempt_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)
             route_info["status"] = "success"
-            ModelClientPool.record_account_success(
-                provider_name,
-                username,
-                model,
-                session_id=session_id,
-                upstream_model_id=route_info.get("upstream_model_id"),
-                duration_ms=_duration_ms(attempt_start),
-            )
+            if not is_test:  # 测试不改健康度
+                ModelClientPool.record_account_success(
+                    provider_name,
+                    username,
+                    model,
+                    session_id=session_id,
+                    upstream_model_id=route_info.get("upstream_model_id"),
+                    duration_ms=_duration_ms(attempt_start),
+                )
             last_route_info = dict(route_info)
             attempt_logged = True
             finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
@@ -2545,8 +2749,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("requested_model", model)
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
-                ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 route_info["error_code"] = e.code
@@ -2571,7 +2776,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     response_body={"error": error_text},
                     error=error_text,
                 )
-                if client is not None:
+                if client is not None and not is_test:  # 测试失败不冻结/冷却
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
@@ -2588,8 +2793,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("requested_model", model)
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
-                ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "empty_non_stream"
                 route_info["error"] = error_text
                 route_info["error_code"] = e.code
@@ -2614,7 +2820,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     response_body={"error": error_text},
                     error=error_text,
                 )
-                if client is not None:
+                if client is not None and not is_test:  # 测试失败不冻结、不打冷却
                     tried_accounts.append((provider_name, username))
                     pool = ModelClientPool.get_provider_pool(provider_name)
                     if pool:
@@ -2628,8 +2834,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("requested_model", model)
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
-                ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
-                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                    ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
@@ -2678,7 +2885,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     f"upstream_model={route_info.get('upstream_model_id')}, detail={e.detail}, "
                     f"headers={route_info.get('response_headers')}, body={route_info.get('router_response_body')}"
                 )
-            if client is not None:
+            if client is not None and not is_test:  # 测试失败不冻结、不打冷却
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool:
@@ -2696,8 +2903,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 route_info.setdefault("routed_model", route_info.get("routed_model") or model)
                 route_info.setdefault("retry", retry_count)
                 error_text = str(e)
-                ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
                 if route_info:
@@ -2723,9 +2931,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 )
                 if client is not None:
                     tried_accounts.append((provider_name, username))
-                    pool = ModelClientPool.get_provider_pool(provider_name)
-                    if pool:
-                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
+                    if not is_test:  # 测试失败不冻结、不打冷却
+                        pool = ModelClientPool.get_provider_pool(provider_name)
+                        if pool:
+                            pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
                 logger.warning(f"[重试调度._chat_with_retry] 账号 {username} 遇到异常，切换账号重试 (attempt={retry_count + 1}/{total_attempts}): {error_text}")
                 logger.warning(f"[重试调度._chat_with_retry] 异常堆栈:\n{traceback.format_exc()}")
             continue
@@ -2866,63 +3075,38 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         mask_result = mask_credentials(body)
         body = mask_result.masked_body
 
-    model, openai_messages, response_kwargs = await _validate_responses_request(body, api_key)
-    await _acquire_api_key_limit(request, api_key)
-
-    full_kwargs = dict(response_kwargs)
-    await _apply_global_request_defaults(model, full_kwargs)
-    if body.get("reasoning") is not None:
-        full_kwargs["_thinking_explicit"] = True
-    full_kwargs["_raw_responses_body"] = body
-    full_kwargs["_client_protocol"] = "responses"
-
-    stream = _request_stream_enabled(body)
-    request_id = _new_request_id()
-    full_kwargs["request_id"] = request_id
-    full_kwargs.update(_extract_client_session_context(request.headers))
-    full_kwargs["request_headers"] = request_headers
-    full_kwargs["client_request_path"] = request.url.path
-    full_kwargs["client_type"] = client_type
-    full_kwargs["client_request_body"] = body
-    full_kwargs["request_protocol"] = "responses"
-    start_time = time.time()
+    # 统一入口：校验 + kwargs 组装 + 父日志 + 建生成器（惰性）。白/黑名单由端点层显式提取。
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
     api_key_name = await _api_key_name(api_key)
-    parent_log_id = await _log_request({
-        "request_id": request_id,
-        "created_at": start_time,
-        "api_key": api_key,
-        "api_key_name": api_key_name,
-        "provider_name": "",
-        "account_username": "",
-        "model": model,
-        "actual_model": model,
-        "upstream_returned_model": "",
-        "endpoint": request.url.path,
-        "client_type": client_type,
-        "session_id": full_kwargs.get("session_id"),
-        "success": False,
-        "status": "requesting",
-        "stream": stream,
-        "duration_ms": 0,
-        "first_token_ms": None,
-        "request_body": body,
-        "request_headers": request_headers,
-        "response_body": None,
-        "error": "",
-        **_zero_usage(),
-    })
-    if parent_log_id:
-        full_kwargs["parent_log_id"] = parent_log_id
-
-    responses_stream = _chat_with_retry(
-        model,
-        openai_messages,
-        stream,
+    dispatch = await dispatch_entry(
+        endpoint=request.url.path,
+        body=body,
+        headers=request.headers,
         api_key=api_key,
         api_key_name=api_key_name,
+        provider_whitelist=provider_whitelist,
+        provider_blacklist=provider_blacklist,
+        request_protocol="responses",
         chat_method="chat_responses",
-        **full_kwargs,
+        client_type=client_type,
     )
+    model = dispatch["model"]
+    stream = dispatch["stream"]
+    start_time = dispatch["start_time"]
+    parent_log_id = dispatch["parent_log_id"]
+    responses_stream = dispatch["generator"]
+    try:
+        await _acquire_api_key_limit(request, api_key)
+    except HTTPException as e:
+        # 父日志已建：标记限流失败，避免遗留 "requesting" 孤儿记录
+        if parent_log_id:
+            await _update_request_log(parent_log_id, {
+                "success": False,
+                "status": "error",
+                "error": str(e.detail),
+                "duration_ms": _duration_ms(start_time),
+            })
+        raise
 
     if stream:
         response_headers = _stream_response_headers()
@@ -3158,56 +3342,46 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         mask_result = mask_credentials(body)
         body = mask_result.masked_body
 
-    model, _ = await _validate_chat_request(body, api_key)
-    await _validate_context_budget(model, body, "anthropic")
-    await _acquire_api_key_limit(request, api_key)
-
     # 客户端原始请求统计
     client_messages = body.get("messages", [])
     client_system = body.get("system", "")
     client_tools = body.get("tools", [])
     client_msg_count = len(client_messages)
     client_system_len = len(client_system) if isinstance(client_system, str) else sum(len(b.get("text", "")) for b in client_system if isinstance(b, dict) and b.get("type") == "text")
-    logger.info(f"[API.anthropic_messages] <<客户端请求>> model={model}, stream={body.get('stream', False)}, "
+    logger.info(f"[API.anthropic_messages] <<客户端请求>> model={body.get('model')}, stream={body.get('stream', False)}, "
                 f"client_msg_count={client_msg_count}, client_system_len={client_system_len}, "
                 f"client_tools_count={len(client_tools)}, max_tokens={body.get('max_tokens')}")
 
-    # 转换 Anthropic 格式 → OpenAI 格式
-    openai_messages, kwargs = anthropic_to_openai_messages(body)
+    # 统一入口：校验 + Anthropic→OpenAI 转换 + kwargs 组装 + 建生成器（惰性）。
+    # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换；
+    # 转换后的 openai messages 仅在跨协议路径被使用，同协议路径读取 kwargs._raw_anthropic_body。
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
+    api_key_name = await _api_key_name(api_key)
+    dispatch = await dispatch_entry(
+        endpoint=request.url.path,
+        body=body,
+        headers=request.headers,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        provider_whitelist=provider_whitelist,
+        provider_blacklist=provider_blacklist,
+        request_protocol="anthropic",
+        chat_method="chat_anthropic",
+        client_type=client_type,
+    )
+    await _acquire_api_key_limit(request, api_key)
 
-    # 用 _build_protocol_kwargs 补全 anthropic_to_openai_messages 缺失的参数
-    full_kwargs = _build_protocol_kwargs(body, "openai", "anthropic")
-    full_kwargs.update(kwargs)  # anthropic 转换的 kwargs 优先（tools 等已正确转换）
-    _post_process_anthropic_kwargs(full_kwargs, body)  # 把残留的 Qwen thinking 风格字段转为 reasoning_effort
-    await _apply_global_request_defaults(model, full_kwargs)
-
-    # 原始 anthropic body —— 同协议（anthropic→anthropic）渠道直接用，避免转换丢字段
-    full_kwargs["_raw_anthropic_body"] = body
-    full_kwargs["_client_protocol"] = "anthropic"
-
-    stream = _request_stream_enabled(body)
+    model = dispatch["model"]
+    stream = dispatch["stream"]
+    start_time = dispatch["start_time"]
+    anthropic_stream = dispatch["generator"]
 
     # 转换后的实际请求统计
-    actual_msg_count = len(openai_messages)
-    actual_tools_count = len(full_kwargs.get('tools') or [])
+    dispatched_kwargs = dispatch["kwargs"]
     logger.info(f"[API.anthropic_messages] <<转换后请求>> model={model}, stream={stream}, "
-                f"actual_msg_count={actual_msg_count} (客户端={client_msg_count}), "
-                f"actual_tools_count={actual_tools_count}, "
-                f"reasoning_effort={full_kwargs.get('reasoning_effort')}, thinking={full_kwargs.get('thinking')}, max_tokens={full_kwargs.get('max_tokens')}")
-
-    request_id = _new_request_id()
-    full_kwargs["request_id"] = request_id
-    full_kwargs.update(_extract_client_session_context(request.headers))
-    full_kwargs["request_headers"] = request_headers
-    full_kwargs["client_request_path"] = request.url.path
-    full_kwargs["client_type"] = client_type
-    full_kwargs["client_request_body"] = body
-    full_kwargs["request_protocol"] = "anthropic"
-    start_time = time.time()
-    # chat_method=chat_anthropic：BaseProvider.chat_anthropic 决定同协议直通或跨协议转换
-    # openai_messages 仅在跨协议路径被使用；同协议路径读取 kwargs._raw_anthropic_body
-    api_key_name = await _api_key_name(api_key)
-    anthropic_stream = _chat_with_retry(model, openai_messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method="chat_anthropic", **full_kwargs)
+                f"actual_msg_count={len(dispatch['messages'])} (客户端={client_msg_count}), "
+                f"actual_tools_count={len(dispatched_kwargs.get('tools') or [])}, "
+                f"reasoning_effort={dispatched_kwargs.get('reasoning_effort')}, thinking={dispatched_kwargs.get('thinking')}, max_tokens={dispatched_kwargs.get('max_tokens')}")
 
     if stream:
         response_headers = _stream_response_headers()
@@ -3506,14 +3680,20 @@ async def _media_generation_with_retry(
     request_headers: dict | None,
     client_request_path: str,
     client_type: str,
+    provider_whitelist: set[str] | None = None,
+    provider_blacklist: set[str] | None = None,
+    account_whitelist: set[str] | None = None,
+    is_test: bool = False,
 ) -> dict:
     operation = "image_generation" if kind == "image" else "video_generation"
     method_name = "generate_image" if kind == "image" else "generate_video"
     route = None
+    provider_whitelist = provider_whitelist or set()
+    provider_blacklist = provider_blacklist or set()
     model_providers = ModelClientPool.get_model_providers(model)
     retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
-    total_attempts = max_retries + 1
+    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
@@ -3544,6 +3724,10 @@ async def _media_generation_with_retry(
                 api_key,
                 operation=operation,
                 session_id=session_id,
+                provider_whitelist=provider_whitelist,
+                provider_blacklist=provider_blacklist,
+                account_whitelist=account_whitelist,
+                is_test=is_test,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3612,7 +3796,8 @@ async def _media_generation_with_retry(
             if not isinstance(result, dict):
                 result = {"created": int(time.time()), "data": [{"url": result}]}
             route_info["status"] = "success"
-            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
+            if not is_test:  # 测试不改健康度
+                ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -3644,8 +3829,9 @@ async def _media_generation_with_retry(
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
-                ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
-                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                    ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3668,7 +3854,7 @@ async def _media_generation_with_retry(
             retryable = e.status_code == 429 or e.status_code in rate_codes or e.status_code >= 500
             if not retryable:
                 raise e
-            if provider_name and username:
+            if not is_test and provider_name and username:  # 测试失败不打冷却
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool:
@@ -3685,8 +3871,9 @@ async def _media_generation_with_retry(
                 route_info.setdefault("retry", retry_count)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
-                ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3705,10 +3892,11 @@ async def _media_generation_with_retry(
                     response_body={"error": error_text},
                     error=error_text,
                 )
-                tried_accounts.append((provider_name, username))
-                pool = ModelClientPool.get_provider_pool(provider_name)
-                if pool:
-                    pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
+                if not is_test:  # 测试失败不打冷却
+                    tried_accounts.append((provider_name, username))
+                    pool = ModelClientPool.get_provider_pool(provider_name)
+                    if pool:
+                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             continue
         finally:
             if account_client is not None:
@@ -3739,13 +3927,19 @@ async def _tts_generation_with_retry(
     request_headers: dict | None,
     client_request_path: str,
     client_type: str,
+    provider_whitelist: set[str] | None = None,
+    provider_blacklist: set[str] | None = None,
+    account_whitelist: set[str] | None = None,
+    is_test: bool = False,
 ) -> dict | bytes:
     operation = "tts_generation"
     route = None
+    provider_whitelist = provider_whitelist or set()
+    provider_blacklist = provider_blacklist or set()
     model_providers = ModelClientPool.get_model_providers(model)
     retry_provider = model_providers[0] if model_providers else model
     max_retries = max(0, config.Config.get_provider_retry_count(retry_provider))
-    total_attempts = max_retries + 1
+    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
@@ -3776,6 +3970,10 @@ async def _tts_generation_with_retry(
                 api_key,
                 operation=operation,
                 session_id=session_id,
+                provider_whitelist=provider_whitelist,
+                provider_blacklist=provider_blacklist,
+                account_whitelist=account_whitelist,
+                is_test=is_test,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3844,7 +4042,8 @@ async def _tts_generation_with_retry(
             if not isinstance(result, (dict, bytes, bytearray)):
                 result = {"created": int(time.time()), "data": [{"url": result}]}
             route_info["status"] = "success"
-            ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
+            if not is_test:  # 测试不改健康度
+                ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
                 parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
@@ -3876,8 +4075,9 @@ async def _tts_generation_with_retry(
                 route_info["status"] = "error"
                 route_info["error"] = str(e.detail)
                 route_info["upstream_status"] = str(e.status_code)
-                ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
-                ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
+                    ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3900,7 +4100,7 @@ async def _tts_generation_with_retry(
             retryable = e.status_code == 429 or e.status_code in rate_codes or e.status_code >= 500
             if not retryable:
                 raise e
-            if provider_name and username:
+            if not is_test and provider_name and username:  # 测试失败不打冷却
                 tried_accounts.append((provider_name, username))
                 pool = ModelClientPool.get_provider_pool(provider_name)
                 if pool:
@@ -3917,8 +4117,9 @@ async def _tts_generation_with_retry(
                 route_info.setdefault("retry", retry_count)
                 route_info["status"] = "error"
                 route_info["error"] = error_text
-                ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
+                if not is_test:  # 测试失败不改健康度
+                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
+                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
                     parent_log_id=attempt_parent_log_id,
                     request_id=request_id,
@@ -3937,10 +4138,11 @@ async def _tts_generation_with_retry(
                     response_body={"error": error_text},
                     error=error_text,
                 )
-                tried_accounts.append((provider_name, username))
-                pool = ModelClientPool.get_provider_pool(provider_name)
-                if pool:
-                    pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
+                if not is_test:  # 测试失败不打冷却
+                    tried_accounts.append((provider_name, username))
+                    pool = ModelClientPool.get_provider_pool(provider_name)
+                    if pool:
+                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
             continue
         finally:
             if account_client is not None:
@@ -3982,18 +4184,20 @@ async def _media_generation_endpoint(kind: str, request: Request, authorization:
     await _acquire_api_key_limit(request, api_key)
     start_time = time.time()
     api_key_name = await _api_key_name(api_key)
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
     try:
-        result = await _media_generation_with_retry(
-            kind=kind,
-            model=model,
-            prompt=prompt,
+        dispatch = await dispatch_entry(
+            endpoint=request.url.path,
             body=body,
+            headers=request.headers,
             api_key=api_key,
             api_key_name=api_key_name,
-            request_headers=request_headers,
-            client_request_path=request.url.path,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            operation=kind,
             client_type=client_type,
         )
+        result = dispatch["result"]
         if api_key:
             _add_recent_log(api_key, model, request.url.path, "ok", duration_ms=_duration_ms(start_time))
         return JSONResponse(result)
@@ -4021,17 +4225,20 @@ async def _tts_endpoint(request: Request, authorization: Optional[str]) -> Respo
     await _acquire_api_key_limit(request, api_key)
     start_time = time.time()
     api_key_name = await _api_key_name(api_key)
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
     try:
-        result = await _tts_generation_with_retry(
-            model=model,
-            text=text,
+        dispatch = await dispatch_entry(
+            endpoint=request.url.path,
             body=body,
+            headers=request.headers,
             api_key=api_key,
             api_key_name=api_key_name,
-            request_headers=request_headers,
-            client_request_path=request.url.path,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            operation="tts_generation",
             client_type=client_type,
         )
+        result = dispatch["result"]
         if api_key:
             _add_recent_log(api_key, model, request.url.path, "ok", duration_ms=_duration_ms(start_time))
         return _tts_result_response(result, body.get("response_format"))

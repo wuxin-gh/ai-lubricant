@@ -1,7 +1,7 @@
 """一次性重建小时统计表（hourly_log_stats / hourly_dashboard_stats）。
 
-背景：聚合口径变更（model 从自定义名改为系统名 actual_model）后，旧主键行残留，
-导致 hourly_dashboard_stats 与 request_logs 对不上。此脚本清空两张小时表，
+背景：聚合口径新增 actual_model 维度（真实路由到的模型广场模型 ID）后，旧主键行
+残留，导致 hourly_dashboard_stats 与 request_logs 对不上。此脚本清空两张小时表，
 再按当前 aggregate_hourly_logs 的口径从 request_logs 全量重算。
 
 用法（在项目根目录执行）：

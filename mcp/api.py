@@ -179,6 +179,7 @@ class MCPUserRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     token: str | None = None
     enabled: bool = True
+    chat_enabled: bool = False
     description: str = ""
 
 
@@ -186,6 +187,7 @@ class UpdateMCPUserRequest(BaseModel):
     name: str | None = None
     token: str | None = None
     enabled: bool | None = None
+    chat_enabled: bool | None = None
     description: str | None = None
 
 
@@ -442,6 +444,7 @@ async def create_user(payload: MCPUserRequest, authorization: str | None = Heade
         token=payload.token,
         description=payload.description,
         enabled=payload.enabled,
+        chat_enabled=payload.chat_enabled,
     )
 
 
@@ -454,6 +457,7 @@ async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization
         token=payload.token,
         description=payload.description,
         enabled=payload.enabled,
+        chat_enabled=payload.chat_enabled,
     )
 
 
@@ -716,37 +720,54 @@ async def test_service_connection(service_id: int) -> dict:
 
 @router.get("/services/{service_id}/tools")
 async def list_service_tools(service_id: int) -> list[dict]:
-    """Discover tools from an MCP service."""
-    from db import PostgresClient
-    if not PostgresClient.pool:
-        raise HTTPException(503, "Database not available")
+    """返回 MCP 服务的工具列表。
 
-    async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM mcp_services WHERE id=$1", service_id)
-    if not row:
+    优先用 DB tools_cache（激活/热重载时写入，已解码）；缓存为空再按服务名走
+    runtime SSE tools/list（builtin/custom 通用，不构造 stdio config）。
+    """
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
         raise HTTPException(404, f"MCP service {service_id} not found")
 
-    config_dict = {
-        "name": row["name"],
-        "transport": row["transport"],
-        "command": row["command"],
-        "args": row["args"] or [],
-        "env": row["env_template"] or {},
-        "url": row["url"],
-        "builtin": row["builtin"],
-    }
-    config = MCPServerConfig.from_dict(config_dict)
+    # 1) 命中缓存直接返回（service_row_to_dict 已把 JSONB 解成 list/dict）
+    cached = service.get("tools_cache")
+    if cached:
+        out = []
+        for t in cached:
+            if not isinstance(t, dict):
+                continue
+            out.append({
+                "name": t.get("name") or "",
+                "description": t.get("description") or "",
+                "input_schema": t.get("input_schema") or t.get("inputSchema") or {"type": "object", "properties": {}},
+                "service_name": t.get("service_name") or service["name"],
+            })
+        if out:
+            return out
+
+    # 2) 回退：runtime SSE tools/list（服务需已在 runtime 加载）
+    config = MCPServerConfig.from_dict({
+        "name": service["name"],
+        "transport": service.get("transport"),
+        "command": service.get("command"),
+        "args": service.get("args") or [],
+        "env": service.get("env_template") or {},
+        "url": service.get("url"),
+        "builtin": service.get("builtin"),
+    })
     mgr = MCPManager()
     tools = await mgr.discover_tools(config)
     await mgr.close()
 
-    # Cache tools in DB
-    async with PostgresClient.pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE mcp_services SET tools_cache=$1::jsonb, tools_cached_at=now() WHERE id=$2",
-            json.dumps([t.__dict__ for t in tools], ensure_ascii=False),
-            service_id,
-        )
+    # 回写缓存
+    from db import PostgresClient
+    if PostgresClient.pool and tools:
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mcp_services SET tools_cache=$1::jsonb, tools_cached_at=now() WHERE id=$2",
+                json.dumps([t.__dict__ for t in tools], ensure_ascii=False),
+                service_id,
+            )
 
     return [
         {
@@ -1005,6 +1026,11 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
     base = _runtime_public_base()
     sse_url = f"{base}/mcp/{name}/sse"
     messages_endpoint = f"{base}/mcp/{name}/messages"
+    # cdp-bridge 扩展的 WebSocket 接入地址（内置于 runtime，http(s)→ws(s)）。
+    ws_session_url = ""
+    if name == "cdp-bridge":
+        ws_base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        ws_session_url = f"{ws_base}/mcp/{name}/session"
     auth = await mcp_plugin_store.get_service_auth(service_id)
     note_suffix = (
         " 鉴权已开启：连接时必须带 ?token=<MCP用户token> 或 Authorization: Bearer <token>，"
@@ -1050,6 +1076,7 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
         "service_name": name,
         "transport": "sse",
         "sse_url": sse_url,
+        "ws_session_url": ws_session_url,
         "token_template": token_template,
         "auth_enabled": auth["auth_enabled"],
         "authorized_tokens": sorted(auth["allowed_tokens"]),

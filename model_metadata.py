@@ -57,19 +57,21 @@ async def _build_groups_index(by_id: dict, default: dict) -> dict:
     for display_id in group_index:
         group = group_index[display_id]
         primary_name = group.get("name") or display_id
-        best_record = None
+        metadata_model = str(group.get("metadata_model") or "").strip()
+        best_record = by_id.get(metadata_model) if metadata_model else None
         best_max = None
-        for member in await config.Config.get_model_group_models(primary_name):
-            record = by_id.get(member)
-            if not record:
-                continue
-            try:
-                eff = int(record.get("max_tokens") or default_max or 0)
-            except (TypeError, ValueError):
-                eff = default_max
-            if best_record is None or eff < best_max:
-                best_record = record
-                best_max = eff
+        if best_record is None:
+            for member in await config.Config.get_model_group_models(primary_name):
+                record = by_id.get(member)
+                if not record:
+                    continue
+                try:
+                    eff = int(record.get("max_tokens") or default_max or 0)
+                except (TypeError, ValueError):
+                    eff = default_max
+                if best_record is None or eff < best_max:
+                    best_record = record
+                    best_max = eff
         if best_record is not None and display_id not in groups_by_id:
             groups_by_id[display_id] = {k: v for k, v in best_record.items() if k != "model_id"}
     return groups_by_id

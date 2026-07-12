@@ -65,6 +65,7 @@ export interface McpClientConfig {
   service_name: string;
   transport: string;
   sse_url: string;
+  ws_session_url?: string;
   token_template?: string;
   auth_enabled?: boolean;
   authorized_tokens?: string[];
@@ -79,6 +80,7 @@ export interface McpUser {
   name: string;
   token: string;
   enabled: boolean;
+  chat_enabled: boolean;
   description: string;
   masked?: boolean;
   created_at?: string | null;
@@ -232,6 +234,7 @@ export async function createMcpUser(payload: {
   name: string;
   token?: string;
   enabled?: boolean;
+  chat_enabled?: boolean;
   description?: string;
 }): Promise<McpUser> {
   const { data } = await request.post("/mcp/users", payload);
@@ -240,7 +243,7 @@ export async function createMcpUser(payload: {
 
 export async function updateMcpUser(
   id: number,
-  payload: { name?: string; token?: string; enabled?: boolean; description?: string },
+  payload: { name?: string; token?: string; enabled?: boolean; chat_enabled?: boolean; description?: string },
 ): Promise<McpUser> {
   const { data } = await request.patch(`/mcp/users/${id}`, payload);
   return data;

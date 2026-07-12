@@ -363,38 +363,29 @@ class CodeBuddyProvider(CustomProvider):
         授权完成时的落库由 admin /auth/status 统一处理（用真实渠道名），
         这里只在运行时自动刷新 token 的兜底场景使用。
         """
-        provider_name = self.PROVIDER_NAME or "codebuddy"
+        provider_name = getattr(self, "provider_name", None) or self.PROVIDER_NAME or "codebuddy"
         try:
             import config
             from rate_limiter import ModelClientPool
 
-            provider_cfg = await config.CONFIG_STORE.read_provider_async(provider_name)
-            if not provider_cfg:
-                return  # 配置不存在说明渠道未正式创建，不强制写入
-            accounts = provider_cfg.setdefault("accounts", [])
-            target = None
-            for acc in accounts:
-                if acc.get("username") == self.username or (accounts and acc is accounts[0]):
-                    target = acc
-                    break
-            if target is None and accounts:
-                target = accounts[0]
-            if target is not None:
-                target["password"] = self.refresh_token
-                target["refresh_token"] = self.refresh_token
-                target["access_token"] = self.access_token
-                target["access_token_expires_at_ms"] = self.access_token_expires_at_ms
-                target["account_id"] = self.account_id
-                target["enterprise_id"] = self.enterprise_id
-                target["user_login"] = self.user_login
-                target["user_email"] = self.user_email
-                target["user_name"] = self.user_name
-                await config.CONFIG_STORE.write_provider_async(provider_name, provider_cfg)
-                await config.Config.reload_async()
+            # 窄写：按 username 精确匹配单账号行落库（多账号渠道不会写错/删空其它账号）+ 广播。
+            await config.Config.persist_account_fields(provider_name, self.username, {
+                "password": self.refresh_token,
+                "refresh_token": self.refresh_token,
+                "access_token": self.access_token,
+                "access_token_expires_at_ms": self.access_token_expires_at_ms,
+                "account_id": self.account_id,
+                "enterprise_id": self.enterprise_id,
+                "user_login": self.user_login,
+                "user_email": self.user_email,
+                "user_name": self.user_name,
+            })
 
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
                 for client in pool.clients:
+                    if client.username != self.username:
+                        continue
                     p = client.provider
                     if isinstance(p, CodeBuddyProvider):
                         p.refresh_token = self.refresh_token

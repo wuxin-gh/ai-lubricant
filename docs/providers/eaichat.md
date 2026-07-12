@@ -28,9 +28,8 @@ EaiChat 渠道对接天翼 EAI Chat Web/API。它包含较复杂的登录、tick
 
 模型处理特点：
 
-- 上游 `model` 可能包含多个模型和权重。
-- 通过 `MODEL_ALIAS_MAP` 将多个上游 ID 合并成友好模型名。
-- 记录 `key_model`，聊天时使用 `key_model` 而不是公开 ID。
+- 上游模型即渠道模型：直接使用 `data[].model` 字段作为模型 ID，不做别名映射 / 拆分（别名映射交由管理端 `provider_models` 负责）。
+- 记录 `model -> key_model` 映射，聊天时使用 `key_model` 而不是公开 ID。
 
 ## 聊天链路
 

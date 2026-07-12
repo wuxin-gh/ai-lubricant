@@ -1170,8 +1170,11 @@ class BaseProvider(ABC):
                 thinking += event.get("reasoning_content", "") or event.get("reasoning", "") or event.get("thinking", "")
 
                 # OpenAI 格式
-                if "choices" in event:
-                    for choice in event["choices"]:
+                # 部分上游会发送 "choices": null 的帧（例如仅带 usage 的结束帧），
+                # 需判断取值是否可迭代，避免 for 在 None 上抛 TypeError。
+                choices = event.get("choices")
+                if isinstance(choices, list):
+                    for choice in choices:
                         if not isinstance(choice, dict):
                             continue
                         delta = choice.get("delta")

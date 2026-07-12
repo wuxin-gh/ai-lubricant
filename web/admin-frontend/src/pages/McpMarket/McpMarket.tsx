@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
-import { Button, Card, Checkbox, Empty, Input, Modal, Segmented, Space, Switch, Table, Tabs, Tag, Typography, message } from 'antd'
+import { Button, Card, Checkbox, Empty, Input, Modal, Segmented, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd'
 import { AdminPage, StatGrid, StatCard } from '../shared/AdminPage'
 import { McpServiceDialog } from './McpServiceDialog'
 import {
@@ -184,6 +184,7 @@ export function McpMarket() {
           onEdit={handleEdit}
           onManage={handleManage}
           onDelete={handleDelete}
+          onChanged={load}
         />
       ) : filteredCatalog.length === 0 ? (
         <Empty description="该来源/分类下没有可选模板" />
@@ -220,9 +221,23 @@ export function McpMarket() {
 // 子组件：已安装卡片网格（manifest 驱动卡片按钮）
 // =============================================================================
 
+// 卡片右上角只读状态徽标：内置服务常驻运行，不可启停；仅展示运行态。
+function CardStatusBadge({ service }: { service: McpService }) {
+  const label = runtimeStatusLabel(service.runtime_status)
+  const color = runtimeStatusColor(service.runtime_status)
+  return (
+    <Tooltip title={service.builtin ? `内置服务常驻运行 · ${label}` : label}>
+      <Space size={6} style={{ alignItems: 'center' }}>
+        <span style={{ width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' }} />
+        <Text style={{ fontSize: 12, color }}>{label}</Text>
+      </Space>
+    </Tooltip>
+  )
+}
+
 function InstalledGrid({
   services, manifests, testing,
-  onTest, onEdit, onManage, onDelete,
+  onTest, onEdit, onManage, onDelete, onChanged,
 }: {
   services: McpService[]
   manifests: Record<string, McpServiceManifest>
@@ -231,6 +246,7 @@ function InstalledGrid({
   onEdit: (svc: McpService) => void
   onManage: (svc: McpService, panel: string) => void
   onDelete: (id: number, removable: boolean) => void
+  onChanged: () => void
 }) {
   if (services.length === 0) {
     return (
@@ -265,14 +281,15 @@ function InstalledGrid({
                   </Text>
                   {svc.builtin && <Tag color="purple" bordered={false}>内置</Tag>}
                   {svc.source === 'system' && <Tag color="blue" bordered={false}>系统</Tag>}
-                  {!svc.enabled && <Tag color="default" bordered={false}>已停用</Tag>}
                 </div>
                 <Text type="secondary" style={{ fontSize: 12, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {svc.version && <span>v{svc.version}</span>}
                   {svc.author && <span> · {svc.author}</span>}
-                  <span> · {svc.transport}</span>
+                  {!svc.builtin && <span> · {svc.transport}</span>}
                 </Text>
               </div>
+              {/* 右上角只读状态徽标：内置服务常驻、不可启停；自定义服务展示当前运行态 */}
+              <CardStatusBadge service={svc} />
             </div>
 
             <Paragraph type="secondary" style={{ fontSize: 13, marginBottom: 12, lineHeight: 1.45, minHeight: 38, maxHeight: 56, overflow: 'hidden' }}>
@@ -280,7 +297,7 @@ function InstalledGrid({
             </Paragraph>
 
             <div style={{ display: 'flex', gap: 12, marginBottom: 12, fontSize: 12, color: 'var(--text2)' }}>
-              <span>传输: <Text strong style={{ fontSize: 12 }}>{svc.transport}</Text></span>
+              {!svc.builtin && <span>传输: <Text strong style={{ fontSize: 12 }}>{svc.transport}</Text></span>}
               <span>工具: <Text strong style={{ fontSize: 12 }}>{svc.tools_cache?.length || 0}</Text></span>
               <span>状态: <Text strong style={{ color: runtimeStatusColor(svc.runtime_status), fontSize: 12 }}>{runtimeStatusLabel(svc.runtime_status)}</Text></span>
             </div>
@@ -489,12 +506,6 @@ function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }
       styles={{ body: { maxHeight: '78vh', overflow: 'auto' } }}
       destroyOnClose
     >
-      <div style={{ marginBottom: 12 }}>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          状态: <Text strong style={{ color: runtimeStatusColor(service.runtime_status), fontSize: 12 }}>{runtimeStatusLabel(service.runtime_status)}</Text>
-          {service.runtime_last_error ? <Text type="danger" style={{ fontSize: 12 }}> · {service.runtime_last_error}</Text> : null}
-        </Text>
-      </div>
       <Tabs
         activeKey={activePanel}
         onChange={setActivePanel}
@@ -723,6 +734,16 @@ function ConfigPanel({ service, copyable }: { service: McpService; copyable?: bo
     <div>
       {error && <Text type="danger">{error}</Text>}
 
+      {config?.ws_session_url && (
+        <>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: '0 0 4px' }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>浏览器扩展 WebSocket 地址（填入扩展 popup 的 Bridge 地址）</Text>
+            <Button size="small" onClick={() => copyText(config.ws_session_url!, '扩展 WS 地址已复制')}>复制</Button>
+          </div>
+          <pre style={codeBlock}>{config.ws_session_url}</pre>
+        </>
+      )}
+
       <Text type="secondary" style={{ fontSize: 12 }}>SSE URL{authEnabled ? '（需带 token 参数）' : ''}</Text>
       <pre style={codeBlock}>{config?.sse_url || '加载中...'}</pre>
 
@@ -935,6 +956,11 @@ function ClientsPanel({ service }: { service: McpService }) {
               <Space size={8}>
                 <Text strong style={{ fontSize: 13 }}>{ctx.user_name || '(未关联用户)'}</Text>
                 <Text type="secondary" style={{ fontSize: 11 }} code>{ctx.token}</Text>
+                {(() => {
+                  const u = users.find(x => x.name === ctx.user_name)
+                  if (!u) return null
+                  return <Tag color={u.chat_enabled ? 'green' : 'default'} bordered={false}>{u.chat_enabled ? '对话开' : '对话关'}</Tag>
+                })()}
               </Space>
               <Text style={{ fontSize: 11, color: ctx.active_count > 0 ? 'var(--green)' : 'var(--text2)' }}>
                 活跃会话 {ctx.active_count}/{ctx.sessions.length}
@@ -1144,13 +1170,14 @@ function UsersPanelWrapper({ service, reloadAfterSave, onChanged }: { service: M
         ) : (
           <Space direction="vertical" size={8} style={{ width: '100%' }}>
             {users.map(u => (
-              <div key={u.id} style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 1.4fr 70px auto auto auto', gap: 8, alignItems: 'center' }}>
+              <div key={u.id} style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 1.4fr 70px auto auto auto auto', gap: 8, alignItems: 'center' }}>
                 <Input size="small" value={u.name} onChange={e => setUsers(list => list.map(x => x.id === u.id ? { ...x, name: e.target.value } : x))} />
                 <Input size="small" value={u.description || ''} placeholder="说明" onChange={e => setUsers(list => list.map(x => x.id === u.id ? { ...x, description: e.target.value } : x))} />
                 <Text code style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{u.token}</Text>
                 <Tag color={u.enabled ? 'green' : 'default'} bordered={false}>{u.enabled ? '启用' : '停用'}</Tag>
                 <Button size="small" loading={busy} onClick={() => handleUpdate(u, { name: u.name, description: u.description })}>保存</Button>
                 <Button size="small" loading={busy} onClick={() => handleUpdate(u, { enabled: !u.enabled })}>{u.enabled ? '停用' : '启用'}</Button>
+                <Button size="small" type={u.chat_enabled ? 'primary' : 'default'} loading={busy} onClick={() => handleUpdate(u, { chat_enabled: !u.chat_enabled })}>{u.chat_enabled ? '对话开' : '对话关'}</Button>
                 <Space size={6}>
                   <Button size="small" loading={busy} onClick={() => handleRotate(u)}>重置</Button>
                   <Button size="small" danger loading={busy} onClick={() => handleDelete(u)}>删除</Button>
@@ -1218,27 +1245,7 @@ function HelpLink({ text, target, assets }: { text: string; target: string; asse
     }
     return <Text code style={{ fontSize: 12 }}>{text}</Text>
   }
-  // 浏览器内部地址（chrome:// 等）：网页无法直接跳转，点击复制 + 提示
-  if (/^(chrome|edge|about|brave|opera|vivaldi):\/\//i.test(target)) {
-    return (
-      <a
-        role="button"
-        style={{ color: 'var(--primary)', textDecoration: 'underline', cursor: 'pointer' }}
-        onClick={async (e) => {
-          e.preventDefault()
-          try {
-            await navigator.clipboard.writeText(target)
-            message.success(`已复制 ${target}，请在新标签页地址栏粘贴打开（浏览器不允许网页直接打开该地址）`)
-          } catch {
-            message.info(`请手动在地址栏输入 ${target}`)
-          }
-        }}
-      >
-        {text}
-      </a>
-    )
-  }
-  // 普通外链
+  // 普通外链 / 浏览器内部地址（chrome:// 等）：新标签打开
   return (
     <a href={target} target="_blank" rel="noreferrer" style={{ color: 'var(--primary)', textDecoration: 'underline' }}>
       {text}

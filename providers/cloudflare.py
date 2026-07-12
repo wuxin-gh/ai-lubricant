@@ -48,6 +48,40 @@ class CloudflareProvider(CustomProvider):
         self.PROVIDER_NAME = "cloudflare"
         self.account_id = account_id
 
+    @property
+    def base_url(self):
+        """Cloudflare Workers AI 地址由 account_id 拼接；不依赖是否挂载 Channel。
+
+        基类 base_url 属性只在挂了 cloudflare Channel 时才拼 account-scoped URL；
+        直接构造（如手动测试/单测）时会回退空串。这里覆写为始终由 account_id 拼。
+        """
+        if self.account_id:
+            return f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/v1"
+        return self._channel_get("base_url", "")
+
+    @property
+    def models_path(self):
+        if self.account_id:
+            return f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/models/search"
+        return self._channel_get("models_path", "/v1/models")
+
+    def _chat_url(self, kwargs: dict | None = None) -> str:
+        """account-scoped base_url 已含 /ai/v1，直接接 /chat/completions。
+
+        不走基类（基类会再拼 /v1/chat/completions，导致 /ai/v1/v1/...）。
+        挂了 Channel 且配了自定义 chat_path 时优先用它。
+        """
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            active = channel.active_chat_protocol(kwargs) if hasattr(channel, "active_chat_protocol") else None
+            if active and active.get("path"):
+                return self._url(active["path"])
+            if channel.chat_path:
+                return self._url(channel.chat_path)
+        if self.account_id:
+            return f"{self.base_url}/chat/completions"
+        return super()._chat_url(kwargs)
+
     def is_init(self) -> bool:
         return bool(self.account_id and self.api_key)
 

@@ -2,18 +2,55 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
+from datetime import datetime, timedelta
+
+from loguru import logger
 
 from .backend import RedisLimitBackend
 from .rules import LimitDecision, LimitLease, LimitSubject
 
 
+def _seconds_until_day_end(now: float | None = None) -> int:
+    """到本地自然日结束的秒数（rpd 固定窗口的 TTL）。"""
+    dt = datetime.fromtimestamp(now or time.time())
+    tomorrow = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((tomorrow - dt).total_seconds()))
+
+
+def _freeze_account(account_client, seconds: int, reason: str) -> None:
+    """触线冻结：写内存 cooldown + 异步写 Redis + pubsub 广播。选账号只看内存布尔。"""
+    if seconds <= 0:
+        return
+    provider = account_client.provider
+    provider_name = getattr(provider, "PROVIDER_NAME", "")
+    username = getattr(provider, "username", "")
+    account_client.set_cooldown(seconds, reason)
+    try:
+        asyncio.create_task(RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, reason))
+    except RuntimeError:
+        pass
+    try:
+        import runtime_sync
+        asyncio.create_task(runtime_sync.publish(
+            runtime_sync.EVENT_COOLDOWN,
+            f"{provider_name}:{username}",
+            extra={"provider": provider_name, "username": username,
+                   "until": time.time() + seconds, "reason": reason},
+        ))
+    except Exception:
+        pass
+    logger.warning(f"[{provider_name}] 账号 {username} 触线冻结 {seconds}s: {reason}")
+
+
 class LimitManager:
     """Central runtime limit checks.
 
-    This class intentionally accepts existing AccountClient objects so it can
-    consolidate limits without forcing provider implementations to change.
+    触线即冻结语义：选账号/预占阶段不读 rpm/rpd/tpm 计数——计数在请求发生时（rpm/rpd）
+    与 token 回写时（tpm）累加进 Redis 固定窗口，越线即给账号打 cooldown（时长=窗口剩余 TTL）。
+    并发是唯一的预占期硬校验（Redis 原子占用）。
     """
 
     REQUEST_WINDOW_SECONDS = 60
@@ -36,67 +73,52 @@ class LimitManager:
         model_id: str | None = None,
         messages: list[dict] | None = None,
         now: float | None = None,
+        *,
+        is_test: bool = False,
     ) -> LimitDecision:
         now = now or time.time()
         provider = account_client.provider
 
-        if account_client.disabled:
-            return LimitDecision(False, account_client.disable_reason or "account disabled")
-        # 渠道禁用兜底：候选收集后状态可能变化，正式发送 reserve 阶段再确认一次渠道 enabled。
-        channel = getattr(account_client, "channel", None)
-        if channel is not None and not getattr(channel, "enabled", True):
-            return LimitDecision(False, "channel disabled")
+        # 测试（is_test）请求：跳过账号/渠道的硬禁用与冷却，令其可探测可达性。
+        if not is_test:
+            if account_client.disabled:
+                return LimitDecision(False, account_client.disable_reason or "account disabled")
+            # 渠道禁用兜底：候选收集后状态可能变化，正式发送 reserve 阶段再确认一次渠道 enabled。
+            channel = getattr(account_client, "channel", None)
+            if channel is not None and not getattr(channel, "enabled", True):
+                return LimitDecision(False, "channel disabled")
         if not provider.is_init():
             return LimitDecision(False, "provider not initialized")
-        if now < account_client._cooldown_until:
-            return LimitDecision(False, "account cooling down", int(account_client._cooldown_until - now))
-        if model_id:
-            model_cooldown = await RedisLimitBackend.get_account_model_cooldown_info(
-                getattr(provider, "PROVIDER_NAME", ""),
-                getattr(provider, "username", ""),
-                model_id,
-            )
-            if model_cooldown:
-                return LimitDecision(False, "account model cooling down", int(model_cooldown.get("remaining") or 0))
+        if not is_test:
+            if now < account_client._cooldown_until:
+                return LimitDecision(False, "account cooling down", int(account_client._cooldown_until - now))
+            if model_id:
+                # 模型级冷却读内存镜像（Redis 为跨重启真相源，启动回灌 + pubsub 同步），零 Redis 往返。
+                try:
+                    from rate_limiter import ModelClientPool
+                    if ModelClientPool._is_account_model_cooling(
+                        getattr(provider, "PROVIDER_NAME", ""),
+                        getattr(provider, "username", ""),
+                        model_id,
+                        now,
+                    ):
+                        return LimitDecision(False, "account model cooling down")
+                except ImportError:
+                    pass
 
-        if hasattr(account_client, "sync_provider_quota"):
-            account_client.sync_provider_quota()
-        if getattr(account_client, "_provider_quota_disabled_until", 0) > now:
-            return LimitDecision(False, "provider quota cooling down")
-        daily_remaining = getattr(account_client, "_provider_daily_remaining", None)
-        if daily_remaining is not None and daily_remaining <= 0:
-            return LimitDecision(False, "provider daily quota exhausted")
+            if hasattr(account_client, "sync_provider_quota"):
+                account_client.sync_provider_quota()
+            if getattr(account_client, "_provider_quota_disabled_until", 0) > now:
+                return LimitDecision(False, "provider quota cooling down")
+            daily_remaining = getattr(account_client, "_provider_daily_remaining", None)
+            if daily_remaining is not None and daily_remaining <= 0:
+                return LimitDecision(False, "provider daily quota exhausted")
 
+        # 本地窗口只作评分信号维护（不参与限流判定）
         account_client._requests = [t for t in account_client._requests if now - t < cls.REQUEST_WINDOW_SECONDS]
         account_client._token_usages = [
             (t, n) for t, n in account_client._token_usages if now - t < cls.TOKEN_WINDOW_SECONDS
         ]
-
-        subject = cls.account_subject(account_client, model_id or "")
-        if account_client.rpm_limit > 0:
-            redis_used = await RedisLimitBackend.count_events(
-                f"{subject.account_key}:requests", cls.REQUEST_WINDOW_SECONDS
-            )
-            if redis_used is not None:
-                if redis_used >= account_client.rpm_limit:
-                    return LimitDecision(False, "account rpm exceeded")
-            elif len(account_client._requests) >= account_client.rpm_limit:
-                return LimitDecision(False, "account rpm exceeded")
-
-        if account_client.tpm_limit > 0:
-            redis_used = await RedisLimitBackend.sum_events(
-                f"{subject.account_key}:tokens", cls.TOKEN_WINDOW_SECONDS
-            )
-            local_used = sum(n for _, n in account_client._token_usages)
-            used = redis_used if redis_used is not None else local_used
-            if used >= account_client.tpm_limit:
-                return LimitDecision(False, "account tpm exceeded")
-
-        if account_client.concurrent_limit > 0:
-            redis_used = await RedisLimitBackend.concurrency_used(subject.account_key)
-            used = redis_used if redis_used is not None else account_client._in_flight
-            if used >= account_client.concurrent_limit:
-                return LimitDecision(False, "account concurrency exceeded")
 
         quota = getattr(provider, "quotas", None)
         if quota is not None and hasattr(quota, "dimensions"):
@@ -116,15 +138,18 @@ class LimitManager:
         model_id: str,
         messages: list[dict] | None = None,
         now: float | None = None,
+        *,
+        is_test: bool = False,
     ) -> LimitLease | None:
         now = now or time.time()
-        decision = await cls.account_available_locked(account_client, model_id, messages, now)
+        decision = await cls.account_available_locked(account_client, model_id, messages, now, is_test=is_test)
         if not decision.allowed:
             return None
 
         subject = cls.account_subject(account_client, model_id)
         lease = LimitLease(subject=subject, lease_id=f"lease:{uuid.uuid4().hex}")
 
+        # 并发：唯一的预占期硬校验（Redis 原子占用，多实例正确）
         if account_client.concurrent_limit > 0:
             redis_acquired = await RedisLimitBackend.acquire_concurrency(
                 subject.account_key, account_client.concurrent_limit, lease.lease_id
@@ -133,26 +158,31 @@ class LimitManager:
                 return None
             lease.concurrency_acquired = redis_acquired is True
 
-        request_recorded = False
-        if account_client.rpm_limit > 0:
-            redis_recorded = await RedisLimitBackend.try_record_event(
-                f"{subject.account_key}:requests",
-                cls.REQUEST_WINDOW_SECONDS,
-                account_client.rpm_limit,
-            )
-            if redis_recorded is False:
-                if lease.concurrency_acquired:
-                    await RedisLimitBackend.release_concurrency(subject.account_key, lease.lease_id)
-                return None
-            request_recorded = redis_recorded is True
+        # rpm/rpd：固定窗口计数（发送即计），触线→冻结账号到窗口末；本次请求仍放行（接受瞬时超发）
+        await cls._record_request_and_maybe_freeze(account_client, subject, now)
 
         await account_client.provider.record_message(model_id, messages)
-        if not request_recorded:
-            await RedisLimitBackend.record_event(f"{subject.account_key}:requests", cls.REQUEST_WINDOW_SECONDS)
-        account_client._requests.append(now)
+        account_client._requests.append(now)  # 本地评分信号
         account_client._in_flight += 1
         account_client._limit_leases.append(lease)
         return lease
+
+    @classmethod
+    async def _record_request_and_maybe_freeze(cls, account_client, subject: LimitSubject, now: float) -> None:
+        rpm_limit = int(getattr(account_client, "rpm_limit", 0) or 0)
+        rpd_limit = int(getattr(account_client, "rpd_limit", 0) or 0)
+        if rpm_limit > 0:
+            result = await RedisLimitBackend.incr_window(f"{subject.account_key}:rpm", cls.REQUEST_WINDOW_SECONDS)
+            if result is not None:
+                count, ttl = result
+                if count >= rpm_limit:
+                    _freeze_account(account_client, ttl, f"rpm 触线 {count}/{rpm_limit}")
+        if rpd_limit > 0:
+            result = await RedisLimitBackend.incr_window(f"{subject.account_key}:rpd", _seconds_until_day_end(now))
+            if result is not None:
+                count, ttl = result
+                if count >= rpd_limit:
+                    _freeze_account(account_client, ttl, f"rpd 触线 {count}/{rpd_limit}")
 
     @classmethod
     async def release_account_locked(cls, account_client) -> None:
@@ -167,12 +197,20 @@ class LimitManager:
         if tokens <= 0:
             return
         subject = cls.account_subject(account_client, "")
-        await RedisLimitBackend.record_event(f"{subject.account_key}:tokens", cls.TOKEN_WINDOW_SECONDS, tokens)
+        # tpm：响应后累加（token 数事后才知），触线→冻结到窗口末（接受瞬时超发）
+        tpm_limit = int(getattr(account_client, "tpm_limit", 0) or 0)
+        result = await RedisLimitBackend.incrby_window(
+            f"{subject.account_key}:tpm", tokens, cls.TOKEN_WINDOW_SECONDS
+        )
+        if result is not None and tpm_limit > 0:
+            used, ttl = result
+            if used >= tpm_limit:
+                _freeze_account(account_client, ttl, f"tpm 触线 {used}/{tpm_limit}")
         now = time.time()
         account_client._token_usages = [
             (t, n) for t, n in account_client._token_usages if now - t < cls.TOKEN_WINDOW_SECONDS
         ]
-        account_client._token_usages.append((now, tokens))
+        account_client._token_usages.append((now, tokens))  # 本地评分信号
 
     @classmethod
     async def model_tpm_available(cls, model_id: str, limit: int, local_usages: list[tuple[float, int]]) -> bool:

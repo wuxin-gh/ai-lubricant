@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Checkbox, Collapse, Form, Input, InputNumber, Select, Space, Switch, Tabs, Tag, Typography } from 'antd'
 import type { AgentInstance, CreateAgentPayload, UpdateAgentPayload } from '../../api/agent'
 import { getApiKeys } from '../../api/apiKeys'
-import { listMcpServices, getMcpAgentConfigSchema, type McpService, type McpConfigField } from '../../api/mcp'
+import { listMcpServices, listMcpUsers, getMcpAgentConfigSchema, type McpService, type McpConfigField, type McpUser } from '../../api/mcp'
 import { listLlmModels, type LlmModel } from '../../api/llmConfig'
 import { LlmConfigPanel } from './LlmConfigPanel'
 
@@ -65,6 +65,7 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
   const [mcpSchemaCache, setMcpSchemaCache] = useState<Record<number, McpConfigField[]>>({})
   const [llmModels, setLlmModels] = useState<LlmModel[]>([])
   const [llmModelLoading, setLlmModelLoading] = useState(false)
+  const [mcpUsers, setMcpUsers] = useState<McpUser[]>([])
 
   const [name, setName] = useState(agent?.name || '')
   const [displayName, setDisplayName] = useState(agent?.display_name || '')
@@ -85,6 +86,7 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
   const [subagentTouched, setSubagentTouched] = useState(false)
   const [thinkingEnabled, setThinkingEnabled] = useState(agent?.thinking_enabled ?? false)
   const [reasoningEffort, setReasoningEffort] = useState(agent?.reasoning_effort || 'medium')
+  const [mcpUserId, setMcpUserId] = useState<number | null>(agent?.mcp_user_id ?? null)
 
   useEffect(() => {
     setError('')
@@ -107,6 +109,7 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
     setSubagentTouched(false)
     setThinkingEnabled(agent?.thinking_enabled ?? false)
     setReasoningEffort(agent?.reasoning_effort || 'medium')
+    setMcpUserId(agent?.mcp_user_id ?? null)
     // 把 agent.mcp_servers 拆成「显式选择」与「显式关闭」两组服务名。
     // 兼容数组里存对象或字符串；内置默认勾选，只有显式 enabled===false 才取消，
     // 因此关闭标记需要单独保留，留到服务列表加载后做合并。
@@ -149,6 +152,15 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
       })
       .catch(() => setMcpServices([]))
       .finally(() => { if (!cancelled) setMcpLoading(false) })
+    return () => { cancelled = true }
+  }, [])
+
+  // MCP 用户列表：用于「绑定 MCP 用户（cdp 客户端）」下拉。
+  useEffect(() => {
+    let cancelled = false
+    listMcpUsers()
+      .then((data) => { if (!cancelled) setMcpUsers(Array.isArray(data) ? data : []) })
+      .catch(() => { if (!cancelled) setMcpUsers([]) })
     return () => { cancelled = true }
   }, [])
 
@@ -288,6 +300,7 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
       thinking_enabled: thinkingEnabled,
       reasoning_effort: thinkingEnabled ? reasoningEffort : '',
       mcp_servers: mcpPayload,
+      mcp_user_id: mcpUserId,
     } as unknown as CreateAgentPayload
 
     // subagent 显式被操作过才发送，避免每次保存都把 null 误解为“跟随主”
@@ -532,6 +545,18 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
       label: 'MCP',
       children: (
         <>
+          <Form.Item
+            label="绑定 MCP 用户（cdp 客户端）"
+            extra="绑定后：该用户浏览器扩展的网页对话面板可选到本 Agent；Agent 运行 cdp-bridge 工具时固定用该用户 token，操作打开面板的那个浏览器会话。"
+          >
+            <Select
+              allowClear
+              value={mcpUserId ?? undefined}
+              placeholder="不绑定（默认）"
+              onChange={(v) => setMcpUserId(v ?? null)}
+              options={mcpUsers.map((u) => ({ value: u.id, label: `${u.name}${u.chat_enabled ? '' : '（未开启对话）'}` }))}
+            />
+          </Form.Item>
           <Alert
             type="info"
             showIcon

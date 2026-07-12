@@ -595,7 +595,7 @@ class CopilotProvider(CustomProvider):
         base.update(self._copilot_api_headers())
         return base
 
-    def _chat_url(self) -> str:
+    def _chat_url(self, kwargs: dict | None = None) -> str:
         api_base = self._get_api_base()
         return f"{api_base}/chat/completions"
 
@@ -739,27 +739,35 @@ class CopilotProvider(CustomProvider):
             provider_cfg = await config.CONFIG_STORE.read_provider_async("copilot")
             if not provider_cfg:
                 provider_cfg = default_copilot_config()
-            accounts = provider_cfg.setdefault("accounts", [])
-            # 更新第一个账号（或创建）
-            if accounts:
-                accounts[0]["password"] = github_token
-                accounts[0]["github_token"] = github_token
-                if user_info:
-                    accounts[0]["username"] = user_info.get("login", accounts[0].get("username", ""))
-            else:
-                accounts.append({
-                    "username": user_info.get("login", "copilot-user") if user_info else "copilot-user",
-                    "password": github_token,
-                    "github_token": github_token,
-                    "switch": True,
-                })
-            await config.CONFIG_STORE.write_provider_async("copilot", provider_cfg)
-            await config.Config.reload_async()
+            accounts = provider_cfg.get("accounts") or []
+            # 目标账号：优先按 self.username 精确匹配；否则 OAuth 带来的 login；再兜底首账号。
+            login = (user_info or {}).get("login") if user_info else None
+            target_username = self.username or login or (accounts[0].get("username") if accounts else "copilot-user")
+            existing = next((a for a in accounts if a.get("username") == target_username), None)
+            if existing is None and self.username:
+                existing = next((a for a in accounts if a.get("username") == self.username), None)
+            merged = dict(existing) if existing else {"switch": True}
+            merged["username"] = login or merged.get("username") or target_username
+            merged["password"] = github_token
+            merged["github_token"] = github_token
+            # 单账号窄写 + 广播（多账号渠道不会误写其它账号）。
+            await config.CONFIG_STORE.upsert_provider_account_async("copilot", merged)
+            try:
+                import runtime_sync
+                await runtime_sync.publish(
+                    runtime_sync.EVENT_ACCOUNT,
+                    f"copilot:{merged['username']}",
+                    extra={"provider": "copilot", "username": merged["username"]},
+                )
+            except Exception:
+                pass
 
-            # 热更新运行池中的所有实例
+            # 热更新运行池中匹配的实例（按 username 精确命中）。
             pool = ModelClientPool.get_provider_pool("copilot")
             if pool:
                 for client in pool.clients:
+                    if client.username not in (merged["username"], self.username):
+                        continue
                     client.provider.github_token = github_token
                     client.auth_ok = True
                     client.auth_error = ""

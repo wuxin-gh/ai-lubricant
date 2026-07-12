@@ -8,6 +8,7 @@ import traceback
 import uuid
 from collections import defaultdict
 from contextlib import suppress
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import HTTPException
@@ -268,11 +269,8 @@ class RedisRateTracker:
 
 
 class RateLimiter:
-    """API Key request, token, and concurrency limiter."""
+    """API Key request, token, and concurrency limiter（触线即拒绝 + 固定窗口计数）。"""
 
-    _request_events: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    _token_events: dict[str, dict[str, list[tuple[float, int]]]] = defaultdict(lambda: defaultdict(list))
-    _in_flight: dict[str, int] = defaultdict(int)
     _lock = asyncio.Lock()
     REQUEST_WINDOWS = {
         "requests_per_minute": ("rpm", 60),
@@ -304,70 +302,61 @@ class RateLimiter:
             "concurrent_requests": int(rate_config.get("concurrent_requests", rate_config.get("concurrent", 0)) or 0),
         }
 
-    @staticmethod
-    def _prune(values: list[float], now: float, window_seconds: int) -> list[float]:
-        return [t for t in values if now - t < window_seconds]
-
-    @staticmethod
-    def _prune_tokens(values: list[tuple[float, int]], now: float, window_seconds: int) -> list[tuple[float, int]]:
-        return [(t, n) for t, n in values if now - t < window_seconds]
+    # 触线即拒绝语义（与账号侧"触线即冻结"同构，只是 API Key 越线直接 429 而非冻结账号）：
+    # 入口只判内存 blocked_until 布尔（pubsub 同步）；计数走 Redis 固定窗口，越线设 blocked + 广播。
+    # 并发保留 Redis 原子占用。token 瞬时超发可接受。
+    _blocked_until: dict[str, dict[str, float]] = defaultdict(dict)  # subject -> {field: 到期时间戳}
 
     @classmethod
-    async def check(cls, api_key: str) -> bool:
-        """Check API Key limits without recording a new request."""
-        limits = await cls._limits(api_key)
-        subject = cls._subject(api_key)
+    def _window_ttl(cls, window_seconds: int, now: float) -> int:
+        """把滑窗秒数映射成固定窗口 TTL：日/周对齐到自然边界，其余用原秒数。"""
+        if window_seconds >= 7 * 86400:
+            dt = datetime.fromtimestamp(now)
+            days_ahead = 7 - dt.weekday()
+            nxt = (dt + timedelta(days=days_ahead)).replace(hour=0, minute=0, second=0, microsecond=0)
+            return max(1, int((nxt - dt).total_seconds()))
+        if window_seconds >= 86400:
+            dt = datetime.fromtimestamp(now)
+            nxt = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            return max(1, int((nxt - dt).total_seconds()))
+        return window_seconds
 
-        for field, (_, window) in cls.REQUEST_WINDOWS.items():
-            limit = limits[field]
-            if limit <= 0:
-                continue
-            used = await RedisLimitBackend.count_events(f"api-key:{subject}:{field}", window)
-            if used is not None and used >= limit:
-                return False
-        for field, (_, window) in cls.TOKEN_WINDOWS.items():
-            limit = limits[field]
-            if limit <= 0:
-                continue
-            used = await RedisLimitBackend.sum_events(f"api-key:{subject}:{field}", window)
-            if used is not None and used >= limit:
-                return False
-        concurrent_limit = limits["concurrent_requests"]
-        if concurrent_limit > 0:
-            used = await RedisLimitBackend.concurrency_used(f"api-key:{subject}")
-            if used is not None and used >= concurrent_limit:
-                return False
+    @classmethod
+    def _is_blocked(cls, subject: str, now: float) -> bool:
+        blocks = cls._blocked_until.get(subject)
+        if not blocks:
+            return False
+        for field in list(blocks.keys()):
+            if blocks[field] <= now:
+                del blocks[field]
+        return bool(blocks)
 
-        async with cls._lock:
-            now = time.time()
-            for field, (_, window) in cls.REQUEST_WINDOWS.items():
-                limit = limits[field]
-                if limit <= 0:
-                    continue
-                values = cls._prune(cls._request_events[subject][field], now, window)
-                cls._request_events[subject][field] = values
-                if len(values) >= limit:
-                    return False
-            for field, (_, window) in cls.TOKEN_WINDOWS.items():
-                limit = limits[field]
-                if limit <= 0:
-                    continue
-                values = cls._prune_tokens(cls._token_events[subject][field], now, window)
-                cls._token_events[subject][field] = values
-                if sum(n for _, n in values) >= limit:
-                    return False
-            if concurrent_limit > 0 and cls._in_flight[subject] >= concurrent_limit:
-                return False
-            return True
+    @classmethod
+    def _set_blocked(cls, subject: str, field: str, ttl: int, now: float) -> None:
+        cls._blocked_until[subject][field] = now + ttl
+        try:
+            import runtime_sync
+            asyncio.create_task(runtime_sync.publish(
+                runtime_sync.EVENT_APIKEY, subject,
+                extra={"blocked_field": field, "until": now + ttl},
+            ))
+        except Exception:
+            pass
+
+    @classmethod
+    def apply_block_event(cls, subject: str, field: str, until: float) -> None:
+        """pubsub apikey-block 事件落到本实例内存。"""
+        cls._blocked_until[subject][field] = until
 
     @classmethod
     async def acquire(cls, api_key: str) -> dict:
-        """Reserve request and concurrency capacity for an API Key."""
-        if not await cls.check(api_key):
+        """预占：入口只判内存 blocked 布尔 + 并发原子占用；请求计数固定窗口累加，越线设 blocked。"""
+        subject = cls._subject(api_key)
+        now = time.time()
+        if cls._is_blocked(subject, now):
             raise HTTPException(status_code=429, detail="API Key rate limit exceeded")
 
         limits = await cls._limits(api_key)
-        subject = cls._subject(api_key)
         lease = {"subject": subject, "lease_id": f"api-key-lease:{uuid.uuid4().hex}", "concurrency_acquired": False}
         concurrent_limit = limits["concurrent_requests"]
         if concurrent_limit > 0:
@@ -376,34 +365,18 @@ class RateLimiter:
                 raise HTTPException(status_code=429, detail="API Key concurrent limit exceeded")
             lease["concurrency_acquired"] = acquired is True
 
-        try:
-            now = time.time()
-            for field, (_, window) in cls.REQUEST_WINDOWS.items():
-                limit = limits[field]
-                if limit <= 0:
-                    continue
-                recorded = await RedisLimitBackend.try_record_event(f"api-key:{subject}:{field}", window, limit)
-                if recorded is False:
-                    raise HTTPException(status_code=429, detail=f"API Key {field} exceeded")
-            async with cls._lock:
-                redis_available = RedisLimitBackend.redis() is not None
-                for field, (_, window) in cls.REQUEST_WINDOWS.items():
-                    limit = limits[field]
-                    if limit <= 0:
-                        continue
-                    values = cls._prune(cls._request_events[subject][field], now, window)
-                    if not redis_available and len(values) >= limit:
-                        raise HTTPException(status_code=429, detail=f"API Key {field} exceeded")
-                    values.append(now)
-                    cls._request_events[subject][field] = values
-                if concurrent_limit > 0:
-                    if not lease["concurrency_acquired"] and cls._in_flight[subject] >= concurrent_limit:
-                        raise HTTPException(status_code=429, detail="API Key concurrent limit exceeded")
-                    cls._in_flight[subject] += 1
-            return lease
-        except Exception:
-            await cls.release(lease)
-            raise
+        # 请求数固定窗口累加（发送即计），越线设 blocked（本次仍放行，接受瞬时超发）
+        for field, (_, window) in cls.REQUEST_WINDOWS.items():
+            limit = limits[field]
+            if limit <= 0:
+                continue
+            ttl = cls._window_ttl(window, now)
+            result = await RedisLimitBackend.incr_window(f"api-key:{subject}:{field}", ttl)
+            if result is not None:
+                count, real_ttl = result
+                if count >= limit:
+                    cls._set_blocked(subject, field, real_ttl, now)
+        return lease
 
     @classmethod
     async def release(cls, lease: dict | None) -> None:
@@ -412,9 +385,6 @@ class RateLimiter:
         subject = lease.get("subject")
         if lease.get("concurrency_acquired"):
             await RedisLimitBackend.release_concurrency(f"api-key:{subject}", lease.get("lease_id", ""))
-        async with cls._lock:
-            if subject and cls._in_flight.get(subject, 0) > 0:
-                cls._in_flight[subject] -= 1
 
     @classmethod
     async def record_usage(cls, api_key: str, total_tokens: int = 0) -> None:
@@ -425,38 +395,33 @@ class RateLimiter:
         subject = cls._subject(api_key)
         now = time.time()
         for field, (_, window) in cls.TOKEN_WINDOWS.items():
-            if limits[field] > 0:
-                await RedisLimitBackend.record_event(f"api-key:{subject}:{field}", window, tokens)
-        async with cls._lock:
-            for field, (_, window) in cls.TOKEN_WINDOWS.items():
-                if limits[field] <= 0:
-                    continue
-                values = cls._prune_tokens(cls._token_events[subject][field], now, window)
-                values.append((now, tokens))
-                cls._token_events[subject][field] = values
+            limit = limits[field]
+            if limit <= 0:
+                continue
+            ttl = cls._window_ttl(window, now)
+            result = await RedisLimitBackend.incrby_window(f"api-key:{subject}:{field}", tokens, ttl)
+            if result is not None:
+                used, real_ttl = result
+                if used >= limit:
+                    cls._set_blocked(subject, field, real_ttl, now)
 
     @classmethod
     async def get_usage(cls, api_key: str) -> dict:
-        """Return current API Key usage without recording a request."""
+        """Return current API Key usage without recording a request（展示用，读固定窗口）。"""
         limits = await cls._limits(api_key)
         subject = cls._subject(api_key)
-        now = time.time()
         result = {}
-        for field, (prefix, window) in cls.REQUEST_WINDOWS.items():
-            used = await RedisLimitBackend.count_events(f"api-key:{subject}:{field}", window)
-            if used is None:
-                used = len(cls._prune(cls._request_events[subject].get(field, []), now, window))
+        for field, (prefix, _window) in cls.REQUEST_WINDOWS.items():
+            used, _ttl = await RedisLimitBackend.get_window(f"api-key:{subject}:{field}")
             result[f"{prefix}_limit"] = limits[field]
             result[f"{prefix}_used"] = used
-        for field, (prefix, window) in cls.TOKEN_WINDOWS.items():
-            used = await RedisLimitBackend.sum_events(f"api-key:{subject}:{field}", window)
-            if used is None:
-                used = sum(n for _, n in cls._prune_tokens(cls._token_events[subject].get(field, []), now, window))
+        for field, (prefix, _window) in cls.TOKEN_WINDOWS.items():
+            used, _ttl = await RedisLimitBackend.get_window(f"api-key:{subject}:{field}")
             result[f"{prefix}_limit"] = limits[field]
             result[f"{prefix}_used"] = used
         concurrent_used = await RedisLimitBackend.concurrency_used(f"api-key:{subject}")
         if concurrent_used is None:
-            concurrent_used = cls._in_flight.get(subject, 0)
+            concurrent_used = 0
         result["concurrent_limit"] = limits["concurrent_requests"]
         result["concurrent_used"] = concurrent_used
         return result
@@ -465,9 +430,10 @@ class RateLimiter:
 class AccountClient:
     """单个账号客户端"""
 
-    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0, balance: float | None = None, balance_threshold: float = 0, is_frozen: bool = False, disabled: bool = False, disable_reason: str = ""):
+    def __init__(self, provider: BaseProvider, rpm_limit: int, priority: int = 0, weight: int = 0, tpm_limit: int = 0, concurrent_limit: int = 0, balance: float | None = None, balance_threshold: float = 0, is_frozen: bool = False, disabled: bool = False, disable_reason: str = "", rpd_limit: int = 0):
         self.provider = provider
         self.rpm_limit = rpm_limit
+        self.rpd_limit = rpd_limit  # 每账号每日请求上限（触线即冻结到当天结束）
         self.tpm_limit = tpm_limit
         self.concurrent_limit = concurrent_limit
         self._in_flight = 0
@@ -518,7 +484,7 @@ class AccountClient:
             decision = await self.provider.check_limits(
                 model_id,
                 messages,
-                context={"account_client": self},
+                context=self._limit_context(),
             )
             return decision.allowed
 
@@ -528,9 +494,17 @@ class AccountClient:
             lease = await self.provider.reserve_limits(
                 model_id,
                 messages,
-                context={"account_client": self},
+                context=self._limit_context(),
             )
             return lease is not None
+
+    def _limit_context(self) -> dict:
+        """构造下传给 LimitManager 的 context；is_test 时透传标记，
+        使 account_available_locked 跳过 disabled/cooldown 等硬状态。"""
+        ctx = {"account_client": self}
+        if getattr(self, "_is_test", False):
+            ctx["is_test"] = True
+        return ctx
 
     async def release(self):
         """释放账号并发占用"""
@@ -689,10 +663,12 @@ class ProviderPool:
             tpm_limit = 0
             concurrent_limit = 0
             rpm_limit = 0
+            rpd_limit = 0
         else:
             tpm_limit = int(policy.get("account_tpm", rate_limit.get("tpm_per_account", 0)) or 0)
             concurrent_limit = int(policy.get("account_concurrent", rate_limit.get("concurrent_per_account", 0)) or 0)
             rpm_limit = int(policy.get("account_rpm", rpm_limit) or 0)
+            rpd_limit = int(policy.get("account_rpd", rate_limit.get("rpd_per_account", 0)) or 0)
         for acc in accounts:
             # 账号禁用（switch=False）只软跳过发送消息路由；账号依旧加载，保证可测试/拉模型列表/认证。
             is_disabled = acc.get("switch") is False
@@ -719,6 +695,7 @@ class ProviderPool:
                 account_rpm_limit,
                 tpm_limit=int(acc.get("tpm_limit", acc.get("tpm_per_account", tpm_limit)) or 0),
                 concurrent_limit=int(acc.get("concurrent_limit", acc.get("concurrent_per_account", concurrent_limit)) or 0),
+                rpd_limit=int(acc.get("rpd_limit", acc.get("rpd_per_account", rpd_limit)) or 0),
                 balance=float(acc.get("balance") or 0) if acc.get("balance") is not None else None,
                 balance_threshold=float(acc.get("balance_threshold") or 0),
                 is_frozen=bool(acc.get("is_frozen") or False),
@@ -869,27 +846,50 @@ class ProviderPool:
         if scope == "channel_model":
             # 渠道-模型固定时长：冻结本渠道所有账号的该模型（不冻结账号本身）
             for client in self.clients:
-                asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(
-                    self.provider_name, client.username, model_id, seconds, freeze_reason))
+                self._freeze_account_model(client.username, model_id, seconds, freeze_reason)
             logger.warning(f"[{self.provider_name}] 渠道所有账号模型 {model_id} 已冻结 {seconds} 秒，原因: {freeze_reason}")
         elif scope == "channel":
             # 渠道固定时长：冻结本渠道所有账号
             for client in self.clients:
-                client.set_cooldown(seconds, freeze_reason)
-                asyncio.create_task(RedisLimitBackend.set_account_cooldown(
-                    self.provider_name, client.username, seconds, freeze_reason))
+                self._freeze_account(client, seconds, freeze_reason)
             logger.warning(f"[{self.provider_name}] 渠道所有账号已冻结 {seconds} 秒，原因: {freeze_reason}")
         elif scope == "account_model":
-            asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(self.provider_name, username, model_id, seconds, freeze_reason))
+            self._freeze_account_model(username, model_id, seconds, freeze_reason)
             logger.warning(f"[{self.provider_name}] 账号 {username} 模型 {model_id} 已冻结 {seconds} 秒，原因: {freeze_reason}")
         else:
-            asyncio.create_task(RedisLimitBackend.set_account_cooldown(self.provider_name, username, seconds, freeze_reason))
             for client in self.clients:
                 if client.username == username:
-                    client.set_cooldown(seconds, freeze_reason)
+                    self._freeze_account(client, seconds, freeze_reason)
                     break
             logger.warning(f"[{self.provider_name}] 账号 {username} 已冻结 {seconds} 秒，原因: {freeze_reason}")
         return "freeze"
+
+    def _freeze_account(self, client, seconds: int, reason: str) -> None:
+        """冻结单账号：内存 cooldown + Redis + pubsub 广播。"""
+        client.set_cooldown(seconds, reason)
+        asyncio.create_task(RedisLimitBackend.set_account_cooldown(
+            self.provider_name, client.username, seconds, reason))
+        self._broadcast_cooldown(client.username, model_id=None, seconds=seconds, reason=reason)
+
+    def _freeze_account_model(self, username: str, model_id: str, seconds: int, reason: str) -> None:
+        """冻结账号+模型：内存镜像 + Redis + pubsub 广播。"""
+        until = time.time() + seconds
+        ModelClientPool.set_account_model_cooldown_mirror(self.provider_name, username, model_id, until)
+        asyncio.create_task(RedisLimitBackend.set_account_model_cooldown(
+            self.provider_name, username, model_id, seconds, reason))
+        self._broadcast_cooldown(username, model_id=model_id, seconds=seconds, reason=reason)
+
+    def _broadcast_cooldown(self, username: str, model_id: str | None, seconds: int, reason: str) -> None:
+        try:
+            import runtime_sync
+            asyncio.create_task(runtime_sync.publish(
+                runtime_sync.EVENT_COOLDOWN,
+                f"{self.provider_name}:{username}",
+                extra={"provider": self.provider_name, "username": username,
+                       "model_id": model_id, "until": time.time() + seconds, "reason": reason},
+            ))
+        except Exception:
+            pass
 
     def handle_response_error(self, username: str | None, status_code: int, reason: str = "") -> str:
         """请求异常的统一入口，按 freeze_policy 冻结该账号；未命中时按全局配置兜底。
@@ -1008,9 +1008,12 @@ class ModelClientPool:
 
     _provider_pools: dict[str, ProviderPool] = {}
     _models: list[dict] = []
-    _model_routes: dict[str, list[dict]] = {}  # model_id -> [{provider, upstream_model_id}]
-    _model_providers: dict[str, list[str]] = {}  # model_id -> providers (兼容旧路径)
-    _model_upstream_map: dict[tuple[str, str], str] = {}  # 兼容旧路径，route_info 中的 upstream_model_id 是新路径真相源
+    # 模型路由已下沉为各渠道 Channel.models 属性（内存真相源，请求分发时扫描）；
+    # 全局 _model_routes/_model_providers/_model_upstream_map 已删除。
+    _models_dirty: bool = False  # /v1/models 缓存脏标记：模型/元数据/分组变更时置脏，GET 时惰性重建
+    # 模型级冷却内存镜像：(provider, username, model) -> 到期时间戳。Redis 为跨重启真相源，
+    # 这里做本地镜像，使选账号热路径与预占层读内存而非每请求打 Redis。写点同步 + 启动回灌 + pubsub。
+    _account_model_cooldowns: dict[tuple[str, str, str], float] = {}
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
     _model_token_usages: dict[str, list[tuple[float, int]]] = defaultdict(list)
     _channel_scores: dict[str, dict] = {}
@@ -1119,14 +1122,13 @@ class ModelClientPool:
             pool.add_accounts(accounts, rpm, provider_extra)
 
     @classmethod
-    def register_model(cls, model_id: str, providers: list[str]):
-        """注册模型"""
-        cls._model_providers[model_id] = providers
-
-    @classmethod
     def resolve_upstream_id(cls, provider_name: str, model_id: str) -> str:
         """根据 (provider, model_id) 查上游真实 id；找不到返回 model_id 本身。"""
-        return cls._model_upstream_map.get((provider_name, model_id), model_id)
+        pool = cls._provider_pools.get(provider_name)
+        channel = getattr(pool, "channel", None) if pool else None
+        if channel is not None:
+            return channel.resolve_upstream_id(model_id)
+        return model_id
 
     @staticmethod
     def _provider_model_mapping(model: dict) -> tuple[str, str]:
@@ -1349,20 +1351,22 @@ class ModelClientPool:
             default_max = 0
         groups_by_id: dict = {}
         for name, group in (enabled_groups or {}).items():
-            best_record = None
+            metadata_model = str(group.get("metadata_model") or "").strip()
+            best_record = by_id.get(metadata_model) if metadata_model else None
             best_max = None
             members = [m for m in group.get("models", []) if isinstance(m, str) and m]
-            for member in members:
-                record = by_id.get(member)
-                if not record:
-                    continue
-                try:
-                    eff = int(record.get("max_tokens") or default_max or 0)
-                except (TypeError, ValueError):
-                    eff = default_max
-                if best_record is None or eff < best_max:
-                    best_record = record
-                    best_max = eff
+            if best_record is None:
+                for member in members:
+                    record = by_id.get(member)
+                    if not record:
+                        continue
+                    try:
+                        eff = int(record.get("max_tokens") or default_max or 0)
+                    except (TypeError, ValueError):
+                        eff = default_max
+                    if best_record is None or eff < best_max:
+                        best_record = record
+                        best_max = eff
             if best_record is not None:
                 groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
             # 别名继承同组 same best_record
@@ -1420,7 +1424,7 @@ class ModelClientPool:
         groups_by_id = cls._groups_index_from_loaded_data(by_id, default, enabled_groups)
 
         emitted_ids = set()
-        for model_id in cls._model_routes:
+        for model_id in cls.all_model_ids():
             if model_id not in by_id:
                 continue
             item = {
@@ -1439,7 +1443,7 @@ class ModelClientPool:
         for display_id, group in group_index.items():
             if display_id in custom_emitted:
                 continue
-            members = [m for m in group.get("models", []) if isinstance(m, str) and m and m in by_id and cls._model_routes.get(m)]
+            members = [m for m in group.get("models", []) if isinstance(m, str) and m and m in by_id and cls.has_model_route(m)]
             if not members:
                 continue
             custom_emitted.add(display_id)
@@ -1460,13 +1464,27 @@ class ModelClientPool:
                 item["remark"] = remark
                 item["name"] = remark
             cls._apply_metadata_from_indices(item, by_id, groups_by_id, default)
-            cls._apply_group_member_min_tokens_from_indices(item, members, by_id, groups_by_id, default)
+            # 仅当未显式指定「模型元数据」来源时，才按成员逐字段取最小值；
+            # 显式指定时直接采用该模型的原值，不做最小值折算。
+            if not str(group.get("metadata_model") or "").strip():
+                cls._apply_group_member_min_tokens_from_indices(item, members, by_id, groups_by_id, default)
             model_list.append(item)
         return model_list
 
     @classmethod
     async def rebuild_model_response_cache(cls) -> None:
         cls._models = await cls._build_models_from_routes()
+        cls._models_dirty = False
+
+    @classmethod
+    def _mark_models_dirty(cls) -> None:
+        """标记 /v1/models 缓存需重建；下次读取时惰性重建，避免写路径同步重建全站。"""
+        cls._models_dirty = True
+
+    @classmethod
+    async def _ensure_models_fresh(cls) -> None:
+        if cls._models_dirty:
+            await cls.rebuild_model_response_cache()
 
     @classmethod
     async def _ensure_header_templates_loaded(cls) -> None:
@@ -1500,7 +1518,8 @@ class ModelClientPool:
 
     @classmethod
     async def get_models_response(cls) -> dict:
-        """获取 OpenAI 格式模型列表。列表由 refresh/rebuild 路径维护，请求时不做重建。"""
+        """获取 OpenAI 格式模型列表。脏标记置位时惰性重建，否则直接读缓存。"""
+        await cls._ensure_models_fresh()
         return {
             "object": "list",
             "data": [dict(m) for m in cls._models]
@@ -1509,6 +1528,7 @@ class ModelClientPool:
     @classmethod
     async def get_admin_models_response(cls) -> dict:
         # 管理端模型广场只展示真实模型；自定义模型（组主名/别名）不进列表。
+        await cls._ensure_models_fresh()
         return {
             "object": "list",
             "data": [m for m in cls._models if m.get("type") != "model_group"],
@@ -1518,7 +1538,8 @@ class ModelClientPool:
     async def get_admin_model_route_options(cls, enabled_groups: dict | None = None) -> list[dict]:
         """轻量管理端模型选项：只用于路由/分组配置，不重建 /v1/models 元数据缓存。"""
         options: list[dict] = []
-        for model_id in sorted(cls._model_routes):
+        route_model_ids = cls.all_model_ids()
+        for model_id in sorted(route_model_ids):
             if not model_id:
                 continue
             options.append({
@@ -1528,7 +1549,6 @@ class ModelClientPool:
             })
 
         groups = enabled_groups if enabled_groups is not None else await config.Config.get_enabled_model_groups()
-        route_model_ids = set(cls._model_routes)
         for group_name, group in sorted((groups or {}).items()):
             if not group_name or group_name in route_model_ids:
                 continue
@@ -1553,31 +1573,56 @@ class ModelClientPool:
 
     @classmethod
     def get_model_routes(cls, model_id: str) -> list[dict]:
-        return [dict(r) for r in cls._model_routes.get(model_id, [])]
+        """扫各渠道 Channel.models，聚合出该模型的路由列表（等价旧 _model_routes[model_id]）。"""
+        return [dict(row) for _prov, _pool, row in cls.iter_model_candidates(model_id)]
 
     @classmethod
     def get_runtime_routes_snapshot(cls) -> dict[str, list[dict]]:
-        return {model_id: [dict(route) for route in routes] for model_id, routes in cls._model_routes.items()}
+        snapshot: dict[str, list[dict]] = defaultdict(list)
+        for provider_name, pool in cls._provider_pools.items():
+            channel = getattr(pool, "channel", None)
+            if channel is None:
+                continue
+            for model_id, row in channel.models.items():
+                snapshot[model_id].append(dict(row))
+        return dict(snapshot)
 
     @classmethod
     def get_model_route_providers(cls, model_id: str) -> list[str]:
         providers = []
         seen = set()
-        for route in cls._model_routes.get(model_id, []):
-            provider = route.get("provider")
-            if provider and provider not in seen:
-                seen.add(provider)
-                providers.append(provider)
+        for provider_name, _pool, _row in cls.iter_model_candidates(model_id):
+            if provider_name and provider_name not in seen:
+                seen.add(provider_name)
+                providers.append(provider_name)
         return providers
 
     @classmethod
     def get_provider_routes(cls, provider_name: str) -> list[dict]:
-        routes = []
-        for model_id, model_routes in cls._model_routes.items():
-            for route in model_routes:
-                if route.get("provider") == provider_name:
-                    routes.append({"model_id": model_id, **dict(route)})
-        return routes
+        pool = cls._provider_pools.get(provider_name)
+        channel = getattr(pool, "channel", None) if pool else None
+        if channel is None:
+            return []
+        return [{"model_id": model_id, **dict(row)} for model_id, row in channel.models.items()]
+
+    @classmethod
+    def all_model_ids(cls) -> set[str]:
+        """所有渠道当前具备的公开模型名并集（替代旧 set(_model_routes)）。"""
+        ids: set[str] = set()
+        for pool in cls._provider_pools.values():
+            channel = getattr(pool, "channel", None)
+            if channel is not None:
+                ids.update(channel.models.keys())
+        return ids
+
+    @classmethod
+    def has_model_route(cls, model_id: str) -> bool:
+        """任一渠道是否具备该模型（替代旧 _model_routes.get(m) 真值门）。"""
+        for pool in cls._provider_pools.values():
+            channel = getattr(pool, "channel", None)
+            if channel is not None and model_id in channel.models:
+                return True
+        return False
 
     @classmethod
     async def fetch_provider_upstream_models(cls, provider_name: str) -> dict:
@@ -1589,9 +1634,34 @@ class ModelClientPool:
             raise HTTPException(status_code=400, detail=f"渠道 '{provider_name}' 未配置任何账号")
 
         client = await pool.get_initialized_provider()
+        if client is None:
+            # 定时 init 失败/被跳过（渠道禁用、账号 switch off、登录一次性失败）后池里可能没有
+            # 已初始化账号；拉模型列表属 Path A（bypass 渠道/账号开关），先按需兜底初始化，
+            # 避免"init 失败过一次就永远拉不到模型列表"的死锁。
+            last_init_error = ""
+            for c in pool.clients:
+                if c.disabled:
+                    continue
+                try:
+                    await asyncio.wait_for(c.provider.init_auth(False), timeout=30)
+                    if c.provider.is_init():
+                        c.auth_ok = True
+                        c.auth_checked_at = time.time()
+                        c.auth_error = ""
+                        client = c.provider
+                        break
+                except asyncio.TimeoutError:
+                    last_init_error = "初始化超时"
+                    logger.warning(f"[{provider_name}] 兜底初始化账号 {c.username} 超时")
+                except Exception as e:
+                    last_init_error = str(e)
+                    logger.warning(f"[{provider_name}] 兜底初始化账号 {c.username} 失败: {e}")
         logger.debug(f"获取 {provider_name} 上游模型列表, {client}...")
         if client is None:
-            raise HTTPException(status_code=429, detail=f"渠道 '{provider_name}' 没有可用账号（均未完成初始化）")
+            detail = f"渠道 '{provider_name}' 没有可用账号（均未完成初始化）"
+            if last_init_error:
+                detail += f"，最后错误: {last_init_error}"
+            raise HTTPException(status_code=503, detail=detail)
 
         models = await client.fetch_upstream_model_list()
         if not models:
@@ -1701,40 +1771,107 @@ class ModelClientPool:
                 )
 
         rows = await PostgresClient.list_provider_models(None)
-        routes: dict[str, list[dict]] = {}
-        by_model: dict[str, list[str]] = {}
-        upstream_map: dict[tuple[str, str], str] = {}
+        # 按渠道分组，灌入各 Channel.models（每渠道模型表 = 内存真相源）。
+        # 不再维护全局 _model_routes/_model_providers/_model_upstream_map；请求分发扫 Channel.models。
+        per_channel: dict[str, dict[str, dict]] = defaultdict(dict)
         for r in rows:
-            model_id = r["model_id"]
             provider = r["provider"]
-            upstream_model_id = r["upstream_model_id"]
-            routes.setdefault(model_id, []).append({
-                "provider": provider,
-                "upstream_model_id": upstream_model_id,
-                "max_tokens": int(r.get("max_tokens") or 0),
-                "thinking_mode": r.get("thinking_mode") or "",
-                "thinking_max_tokens": int(r.get("thinking_max_tokens") or r.get("max_thinking_tokens") or 0),
-                "max_thinking_tokens": int(r.get("max_thinking_tokens") or r.get("thinking_max_tokens") or 0),
-                "extra_config": r.get("extra_config") if isinstance(r.get("extra_config"), dict) else {},
-                "client_preset": (r.get("extra_config") or {}).get("client_preset") if isinstance(r.get("extra_config"), dict) else None,
-            })
-            if provider not in by_model.setdefault(model_id, []):
-                by_model[model_id].append(provider)
-            upstream_map.setdefault((provider, model_id), upstream_model_id)
-
-        cls._model_routes = routes
-        cls._model_providers = by_model
-        cls._model_upstream_map = upstream_map
-        # 把 (public_model_id -> upstream_model_id) 映射按渠道推送到 Channel，供渠道级模型映射 accessor 使用。
-        channel_routes: dict[str, dict[str, str]] = defaultdict(dict)
-        for (provider, model_id), upstream_model_id in upstream_map.items():
-            channel_routes[provider][model_id] = upstream_model_id
+            model_id = r["model_id"]
+            per_channel[provider][model_id] = cls._route_row_from_db(r)
         for provider_name in cls.get_provider_names():
             pool = cls._provider_pools.get(provider_name)
             channel = getattr(pool, "channel", None) if pool else None
             if channel is not None:
-                channel.register_routes(channel_routes.get(provider_name, {}))
+                channel.register_models(per_channel.get(provider_name, {}))
         await cls.rebuild_model_response_cache()
+
+    @staticmethod
+    def _route_row_from_db(r: dict) -> dict:
+        """把 provider_models 单行 DB 记录转成 Channel.models 的运行时 row。"""
+        extra = r.get("extra_config") if isinstance(r.get("extra_config"), dict) else {}
+        return {
+            "provider": r["provider"],
+            "upstream_model_id": r["upstream_model_id"],
+            "max_tokens": int(r.get("max_tokens") or 0),
+            "thinking_mode": r.get("thinking_mode") or "",
+            "thinking_max_tokens": int(r.get("thinking_max_tokens") or r.get("max_thinking_tokens") or 0),
+            "max_thinking_tokens": int(r.get("max_thinking_tokens") or r.get("thinking_max_tokens") or 0),
+            "extra_config": extra,
+            "client_preset": extra.get("client_preset"),
+        }
+
+    @classmethod
+    def reload_channel_models(cls, provider_name: str, rows: list[dict]) -> None:
+        """只重灌单个渠道的 Channel.models（保存模型列表后调用，数据来自 payload，不查库）。"""
+        pool = cls._provider_pools.get(provider_name)
+        channel = getattr(pool, "channel", None) if pool else None
+        if channel is None:
+            return
+        models: dict[str, dict] = {}
+        for r in rows:
+            model_id = r.get("model_id") or r.get("upstream_model_id")
+            if not model_id:
+                continue
+            row = dict(r)
+            row.setdefault("provider", provider_name)
+            models[model_id] = cls._route_row_from_db(row)
+        channel.register_models(models)
+        cls._mark_models_dirty()
+
+    @classmethod
+    def iter_model_candidates(cls, model_id: str):
+        """遍历所有渠道，产出能跑该 model_id 的 (provider_name, pool, row)。纯内存扫描，零查库。"""
+        for provider_name, pool in cls._provider_pools.items():
+            channel = getattr(pool, "channel", None)
+            if channel is None:
+                continue
+            row = channel.models.get(model_id)
+            if row:
+                yield provider_name, pool, row
+
+    # ── 模型级冷却内存镜像 ──
+    @classmethod
+    def set_account_model_cooldown_mirror(cls, provider: str, username: str, model: str, until: float) -> None:
+        cls._account_model_cooldowns[(provider, username, model)] = until
+
+    @classmethod
+    def clear_account_model_cooldown_mirror(cls, provider: str, username: str, model: str | None = None) -> None:
+        if model is not None:
+            cls._account_model_cooldowns.pop((provider, username, model), None)
+            return
+        # 清该账号所有模型级镜像
+        for key in [k for k in cls._account_model_cooldowns if k[0] == provider and k[1] == username]:
+            cls._account_model_cooldowns.pop(key, None)
+
+    @classmethod
+    def _is_account_model_cooling(cls, provider: str, username: str, model: str, now: float) -> bool:
+        until = cls._account_model_cooldowns.get((provider, username, model))
+        if not until:
+            return False
+        if until <= now:
+            cls._account_model_cooldowns.pop((provider, username, model), None)
+            return False
+        return True
+
+    @classmethod
+    def apply_cooldown_event(cls, provider: str, username: str, model_id: str | None, until: float, reason: str = "") -> None:
+        """pubsub cooldown 事件落到本实例内存（账号级写 _cooldown_until，模型级写镜像）。"""
+        if model_id:
+            cls.set_account_model_cooldown_mirror(provider, username, model_id, until)
+            return
+        client = cls._find_account_client(provider, username)
+        if client is not None and until > time.time():
+            client._cooldown_until = until
+            client.cooldown_reason = reason
+
+    @classmethod
+    def clear_cooldown_event(cls, provider: str, username: str) -> None:
+        """pubsub 解冻事件：清本实例内存冷却（账号级 + 该账号模型级镜像）。"""
+        client = cls._find_account_client(provider, username)
+        if client is not None:
+            client._cooldown_until = 0
+            client.cooldown_reason = ""
+        cls.clear_account_model_cooldown_mirror(provider, username)
 
     @classmethod
     async def clean_message(cls):
@@ -2679,7 +2816,7 @@ class ModelClientPool:
     async def _candidate_models(cls, model_id: str, route: dict | None = None) -> list[str]:
         if await config.Config.is_model_group(model_id):
             group_models = await config.Config.get_model_group_models(model_id)
-            return [m for m in group_models if await has_explicit_metadata(m) and cls._model_routes.get(m)]
+            return [m for m in group_models if await has_explicit_metadata(m) and cls.has_model_route(m)]
         return [model_id]
 
     @classmethod
@@ -2823,7 +2960,7 @@ class ModelClientPool:
             route_reasons = []
             for entry in entries:
                 provider = entry.get("provider")
-                matched_model_routes = [r for r in (cls._model_routes.get(model_id) or []) if r.get("provider") == provider]
+                matched_model_routes = [r for r in cls.get_model_routes(model_id) if r.get("provider") == provider]
                 if not matched_model_routes:
                     route_reasons.append(f"{provider}: 模型未配置到该 provider")
                     continue
@@ -2860,11 +2997,16 @@ class ModelClientPool:
         route: dict | None = None,
         restrict_to_entries: list[dict] | None = None,
         request_protocol: str | None = None,
+        account_whitelist: set[str] | None = None,
+        is_test: bool = False,
     ) -> tuple[list[dict], list[str], dict[str, int]]:
         """收集所有可用候选（provider, account）。
 
         Args:
             restrict_to_entries: 限制只收集这些 provider/account 的候选（用于专用线路和模型组+专用线路交互）
+            account_whitelist: 账号白名单（测试专用），非空时只收集这些账号的候选。
+            is_test: 测试模式，为真时跳过渠道 enabled / 账号 disabled / 冻结 / 冷却 / RPM / TPM 状态过滤，
+                     使冷却中 / 禁用的账号也能被选中做测试。
         """
         now = time.time()
         route_type = "route" if route else "smart"
@@ -2897,8 +3039,9 @@ class ModelClientPool:
                     account_set.add(account)
 
         for routed_model in candidate_models:
-            routes = cls._model_routes.get(routed_model) or []
-            if not routes:
+            # 扫各渠道 Channel.models 现找（内存，零查库）；替代旧全局 _model_routes 索引。
+            model_candidates = list(cls.iter_model_candidates(routed_model))
+            if not model_candidates:
                 skip_reasons["no_model_route"] += 1
                 continue
             if not await cls._model_tpm_available(routed_model):
@@ -2906,11 +3049,10 @@ class ModelClientPool:
                 skip_reasons["model_tpm_limited"] += 1
                 continue
 
-            for model_route in routes:
+            for provider_name, pool, model_route in model_candidates:
                 if not await cls._route_supports_operation(model_route, routed_model, operation):
                     skip_reasons["operation_mismatch"] += 1
                     continue
-                provider_name = model_route.get("provider")
                 upstream_model_id = model_route.get("upstream_model_id") or routed_model
 
                 # 专用线路过滤：只取线路内的 provider
@@ -2936,13 +3078,10 @@ class ModelClientPool:
                 if not cls._model_provider_quota_available(routed_model, provider_name):
                     skip_reasons["provider_quota_limited"] += 1
                     continue
-                pool = cls._provider_pools.get(provider_name)
-                if not pool:
-                    skip_reasons["provider_pool_missing"] += 1
-                    continue
+                # pool 已由 iter_model_candidates 给出
                 # 渠道启用开关软跳过：禁用渠道不参与发送消息，但账号仍可被测试/拉模型列表。
                 channel = getattr(pool, "channel", None)
-                if channel is not None and not channel.enabled:
+                if not is_test and channel is not None and not channel.enabled:
                     skip_reasons["provider_disabled"] += 1
                     continue
 
@@ -2970,28 +3109,30 @@ class ModelClientPool:
                     if route_allowed_accounts is not None and account_client.username not in route_allowed_accounts:
                         skip_reasons["entry_account_missing"] += 1
                         continue
+                    # 测试账号白名单：非空时只允许指定账号（测试专用）
+                    if account_whitelist and account_client.username not in account_whitelist:
+                        skip_reasons["account_whitelist_missing"] += 1
+                        continue
                     if (provider_name, account_client.username) in exclude_accounts:
                         skip_reasons["excluded_account"] += 1
                         continue
-                    # 选择阶段过滤：禁用 + 冻结 + 冷却 + RPM + TPM（不含并发，并发在 reserve 时检查）
-                    if account_client.disabled:
-                        skip_reasons["account_disabled"] += 1
-                        continue
-                    if account_client.is_frozen:
-                        skip_reasons["account_frozen"] += 1
-                        continue
-                    if now < account_client._cooldown_until:
-                        skip_reasons["account_cooldown"] += 1
-                        continue
-                    if account_client.rpm_limit > 0:
-                        recent = len([t for t in account_client._requests if now - t < 60])
-                        if recent >= account_client.rpm_limit:
-                            skip_reasons["account_rpm_limited"] += 1
+                    # 选择阶段只看内存布尔：禁用 + 冻结 + 冷却。rpm/tpm 改"触线即冻结"——
+                    # 计数在请求收尾写 Redis 并判触线，越线则给账号打 cooldown，冻结即被此处过滤。
+                    # 选账号阶段不再逐账号读 rpm/tpm 计数（零 Redis 查询）；并发在 reserve 阶段原子占用。
+                    # is_test 时全部跳过：冷却中 / 禁用账号也能被测试选中。
+                    if not is_test:
+                        if account_client.disabled:
+                            skip_reasons["account_disabled"] += 1
                             continue
-                    if account_client.tpm_limit > 0:
-                        used = sum(n for t, n in account_client._token_usages if now - t < 60)
-                        if used >= account_client.tpm_limit:
-                            skip_reasons["account_tpm_limited"] += 1
+                        if account_client.is_frozen:
+                            skip_reasons["account_frozen"] += 1
+                            continue
+                        if now < account_client._cooldown_until:
+                            skip_reasons["account_cooldown"] += 1
+                            continue
+                        # 模型级冷却（内存镜像）：该账号该模型是否在冷却
+                        if cls._is_account_model_cooling(provider_name, account_client.username, routed_model, now):
+                            skip_reasons["account_model_cooldown"] += 1
                             continue
 
                     for endpoint_config in channel_protocol_candidates:
@@ -3194,19 +3335,28 @@ class ModelClientPool:
         return cls._provider_first_weighted_pick(valid)
 
     @classmethod
-    async def _try_reserve(cls, candidate: dict, messages: list[dict] | None) -> tuple[BaseProvider, str, AccountClient] | None:
-        """尝试占位，成功返回 (provider, provider_name, account_client)。"""
-        if await candidate["account_client"].reserve(candidate["routed_model"], messages):
-            now = time.time()
-            account_client = candidate["account_client"]
-            provider_name = candidate["provider_name"]
-            account_client.last_route_info = candidate["route_info"]
-            account_client._recent_picks.append(now)  # 频率惩罚：记录账号级被选中
-            cls._provider_recent_picks.setdefault(provider_name, []).append(now)  # 频率惩罚：记录渠道级被选中（打破同渠道多账号轮转粘性）
-            cls._provider_pick_history.append((now, provider_name))  # 最近轮次概率降档：记录实际成功命中的 provider 序列
-            cls._clean_provider_pick_history(now)
-            return account_client.provider, provider_name, account_client
-        return None
+    async def _try_reserve(cls, candidate: dict, messages: list[dict] | None, *, is_test: bool = False) -> tuple[BaseProvider, str, AccountClient] | None:
+        """尝试占位，成功返回 (provider, provider_name, account_client)。
+
+        ``is_test`` 通过 account_client._is_test 标记下传到 LimitManager：
+        测试请求在候选层已绕过 disabled/frozen/cooldown，reserve 阶段不再二次拦
+        这些硬状态，但并发/RPM/TPM 预占仍生效（避免把账号打爆）。
+        """
+        account_client = candidate["account_client"]
+        account_client._is_test = is_test
+        try:
+            if await account_client.reserve(candidate["routed_model"], messages):
+                now = time.time()
+                provider_name = candidate["provider_name"]
+                account_client.last_route_info = candidate["route_info"]
+                account_client._recent_picks.append(now)  # 频率惩罚：记录账号级被选中
+                cls._provider_recent_picks.setdefault(provider_name, []).append(now)  # 频率惩罚：记录渠道级被选中（打破同渠道多账号轮转粘性）
+                cls._provider_pick_history.append((now, provider_name))  # 最近轮次概率降档：记录实际成功命中的 provider 序列
+                cls._clean_provider_pick_history(now)
+                return account_client.provider, provider_name, account_client
+            return None
+        finally:
+            account_client._is_test = False
 
     # ── 主选择方法（重构后）──────────────────────
 
@@ -3221,9 +3371,19 @@ class ModelClientPool:
         operation: str | None = None,
         session_id: str | None = None,
         request_protocol: str | None = None,
+        provider_whitelist: set[str] | None = None,
+        provider_blacklist: set[str] | None = None,
+        account_whitelist: set[str] | None = None,
+        is_test: bool = False,
     ) -> tuple[BaseProvider, str, AccountClient]:
-        """获取模型的可用客户端及提供商名称"""
+        """获取模型的可用客户端及提供商名称。
+
+        渠道白/黑名单由调用方显式传入（``provider_whitelist`` / ``provider_blacklist``），
+        选账号层不再从 api_key 内部推导。``account_whitelist`` / ``is_test`` 为测试专用。
+        """
         exclude_accounts = exclude_accounts or []
+        provider_whitelist = provider_whitelist or set()
+        provider_blacklist = provider_blacklist or set()
         is_group = await config.Config.is_model_group(model_id)
 
         # 1. 选择策略已收敛到 API Key（不再挂在组/专线上）。
@@ -3238,7 +3398,8 @@ class ModelClientPool:
         group_whitelist, group_blacklist = (set(), set())
         if is_group:
             group_whitelist, group_blacklist = await config.Config.get_model_group_provider_filter(model_id)
-        key_whitelist, key_blacklist = await config.Config.get_api_key_provider_filter(api_key)
+        # 渠道白/黑名单由调用方显式传入（无内部回退推导）。
+        key_whitelist, key_blacklist = provider_whitelist, provider_blacklist
 
         # 策略方法映射
         strategy_methods = {
@@ -3263,6 +3424,7 @@ class ModelClientPool:
                     model_id, candidate_models, exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
                     route=route, restrict_to_entries=[entry], request_protocol=request_protocol,
+                    account_whitelist=account_whitelist, is_test=is_test,
                 )
                 for k, v in reasons.items():
                     merged_reasons[k] += v
@@ -3273,7 +3435,7 @@ class ModelClientPool:
                 candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
                 selected = await select_fn(candidates, messages, session_id)
                 if selected:
-                    reserved = await cls._try_reserve(selected, messages)
+                    reserved = await cls._try_reserve(selected, messages, is_test=is_test)
                     if reserved:
                         return reserved
             def _entry_label(e: dict) -> str:
@@ -3297,6 +3459,7 @@ class ModelClientPool:
                     model_id, [member_model], exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
                     request_protocol=request_protocol,
+                    account_whitelist=account_whitelist, is_test=is_test,
                 )
                 for k, v in reasons.items():
                     merged_reasons[k] += v
@@ -3306,7 +3469,7 @@ class ModelClientPool:
                 candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
                 selected = await cls._select_channel_random(candidates, messages)
                 if selected:
-                    reserved = await cls._try_reserve(selected, messages)
+                    reserved = await cls._try_reserve(selected, messages, is_test=is_test)
                     if reserved:
                         return reserved
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
@@ -3321,6 +3484,7 @@ class ModelClientPool:
                     model_id, [member_model], exclude_accounts, messages, operation,
                     group_whitelist, group_blacklist, key_whitelist, key_blacklist,
                     request_protocol=request_protocol,
+                    account_whitelist=account_whitelist, is_test=is_test,
                 )
                 all_candidates.extend(candidates)
                 tpm_limited_all.extend(tpm_limited)
@@ -3336,7 +3500,7 @@ class ModelClientPool:
             all_candidates = cls._prefer_same_upstream_model_candidates(all_candidates, strategy)
             selected = await select_fn(all_candidates, messages, session_id)
             if selected:
-                reserved = await cls._try_reserve(selected, messages)
+                reserved = await cls._try_reserve(selected, messages, is_test=is_test)
                 if reserved:
                     return reserved
             raise NoAvailableAccountError(status_code=429, detail=cls._media_unavailable_detail(model_id, operation, dict(merged_reasons)))
@@ -3346,6 +3510,7 @@ class ModelClientPool:
             model_id, candidate_models, exclude_accounts, messages, operation,
             group_whitelist, group_blacklist, key_whitelist, key_blacklist,
             request_protocol=request_protocol,
+            account_whitelist=account_whitelist, is_test=is_test,
         )
         if not candidates:
             if tpm_limited and len(tpm_limited) == len(candidate_models):
@@ -3356,10 +3521,14 @@ class ModelClientPool:
         candidates = cls._prefer_same_upstream_model_candidates(candidates, strategy)
         selected = await select_fn(candidates, messages, session_id)
         if selected:
-            reserved = await cls._try_reserve(selected, messages)
+            reserved = await cls._try_reserve(selected, messages, is_test=is_test)
             if reserved:
                 return reserved
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol)
+        return await cls._get_available_client_with_provider(
+            model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol,
+            provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist, is_test=is_test,
+        )
 
     @classmethod
     async def get_client(cls, model_id: str) -> BaseProvider | None:
@@ -3386,16 +3555,27 @@ class ModelClientPool:
         operation: str | None = None,
         session_id: str | None = None,
         request_protocol: str | None = None,
+        provider_whitelist: set[str] | None = None,
+        provider_blacklist: set[str] | None = None,
+        account_whitelist: set[str] | None = None,
+        is_test: bool = False,
     ) -> tuple[BaseProvider, str, AccountClient]:
-        """获取模型客户端并保留账号并发占用，调用方需 release"""
-        return await cls._get_available_client_with_provider(model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol)
+        """获取模型客户端并保留账号并发占用，调用方需 release。
+
+        渠道白/黑名单由调用方显式传入；``account_whitelist`` / ``is_test`` 为测试专用。
+        """
+        return await cls._get_available_client_with_provider(
+            model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol,
+            provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist, is_test=is_test,
+        )
 
     @classmethod
     async def get_model_group_available_members(cls, model_id: str) -> list[str]:
         if not await config.Config.is_model_group(model_id):
             return []
         group_models = await config.Config.get_model_group_models(model_id)
-        return [m for m in group_models if await has_explicit_metadata(m) and cls._model_routes.get(m)]
+        return [m for m in group_models if await has_explicit_metadata(m) and cls.has_model_route(m)]
 
     @classmethod
     def get_model_providers(cls, model_id: str) -> list[str]:
