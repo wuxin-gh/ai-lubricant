@@ -128,7 +128,7 @@ class JiekouProvider(BaseProvider):
 
         data = {
             "system_content": next((m.get("content", "") for m in messages if m.get("role") == "system"), "做一个乐于助人的助手"),
-            "response_format": {"type": "json_object"},
+            "response_format": {"type": "text"},
             "max_tokens": kwargs.get('max_tokens', 4096),
             "temperature": kwargs.get('temperature', 1),
             "presence_penalty": kwargs.get('presence_penalty', 0),

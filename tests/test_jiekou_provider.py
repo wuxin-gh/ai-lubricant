@@ -216,6 +216,48 @@ def test_text_delta_still_streams():
     assert _tool_calls(chunks) == []
 
 
+def test_text_response_format_and_provider_metadata_stream():
+    """新版 text response_format 与带 providerMetadata 的文本事件应兼容。"""
+    provider = _make_provider()
+    chunks = _run_stream(provider, [
+        {"type": "start"},
+        {"type": "start-step"},
+        {"type": "text-start", "id": "txt-0"},
+        {
+            "type": "text-delta",
+            "id": "txt-0",
+            "delta": "你好",
+            "providerMetadata": {"provider": {"tps": 12.0, "ttft_ms": 2382}},
+        },
+        {
+            "type": "text-delta",
+            "id": "txt-0",
+            "delta": "！",
+            "providerMetadata": {"provider": {"tps": 24.0, "ttft_ms": 2382}},
+        },
+        {"type": "text-end", "id": "txt-0"},
+        {"type": "finish-step"},
+        {"type": "finish"},
+    ])
+
+    content = "".join(c.get("content", "") for c in chunks)
+    assert content == "你好！"
+
+
+def test_stream_request_uses_text_response_format():
+    """jiekou 上游已废弃 json_object，聊天请求应声明 text 格式。"""
+    provider = _make_provider()
+    recorded_bodies = []
+
+    async def _record_body(body, *_args, **_kwargs):
+        recorded_bodies.append(body)
+
+    provider.record_router_request_body = _record_body
+    _run_stream(provider, [{"type": "finish"}])
+
+    assert recorded_bodies[0]["response_format"] == {"type": "text"}
+
+
 def test_convert_messages_tool_no_name_uses_tool_not_id():
     """role=tool 仅含 tool_call_id 时，文本用 "tool" 兜底，绝不把 call_ id 当工具名。
 
