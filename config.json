@@ -5,7 +5,7 @@
   },
   "postgres": {
     "host": "10.31.2.56",
-    "port": 15432,
+    "port": 15433,
     "user": "docmost",
     "database": "model-api",
     "password": "123456"
