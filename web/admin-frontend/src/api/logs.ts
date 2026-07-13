@@ -18,6 +18,8 @@ export interface RequestLogQuery {
   session_id?: string;
   start_time?: number;
   end_time?: number;
+  // 数据源：live=实时日志(带 body) / archive=归档日志(无 body) / all=两表合并
+  source?: "live" | "archive" | "all";
   limit?: number;
   offset?: number;
 }

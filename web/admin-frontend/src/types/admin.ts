@@ -64,6 +64,9 @@ export interface MainConfig {
   };
   data_retention?: {
     log_days?: number;
+    archive_keep_entries?: number;
+    keep_full_entries_per_provider?: number;
+    cleanup_hour?: number;
   };
   postgres?: {
     host?: string;
@@ -566,6 +569,9 @@ export interface RequestLogDetail extends RequestLog {
   response_headers: Record<string, unknown>;
   attempts: RequestLogAttempt[];
   security_events?: RequestLogSecurityEvent[];
+  // 归档态：archived=true 表示该日志已归档，仅保留元数据，7 个大字段为空 {}
+  archived?: boolean;
+  source?: "live" | "archive";
 }
 
 export interface RequestLogSecurityEvent {

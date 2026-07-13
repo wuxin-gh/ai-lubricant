@@ -193,6 +193,48 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_api_key ON request_logs(api_key)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
+            # 归档表：结构 = request_logs 去掉 7 个大 JSONB 字段（只留元数据）。
+            # 归档动作把超出「最新 N 条」的老行元数据搬到这里、再从 request_logs 删整行，
+            # 让 body 随行一起被删（TOAST 正常回收）。id 沿用原 request_logs.id，不用新序列。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS request_logs_archive (
+                    id BIGINT PRIMARY KEY,
+                    request_id TEXT,
+                    parent_log_id BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    api_key TEXT,
+                    api_key_name TEXT,
+                    provider_name TEXT,
+                    account_username TEXT,
+                    model TEXT,
+                    actual_model TEXT,
+                    upstream_returned_model TEXT,
+                    endpoint TEXT,
+                    success BOOLEAN NOT NULL DEFAULT false,
+                    status TEXT,
+                    stream BOOLEAN NOT NULL DEFAULT false,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    first_token_ms INTEGER,
+                    client_type TEXT,
+                    session_id TEXT,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    router_request_path TEXT,
+                    upstream_status TEXT,
+                    error TEXT,
+                    archived_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_created_at ON request_logs_archive(created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_provider ON request_logs_archive(provider_name)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_account ON request_logs_archive(account_username)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_api_key ON request_logs_archive(api_key)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_parent ON request_logs_archive(parent_log_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_archived_at ON request_logs_archive(archived_at DESC)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS hourly_log_stats (
                     hour TIMESTAMPTZ NOT NULL,
@@ -2051,8 +2093,28 @@ class PostgresClient:
         where_sql = " WHERE " + " AND ".join(where) if where else ""
         count_args = args.copy()
         args.extend([limit, offset])
+
+        # source: live=只查主表(实时，带 body) / archive=只查归档表(无 body) / all=两表合并
+        source = (filters.get("source") or "live").lower()
+        # 两表共有的元数据列，供 all 的 UNION ALL 对齐（归档表无 body 列，故不含 body）
+        raw_cols = (
+            "id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, "
+            "account_username, model, actual_model, upstream_returned_model, endpoint, success, status, "
+            "stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens, "
+            "total_tokens, cached_tokens, cache_creation_tokens, upstream_status, error"
+        )
+        if source == "archive":
+            source_expr = "request_logs_archive"
+        elif source == "all":
+            source_expr = (
+                f"(SELECT {raw_cols} FROM request_logs "
+                f"UNION ALL SELECT {raw_cols} FROM request_logs_archive) t"
+            )
+        else:
+            source_expr = "request_logs"
+
         async with cls.pool.acquire() as conn:
-            total = await conn.fetchval(f"SELECT count(*) FROM request_logs {where_sql}", *count_args)
+            total = await conn.fetchval(f"SELECT count(*) FROM {source_expr} {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
                 SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
@@ -2062,7 +2124,7 @@ class PostgresClient:
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                        error IS NOT NULL AND error <> '' AS has_error,
                        CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
-                FROM request_logs
+                FROM {source_expr}
                 {where_sql}
                 ORDER BY created_at DESC
                 LIMIT ${len(args)-1} OFFSET ${len(args)}
@@ -2291,34 +2353,72 @@ class PostgresClient:
 
     @classmethod
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
+        """请求日志详情。先查实时表 request_logs（带 body），查不到再查归档表 request_logs_archive。
+
+        归档态：仅保留元数据，7 个大字段返回 {}，data["archived"]=True、data["source"]="archive"，
+        供前端在 body 区提示「该日志已归档，仅保留元数据」。子请求 attempts 同理归档态无 body。
+        """
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT *, extract(epoch from created_at) AS time FROM request_logs WHERE id=$1", log_id)
+            archived = row is None
+            if archived:
+                # 回退归档表：无 7 个大字段，SELECT 元数据列，body 相关列由代码补 {}
+                row = await conn.fetchrow(
+                    "SELECT *, extract(epoch from created_at) AS time FROM request_logs_archive WHERE id=$1",
+                    log_id,
+                )
             if not row:
                 return None
             data = dict(row)
-            data["request_body"] = cls._loads_json(data.get("request_body"), {})
-            data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
-            data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
-            data["response_body"] = cls._loads_json(data.get("response_body"), {})
-            data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
-            data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})
-            data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
+            data["archived"] = archived
+            data["source"] = "archive" if archived else "live"
+            if archived:
+                # 归档行无这些列，统一补 {}，前端 body 区提示已归档
+                for _f in ("request_body", "router_request_body", "router_response_body",
+                           "response_body", "request_headers", "router_request_headers", "response_headers"):
+                    data[_f] = {}
+            else:
+                data["request_body"] = cls._loads_json(data.get("request_body"), {})
+                data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
+                data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
+                data["response_body"] = cls._loads_json(data.get("response_body"), {})
+                data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
+                data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})
+                data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
 
-            attempt_rows = await conn.fetch(
-                """
-                SELECT id, request_id, extract(epoch from created_at)::float AS time,
-                       provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
-                       duration_ms, first_token_ms, client_type, session_id, upstream_status,
-                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                       request_body, router_request_body, router_response_body, response_body, router_request_headers, router_request_path, response_headers,
-                       error IS NOT NULL AND error <> '' AS has_error,
-                       CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
-                FROM request_logs
-                WHERE parent_log_id = $1
-                ORDER BY created_at ASC, id ASC
-                """,
-                log_id,
-            )
+            if archived:
+                # 归档表子请求：无 body 列，仅元数据。body 相关字段返回 {}
+                attempt_rows = await conn.fetch(
+                    """
+                    SELECT id, request_id, extract(epoch from created_at)::float AS time,
+                           provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
+                           duration_ms, first_token_ms, client_type, session_id, upstream_status,
+                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                           router_request_path,
+                           error IS NOT NULL AND error <> '' AS has_error,
+                           CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
+                    FROM request_logs_archive
+                    WHERE parent_log_id = $1
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    log_id,
+                )
+            else:
+                attempt_rows = await conn.fetch(
+                    """
+                    SELECT id, request_id, extract(epoch from created_at)::float AS time,
+                           provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
+                           duration_ms, first_token_ms, client_type, session_id, upstream_status,
+                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                           request_body, router_request_body, router_response_body, response_body, router_request_headers, router_request_path, response_headers,
+                           error IS NOT NULL AND error <> '' AS has_error,
+                           CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
+                    FROM request_logs
+                    WHERE parent_log_id = $1
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    log_id,
+                )
 
             # 关联安全事件：通过 request_log_id 直接关联，或回退到 request_id 匹配
             security_rows = await conn.fetch(
@@ -2343,12 +2443,18 @@ class PostgresClient:
         attempts = []
         for r in attempt_rows:
             item = dict(r)
-            item["request_body"] = cls._loads_json(item.get("request_body"), {})
-            item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
-            item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
-            item["response_body"] = cls._loads_json(item.get("response_body"), {})
-            item["router_request_headers"] = cls._loads_json(item.get("router_request_headers"), {})
-            item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
+            if archived:
+                item["archived"] = True
+                for _f in ("request_body", "router_request_body", "router_response_body",
+                           "response_body", "router_request_headers", "response_headers"):
+                    item[_f] = {}
+            else:
+                item["request_body"] = cls._loads_json(item.get("request_body"), {})
+                item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
+                item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
+                item["response_body"] = cls._loads_json(item.get("response_body"), {})
+                item["router_request_headers"] = cls._loads_json(item.get("router_request_headers"), {})
+                item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
             attempts.append(item)
         data["attempts"] = attempts
         data["requested_model"] = data.get("model")
@@ -2401,10 +2507,18 @@ class PostgresClient:
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                     coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                     coalesce(sum(duration_ms), 0) AS total_duration_ms
-                FROM request_logs
-                WHERE created_at >= $1::timestamptz
-                  AND created_at < $2::timestamptz
-                  AND total_tokens > 0
+                FROM (
+                    SELECT created_at, provider_name, model, actual_model, prompt_tokens, completion_tokens,
+                           total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, success, error, status, duration_ms
+                    FROM request_logs
+                    WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+                    UNION ALL
+                    SELECT created_at, provider_name, model, actual_model, prompt_tokens, completion_tokens,
+                           total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, success, error, status, duration_ms
+                    FROM request_logs_archive
+                    WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+                ) src
+                WHERE total_tokens > 0
                 GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING
                 """,
@@ -2436,10 +2550,20 @@ class PostgresClient:
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                     coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                     coalesce(sum(duration_ms), 0) AS total_duration_ms
-                FROM request_logs
-                WHERE created_at >= $1::timestamptz
-                  AND created_at < $2::timestamptz
-                  AND total_tokens > 0
+                FROM (
+                    SELECT created_at, provider_name, account_username, api_key_name, model, actual_model,
+                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                           reasoning_tokens, success, error, status, duration_ms
+                    FROM request_logs
+                    WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+                    UNION ALL
+                    SELECT created_at, provider_name, account_username, api_key_name, model, actual_model,
+                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                           reasoning_tokens, success, error, status, duration_ms
+                    FROM request_logs_archive
+                    WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+                ) src
+                WHERE total_tokens > 0
                 GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 ON CONFLICT (hour, provider_name, account_username, api_key_name, model, actual_model) DO UPDATE SET
                     requests = EXCLUDED.requests,
@@ -2503,7 +2627,11 @@ class PostgresClient:
                 """
                 SELECT date_trunc('hour', min(created_at)) AS min_hour,
                        date_trunc('hour', max(created_at)) + interval '1 hour' AS max_hour
-                FROM request_logs
+                FROM (
+                    SELECT created_at FROM request_logs
+                    UNION ALL
+                    SELECT created_at FROM request_logs_archive
+                ) src
                 """
             )
         if not bounds or not bounds["min_hour"] or not bounds["max_hour"]:
@@ -2902,6 +3030,7 @@ class PostgresClient:
 
     @classmethod
     async def billing_usage(cls, api_key: str) -> dict:
+        # 合并实时表与归档表：归档会把老行移出 request_logs，计费累计必须含归档部分。
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
@@ -2911,8 +3040,15 @@ class PostgresClient:
                        coalesce(sum(completion_tokens),0) AS completion_tokens,
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
-                FROM request_logs
-                WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
+                FROM (
+                    SELECT total_tokens, prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens
+                    FROM request_logs
+                    WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
+                    UNION ALL
+                    SELECT total_tokens, prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens
+                    FROM request_logs_archive
+                    WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
+                ) t
                 """,
                 api_key,
             )
@@ -2943,8 +3079,17 @@ class PostgresClient:
 
     @classmethod
     async def total_successful_request_count(cls) -> int:
+        # 合并实时表与归档表，避免归档后总数回落。
         async with cls.pool.acquire() as conn:
-            value = await conn.fetchval("SELECT count(*) FROM request_logs WHERE success=true AND parent_log_id IS NULL")
+            value = await conn.fetchval(
+                """
+                SELECT count(*) FROM (
+                    SELECT id FROM request_logs        WHERE success=true AND parent_log_id IS NULL
+                    UNION ALL
+                    SELECT id FROM request_logs_archive WHERE success=true AND parent_log_id IS NULL
+                ) t
+                """
+            )
         return int(value or 0)
 
     @classmethod
@@ -2959,8 +3104,15 @@ class PostgresClient:
                        coalesce(sum(completion_tokens),0) AS completion_tokens,
                        coalesce(sum(cached_tokens),0) AS cached_tokens,
                        coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens
-                FROM request_logs
-                WHERE success=true AND parent_log_id IS NULL
+                FROM (
+                    SELECT api_key_name, api_key, total_tokens, prompt_tokens, completion_tokens,
+                           cached_tokens, cache_creation_tokens
+                    FROM request_logs        WHERE success=true AND parent_log_id IS NULL
+                    UNION ALL
+                    SELECT api_key_name, api_key, total_tokens, prompt_tokens, completion_tokens,
+                           cached_tokens, cache_creation_tokens
+                    FROM request_logs_archive WHERE success=true AND parent_log_id IS NULL
+                ) t
                 GROUP BY coalesce(api_key_name, api_key, 'anonymous')
                 ORDER BY requests DESC
                 """
@@ -2991,8 +3143,11 @@ class PostgresClient:
             rows = await conn.fetch(
                 f"""
                 SELECT model, count(*) AS count
-                FROM request_logs
-                WHERE {where}
+                FROM (
+                    SELECT model FROM request_logs         WHERE {where}
+                    UNION ALL
+                    SELECT model FROM request_logs_archive WHERE {where}
+                ) t
                 GROUP BY model
                 ORDER BY model
                 """,
@@ -4304,15 +4459,13 @@ class PostgresClient:
     # ==================== Data Cleanup ====================
     @classmethod
     async def clean_response_bodies(cls, keep_hours: int = 24):
-        """将超过 keep_hours 小时的 response_body 置为 NULL（保留元数据）"""
-        if not cls.pool:
-            return
-        async with cls.pool.acquire() as conn:
-            result = await conn.execute(
-                "UPDATE request_logs SET response_body = NULL WHERE created_at < now() - make_interval(hours => $1) AND response_body IS NOT NULL",
-                keep_hours,
-            )
-            logger.info(f"清理 response_body: {result}")
+        """已停用：改由归档动作整行 DELETE 处理 body。
+
+        旧实现用 UPDATE request_logs SET response_body = NULL 清空大字段，反而制造大量
+        TOAST 死元组、磁盘不缩（实测主表膨胀到 46GB）。现 body 随归档整行 DELETE 删除，
+        TOAST 可被 autovacuum 回收。保留此空方法仅为兼容旧调用，不再执行任何写操作。
+        """
+        return
 
     @classmethod
     async def delete_old_logs(cls, keep_days: int | None = None):
@@ -4332,18 +4485,145 @@ class PostgresClient:
             )
             logger.info(f"删除旧日志: {result}")
 
+    # 归档并发保护用的 advisory lock key（进程内固定常量，任意稳定整数即可）
+    _ARCHIVE_LOCK_KEY = 918273645
+
+    @classmethod
+    async def archive_request_logs(cls, keep_entries: int | None = None, batch_size: int = 5000) -> int:
+        """全局保留最新 keep_entries 条完整日志，超出的行「元数据搬进 request_logs_archive + 主表删整行」。
+
+        主表 DELETE 整行让 body（TOAST）随之删除、可被 autovacuum 回收，主表行数封顶，
+        不再通过 UPDATE 大字段制造 TOAST 膨胀。每批一个事务：先 INSERT 归档表 RETURNING，
+        再按 RETURNING 的 id DELETE 主表，保证「进了归档才删主表」，中途失败整批回滚。
+
+        keep_entries 默认取 Config.get_archive_keep_entries()；<=0（含默认 0）或无连接池直接跳过。
+        用 pg_try_advisory_lock 防止定时任务与手动任务并发；拿不到锁返回 0。
+        返回归档（删除）总行数。
+        """
+        if keep_entries is None:
+            from config import Config as _Config
+            keep_entries = _Config.get_archive_keep_entries()
+        if keep_entries <= 0 or not cls.pool:
+            logger.info(f"跳过日志归档：keep_entries={keep_entries}（<=0 表示未启用）")
+            return 0
+        import time as _time
+        started = _time.monotonic()
+        total_archived = 0
+        async with cls.pool.acquire() as conn:
+            locked = await conn.fetchval("SELECT pg_try_advisory_lock($1)", cls._ARCHIVE_LOCK_KEY)
+            if not locked:
+                logger.info("跳过日志归档：已有归档任务持有 advisory lock")
+                return 0
+            try:
+                logger.info(f"开始日志归档：全局保留最新 {keep_entries} 条完整日志，超出的搬入归档表并删主表整行…")
+                while True:
+                    # 每批一个事务：搬元数据进归档表 + 删主表整行（body 随之删除）
+                    result = await conn.execute(
+                        """
+                        WITH victims AS (
+                            SELECT id FROM request_logs
+                            WHERE id <= (
+                                SELECT id FROM request_logs ORDER BY id DESC OFFSET $1 LIMIT 1
+                            )
+                            ORDER BY id DESC
+                            LIMIT $2
+                        ),
+                        moved AS (
+                            INSERT INTO request_logs_archive (
+                                id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name,
+                                account_username, model, actual_model, upstream_returned_model, endpoint, success, status,
+                                stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens,
+                                total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
+                                router_request_path, upstream_status, error
+                            )
+                            SELECT id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name,
+                                account_username, model, actual_model, upstream_returned_model, endpoint, success, status,
+                                stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens,
+                                total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
+                                router_request_path, upstream_status, error
+                            FROM request_logs WHERE id IN (SELECT id FROM victims)
+                            ON CONFLICT (id) DO NOTHING
+                            RETURNING id
+                        )
+                        DELETE FROM request_logs WHERE id IN (SELECT id FROM moved)
+                        """,
+                        keep_entries,
+                        batch_size,
+                    )
+                    try:
+                        batch = int(str(result).split()[-1])
+                    except (ValueError, IndexError):
+                        batch = 0
+                    total_archived += batch
+                    if batch == 0:
+                        break
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock($1)", cls._ARCHIVE_LOCK_KEY)
+        elapsed_ms = int((_time.monotonic() - started) * 1000)
+        logger.info(f"日志归档完成：保留最新 {keep_entries} 条，归档 {total_archived} 行，耗时 {elapsed_ms}ms")
+        return total_archived
+
+    @classmethod
+    async def cleanup_archive_logs(cls, max_entries: int | None = None, keep_days: int | None = None, batch_size: int = 10000) -> int:
+        """清理归档表 request_logs_archive：按天数 + 条数上限删除最老的归档行。
+
+        keep_days 默认 Config.get_log_retention_days()（data_retention.log_days）；
+        max_entries 默认 Config.get_log_retention_max_entries()（log_retention.max_entries）。
+        两者均 >0 才生效。返回删除总行数。
+        """
+        from config import Config as _Config
+        if not cls.pool:
+            return 0
+        if keep_days is None:
+            keep_days = _Config.get_log_retention_days()
+        if max_entries is None:
+            max_entries = _Config.get_log_retention_max_entries()
+        deleted = 0
+        async with cls.pool.acquire() as conn:
+            # 1) 按天数删：archived_at 超过 keep_days 的归档行
+            if keep_days and keep_days > 0:
+                result = await conn.execute(
+                    "DELETE FROM request_logs_archive WHERE archived_at < now() - make_interval(days => $1)",
+                    keep_days,
+                )
+                try:
+                    deleted += int(str(result).split()[-1])
+                except (ValueError, IndexError):
+                    pass
+            # 2) 按条数删：超出 max_entries 的最老归档行（id ASC 为最老）
+            if max_entries and max_entries > 0:
+                result = await conn.execute(
+                    """
+                    DELETE FROM request_logs_archive
+                    WHERE id IN (
+                        SELECT id FROM request_logs_archive
+                        ORDER BY id DESC OFFSET $1
+                    )
+                    """,
+                    max_entries,
+                )
+                try:
+                    deleted += int(str(result).split()[-1])
+                except (ValueError, IndexError):
+                    pass
+        if deleted:
+            logger.info(f"清理归档表：删除 {deleted} 行（保留最多 {max_entries} 条 / {keep_days} 天）")
+        return deleted
+
     @classmethod
     async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int | None = None):
-        """组合清理：置空旧 response_body + 删除旧无错记录 + 清理旧 hourly_log_stats
+        """组合清理：归档主表超额行 + 清理归档表 + 清理旧 hourly_log_stats。
 
         keep_days 默认为 Config.get_log_retention_days()（data_retention.log_days，默认 30）。
+        返回本次归档（从主表移出）的行数，供调用方记录/通知。
         """
         from config import Config as _Config
         if keep_days is None:
             keep_days = _Config.get_log_retention_days()
-        await cls.clean_response_bodies(keep_hours)
-        await cls.delete_old_logs(keep_days)
+        archived = await cls.archive_request_logs()
+        await cls.cleanup_archive_logs(keep_days=keep_days)
         await cls._clean_old_hourly_stats(keep_days)
+        return archived
 
     @classmethod
     async def _clean_old_hourly_stats(cls, keep_days: int):

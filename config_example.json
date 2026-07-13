@@ -19,7 +19,11 @@
     "port": 8001
   },
   "data_retention": {
-    "keep_log_days": 7,
-    "log_days": 30
+    "log_days": 30,
+    "archive_keep_entries": 1000,
+    "cleanup_hour": 2
+  },
+  "log_retention": {
+    "max_entries": 10000
   }
 }

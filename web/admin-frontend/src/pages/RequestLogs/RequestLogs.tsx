@@ -1178,6 +1178,15 @@ function DetailModal({
       )}
       {detail && (
         <>
+          {detail.archived && (
+            <Alert
+              type="warning"
+              showIcon
+              title="该日志已归档，仅保留元数据"
+              description="归档日志不再保留请求/响应体与请求头等大字段内容，下方 body 相关面板为空。"
+              style={{ marginBottom: 16 }}
+            />
+          )}
           <Descriptions
             bordered
             column={3}
@@ -1215,6 +1224,8 @@ export function RequestLogs() {
   const [sessionIdFilter, setSessionIdFilter] = useState<string>('')
   const [apiKeyFilter, setApiKeyFilter] = useState<string>('')
   const [statusFilter, setStatusFilter] = useState<string>('')
+  // 数据源：live=实时日志(带 body) / archive=归档日志(无 body) / all=全部
+  const [sourceFilter, setSourceFilter] = useState<'live' | 'archive' | 'all'>('live')
   const [appliedFilters, setAppliedFilters] = useState({
     start_time: initialNow.subtract(24, 'hour').unix(),
     end_time: initialNow.add(2, 'hour').unix(),
@@ -1224,6 +1235,7 @@ export function RequestLogs() {
     session_id: '',
     api_key_name: '',
     status: '',
+    source: 'live' as 'live' | 'archive' | 'all',
   })
 
   const [providers, setProviders] = useState<ProviderSummary[]>([])
@@ -1304,6 +1316,8 @@ export function RequestLogs() {
       if (appliedFilters.session_id) query.session_id = appliedFilters.session_id
       if (appliedFilters.api_key_name)
         query.api_key_name = appliedFilters.api_key_name
+      if (appliedFilters.source && appliedFilters.source !== 'live')
+        query.source = appliedFilters.source
       // 状态筛选语义映射：成功/失败走布尔列 success，其余具体类型走 status 字段
       // 后端库里成功行 status='ok'、失败多为 status='error'，不存在 'success'/'failed' 这两个值
       const statusValue = appliedFilters.status
@@ -1364,6 +1378,7 @@ export function RequestLogs() {
       session_id: sessionIdFilter,
       api_key_name: apiKeyFilter,
       status: statusFilter,
+      source: sourceFilter,
     })
     setPage(1)
   }
@@ -1380,6 +1395,7 @@ export function RequestLogs() {
     setSessionIdFilter('')
     setApiKeyFilter('')
     setStatusFilter('')
+    setSourceFilter('live')
     setAppliedFilters({
       start_time: start.unix(),
       end_time: end.unix(),
@@ -1389,6 +1405,7 @@ export function RequestLogs() {
       session_id: '',
       api_key_name: '',
       status: '',
+      source: 'live',
     })
     setPage(1)
   }
@@ -1867,6 +1884,30 @@ export function RequestLogs() {
                 label: opt.label,
                 value: opt.value,
               }))}
+            />
+          </div>
+
+          <div>
+            <Typography.Text
+              type="secondary"
+              style={{
+                fontSize: 13,
+                fontWeight: 700,
+                display: 'block',
+                marginBottom: 4,
+              }}
+            >
+              数据源
+            </Typography.Text>
+            <Select
+              value={sourceFilter}
+              onChange={(val) => setSourceFilter(val)}
+              style={{ width: 120 }}
+              options={[
+                { label: '实时日志', value: 'live' },
+                { label: '归档日志', value: 'archive' },
+                { label: '全部', value: 'all' },
+              ]}
             />
           </div>
 

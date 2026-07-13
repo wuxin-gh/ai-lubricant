@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { AdminPage, SectionCard, InfoList } from '../shared/AdminPage'
-import { getMainConfig, updateMainConfig } from '../../api/dashboard'
+import { getMainConfig, updateMainConfig, archiveLogsNow } from '../../api/dashboard'
 import type { MainConfig as MainConfigType } from '../../types/admin'
 
 // ── 表单字段路径与标签 ──────────────────────────────────────────────────────
@@ -12,6 +12,8 @@ type FieldPath =
   | 'message_delete.interval_minutes'
   | 'log_retention.max_entries'
   | 'data_retention.log_days'
+  | 'data_retention.archive_keep_entries'
+  | 'data_retention.cleanup_hour'
   | 'retry.max_retries'
   | 'stream.incomplete_error_enabled'
   | 'rate_limit.status_codes'
@@ -25,7 +27,7 @@ type FieldPath =
 
 type FieldType = 'text' | 'number' | 'toggle' | 'numberArray' | 'textArray'
 
-type TabKey = 'basic' | 'scheduled' | 'retry'
+type TabKey = 'basic' | 'scheduled' | 'retention' | 'retry'
 
 interface FieldDef {
   path: FieldPath
@@ -120,24 +122,45 @@ const CONFIG_TABS: ConfigTab[] = [
           },
         ],
       },
+    ],
+  },
+  {
+    key: 'retention',
+    title: '日志保留',
+    description: '归档保留策略与手动归档',
+    groups: [
       {
         key: 'retention',
         title: '日志保留',
-        description: '日志与数据保留策略',
+        description: '归档表清理策略 + 主表归档保留条数',
         fields: [
           {
+            path: 'data_retention.archive_keep_entries',
+            label: '主表保留条数',
+            type: 'number',
+            defaultValue: 0,
+            suffix: '条（保留最新，超出的归档；0=关闭归档）',
+          },
+          {
             path: 'log_retention.max_entries',
-            label: '日志保留条数',
+            label: '归档表保留条数',
             type: 'number',
             defaultValue: 10000,
-            suffix: '条',
+            suffix: '条（归档表最多保留，超出删最老）',
           },
           {
             path: 'data_retention.log_days',
-            label: '数据保留天数',
+            label: '归档表保留天数',
             type: 'number',
             defaultValue: 30,
-            suffix: '天',
+            suffix: '天（归档表最多保留）',
+          },
+          {
+            path: 'data_retention.cleanup_hour',
+            label: '定时清理时刻',
+            type: 'number',
+            defaultValue: 2,
+            suffix: '点（0-23）',
           },
         ],
       },
@@ -604,6 +627,7 @@ export function MainConfig() {
   const [saveError, setSaveError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<TabKey>('basic')
+  const [archiving, setArchiving] = useState(false)
 
   const fetchConfig = useCallback(async () => {
     setLoading(true)
@@ -676,6 +700,31 @@ export function MainConfig() {
       setSaveError(msg)
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleArchiveNow = async () => {
+    setArchiving(true)
+    try {
+      const res = await archiveLogsNow()
+      if (res.ok) {
+        setToast(res.detail || `归档任务已在后台启动（全局保留最新 ${res.keep_entries} 条完整日志），完成后可在控制台日志/通知中心查看`)
+      } else {
+        setToast(res.detail || '未启用：请先设置「归档保留条数（主表）」为大于 0 的条数并保存')
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'response' in err
+            ? `执行失败: ${
+                (err as { response?: { data?: { detail?: string } } }).response?.data
+                  ?.detail ?? '服务器错误'
+              }`
+            : '执行失败'
+      setToast(msg)
+    } finally {
+      setArchiving(false)
     }
   }
 
@@ -792,6 +841,21 @@ export function MainConfig() {
             <span style={{ fontSize: '12px', color: 'var(--blue)', fontWeight: '700' }}>
               编辑模式
             </span>
+          ) : group.key === 'retention' ? (
+            <button
+              onClick={handleArchiveNow}
+              disabled={archiving}
+              style={{
+                ...btnSecondary,
+                fontSize: '12px',
+                padding: '6px 12px',
+                cursor: archiving ? 'not-allowed' : 'pointer',
+                opacity: archiving ? 0.6 : 1,
+              }}
+              title="立即全局保留最新 N 条完整日志，超出的元数据搬入归档表并从主表删除整行"
+            >
+              {archiving ? '归档中...' : '立即归档'}
+            </button>
           ) : undefined
         }
       >

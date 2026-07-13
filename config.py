@@ -589,6 +589,37 @@ class Config:
         val = cls._load().get("data_retention", {}).get("log_days")
         return max(1, int(val)) if val is not None else 30
 
+    @classmethod
+    def get_archive_keep_entries(cls) -> int:
+        """全局保留最新 N 条完整日志（request_logs 主表）；<=0 表示关闭归档。默认 0。
+
+        超出 N 条的旧行会被「元数据搬进 request_logs_archive + 主表删整行」，
+        避免大字段随主表长期留存造成 TOAST 膨胀。
+        读 data_retention.archive_keep_entries；兼容回退旧键 keep_full_entries_per_provider。
+        """
+        dr = cls._load().get("data_retention", {})
+        val = dr.get("archive_keep_entries")
+        if val is None:
+            val = dr.get("keep_full_entries_per_provider")  # 旧键兼容
+        try:
+            return int(val) if val is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def get_cleanup_hour(cls) -> int:
+        """每日清理任务执行的本地小时（0-23），默认 2（凌晨 2 点）。
+
+        控制 clean_response_loop：归档主表超额行 + 清理归档表
+        统一在这个整点触发。超出 0-23 的值回退到 2。
+        """
+        val = cls._load().get("data_retention", {}).get("cleanup_hour")
+        try:
+            h = int(val) if val is not None else 2
+        except (TypeError, ValueError):
+            return 2
+        return h if 0 <= h <= 23 else 2
+
     # ==================== Security ====================
     @classmethod
     def security_enabled(cls) -> bool:

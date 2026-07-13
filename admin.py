@@ -1864,6 +1864,86 @@ async def update_data_retention_config(
     }
 
 
+# 进程内归档任务运行标志，防止连点「立即归档」启动多个后台任务
+# （跨实例/进程的并发另由 db 层 pg_try_advisory_lock 兜底）
+_archive_task_running = False
+
+
+async def _run_archive_logs(keep_entries: int):
+    """后台执行日志归档：全局保留最新 N 条完整日志，超出的元数据搬入归档表 + 主表删整行。
+
+    全表扫描可能耗时，放后台跑，完成后写 loguru 日志 + 通知中心。
+    由 archive_logs_now 端点用 asyncio.create_task 触发，不阻塞 HTTP 响应。
+    """
+    global _archive_task_running
+    try:
+        archived = await PostgresClient.archive_request_logs(keep_entries)
+        logger.info(f"手动日志归档完成: 全局保留最新 {keep_entries} 条完整日志，归档 {archived} 行到归档表并删主表整行")
+        # 写通知中心（点顶部铃铛可见），让手动归档有可追溯的执行记录
+        try:
+            await PostgresClient.upsert_notification({
+                "severity": "info",
+                "kind": "maintenance",
+                "source": "log_archive",
+                "title": "手动日志归档完成",
+                "message": f"全局保留最新 {keep_entries} 条完整日志，本次归档 {archived} 行元数据并从主表删除整行",
+                "metadata": {"keep_entries": keep_entries, "archived": archived, "trigger": "manual"},
+            })
+        except Exception as e:
+            logger.warning(f"手动归档通知写入失败: {e}")
+    except Exception as e:
+        logger.error(f"手动日志归档失败: {e}")
+    finally:
+        _archive_task_running = False
+
+
+async def _trigger_archive_logs(token: str) -> dict:
+    """鉴权 + 读配置 + 重复任务检查 + 后台触发归档，立即返回状态。绝不 await 全表 SQL。"""
+    global _archive_task_running
+    await _require_admin(token)
+    keep_entries = config.Config.get_archive_keep_entries()
+    if keep_entries <= 0:
+        return {
+            "ok": False,
+            "keep_entries": keep_entries,
+            "started": False,
+            "detail": "未启用：请先设置「归档保留条数」为大于 0 的条数并保存",
+        }
+    if _archive_task_running:
+        return {
+            "ok": True,
+            "keep_entries": keep_entries,
+            "started": False,
+            "detail": "已有归档任务在后台运行，请稍后在通知中心查看结果",
+        }
+    _archive_task_running = True
+    # 后台执行，不阻塞响应；完成情况见控制台日志与通知中心
+    asyncio.create_task(_run_archive_logs(keep_entries))
+    return {
+        "ok": True,
+        "keep_entries": keep_entries,
+        "started": True,
+        "detail": "归档任务已在后台启动，完成后可在通知中心查看结果",
+    }
+
+
+@router.post("/config/main/archive-logs")
+async def archive_logs_now(token: str = Header(None, alias="Authorization")):
+    """触发日志归档：全局保留最新 N 条完整日志，超出的元数据搬入归档表、主表删整行。
+
+    N 取 data_retention.archive_keep_entries；<=0（未配置/关闭）时直接返回。
+    归档可能全表扫描、耗时较长，故用后台任务执行、立即返回，避免 HTTP 超时。
+    执行结果通过控制台 loguru 日志 + 通知中心（顶部铃铛）追溯。
+    """
+    return await _trigger_archive_logs(token)
+
+
+@router.post("/config/main/trim-logs")
+async def trim_logs_now(token: str = Header(None, alias="Authorization")):
+    """兼容别名：转发到日志归档（旧「瘦身」入口）。返回结构与 /archive-logs 一致。"""
+    return await _trigger_archive_logs(token)
+
+
 @router.put("/config/main/redis")
 async def update_redis_config(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -4681,13 +4761,7 @@ def _extract_sample_text(chunk) -> str:
 
 # 账号测试：按协议构造测试请求体。caller 负责设置 stream。
 # 返回 (messages, body_extra)；body_extra 为该测试类型在指定协议下的特有字段（不含 model/messages/stream）。
-_CLIENT_SIM_TEST_PRESET = {
-    "claude-code": "claude-code",
-    "codex": "codex-cli",
-    "codex-openai": "codex-openai",
-    "opencode": "opencode",
-}
-
+# 客户端模拟不再由 test_type 承载 —— 改由前端独立传 client_type（见 _TEST_CLIENT_TYPES）。
 _TOOL_OPENAI = [{
     "type": "function",
     "function": {
@@ -4752,11 +4826,6 @@ def _build_test_body(test_type: str, protocol: str, model: str) -> tuple[list[di
     if proto not in ("openai", "chat", "anthropic", "responses", "gemini"):
         proto = "openai"
 
-    # 客户端模拟类型：body 同聊天，仅靠 caller 传 client_preset kwarg 触发模拟层。
-    if test_type in _CLIENT_SIM_TEST_PRESET:
-        messages = [{"role": "user", "content": "hi"}]
-        return messages, {}
-
     if test_type == "tool":
         messages = [{"role": "user", "content": _TOOL_PROMPT}]
         if proto in ("openai", "chat"):
@@ -4793,11 +4862,327 @@ def _build_test_body(test_type: str, protocol: str, model: str) -> tuple[list[di
     return messages, {}
 
 
+# 前端「客户端类型」值 → CustomProvider.CLIENT_PRESETS / 目标协议 的映射。
+# "none" = 通用测试，不带任何客户端头、body 走所选协议的通用形态。
+# 其余值让测试请求「长得就像那个客户端发来的」：headers 用真实客户端头（服务端据此
+# 探测 client_type），body 按该客户端的目标协议形态构造。不下发 client_preset override
+# ——伪装与否由渠道自己的 client_preset 配置决定（client_type==preset 时服务端直通）。
+_TEST_CLIENT_TYPES = {
+    "none": None,
+    "claude-code": "claude-code",
+    "codex-cli": "codex-cli",
+    "codex-openai": "codex-openai",
+    "opencode": "opencode",
+}
+
+
+def _build_test_dispatch_input(
+    *,
+    test_type: str,
+    client_type: str,
+    protocol: str | None,
+    channel_protocol: str,
+    model: str,
+    username: str,
+    provider_name: str,
+    data: dict,
+    selected_endpoint_config: dict | None,
+) -> dict:
+    """一次性构造测试请求的完整下发入参（就像目标客户端真实发来的请求）。
+
+    返回 dispatch_entry 所需的全部字段；下发调用方原样透传，不做任何二次判断。
+    与真实请求的唯一差异是筛选层（由调用方置 is_test=True + 白名单锁定目标），
+    请求本身的形态（headers/body/协议）在这里构造完整，不靠 dispatch 特判。
+
+    不在此构造：client_preset override（删除——真实链路不下发，由渠道配置决定伪装）、
+    is_test（下发层置 True）。
+    """
+    from providers.custom import CustomProvider
+
+    preset_key = _TEST_CLIENT_TYPES.get(client_type)
+    proto = (protocol or channel_protocol or "openai").lower()
+
+    # headers：模拟客户端时用该客户端的真实头（含 User-Agent + session 头），
+    # 服务端 _detect_client_type 据 User-Agent 探测出 client_type。通用测试用空头。
+    headers = dict(CustomProvider.CLIENT_PRESETS.get(preset_key, {})) if preset_key else {}
+
+    # extra_kwargs：只带协议行（自定义渠道按所选协议选的 chat_protocols 行），不带 client_preset。
+    extra_kwargs: dict = {}
+    if selected_endpoint_config:
+        extra_kwargs["_endpoint_config"] = selected_endpoint_config
+
+    # ── 媒体分支：image / video / tts（无客户端模拟，维持现状）──
+    if test_type in ("image", "image_generation"):
+        return {
+            "operation": "image",
+            "body": {
+                "model": model,
+                "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
+                "n": data.get("n") or 1,
+                "size": data.get("size") or "1024x1024",
+            },
+            "headers": headers,
+            "stream": False,
+            "request_protocol": proto,
+            "chat_method": _test_chat_method_for_protocol(proto),
+            "provider_whitelist": {provider_name},
+            "account_whitelist": {username},
+            "extra_kwargs": extra_kwargs,
+        }
+    if test_type in ("video", "video_generation"):
+        return {
+            "operation": "video",
+            "body": {
+                "model": model,
+                "prompt": data.get("prompt") or "A short test video of ocean waves.",
+            },
+            "headers": headers,
+            "stream": False,
+            "request_protocol": proto,
+            "chat_method": _test_chat_method_for_protocol(proto),
+            "provider_whitelist": {provider_name},
+            "account_whitelist": {username},
+            "extra_kwargs": extra_kwargs,
+        }
+    if test_type in ("tts", "tts_generation", "speech"):
+        return {
+            "operation": "tts_generation",
+            "body": {
+                "model": model,
+                "input": data.get("input") or data.get("text") or "Hello, this is an account test.",
+                "voice": data.get("voice") or "alloy",
+                "response_format": data.get("response_format") or "mp3",
+            },
+            "headers": headers,
+            "stream": False,
+            "request_protocol": proto,
+            "chat_method": _test_chat_method_for_protocol(proto),
+            "provider_whitelist": {provider_name},
+            "account_whitelist": {username},
+            "extra_kwargs": extra_kwargs,
+        }
+
+    # ── 对话分支 ──
+    stream = test_type == "stream" or bool(data.get("stream", False))
+
+    if preset_key:
+        # 模拟客户端：body 按该客户端目标协议的真实形态构造。
+        body, body_proto = _build_client_sim_body(preset_key, model, stream, data)
+        proto = body_proto
+    else:
+        # 通用测试：按所选协议构造通用 body。
+        messages, body_extra = _build_test_body(test_type, proto, model)
+        body = {"model": model, "messages": messages, "stream": stream}
+        body.update(body_extra)
+        if protocol:
+            body["protocol"] = protocol
+
+    return {
+        "operation": None,
+        "body": body,
+        "headers": headers,
+        "stream": stream,
+        "request_protocol": proto,
+        "chat_method": _test_chat_method_for_protocol(proto),
+        "provider_whitelist": {provider_name},
+        "account_whitelist": {username},
+        "extra_kwargs": extra_kwargs,
+    }
+
+
+def _test_chat_method_for_protocol(proto: str) -> str:
+    if proto == "responses":
+        return "chat_responses"
+    if proto == "anthropic":
+        return "chat_anthropic"
+    return "chat"
+
+
+# 模拟客户端的最小消息（body 主体由 _build_client_sim_body 按协议形态包装）。
+_SIM_USER_TEXT = "hi"
+
+
+# 模拟客户端的真实请求样本字段（用户提供，按真实形态逐字段构造）。
+# 仅取结构性字段：大段固定 instructions/system prompt 用渠道已有常量，不整段硬编码进 body，
+# 避免测试请求体过载；字段形状（key 名/嵌套）与真实样本一致即达成「长得像那个客户端」。
+
+# Codex client_metadata（按真实样本结构，值用固定测试常量）
+_SIM_CODEX_CLIENT_METADATA = {
+    "turn_id": "test-turn-id",
+    "thread_id": "test-thread-id",
+    "session_id": "test-thread-id",
+    "x-codex-window-id": "test-thread-id:0",
+    "x-codex-installation-id": "test-installation-id",
+}
+_SIM_CODEX_TURN_METADATA = (
+    '{"installation_id":"test-installation-id",'
+    '"session_id":"test-thread-id","thread_id":"test-thread-id",'
+    '"turn_id":"test-turn-id","window_id":"test-thread-id:0",'
+    '"request_kind":"turn","thread_source":"user",'
+    '"sandbox":"none","workspace_kind":"projectless"}'
+)
+
+
+# Codex 输入结构（按真实样本）：一条 developer（permissions/app-context 系统指令占位）+ 一条 user。
+def _sim_codex_input(user_text: str) -> list[dict]:
+    return [
+        {
+            "role": "developer",
+            "type": "message",
+            "content": [{"text": "<permissions instructions>test</permissions instructions>", "type": "input_text"}],
+        },
+        {
+            "role": "user",
+            "type": "message",
+            "content": [{"text": user_text, "type": "input_text"}],
+        },
+    ]
+
+
+def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict) -> tuple[dict, str]:
+    """按客户端类型构造「就像那个客户端发来的」请求体，返回 (body, request_protocol)。
+
+    按用户提供的真实请求样本逐字段构造（结构一致，大段固定文案用渠道常量简化）：
+    - codex-cli   → responses：input(developer+user input_text)/instructions/store/include/
+                    reasoning/tool_choice/client_metadata/prompt_cache_key/text.verbosity/parallel_tool_calls
+    - codex-openai→ openai chat：messages+store/include/reasoning/tool_choice/client_metadata/
+                    prompt_cache_key/parallel_tool_calls（Codex 的 OpenAI 端点变体）
+    - claude-code → anthropic：system/messages/tools/thinking=adaptive/max_tokens/stop_sequences/
+                    context_management/metadata.user_id
+    - opencode    → openai chat：messages(system+user)/tools/stream_options/tool_choice/max_tokens
+    """
+    from providers.custom import CustomProvider
+
+    target_proto = CustomProvider.PRESET_TARGET_PROTOCOL.get(preset_key, "openai")
+    user_text = data.get("prompt") or _SIM_USER_TEXT
+
+    if target_proto == "responses":
+        # Codex CLI（responses 协议）：按真实样本结构构造。
+        body = {
+            "model": model,
+            "instructions": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
+            "input": _sim_codex_input(user_text),
+            "store": False,
+            "tools": [],
+            "stream": stream,
+            "include": ["reasoning.encrypted_content"],
+            "reasoning": {"effort": "medium"},
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "text": {"verbosity": "low"},
+            "prompt_cache_key": "test-prompt-cache-key",
+            "client_metadata": dict(_SIM_CODEX_CLIENT_METADATA, **{
+                "x-codex-turn-metadata": _SIM_CODEX_TURN_METADATA,
+            }),
+        }
+        return body, "responses"
+
+    if target_proto == "anthropic":
+        # Claude Code（anthropic 协议）：按真实样本结构构造。
+        metadata_user_id = {
+            "device_id": "test-device-id",
+            "account_uuid": "",
+            "session_id": "test-session-id",
+        }
+        claude_tool = {
+            "name": "Agent",
+            "description": "Launch a new agent to handle complex, multi-step tasks.",
+            "input_schema": {
+                "type": "object",
+                "required": ["description", "prompt"],
+                "properties": {
+                    "description": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string"},
+                    "isolation": {"type": "string"},
+                    "subagent_type": {"type": "string"},
+                    "run_in_background": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+        }
+        body = {
+            "model": model,
+            "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+            "messages": [{"role": "user", "content": user_text}],
+            "tools": [claude_tool],
+            "thinking": {"type": "adaptive"},
+            "max_tokens": 64000,
+            "stop_sequences": ["</block>"],
+            "context_management": {"edits": [{"keep": "all", "type": "clear_thinking_20251015"}]},
+            "metadata": {"user_id": json.dumps(metadata_user_id, ensure_ascii=False)},
+            "stream": stream,
+        }
+        return body, "anthropic"
+
+    # openai 形态：opencode 与 codex-openai 各自的字段集合。
+    if preset_key == "opencode":
+        # OpenCode：openai chat，按真实样本带 system（agent-identity）+ user + tools/stream_options。
+        opencode_tool = {
+            "type": "function",
+            "function": {
+                "name": "ast_grep_replace",
+                "description": "Rewrite code by AST pattern (25 languages). Dry-run by default.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["pattern", "rewrite", "lang"],
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "rewrite": {"type": "string"},
+                        "lang": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "globs": {"type": "array", "items": {"type": "string"}},
+                        "dryRun": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        }
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": (
+                    "<agent-identity>\nYou are a helpful assistant.\n</agent-identity>"
+                )},
+                {"role": "user", "content": user_text},
+            ],
+            "tools": [opencode_tool],
+            "stream": stream,
+            "stream_options": {"include_usage": True},
+            "tool_choice": "auto",
+            "max_tokens": 32000,
+        }
+        return body, "openai"
+
+    # codex-openai：Codex 走 OpenAI 端点的变体，带 store/include/reasoning/client_metadata。
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS},
+            {"role": "user", "content": user_text},
+        ],
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": {"effort": "medium"},
+        "tool_choice": "auto",
+        "tools": [],
+        "parallel_tool_calls": True,
+        "prompt_cache_key": "test-prompt-cache-key",
+        "client_metadata": dict(_SIM_CODEX_CLIENT_METADATA, **{
+            "x-codex-turn-metadata": _SIM_CODEX_TURN_METADATA,
+        }),
+        "stream": stream,
+    }
+    return body, "openai"
+
+
 @router.post("/providers/{name}/accounts/test")
 async def test_provider_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     # main -> admin 是启动期导入，反向引用统一入口必须延迟导入，避免模块加载期循环依赖。
-    from main import dispatch_entry
+    # _detect_client_type：与真实端点同源地从测试请求 headers/body 探测 client_type，
+    # 保证「测试请求 == 真实客户端请求」闭环（不再写死 admin-test）。
+    from main import dispatch_entry, _detect_client_type
 
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
@@ -4805,6 +5190,9 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     usernames = [data.get("username")] if data.get("username") else [c.username for c in pool.clients]
     model = data.get("model") or (ModelClientPool._models[0].get("id") if ModelClientPool._models else "")
     test_type = (data.get("test_type") or "chat").strip().lower()
+    client_type = (data.get("client_type") or "none").strip().lower()
+    if client_type not in _TEST_CLIENT_TYPES:
+        client_type = "none"
     provider_cfg = await _read_provider_config(name)
     # 前端可选指定 protocol 覆盖：按该协议选 chat_protocols 协议行下发 _endpoint_config，
     # 让上游真的走那条协议线（path/preset/header/payload 形态都跟着切）。未指定时沿用渠道主协议。
@@ -4812,7 +5200,6 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     if requested_protocol and requested_protocol not in ("openai", "chat", "anthropic", "responses", "gemini"):
         requested_protocol = ""
     channel_protocol = (provider_cfg.get("protocol") or "openai").lower()
-    protocol = requested_protocol or channel_protocol
     # 自定义渠道按所选 protocol 选一条匹配的 chat_protocols 协议行；同协议优先、否则取第一条。
     # 仅当该行 protocol 与渠道主协议不同时才需要下发 _endpoint_config（否则 custom.py 会自动用主协议）。
     selected_endpoint_config: dict | None = None
@@ -4821,7 +5208,6 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         cps = [c for c in (raw_chat_protocols if isinstance(raw_chat_protocols, list) else []) if isinstance(c, dict)]
         same = [c for c in cps if str(c.get("protocol") or "").lower() == requested_protocol and c.get("enabled", True)]
         selected_endpoint_config = same[0] if same else None
-    client_preset_for_test = _CLIENT_SIM_TEST_PRESET.get(test_type)
     endpoint = f"/admin/providers/{name}/accounts/test"
     results = []
 
@@ -4839,13 +5225,6 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             return json.dumps(value, ensure_ascii=False)[:1000]
         return str(value)[:1000]
 
-    def _chat_method_for_protocol(proto: str) -> str:
-        if proto == "responses":
-            return "chat_responses"
-        if proto == "anthropic":
-            return "chat_anthropic"
-        return "chat"
-
     for c in pool.clients:
         if c.username not in usernames:
             continue
@@ -4861,63 +5240,41 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 if not ok:
                     raise HTTPException(status_code=400, detail="账号初始化失败")
 
-            operation = None
-            stream = False
-            extra_kwargs: dict = {}
-            if selected_endpoint_config:
-                extra_kwargs["_endpoint_config"] = selected_endpoint_config
-            if client_preset_for_test:
-                extra_kwargs["client_preset"] = client_preset_for_test
-
-            if test_type in ("image", "image_generation"):
-                operation = "image"
-                test_request_body = {
-                    "model": model,
-                    "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
-                    "n": data.get("n") or 1,
-                    "size": data.get("size") or "1024x1024",
-                }
-            elif test_type in ("video", "video_generation"):
-                operation = "video"
-                test_request_body = {
-                    "model": model,
-                    "prompt": data.get("prompt") or "A short test video of ocean waves.",
-                }
-            elif test_type in ("tts", "tts_generation", "speech"):
-                operation = "tts_generation"
-                test_request_body = {
-                    "model": model,
-                    "input": data.get("input") or data.get("text") or "Hello, this is an account test.",
-                    "voice": data.get("voice") or "alloy",
-                    "response_format": data.get("response_format") or "mp3",
-                }
-            else:
-                test_messages, body_extra = _build_test_body(test_type, protocol, model)
-                stream = test_type == "stream" or bool(data.get("stream", False))
-                test_request_body = {
-                    "model": model,
-                    "messages": test_messages,
-                    "stream": stream,
-                }
-                test_request_body.update(body_extra)
-                if requested_protocol:
-                    test_request_body["protocol"] = requested_protocol
-
+            # 一次性把入参构造成「目标客户端真实发来的请求」形态：headers/body/协议全在这里定死，
+            # 下发不再有任何 test_type 特判。测试与真实的唯一差异 = is_test 跳过筛选 + 白名单锁定目标。
+            built = _build_test_dispatch_input(
+                test_type=test_type,
+                client_type=client_type,
+                protocol=requested_protocol or None,
+                channel_protocol=channel_protocol,
+                model=model,
+                username=c.username,
+                provider_name=name,
+                data=data,
+                selected_endpoint_config=selected_endpoint_config,
+            )
+            operation = built["operation"]
+            stream = built["stream"]
+            # client_type 与真实端点同源探测：先看构造出的客户端 headers（User-Agent），
+            # 再看 body 系统提示 —— 通用测试（none）无客户端头时回落到协议名，与真实链路一致。
+            detected_client_type = _detect_client_type(
+                built["body"], built["headers"], endpoint,
+            )
             dispatch = await dispatch_entry(
                 endpoint=endpoint,
-                body=test_request_body,
-                headers={},
-                api_key=None,
-                api_key_name="admin-test",
-                provider_whitelist={name},
+                body=built["body"],
+                headers=built["headers"],
+                api_key="测试使用",
+                api_key_name="测试使用",
+                provider_whitelist=built["provider_whitelist"],
                 provider_blacklist=set(),
-                account_whitelist={c.username},
+                account_whitelist=built["account_whitelist"],
                 is_test=True,
-                request_protocol=protocol,
-                chat_method=_chat_method_for_protocol(protocol),
+                request_protocol=built["request_protocol"],
+                chat_method=built["chat_method"],
                 operation=operation,
-                client_type="admin-test",
-                extra_kwargs=extra_kwargs,
+                client_type=detected_client_type,
+                extra_kwargs=built["extra_kwargs"],
             )
 
             if operation:
@@ -4927,7 +5284,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                     "ok": True,
                     "preview": _media_preview(result_payload),
                     "duration_ms": int((time.time() - start_time) * 1000),
-                    "protocol": protocol,
+                    "protocol": built["request_protocol"],
                     "test_type": test_type,
                 })
                 continue
@@ -4976,7 +5333,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 "ok": True,
                 "preview": "\n".join(chunks)[:1000] if chunks else _media_preview(response_body),
                 "duration_ms": int((time.time() - start_time) * 1000),
-                "protocol": protocol,
+                "protocol": built["request_protocol"],
             }
             if usage_info:
                 result["usage"] = usage_info
@@ -5477,6 +5834,7 @@ async def query_request_logs(
     session_id: str = "",
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
+    source: str = "live",
     limit: int = 100,
     offset: int = 0,
     token: str = Header(None, alias="Authorization"),
@@ -5494,6 +5852,8 @@ async def query_request_logs(
         "session_id": session_id,
         "start_time": start_time,
         "end_time": end_time,
+        # 数据源：live=实时日志(带 body) / archive=归档日志(无 body) / all=两表合并
+        "source": source if source in ("live", "archive", "all") else "live",
     }
     return await PostgresClient.query_request_logs(filters, min(limit, 500), offset)
 

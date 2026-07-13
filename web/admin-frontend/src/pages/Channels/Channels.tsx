@@ -1923,7 +1923,10 @@ type AccountTestRow = {
   durationMs?: number
 }
 
-type AccountTestType = 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'image' | 'video' | 'tts' | 'claude-code' | 'codex' | 'codex-openai' | 'opencode'
+type AccountTestType = 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'image' | 'video' | 'tts'
+// 客户端类型：让测试请求「长得就像那个客户端发来的」（headers + body 形态）。
+// none = 通用测试；其余按对应客户端的真实 headers/协议形态构造。
+type AccountTestClientType = 'none' | 'claude-code' | 'codex-cli' | 'codex-openai' | 'opencode'
 
 function AccountTestTab({ provider, active }: { provider: ProviderSummary | null; active: boolean }) {
   const providerId = provider?.id ?? ''
@@ -1932,6 +1935,7 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
   const [loadError, setLoadError] = useState<string | null>(null)
   const [username, setUsername] = useState('')
   const [testType, setTestType] = useState<AccountTestType>('chat')
+  const [clientType, setClientType] = useState<AccountTestClientType>('none')
   const [protocol, setProtocol] = useState('')
   const [rows, setRows] = useState<AccountTestRow[]>([])
   const [running, setRunning] = useState(false)
@@ -2044,7 +2048,7 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
     updateRow(model, { state: 'running', message: '正在测试...', statusCode: undefined, durationMs: undefined })
     const start = performance.now()
     try {
-      const resp = await testProviderAccounts(providerId, { username, model, test_type: testType, protocol: protocol || undefined })
+      const resp = await testProviderAccounts(providerId, { username, model, test_type: testType, protocol: protocol || undefined, client_type: clientType })
       const r = (resp.results || [])[0] || {}
       const elapsed = typeof r.duration_ms === 'number' ? r.duration_ms : Math.round(performance.now() - start)
       const statusCode = typeof r.status_code === 'number' ? r.status_code : undefined
@@ -2129,10 +2133,21 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
             <option value="image">图片生成</option>
             <option value="video">视频生成</option>
             <option value="tts">语音合成</option>
-            <option value="claude-code">模拟: Claude Code</option>
-            <option value="codex">模拟: Codex</option>
-            <option value="codex-openai">模拟: Codex OpenAI</option>
-            <option value="opencode">模拟: OpenCode</option>
+          </select>
+        </div>
+        <div style={{ width: 180 }}>
+          <label style={labelStyle}>客户端类型</label>
+          <select
+            value={clientType}
+            onChange={(e) => setClientType(e.target.value as AccountTestClientType)}
+            style={selectStyle}
+            title="让测试请求带上该客户端的真实 headers/协议形态；伪装与否仍由渠道 client_preset 配置决定"
+          >
+            <option value="none">通用（不模拟客户端）</option>
+            <option value="claude-code">Claude Code</option>
+            <option value="codex-cli">Codex CLI</option>
+            <option value="codex-openai">Codex OpenAI</option>
+            <option value="opencode">OpenCode</option>
           </select>
         </div>
         <div style={{ width: 150 }}>

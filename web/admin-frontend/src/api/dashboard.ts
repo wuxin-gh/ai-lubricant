@@ -62,6 +62,29 @@ export async function updateMainConfig(
   return response.data;
 }
 
+export interface ArchiveLogsResponse {
+  ok: boolean;
+  keep_entries: number;
+  started: boolean;
+  detail?: string;
+}
+
+/**
+ * 立即归档日志（全局保留最新 N 条完整日志，超出的元数据搬入归档表 + 主表删整行）
+ * POST /admin/config/main/archive-logs
+ * 后台异步执行，立即返回；完成结果见控制台日志 / 通知中心。
+ */
+export async function archiveLogsNow(): Promise<ArchiveLogsResponse> {
+  const response = await request.post<ArchiveLogsResponse>(
+    "/admin/config/main/archive-logs",
+  );
+  return response.data;
+}
+
+// 兼容旧命名
+export type TrimLogsResponse = ArchiveLogsResponse;
+export const trimLogsNow = archiveLogsNow;
+
 /**
  * 获取仪表盘统计
  * GET /admin/dashboard-stats?start=<unix>&end=<unix>&section=<section>

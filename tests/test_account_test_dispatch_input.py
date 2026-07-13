@@ -1,0 +1,214 @@
+"""账号测试构造与下发分离（tidy-petting-pony.md）的回归测试。
+
+锁三件事：
+1. `_build_test_dispatch_input` 返回的字段集 = dispatch_entry 需要的全部入参，
+   下发调用方原样透传即可，无需二次判断；
+2. 模拟客户端时 body 按该客户端目标协议的真实形态构造
+   （codex-cli → responses 的 input、claude-code → anthropic 的 messages+max_tokens、
+   opencode/codex-openai → openai 的 messages）；
+3. extra_kwargs 绝不带 client_preset override —— 真实链路不下发，伪装由渠道配置决定。
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pytest
+
+import admin
+
+
+EXPECTED_KEYS = {
+    "operation", "body", "headers", "stream", "request_protocol",
+    "chat_method", "provider_whitelist", "account_whitelist", "extra_kwargs",
+}
+
+
+def _build(**over):
+    base = dict(
+        test_type="chat",
+        client_type="none",
+        protocol=None,
+        channel_protocol="openai",
+        model="m1",
+        username="u1",
+        provider_name="p1",
+        data={},
+        selected_endpoint_config=None,
+    )
+    base.update(over)
+    return admin._build_test_dispatch_input(**base)
+
+
+def test_returns_complete_dispatch_struct_for_chat():
+    built = _build()
+    assert set(built.keys()) == EXPECTED_KEYS
+    assert built["operation"] is None
+    assert built["stream"] is False
+    assert built["chat_method"] == "chat"
+    assert built["request_protocol"] == "openai"
+    assert built["provider_whitelist"] == {"p1"}
+    assert built["account_whitelist"] == {"u1"}
+    assert built["extra_kwargs"] == {}
+    # 通用测试不带任何客户端头 —— headers 空。
+    assert built["headers"] == {}
+    assert built["body"]["model"] == "m1"
+    assert built["body"]["messages"] and built["body"]["stream"] is False
+
+
+def test_stream_test_type_sets_stream_true():
+    built = _build(test_type="stream")
+    assert built["stream"] is True
+    assert built["body"]["stream"] is True
+
+
+def test_chat_method_matches_protocol():
+    assert _build(protocol="responses")["chat_method"] == "chat_responses"
+    assert _build(protocol="anthropic")["chat_method"] == "chat_anthropic"
+    assert _build(protocol="gemini")["chat_method"] == "chat"
+
+
+def test_protocol_falls_back_to_channel_protocol_when_unset():
+    built = _build(protocol=None, channel_protocol="anthropic")
+    assert built["request_protocol"] == "anthropic"
+    assert built["chat_method"] == "chat_anthropic"
+
+
+def test_endpoint_config_carried_only_when_set():
+    endpoint_cfg = {"protocol": "responses", "path": "/responses", "enabled": True}
+    built = _build(selected_endpoint_config=endpoint_cfg)
+    assert built["extra_kwargs"] == {"_endpoint_config": endpoint_cfg}
+
+
+def test_no_client_preset_override_in_extra_kwargs_for_any_branch():
+    """与真实链路一致：从不下发 client_preset。模拟与否由渠道 client_preset 配置决定。"""
+    for client_type in ("none", "claude-code", "codex-cli", "codex-openai", "opencode"):
+        built = _build(client_type=client_type, selected_endpoint_config={"protocol": "openai"})
+        assert "client_preset" not in built["extra_kwargs"], client_type
+
+
+def test_media_branches_keep_operation_and_minimal_body():
+    img = _build(test_type="image")
+    assert img["operation"] == "image"
+    assert img["body"]["model"] == "m1" and "prompt" in img["body"]
+    vid = _build(test_type="video")
+    assert vid["operation"] == "video"
+    tts = _build(test_type="tts")
+    assert tts["operation"] == "tts_generation"
+    assert tts["body"]["input"] and tts["body"]["voice"]
+
+
+def test_sim_client_carries_real_client_headers():
+    """模拟客户端时 headers 用 CLIENT_PRESETS 里该客户端的真实头（含 User-Agent）。"""
+    from providers.custom import CustomProvider
+
+    for client_type, preset_key in (
+        ("claude-code", "claude-code"),
+        ("codex-cli", "codex-cli"),
+        ("codex-openai", "codex-openai"),
+        ("opencode", "opencode"),
+    ):
+        built = _build(client_type=client_type)
+        preset_headers = CustomProvider.CLIENT_PRESETS[preset_key]
+        assert built["headers"], client_type
+        assert "User-Agent" in built["headers"]
+        # 头 COPY 自 CLIENT_PRESETS，不被原地改坏。
+        assert built["headers"] == preset_headers
+
+
+def test_sim_codex_cli_body_is_responses_shape():
+    built = _build(client_type="codex-cli")
+    assert built["request_protocol"] == "responses"
+    assert built["chat_method"] == "chat_responses"
+    body = built["body"]
+    assert body["model"] == "m1"
+    # responses 形态用 input（而非 messages），按真实样本：developer + user 两条。
+    inp = body.get("input")
+    assert isinstance(inp, list) and len(inp) == 2
+    assert inp[0]["role"] == "developer" and inp[1]["role"] == "user"
+    assert inp[1]["content"][0]["type"] == "input_text"
+    # 真实样本的结构性字段。
+    assert body["instructions"] and body["store"] is False
+    assert body["include"] == ["reasoning.encrypted_content"]
+    assert body["reasoning"] == {"effort": "medium"}
+    assert body["tool_choice"] == "auto" and body["parallel_tool_calls"] is True
+    assert body["text"] == {"verbosity": "low"}
+    assert "prompt_cache_key" in body
+    cm = body["client_metadata"]
+    assert cm["session_id"] and cm["x-codex-window-id"] and cm["x-codex-installation-id"]
+    assert "x-codex-turn-metadata" in cm  # JSON 字符串
+    # 不应残留 messages（responses 协议用 input）。
+    assert "messages" not in body
+
+
+def test_sim_claude_code_body_is_anthropic_shape():
+    built = _build(client_type="claude-code")
+    assert built["request_protocol"] == "anthropic"
+    assert built["chat_method"] == "chat_anthropic"
+    body = built["body"]
+    assert body["model"] == "m1"
+    assert isinstance(body.get("messages"), list) and body["messages"]
+    # anthropic 真实样本字段。
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["max_tokens"] == 64000
+    assert body["stop_sequences"] == ["</block>"]
+    # context_management.edits 按真实样本带 clear_thinking 条目（非空）。
+    assert body["context_management"] == {"edits": [{"keep": "all", "type": "clear_thinking_20251015"}]}
+    assert "system" in body
+    # 真实样本里 Claude Code 会带 Agent 工具定义。
+    assert isinstance(body.get("tools"), list) and body["tools"]
+    assert body["tools"][0]["name"] == "Agent"
+    # metadata.user_id 是 JSON 字符串（含 session_id）。
+    uid = body["metadata"]["user_id"]
+    assert isinstance(uid, str) and "session_id" in uid
+
+
+def test_sim_opencode_body_is_openai_chat_shape():
+    built = _build(client_type="opencode")
+    assert built["request_protocol"] == "openai"
+    assert built["chat_method"] == "chat"
+    body = built["body"]
+    assert body["model"] == "m1"
+    # opencode 真实样本：system + user 两条。
+    msgs = body["messages"]
+    assert isinstance(msgs, list) and len(msgs) == 2
+    assert msgs[0]["role"] == "system" and msgs[1]["role"] == "user"
+    # system 带 agent-identity（真实样本结构）。
+    assert "<agent-identity>" in msgs[0]["content"]
+    assert body["stream_options"] == {"include_usage": True}
+    assert body["tool_choice"] == "auto"
+    assert body["max_tokens"] == 32000
+    # 真实样本里 OpenCode 会带 ast_grep_replace 工具定义。
+    assert isinstance(body.get("tools"), list) and body["tools"]
+    assert body["tools"][0]["function"]["name"] == "ast_grep_replace"
+
+
+def test_sim_codex_openai_body_is_openai_chat_shape():
+    built = _build(client_type="codex-openai")
+    assert built["request_protocol"] == "openai"
+    assert built["chat_method"] == "chat"
+    body = built["body"]
+    msgs = body.get("messages")
+    assert isinstance(msgs, list) and msgs
+    # codex-openai 变体带 store/include/reasoning/client_metadata。
+    assert body["store"] is False
+    assert body["include"] == ["reasoning.encrypted_content"]
+    assert body["reasoning"] == {"effort": "medium"}
+    assert "client_metadata" in body and body["client_metadata"]["session_id"]
+    assert body["parallel_tool_calls"] is True
+
+
+def test_data_prompt_overrides_default_sim_text():
+    built = _build(client_type="opencode", data={"prompt": "hello world"})
+    # opencode: messages[0]=system, messages[1]=user；user 文本应取 data.prompt。
+    user_msg = built["body"]["messages"][1]
+    assert user_msg["content"] == "hello world"
+
+    # codex-cli responses 形态：user input_text 文本应取 data.prompt。
+    codex = _build(client_type="codex-cli", data={"prompt": "hello world"})
+    user_input = codex["body"]["input"][1]["content"][0]
+    assert user_input["text"] == "hello world"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

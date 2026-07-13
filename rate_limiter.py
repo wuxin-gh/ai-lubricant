@@ -1227,28 +1227,49 @@ class ModelClientPool:
 
     @classmethod
     async def clean_response_data(cls):
-        """执行 response_body 数据清理"""
+        """执行每日日志归档 + 归档表清理。
+
+        归档：全局保留最新 N 条完整日志（含 body），超出的元数据搬进归档表、主表删整行；
+        归档表按「日志保留条数 / 数据保留天数」清理。归档数写 loguru + 通知中心。
+        """
         from db import PostgresClient
         keep_hours = config.Config.keep_response_hours()
         keep_days = config.Config.get_log_retention_days()
-        logger.info(f"清理响应数据: keep_response_hours={keep_hours}, log_retention_days={keep_days}")
+        keep_entries = config.Config.get_archive_keep_entries()
+        logger.info(f"执行每日日志归档: archive_keep_entries={keep_entries}, archive_retention_days={keep_days}")
         try:
-            await PostgresClient.cleanup_request_logs(keep_hours, keep_days)
+            archived = await PostgresClient.cleanup_request_logs(keep_hours, keep_days)
+            # 写通知中心，让定时归档在管理端可追溯（仅在功能开启时）
+            if keep_entries > 0:
+                try:
+                    await PostgresClient.upsert_notification({
+                        "severity": "info",
+                        "kind": "system",
+                        "source": "log_archive",
+                        "title": "定时日志归档完成",
+                        "message": f"全局保留最新 {keep_entries} 条完整日志，本次归档 {archived or 0} 行元数据并从主表删除整行",
+                        "dedupe_key": "log_archive:daily",
+                        "dedupe_window_seconds": 3600,
+                        "metadata": {"keep_entries": keep_entries, "archived": archived or 0},
+                    })
+                except Exception as e:
+                    logger.warning(f"定时归档通知写入失败: {e}")
         except Exception as e:
-            logger.error(f"响应数据清理失败: {e}")
+            logger.error(f"日志归档清理失败: {e}")
 
     @classmethod
     async def clean_response_loop(cls):
-        """定时清理过期的 response_body 数据（每日 2:00 AM）"""
-        logger.info("响应数据定时清理启动，每日 2:00 执行")
+        """定时清理过期的 response_body 数据（每日在 data_retention.cleanup_hour 整点执行，默认 2:00 AM）"""
+        logger.info("响应数据定时清理启动，每日按配置整点执行（默认 2:00）")
         while True:
             await asyncio.sleep(3600)
             try:
                 from datetime import datetime
                 today = datetime.now().strftime("%Y-%m-%d")
-                if datetime.now().hour == 2 and cls._last_response_clean_date != today:
+                cleanup_hour = config.Config.get_cleanup_hour()
+                if datetime.now().hour == cleanup_hour and cls._last_response_clean_date != today:
                     cls._last_response_clean_date = today
-                    logger.info("执行定时 response_body 清理...")
+                    logger.info(f"执行定时数据清理（{cleanup_hour}:00）...")
                     await cls.clean_response_data()
             except asyncio.CancelledError:
                 break

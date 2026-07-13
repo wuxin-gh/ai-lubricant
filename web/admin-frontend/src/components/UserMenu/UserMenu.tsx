@@ -284,7 +284,7 @@ export function UserMenu() {
         onCancel={() => setIsConfigOpen(false)}
         footer={null}
         destroyOnClose
-        width={720}
+        width="min(1100px, 92vw)"
       >
         <MainConfig />
       </Modal>

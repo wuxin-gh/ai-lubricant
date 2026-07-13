@@ -421,7 +421,7 @@ export async function checkProviderAccounts(
  */
 export async function testProviderAccounts(
   id: string,
-  payload: { username?: string; model?: string; test_type?: string; protocol?: string },
+  payload: { username?: string; model?: string; test_type?: string; protocol?: string; client_type?: string },
 ): Promise<ProviderAccountsTestResponse> {
   const response = await request.post<ProviderAccountsTestResponse>(
     `/admin/providers/${encodeURIComponent(id)}/accounts/test`,
