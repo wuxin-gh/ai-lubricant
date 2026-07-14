@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import admin
+from config_store import RedisConfigCache
 
 
 ADMIN_HTML = Path(__file__).resolve().parents[1] / "static" / "admin.html"
@@ -147,6 +148,47 @@ def test_cloudflare_auto_update_toggle_is_editable_in_builtin_card():
     assert "开启后定时从 Cloudflare 拉取上游模型列表" in body
     assert "toggleHtml(p.auto_update_models === true, 'autoUpdateModelsToggle')" in body
     assert "cfg.auto_update_models" in function_body(admin_html(), "doSaveChannelConfig")
+
+
+def test_redis_config_cache_forwards_narrow_provider_writes(monkeypatch):
+    calls = []
+
+    class Store:
+        _providers_cache = {
+            "jiekou": {"base_url": "https://example.test", "accounts": [{"username": "u1"}]}
+        }
+
+        async def write_provider_base_async(self, name, data, *, drop_accounts=False):
+            calls.append(("base", name, data, drop_accounts))
+
+        async def upsert_provider_account_async(self, name, account):
+            calls.append(("upsert", name, account))
+
+        async def delete_provider_account_async(self, name, username):
+            calls.append(("delete", name, username))
+            return True
+
+    cache = RedisConfigCache(Store())
+    cached = []
+
+    async def fake_set_provider_cache(name, data):
+        cached.append((name, data))
+
+    monkeypatch.setattr(cache, "set_provider_cache", fake_set_provider_cache)
+
+    async def run():
+        await cache.write_provider_base_async("jiekou", {"base_url": "https://example.test"})
+        await cache.upsert_provider_account_async("jiekou", {"username": "u1"})
+        removed = await cache.delete_provider_account_async("jiekou", "u1")
+        return removed
+
+    assert asyncio.run(run()) is True
+    assert calls == [
+        ("base", "jiekou", {"base_url": "https://example.test"}, False),
+        ("upsert", "jiekou", {"username": "u1"}),
+        ("delete", "jiekou", "u1"),
+    ]
+    assert len(cached) == 3
 
 
 def test_read_builtin_provider_config_merges_cloudflare_defaults(monkeypatch):

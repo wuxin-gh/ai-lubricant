@@ -382,6 +382,24 @@ class RedisConfigCache:
     async def read_provider_base_async(self, name: str) -> dict:
         return await self.store.read_provider_base_async(name)
 
+    async def write_provider_base_async(self, name: str, data: dict, *, drop_accounts: bool = False) -> None:
+        await self.store.write_provider_base_async(name, data, drop_accounts=drop_accounts)
+        cached = (self.store._providers_cache or {}).get(name)
+        await self.set_provider_cache(name, cached or data)
+
+    async def upsert_provider_account_async(self, name: str, account: dict) -> None:
+        await self.store.upsert_provider_account_async(name, account)
+        cached = (self.store._providers_cache or {}).get(name)
+        if cached is not None:
+            await self.set_provider_cache(name, cached)
+
+    async def delete_provider_account_async(self, name: str, username: str) -> bool:
+        removed = await self.store.delete_provider_account_async(name, username)
+        cached = (self.store._providers_cache or {}).get(name)
+        if cached is not None:
+            await self.set_provider_cache(name, cached)
+        return removed
+
     def write_provider(self, name: str, data: dict) -> None:
         self.store.write_provider(name, data)
         try:

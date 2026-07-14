@@ -4517,6 +4517,31 @@ def _format_admin_error(error) -> str:
     return _format_message(error)
 
 
+def _redact_test_diagnostics(value):
+    sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential", "password")
+    if isinstance(value, dict):
+        return {
+            str(key): "***" if any(part in str(key).lower() for part in sensitive_parts)
+            else _redact_test_diagnostics(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_test_diagnostics(item) for item in value]
+    return value
+
+
+def _test_failure_diagnostics(built: dict, route_info: dict, error: str) -> dict:
+    return {
+        "request": _redact_test_diagnostics(built.get("body") or {}),
+        "request_headers": _redact_test_diagnostics(built.get("headers") or {}),
+        "router_request_path": route_info.get("router_request_path"),
+        "router_request": _redact_test_diagnostics(route_info.get("router_request_body")),
+        "router_response": _redact_test_diagnostics(route_info.get("router_response_body")),
+        "upstream_status": route_info.get("upstream_status"),
+        "error": error,
+    }
+
+
 # 不同服务商在「超出上下文长度」时报错时的常见文本模式，统一抽出 (model max context length) -> intercept number
 _CONTEXT_LIMIT_PATTERNS = [
     re.compile(r"(?:maximum |max\.? )?context length[^0-9]{0,40}?(\d{4,})\s*tokens?", re.I),
@@ -5229,6 +5254,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
         if c.username not in usernames:
             continue
         start_time = time.time()
+        built: dict = {}
+        last_route_info: dict = {}
         try:
             # 手动测试属于 Path A：不看渠道 enabled / 账号 switch；但若定时 init 被跳过，这里按需强制初始化。
             is_init = getattr(c.provider, "is_init", lambda: True)
@@ -5264,8 +5291,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 endpoint=endpoint,
                 body=built["body"],
                 headers=built["headers"],
-                api_key="测试使用",
-                api_key_name="测试使用",
+                api_key="admin-test",
+                api_key_name="admin-test",
                 provider_whitelist=built["provider_whitelist"],
                 provider_blacklist=set(),
                 account_whitelist=built["account_whitelist"],
@@ -5298,6 +5325,7 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             response_body = None
             async for chunk in dispatch["generator"]:
                 if isinstance(chunk, dict) and "_last_route_info" in chunk:
+                    last_route_info = chunk["_last_route_info"] or {}
                     continue
                 if isinstance(chunk, dict) and chunk.get("_passthrough_done"):
                     if chunk.get("usage"):
@@ -5349,6 +5377,13 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
             else:
                 error_info["error"] = _format_admin_error(str(e))
             error_info["duration_ms"] = int((time.time() - start_time) * 1000)
+            diagnostics = _test_failure_diagnostics(built, last_route_info, error_info["error"])
+            error_info["diagnostics"] = diagnostics
+            logger.error(
+                f"[provider_account_test] provider={name}, account={c.username}, "
+                f"model={model}, test_type={test_type}, diagnostics="
+                f"{json.dumps(diagnostics, ensure_ascii=False, default=str)}"
+            )
             results.append(error_info)
     return {"ok": True, "results": results}
 

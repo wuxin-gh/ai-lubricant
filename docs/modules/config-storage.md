@@ -44,3 +44,6 @@ Provider 配置会拆成：
 - `provider_configs`：基础配置、限流、别名、白名单。
 - `provider_accounts`：账号数组拆行。
 
+`RedisConfigCache` 对基础配置写入、账号 upsert 和账号删除提供异步透传接口。写入 Postgres 后同步刷新对应 Provider 的 Redis 缓存，避免管理端窄写接口因缓存包装层缺失方法而失败。
+
+

@@ -122,7 +122,7 @@ class Config:
             return None
         for k in await PostgresClient.list_api_keys():
             key = k.get("key") or ""
-            if secrets.compare_digest(str(key), str(api_key)) and (include_disabled or not k.get("disabled")):
+            if secrets.compare_digest(str(key).encode("utf-8"), str(api_key).encode("utf-8")) and (include_disabled or not k.get("disabled")):
                 return k
         return None
 

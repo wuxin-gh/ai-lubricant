@@ -936,6 +936,19 @@ def test_admin_test_request_writes_parent_log_id_null():
     assert "retry_path" not in test_body
 
 
+def test_api_key_lookup_supports_non_ascii_input(monkeypatch):
+    import config
+
+    async def fake_list_api_keys():
+        return [{"key": "测试使用", "disabled": False}]
+
+    monkeypatch.setattr(config.PostgresClient, "list_api_keys", fake_list_api_keys)
+
+    result = asyncio.run(config.Config.get_api_key_config("测试使用"))
+
+    assert result["key"] == "测试使用"
+
+
 def test_admin_test_account_error_detail_is_display_string():
     import admin
 
@@ -945,6 +958,26 @@ def test_admin_test_account_error_detail_is_display_string():
             "type": "invalid_response",
         }
     }) == "上游响应无法解析为 JSON：响应体为空或 SSE data 后没有有效 JSON（原始错误：Expecting value: line 1 column 1 (char 0)）"
+
+
+def test_admin_test_failure_diagnostics_redact_sensitive_values():
+    import admin
+
+    diagnostics = admin._test_failure_diagnostics(
+        {"body": {"messages": [{"content": "hello"}]}, "headers": {"Authorization": "Bearer client-secret"}},
+        {
+            "router_request_path": "/api/free-trial/chat",
+            "router_request_body": {"messages": [], "token": "upstream-secret"},
+            "router_response_body": ["data: error"],
+            "upstream_status": "500",
+        },
+        "upstream error",
+    )
+
+    assert diagnostics["request_headers"]["Authorization"] == "***"
+    assert diagnostics["router_request"]["token"] == "***"
+    assert diagnostics["router_response"] == ["data: error"]
+    assert diagnostics["router_request_path"] == "/api/free-trial/chat"
 
 
 def test_admin_test_account_ui_formats_structured_error():
