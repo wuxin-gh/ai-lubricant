@@ -306,6 +306,9 @@ async def project_docs_raw(doc_path: str):
 
 async def validate_api_key(api_key: Optional[str]) -> bool:
     """校验 API Key"""
+    config.Config.clear_api_key_request_config()
+    config.Config.clear_model_group_request_cache()
+    model_metadata.clear_request_cache()
     if not config.Config.api_keys_enabled():
         return True
 
@@ -316,8 +319,9 @@ async def validate_api_key(api_key: Optional[str]) -> bool:
     if not apikey:
         raise HTTPException(status_code=401, detail="无效的 API Key")
 
-    if apikey and apikey.get("disabled"):
+    if apikey.get("disabled"):
         raise HTTPException(status_code=403, detail="API Key 已被禁用")
+    config.Config.set_api_key_request_config(apikey)
 
     # 检查速率限制
     return True
@@ -1169,7 +1173,7 @@ def _client_label(client_type: str | None) -> str:
 async def _api_key_thinking_config(api_key: str | None) -> dict:
     if not api_key:
         return {}
-    cfg = await PostgresClient.get_api_key_by_key(api_key) or {}
+    cfg = await config.Config.get_api_key_config(api_key) or {}
     thinking = cfg.get("thinking_config") or {}
     return thinking if isinstance(thinking, dict) and thinking.get("enabled") else {}
 
