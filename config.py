@@ -1,6 +1,7 @@
 """配置管理模块"""
 import os
 import secrets
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional
 from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
@@ -9,6 +10,8 @@ from db import PostgresClient
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
+_api_key_request_config: ContextVar[dict | None] = ContextVar("api_key_request_config", default=None)
+_model_group_index_request_cache: ContextVar[dict | None] = ContextVar("model_group_index_request_cache", default=None)
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
@@ -117,9 +120,26 @@ class Config:
         return cls._load().get("api_keys", {}).get("enabled", False)
 
     @classmethod
+    def set_api_key_request_config(cls, key_config: dict | None) -> None:
+        _api_key_request_config.set(key_config)
+
+    @classmethod
+    def clear_api_key_request_config(cls) -> None:
+        _api_key_request_config.set(None)
+
+    @classmethod
+    def clear_model_group_request_cache(cls) -> None:
+        _model_group_index_request_cache.set(None)
+
+    @classmethod
     async def get_api_key_config(cls, api_key: str, include_disabled: bool = False) -> Optional[dict]:
         if not api_key:
             return None
+        cached = _api_key_request_config.get()
+        if cached is not None:
+            cached_key = cached.get("key") or ""
+            if secrets.compare_digest(str(cached_key).encode("utf-8"), str(api_key).encode("utf-8")):
+                return cached if include_disabled or not cached.get("disabled") else None
         for k in await PostgresClient.list_api_keys():
             key = k.get("key") or ""
             if secrets.compare_digest(str(key).encode("utf-8"), str(api_key).encode("utf-8")) and (include_disabled or not k.get("disabled")):
@@ -175,6 +195,9 @@ class Config:
         重名时先创建者胜；组主名与别名同等对待，同一命名空间。
         允许组名/别名与真实模型名重名——命中组时组优先（调用方先查这里）。
         """
+        cached = _model_group_index_request_cache.get()
+        if cached is not None:
+            return cached
         index: dict = {}
         for group in (await cls.get_enabled_model_groups()).values():
             name = group.get("name")
@@ -183,6 +206,7 @@ class Config:
             for alias in group.get("aliases", []) or []:
                 if isinstance(alias, str) and alias and alias not in index:
                     index[alias] = group
+        _model_group_index_request_cache.set(index)
         return index
 
     @classmethod

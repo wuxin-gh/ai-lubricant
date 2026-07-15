@@ -1,10 +1,11 @@
 """模型基础信息配置。
 
-DB 是真相源。模型元数据与模型组元数据每次现拉，数据量小不做进程缓存。
+DB 是真相源。模型元数据与模型组元数据按请求级快照复用，不做跨请求进程缓存。
 Redis 仍用于跨进程失效通知。
 """
 import asyncio
 import json
+from contextvars import ContextVar
 from pathlib import Path
 
 from loguru import logger
@@ -29,6 +30,7 @@ FALLBACK_DEFAULT_MODEL_METADATA = {
 
 _REDIS_KEY = "model-api:model_metadata"
 _REDIS_TTL = 300  # 5 分钟
+_combined_indices_request_cache: ContextVar[tuple | None] = ContextVar("_load_combined_indices_request_cache", default=None)
 
 
 def _redis():
@@ -77,7 +79,14 @@ async def _build_groups_index(by_id: dict, default: dict) -> dict:
     return groups_by_id
 
 
+def clear_request_cache() -> None:
+    _combined_indices_request_cache.set(None)
+
+
 async def _load_combined_indices() -> tuple[dict, dict, dict]:
+    cached = _combined_indices_request_cache.get()
+    if cached is not None:
+        return cached
     default = await PostgresClient.get_model_metadata_default() or {}
     items = await PostgresClient.list_model_metadata() or []
     by_id: dict = {}
@@ -87,7 +96,9 @@ async def _load_combined_indices() -> tuple[dict, dict, dict]:
             continue
         by_id[mid] = m
     groups_by_id = await _build_groups_index(by_id, default)
-    return by_id, groups_by_id, default
+    combined = (by_id, groups_by_id, default)
+    _combined_indices_request_cache.set(combined)
+    return combined
 
 
 async def init_cache() -> None:
