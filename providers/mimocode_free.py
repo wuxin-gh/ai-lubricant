@@ -75,6 +75,8 @@ class MimoCodeFreeProvider(BaseProvider):
     SUPPORTED_MODELS = ["mimo-auto"]
     # 默认不拉取上游模型列表；仍尊重渠道配置的显式 auto_update_models。
     _default_auto_update_models = False
+    # 无需凭据：设备指纹自动 bootstrap JWT，过期自动重取。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     def __init__(self, username: str, password: str, proxy: str = None, device_id: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)

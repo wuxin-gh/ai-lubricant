@@ -3,7 +3,7 @@ import asyncio, sys, time
 async def main():
     print("start", flush=True)
     import config
-    print("import config ok, redis host=", config.redis.get("host"), flush=True)
+    print("import config ok", flush=True)
     if hasattr(config.CONFIG_STORE, "init"):
         await config.CONFIG_STORE.init()
         print("config store init ok", flush=True)

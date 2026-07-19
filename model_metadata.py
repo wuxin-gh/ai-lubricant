@@ -1,17 +1,18 @@
 """模型基础信息配置。
 
-DB 是真相源。模型元数据与模型组元数据按请求级快照复用，不做跨请求进程缓存。
-Redis 仍用于跨进程失效通知。
+DB 是真相源；运行时读取由 model_catalog 发布的进程内不可变快照。
+管理接口仍直接读写 DB，并通过既有失效机制触发 catalog 重载。
 """
 import asyncio
 import json
-from contextvars import ContextVar
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
-import config
 from db import PostgresClient
+from model_catalog import current_snapshot
 
 CONFIG_PATH = Path(__file__).with_name("model_metadata.json")
 _WRITE_LOCK = asyncio.Lock()
@@ -30,7 +31,24 @@ FALLBACK_DEFAULT_MODEL_METADATA = {
 
 _REDIS_KEY = "model-api:model_metadata"
 _REDIS_TTL = 300  # 5 分钟
-_combined_indices_request_cache: ContextVar[tuple | None] = ContextVar("_load_combined_indices_request_cache", default=None)
+
+
+def _snapshot_field(snapshot: Any, *names: str) -> Mapping:
+    for name in names:
+        value = getattr(snapshot, name, None)
+        if isinstance(value, Mapping):
+            return value
+    return {}
+
+
+def _mutable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _mutable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mutable(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return {_mutable(item) for item in value}
+    return value
 
 
 def _redis():
@@ -41,64 +59,19 @@ def _redis():
         return None
 
 
-async def _build_groups_index(by_id: dict, default: dict) -> dict:
-    """把每个启用的模型组合成一条特殊模型元数据。
-
-    组名及别名均会进入 groups_by_id，便于元数据解析按「组主名 > 组别名 > 真实模型名」取值。
-    成员解析允许成员名与组名/别名/其他组重名（仅取真实模型），由 get_model_group_models 承担。
-    """
-    try:
-        group_index = await config.Config.get_model_group_index()
-    except Exception:
-        return {}
-    try:
-        default_max = int(default.get("max_tokens") or 0)
-    except (TypeError, ValueError):
-        default_max = 0
-    groups_by_id: dict = {}
-    for display_id in group_index:
-        group = group_index[display_id]
-        primary_name = group.get("name") or display_id
-        metadata_model = str(group.get("metadata_model") or "").strip()
-        best_record = by_id.get(metadata_model) if metadata_model else None
-        best_max = None
-        if best_record is None:
-            for member in await config.Config.get_model_group_models(primary_name):
-                record = by_id.get(member)
-                if not record:
-                    continue
-                try:
-                    eff = int(record.get("max_tokens") or default_max or 0)
-                except (TypeError, ValueError):
-                    eff = default_max
-                if best_record is None or eff < best_max:
-                    best_record = record
-                    best_max = eff
-        if best_record is not None and display_id not in groups_by_id:
-            groups_by_id[display_id] = {k: v for k, v in best_record.items() if k != "model_id"}
-    return groups_by_id
-
-
 def clear_request_cache() -> None:
-    _combined_indices_request_cache.set(None)
+    """Compatibility no-op: catalog snapshots need no request cache."""
+    return None
 
 
-async def _load_combined_indices() -> tuple[dict, dict, dict]:
-    cached = _combined_indices_request_cache.get()
-    if cached is not None:
-        return cached
-    default = await PostgresClient.get_model_metadata_default() or {}
-    items = await PostgresClient.list_model_metadata() or []
-    by_id: dict = {}
-    for m in items:
-        mid = m.get("model_id") or m.get("id")
-        if not mid:
-            continue
-        by_id[mid] = m
-    groups_by_id = await _build_groups_index(by_id, default)
-    combined = (by_id, groups_by_id, default)
-    _combined_indices_request_cache.set(combined)
-    return combined
+async def _load_combined_indices(*, snapshot: Any = None) -> tuple[dict, dict, dict]:
+    snapshot = snapshot or current_snapshot()
+    by_id = _snapshot_field(snapshot, "metadata_by_id", "metadata")
+    groups_by_id = _snapshot_field(
+        snapshot, "group_metadata_by_id", "group_metadata"
+    )
+    default = _snapshot_field(snapshot, "default_metadata", "default")
+    return _mutable(by_id), _mutable(groups_by_id), _mutable(default)
 
 
 async def init_cache() -> None:
@@ -148,14 +121,17 @@ async def invalidate_cache() -> None:
 
 # ==================== 对外接口 ====================
 
-async def get_default_metadata() -> dict:
-    default = await PostgresClient.get_model_metadata_default() or {}
-    return {**FALLBACK_DEFAULT_MODEL_METADATA, **default}
+async def get_default_metadata(*, snapshot: Any = None) -> dict:
+    snapshot = snapshot or current_snapshot()
+    default = _snapshot_field(snapshot, "default_metadata", "default")
+    return {**FALLBACK_DEFAULT_MODEL_METADATA, **_mutable(default)}
 
 
-async def get_model_metadata(model_id: str) -> tuple[dict, bool]:
+async def get_model_metadata(
+    model_id: str, *, snapshot: Any = None
+) -> tuple[dict, bool]:
     """返回 (metadata, is_default_only)。按 model_id 命中；模型组命中合成的特殊记录。"""
-    by_id, groups_by_id, default = await _load_combined_indices()
+    by_id, groups_by_id, default = await _load_combined_indices(snapshot=snapshot)
     metadata = {**FALLBACK_DEFAULT_MODEL_METADATA, **default}
     record = by_id.get(model_id) or groups_by_id.get(model_id)
     if not record:
@@ -165,23 +141,27 @@ async def get_model_metadata(model_id: str) -> tuple[dict, bool]:
     return metadata, False
 
 
-async def has_explicit_metadata(model_id: str) -> bool:
+async def has_explicit_metadata(model_id: str, *, snapshot: Any = None) -> bool:
     if not model_id:
         return False
-    by_id, groups_by_id, _ = await _load_combined_indices()
+    by_id, groups_by_id, _ = await _load_combined_indices(snapshot=snapshot)
     return model_id in by_id or model_id in groups_by_id
 
 
-async def get_explicit_metadata(model_id: str) -> dict | None:
-    by_id, groups_by_id, _ = await _load_combined_indices()
+async def get_explicit_metadata(model_id: str, *, snapshot: Any = None) -> dict | None:
+    by_id, groups_by_id, _ = await _load_combined_indices(snapshot=snapshot)
     record = by_id.get(model_id) or groups_by_id.get(model_id)
     if not record:
         return None
     return dict(record)
 
 
-async def apply_model_metadata(provider: str, model: dict) -> dict:
-    metadata, is_default_model = await get_model_metadata(model["id"])
+async def apply_model_metadata(
+    provider: str, model: dict, *, snapshot: Any = None
+) -> dict:
+    metadata, is_default_model = await get_model_metadata(
+        model["id"], snapshot=snapshot
+    )
     for key, value in metadata.items():
         if model.get(key) is None:
             model[key] = value
@@ -195,9 +175,9 @@ async def apply_model_metadata(provider: str, model: dict) -> dict:
     return model
 
 
-async def reapply_to_models(models: list[dict]) -> int:
-    """把当前 DB 中的元数据重新打到一组 model dict 上（in-place）。"""
-    by_id, _, default = await _load_combined_indices()
+async def reapply_to_models(models: list[dict], *, snapshot: Any = None) -> int:
+    """把同一 catalog 快照中的元数据重新打到一组 model dict 上（in-place）。"""
+    by_id, _, default = await _load_combined_indices(snapshot=snapshot)
     touched = 0
     for m in models or []:
         mid = m.get("id")

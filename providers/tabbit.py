@@ -23,6 +23,8 @@ class TabbitProvider(BaseProvider):
 
     BASE_URL = "https://web.tabbit-ai.com"
     PROVIDER_NAME = "tabbit"
+    # 账号/密码可自动重新登录刷新 access_token；过期可自愈。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     @classmethod
     def account_schema(cls) -> dict:

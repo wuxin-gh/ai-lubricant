@@ -24,9 +24,16 @@ async def init_shared_services(lightweight: bool = False) -> None:
     import config
     from rd import JdbcClient
 
-    await PostgresClient.init(lightweight=lightweight)
-    logger.debug("[shared_init] postgres db init success")
-    if hasattr(config.CONFIG_STORE, "init"):
-        await config.CONFIG_STORE.init()
-    await JdbcClient.ping()
-    logger.debug("[shared_init] redis db init success")
+    postgres_ready = False
+    try:
+        await PostgresClient.init(lightweight=lightweight)
+        postgres_ready = True
+        logger.debug("[shared_init] postgres db init success")
+        if hasattr(config.CONFIG_STORE, "init"):
+            await config.CONFIG_STORE.init()
+        await JdbcClient.ping()
+        logger.debug("[shared_init] redis db init success")
+    except Exception:
+        if postgres_ready:
+            await PostgresClient.close()
+        raise

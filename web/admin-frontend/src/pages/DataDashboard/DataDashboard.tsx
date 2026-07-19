@@ -39,7 +39,7 @@ import { AdminPage } from '../shared/AdminPage'
 import { getDashboardStats } from '../../api/dashboard'
 import { getProviders } from '../../api/providers'
 import { getApiKeys } from '../../api/apiKeys'
-import type { ApiKey, DashboardRankingItem, DashboardStats, ProviderSummary } from '../../types/admin'
+import type { ApiKey, DashboardRankingItem, DashboardStats, ProviderLite } from '../../types/admin'
 import { UsageChart } from '../shared/UsageCharts'
 import {
   type ChartType,
@@ -300,7 +300,7 @@ export function DataDashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [providers, setProviders] = useState<ProviderSummary[]>([])
+  const [providers, setProviders] = useState<ProviderLite[]>([])
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
   const [providerLoading, setProviderLoading] = useState(true)
   const [apiKeyLoading, setApiKeyLoading] = useState(true)
@@ -352,7 +352,7 @@ export function DataDashboard() {
       setApiKeyLoading(true)
       try {
         const [providerData, apiKeyData] = await Promise.all([
-          getProviders().catch(() => []),
+          getProviders({ lite: true }).catch(() => []),
           getApiKeys().catch(() => ({ enabled: false, keys: [] })),
         ])
         if (!cancelled) {

@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import admin
 from config_store import RedisConfigCache
@@ -361,6 +362,190 @@ def test_proxy_helpers_support_credentials_and_account_proxy_id(monkeypatch):
     assert account["proxy_id"] == "p1"
     assert "proxy" not in account
     assert admin._runtime_accounts([account], proxies)[0]["proxy"] == "http://u%20s:p%40ss@127.0.0.1:7890"
+    assert admin._runtime_accounts([{"username": "none"}], proxies)[0]["proxy"] is None
+    assert admin._runtime_accounts([{"username": "legacy", "proxy": "http://legacy.example:1234"}], proxies)[0]["proxy"] == "http://legacy.example:1234"
+    assert admin._runtime_accounts([{"username": "deleted", "proxy_id": "missing"}], proxies)[0]["proxy"] is None
+
+
+def _make_runtime_account():
+    """构造最小可用的运行态 provider/AccountClient 替身，用于代理热更新测试。"""
+
+    class _Provider:
+        def __init__(self, username, proxy):
+            self.username = username
+            self.proxy = proxy
+
+    class _Client:
+        def __init__(self, username, proxy):
+            self.username = username
+            self.provider = _Provider(username, proxy)
+
+    return _Client
+
+
+def _install_runtime_pool(provider_name, clients):
+    """把一组替身账号挂到 ModelClientPool 的给定渠道下；返回恢复函数。
+
+    用 SimpleNamespace 直接充当 pool，避免构造真实 ProviderPool/Channel 带来的副作用。
+    """
+    pool = SimpleNamespace(clients=list(clients))
+    saved = dict(admin.ModelClientPool._provider_pools)
+    admin.ModelClientPool._provider_pools[provider_name] = pool
+
+    def restore():
+        admin.ModelClientPool._provider_pools.clear()
+        admin.ModelClientPool._provider_pools.update(saved)
+    return restore
+
+
+def _stub_config_store(monkeypatch, accounts_by_provider: dict):
+    """让 _hot_update_proxy_pool 看到一组持久化账号配置。"""
+    providers = {
+        name: {"accounts": accounts}
+        for name, accounts in accounts_by_provider.items()
+    }
+    monkeypatch.setattr(admin, "CONFIG_STORE", SimpleNamespace(list_providers=lambda: providers))
+
+
+def test_hot_update_proxy_pool_refreshes_resolved_url_in_place(monkeypatch):
+    """修改代理 URL/认证后，所有绑定该 proxy_id 的运行中 provider 立即变为新有效地址。"""
+    new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u s", "password": "p@ss"}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [
+        {"username": "acc1", "proxy_id": "p1"},
+        {"username": "acc2", "proxy_id": "p1"},
+        {"username": "acc3"},  # 未绑定代理
+    ]})
+
+    Client = _make_runtime_account()
+    clients = [Client("acc1", "http://u:p@127.0.0.1:7890"), Client("acc2", "http://u:p@127.0.0.1:7890"), Client("acc3", "")]
+    restore = _install_runtime_pool("demo", clients)
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    expected = "http://u%20s:p%40ss@10.0.0.1:8888"
+    assert clients[0].provider.proxy == expected
+    assert clients[1].provider.proxy == expected
+    assert clients[2].provider.proxy == ""  # 无代理的等价表示不触发无意义赋值
+    assert result["changed"] == 2
+    assert "demo:acc1" in result["accounts"] and "demo:acc2" in result["accounts"]
+
+
+def test_hot_update_proxy_pool_deleting_referenced_proxy_clears_runtime_value(monkeypatch):
+    """删除被引用的代理后，运行中 provider 代理清空（与全新加载语义一致）。"""
+    new_proxies: list = []  # 代理已被删除
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "p1"}]})
+
+    Client = _make_runtime_account()
+    client = Client("acc1", "http://u:p@127.0.0.1:7890")
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider.proxy is None  # 代理被删 → 清空运行态
+    assert result["changed"] == 1
+
+
+def test_hot_update_proxy_pool_preserves_account_client_identity_and_state(monkeypatch):
+    """代理热更新不重建 AccountClient/provider，限流/认证等运行态对象保持同一实例。"""
+    new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u", "password": "p"}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "p1"}]})
+
+    Client = _make_runtime_account()
+    client = Client("acc1", "http://u:p@127.0.0.1:7890")
+    original_provider = client.provider
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider is original_provider  # 同一 provider 对象，原地更新
+    assert client.provider.proxy == "http://u:p@10.0.0.1:8888"
+
+
+def test_hot_update_proxy_pool_leaves_literal_non_pool_proxy_untouched(monkeypatch):
+    """旧式字面量代理（不在代理池中）不受代理池变更影响。"""
+    new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u", "password": "p"}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [
+        {"username": "acc1", "proxy": "http://legacy.example:1234"},  # 字面量旧代理
+    ]})
+
+    Client = _make_runtime_account()
+    client = Client("acc1", "http://legacy.example:1234")
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider.proxy == "http://legacy.example:1234"  # 不受代理池变更影响
+    assert result["changed"] == 0
+
+
+def test_hot_update_proxy_pool_treats_empty_proxy_as_no_change(monkeypatch):
+    """启动时空字符串与 None 都代表无代理，不应被首次对账计为变更。"""
+    _stub_config_store(monkeypatch, {"demo": [
+        {"username": "empty"},
+        {"username": "none"},
+    ]})
+
+    Client = _make_runtime_account()
+    clients = [Client("empty", ""), Client("none", None)]
+    restore = _install_runtime_pool("demo", clients)
+    try:
+        result = admin._hot_update_proxy_pool([])
+    finally:
+        restore()
+
+    assert result == {"changed": 0, "accounts": []}
+    assert clients[0].provider.proxy == ""
+    assert clients[1].provider.proxy is None
+
+
+def test_update_proxies_hot_reloads_runtime_and_publishes_event(monkeypatch):
+    """update_proxies 持久化后同步刷新运行态代理，并广播不含密钥的 EVENT_PROXY 事件。"""
+    async def fake_require_admin(*args, **kwargs):
+        return None
+
+    async def fake_write_json_async(path, data):
+        return None
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin, "_read_json", lambda path: {})
+    monkeypatch.setattr(admin, "_write_json_async", fake_write_json_async)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "p1"}]})
+
+    Client = _make_runtime_account()
+    client = Client("acc1", "http://u:p@127.0.0.1:7890")
+    restore = _install_runtime_pool("demo", [client])
+
+    captured: list = []
+
+    async def fake_runtime_publish(event_type, name=None, version=None, extra=None):
+        captured.append((event_type, name, extra))
+
+    monkeypatch.setattr(admin.runtime_sync, "publish", fake_runtime_publish)
+
+    new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u", "password": "p"}]
+    try:
+        result = asyncio.run(admin.update_proxies(new_proxies))
+    finally:
+        restore()
+
+    assert client.provider.proxy == "http://u:p@10.0.0.1:8888"
+    assert result["hot_reloaded"] == 1
+    assert captured and captured[0][0] == "proxy"  # 事件类型为 proxy，不含 extra 密钥
+    assert captured[0][2] is None
+
+
 
 
 def test_model_test_page_infers_mode_without_type_selector():
@@ -418,6 +603,69 @@ def test_provider_accounts_reads_cooldown_reason_from_redis_info():
 
 
 
+
+def test_provider_lite_response_omits_runtime_account_statistics():
+    response = admin._provider_lite_response(
+        "p1",
+        {"enabled": False, "remark": "渠道", "custom_channel": True},
+        ["m1"],
+    )
+
+    assert response == {
+        "id": "p1",
+        "name": "p1",
+        "remark": "渠道",
+        "enabled": False,
+        "custom_channel": True,
+        "builtin_type": "",
+        "protocol": None,
+        "models": ["m1"],
+    }
+
+
+def test_provider_lite_accounts_preserves_account_and_model_cooldown_flags(monkeypatch):
+    async def account_cooldowns(name, usernames):
+        assert name == "p1"
+        assert usernames == ["a", "b"]
+        return {"a": {"remaining": 30, "until": 30, "reason": "account"}}
+
+    async def model_cooldowns(name):
+        assert name == "p1"
+        return {"b": [{"model": "m1", "remaining": 30, "until": 30, "reason": "model"}]}
+
+    monkeypatch.setattr(admin.RedisLimitBackend, "batch_get_account_cooldowns", account_cooldowns)
+    monkeypatch.setattr(admin.RedisLimitBackend, "batch_get_provider_model_cooldowns", model_cooldowns)
+
+    response = asyncio.run(admin._provider_lite_accounts_response("p1", {
+        "accounts": [
+            {"username": "a", "switch": True},
+            {"username": "b", "switch": False},
+            {"username": "a", "switch": False},
+            {"username": ""},
+        ],
+    }))
+
+    assert response == [
+        {"username": "a", "switch": True, "cooldown": True},
+        {"username": "b", "switch": False, "cooldown": True},
+    ]
+
+
+def test_provider_copy_accounts_omits_runtime_fields():
+    response = admin._provider_copy_accounts_response({
+        "accounts": [
+            {"username": "a", "password": "p", "api_key": "k", "key": "legacy", "proxy": "proxy"},
+            {"username": "a", "password": "ignored"},
+            {"username": "b"},
+        ],
+    })
+
+    assert response == [
+        {"username": "a", "password": "p", "api_key": "k", "key": "legacy"},
+        {"username": "b", "password": None, "api_key": None, "key": None},
+    ]
+
+
 def test_provider_summary_uses_scanned_cooldown_keys_not_runtime_until():
     summary = admin._provider_summary_response(
         "p1",
@@ -442,14 +690,10 @@ def test_provider_summary_no_longer_depends_on_runtime_cooldown_until():
 def test_provider_account_status_response_distinguishes_account_and_model_cooldowns():
     response = admin._provider_account_status_response(
         "p1",
+        {"a": {"remaining": 10, "until": 123, "reason": "account"}},
         {
-            "accounts": {"p1": {"a": {"remaining": 10, "until": 123, "reason": "account"}}},
-            "models": {
-                "p1": {
-                    "a": [{"model": "m1", "remaining": 20, "until": 456, "reason": "model"}],
-                    "b": [{"model": "m2", "remaining": 30, "until": 789, "reason": "model-only"}],
-                }
-            },
+            "a": [{"model": "m1", "remaining": 20, "until": 456, "reason": "model"}],
+            "b": [{"model": "m2", "remaining": 30, "until": 789, "reason": "model-only"}],
         },
     )
 
@@ -461,14 +705,20 @@ def test_provider_account_status_response_distinguishes_account_and_model_cooldo
     assert accounts["b"]["cooldown_reason"] == ""
 
 
-def test_scan_all_cooldowns_uses_key_existence_not_ttl_filter():
+def test_scan_all_cooldowns_reads_index_without_global_scan():
+    """渠道总览改为读冻结索引（smembers）+ 精确 key TTL 校验，不再全库 SCAN。"""
     source = (Path(admin.__file__).resolve().parent / "limits" / "backend.py").read_text(encoding="utf-8")
     body = source[source.index("async def scan_all_cooldowns"):source.index("def calendar_window_id", source.index("async def scan_all_cooldowns"))]
 
-    assert "scan_iter(match=cls._key" in body
-    assert "remaining <= 0" not in body
-    assert admin._provider_base_response("example", {"upstream_stream": False})["upstream_stream"] is False
-    assert admin._provider_base_response("example", {"supports_stream": False})["upstream_stream"] is False
+    # 不再依赖 scan_iter 全库扫描
+    assert "scan_iter" not in body
+    # 改为读渠道冻结索引集合
+    assert "_INDEX_PROVIDERS" in body
+    assert "smembers" in body
+    # 索引 key 命名隔离：cooldown_index:* 避免与渠道名 'index' 时的普通冷却 key 冲突
+    assert admin.RedisLimitBackend._INDEX_PROVIDERS.startswith("limit:cooldown_index:")
+    # 冻结判定以精确 cooldown key 的 TTL 为准
+    assert "remaining <= 0" in body
 
 
 

@@ -90,6 +90,8 @@ def default_codebuddy_config() -> dict:
 class CodeBuddyProvider(CustomProvider):
     PROVIDER_NAME = "codebuddy"
     SUPPORTS_MULTI_MESSAGES = True
+    # refresh_token 自动刷新 access_token（_ensure_access_token）。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     @classmethod
     def account_schema(cls) -> dict:

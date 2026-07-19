@@ -18,6 +18,8 @@ class GeminiProvider(BaseProvider):
 
     PROVIDER_NAME = "gemini"
     SUPPORTS_MULTI_MESSAGES = True
+    # GeminiClient.init(auto_refresh=True) 会自动续期；根 secure_1psid 失效仍需人工更新。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     def __init__(self, username: str, password: str, proxy: str = None,
                  secure_1psid: str = None, secure_1psidts: str = None, **kwargs):

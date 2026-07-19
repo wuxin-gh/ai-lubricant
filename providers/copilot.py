@@ -162,6 +162,8 @@ def default_copilot_config() -> dict:
 class CopilotProvider(CustomProvider):
     PROVIDER_NAME = "copilot"
     SUPPORTS_MULTI_MESSAGES = True
+    # github_token 换 copilot_token，过期由 _ensure_copilot_token 自动刷新。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     @classmethod
     def account_schema(cls) -> dict:
@@ -303,8 +305,22 @@ class CopilotProvider(CustomProvider):
 
         # 获取用户信息
         user_info = await self._fetch_github_user(github_token, domain)
-        # 换取 Copilot token
-        await self._exchange_copilot_token(github_token, domain)
+        # 换取 Copilot token。GitHub OAuth 成功不代表账号有 Copilot 权限；
+        # 确定性的认证/订阅错误应结束设备码流程，而非让扫描器永久重试。
+        try:
+            await self._exchange_copilot_token(github_token, domain)
+        except HTTPException as e:
+            if e.status_code != 404:
+                raise
+            detail = str(e.detail or "Copilot 凭证获取失败")
+            logger.warning(f"[copilot] GitHub OAuth succeeded but Copilot token exchange failed: {detail}")
+            return {
+                "status": "error",
+                "error": f"GitHub 授权已完成，但 Copilot 凭证获取失败：{detail}",
+            }
+        if not self.copilot_token:
+            logger.warning("[copilot] Copilot token exchange 未取得 token，等待下次重试")
+            return {"status": "pending"}
         # 获取动态 API endpoint
         await self._fetch_dynamic_endpoint(github_token, domain)
 

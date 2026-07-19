@@ -71,6 +71,8 @@ def _check_service_auth(service_name: str, token: str) -> None:
     if not plugin:
         raise HTTPException(404, f"MCP service not loaded: {service_name}")
     ctx = plugin.ctx
+    if not ctx.enabled:
+        raise HTTPException(503, "该 MCP 服务已停用")
     if not ctx.auth_enabled:
         return  # 未开启鉴权，放行（保持向后兼容）
     if not token:
@@ -186,12 +188,15 @@ class _ExtWsAdapter:
     run_coroutine_threadsafe 回投到事件循环执行 ws.send_text。
     """
 
-    __slots__ = ("_ws", "_loop", "_token")
+    __slots__ = ("_ws", "_loop", "_token", "_user_id", "_client_id", "_client_alias")
 
     def __init__(self, ws: WebSocket, loop: asyncio.AbstractEventLoop) -> None:
         self._ws = ws
         self._loop = loop
-        self._token = "__default__"
+        self._token = ""
+        self._user_id = None
+        self._client_id = None
+        self._client_alias = ""
 
     def send_message(self, payload: str) -> None:
         try:
@@ -199,6 +204,12 @@ class _ExtWsAdapter:
             fut.result(timeout=10)
         except Exception:
             # 发送失败（连接已断等）静默：driver 的超时轮询会兜底。
+            pass
+    def close_auth(self, code: int, reason: str) -> None:
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._ws.close(code=code, reason=reason), self._loop)
+            fut.result(timeout=10)
+        except Exception:
             pass
 
 
@@ -214,36 +225,59 @@ async def _send_chat_frame(websocket: WebSocket, payload: dict) -> None:
     await websocket.send_text(json.dumps(payload, ensure_ascii=False))
 
 
-async def _resolve_chat_user(token: str) -> dict | None:
-    """验证扩展 token 对应的 MCP 用户，且对话权限已开启。"""
+async def _resolve_chat_user(user_id: Any) -> dict | None:
+    """按已认证 CDP 连接的用户 ID 重新校验对话权限。"""
     import mcp_plugin_store
 
-    user = await mcp_plugin_store.get_mcp_user_by_token(token)
+    try:
+        user = await mcp_plugin_store.get_mcp_user(int(user_id), mask_token=False)
+    except (TypeError, ValueError):
+        return None
     if not user or not user.get("enabled") or not user.get("chat_enabled"):
         return None
     return user
 
 
-async def _handle_chat_frame(raw: str, websocket: WebSocket) -> None:
-    """处理网页侧 Agent 对话帧。
+def _chat_identity(adapter: _ExtWsAdapter, frame: dict) -> dict:
+    """只从已认证连接构造聊天身份；页面帧中的身份/token 字段一律忽略。"""
+    tab_id = frame.get("tabId")
+    session_key = f"{adapter._client_id}:{tab_id}" if tab_id is not None else ""
+    return {
+        "user_id": adapter._user_id,
+        "client_id": str(adapter._client_id or ""),
+        "client_alias": adapter._client_alias or str(adapter._client_id or ""),
+        "session_key": session_key,
+    }
 
-    WS 已由 cdp-bridge 的 token 关联到浏览器客户端；这里每帧仍重新验证 token，
-    使 token 轮换、禁用用户或关闭 chat_enabled 能立即生效。
-    """
+
+def _owned_chat_page(driver, adapter: _ExtWsAdapter, session_key: str):
+    """返回该认证连接实际拥有的活动页面，拒绝仅靠帧声明的页面。"""
+    if not session_key:
+        return None
+    try:
+        page = driver.get_context(adapter._user_id).sessions.get(session_key)
+    except (TypeError, ValueError):
+        return None
+    if not page or not page.is_active() or page.ws_client is not adapter:
+        return None
+    return page
+
+
+async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdapter, driver=None) -> None:
+    """处理网页侧 Agent 对话帧，身份仅来自已认证 CDP WebSocket。"""
     try:
         frame = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
         return
     req_id = str(frame.get("reqId") or "")
-    token = str(frame.get("token") or "")
-    tab_id = frame.get("tabId")
-    if not req_id or not token:
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "missing request id or token"})
+    if not req_id:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "missing request id"})
         return
 
-    user = await _resolve_chat_user(token)
+    identity = _chat_identity(adapter, frame)
+    user = await _resolve_chat_user(identity["user_id"])
     if not user:
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "该客户端未开启对话权限或 token 无效"})
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "该客户端未开启对话权限或连接身份无效"})
         return
 
     kind = frame.get("type")
@@ -255,7 +289,7 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket) -> None:
         return
 
     if kind == "chat_abort":
-        await _proxy_chat_abort(frame, token, user, websocket)
+        await _proxy_chat_abort(frame, user, identity, websocket)
         return
 
     if kind != "chat_send":
@@ -267,6 +301,16 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket) -> None:
     if not isinstance(agent_id, int) or not content:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "agentId and content are required"})
         return
+    page = _owned_chat_page(driver, adapter, identity["session_key"]) if driver is not None else None
+    if page is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "page does not belong to this client"})
+        return
+    # URL/title 同样以 driver 已认证页面快照为准，不信任 chat frame。
+    frame = {
+        **frame,
+        "url": page.info.get("url") or "",
+        "title": page.info.get("title") or "",
+    }
 
     import mcp_plugin_store
 
@@ -275,12 +319,12 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket) -> None:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "agent is not allowed for this client"})
         return
 
-    task = asyncio.create_task(_proxy_chat_stream(frame, token, user, websocket))
+    task = asyncio.create_task(_proxy_chat_stream(frame, user, identity, websocket))
     _CHAT_TASKS[req_id] = task
     task.add_done_callback(lambda _: _CHAT_TASKS.pop(req_id, None))
 
 
-async def _proxy_chat_stream(frame: dict, token: str, user: dict, websocket: WebSocket) -> None:
+async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket: WebSocket) -> None:
     """调用 agent_server 的内部 SSE 端点，并逐事件回投到扩展 WebSocket。"""
     import os
     import aiohttp
@@ -291,7 +335,13 @@ async def _proxy_chat_stream(frame: dict, token: str, user: dict, websocket: Web
     if not internal_token:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
         return
-    headers = {"X-Internal-Token": internal_token, "X-Cdp-User-Token": token}
+    headers = {
+        "X-Internal-Token": internal_token,
+        "X-Cdp-User-Id": str(identity["user_id"]),
+        "X-Cdp-Client-Id": identity["client_id"],
+        "X-Cdp-Client-Alias": identity["client_alias"],
+        "X-Cdp-Session-Key": identity["session_key"],
+    }
     payload = {
         "agent_id": frame["agentId"],
         "content": frame["content"],
@@ -299,7 +349,6 @@ async def _proxy_chat_stream(frame: dict, token: str, user: dict, websocket: Web
         "url": frame.get("url") or "",
         "title": frame.get("title") or "",
         "conversation_id": frame.get("conversationId") or "",
-        "client_name": user.get("name") or "",
     }
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
     try:
@@ -330,7 +379,7 @@ async def _proxy_chat_stream(frame: dict, token: str, user: dict, websocket: Web
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
 
 
-async def _proxy_chat_abort(frame: dict, token: str, _user: dict, websocket: WebSocket) -> None:
+async def _proxy_chat_abort(frame: dict, _user: dict, identity: dict, websocket: WebSocket) -> None:
     """取消本 runtime 的流任务，并通知 agent_server 取消对应 conversation。"""
     import os
     import aiohttp
@@ -348,7 +397,13 @@ async def _proxy_chat_abort(frame: dict, token: str, _user: dict, websocket: Web
                 async with aiohttp.ClientSession() as session:
                     await session.post(
                         f"{base}/agent/client/conversations/{conversation_id}/abort",
-                        headers={"X-Internal-Token": internal_token, "X-Cdp-User-Token": token},
+                        headers={
+                            "X-Internal-Token": internal_token,
+                            "X-Cdp-User-Id": str(identity["user_id"]),
+                            "X-Cdp-Client-Id": identity["client_id"],
+                            "X-Cdp-Client-Alias": identity["client_alias"],
+                            "X-Cdp-Session-Key": identity["session_key"],
+                        },
                     )
             except Exception:
                 pass
@@ -358,15 +413,56 @@ async def _proxy_chat_abort(frame: dict, token: str, _user: dict, websocket: Web
 _CHAT_TASKS: dict[str, asyncio.Task] = {}
 
 
+async def _send_ws_protocol(websocket: WebSocket, kind: str, **payload) -> None:
+    await websocket.send_text(json.dumps({"type": kind, "protocol": 2, **payload}, ensure_ascii=False))
+
+
+async def _authenticate_ext_frame(raw: str, websocket: WebSocket, driver, adapter: _ExtWsAdapter) -> bool:
+    try:
+        frame = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        await _send_ws_protocol(websocket, "auth_error", code="invalid_json", message="first frame must be auth protocol 2")
+        return False
+    if frame.get("type") != "auth" or frame.get("protocol") != 2:
+        await _send_ws_protocol(websocket, "auth_error", code="protocol_required", message="auth protocol 2 required")
+        return False
+    token, client_id = str(frame.get("token") or ""), str(frame.get("client_id") or "")
+    config = driver.authenticate_client(token, client_id or None)
+    if not config:
+        await _send_ws_protocol(websocket, "auth_error", code="invalid_token", message="invalid or revoked CDP client token")
+        return False
+    try:
+        driver.bind_client(adapter, config)
+    except ValueError:
+        await _send_ws_protocol(websocket, "auth_error", code="already_connected", message="this token already has an active connection")
+        return False
+    adapter._client_alias = str(config.get("name") or config["client_id"])
+    await _send_ws_protocol(
+        websocket,
+        "auth_ok",
+        client_id=config["client_id"],
+        user_id=int(config["user_id"]),
+    )
+    return True
+
+
 @router.websocket("/{service_name}/session")
 async def ext_session(websocket: WebSocket, service_name: str):
-    """CDP 浏览器扩展的 WebSocket 接入点（内置于 runtime，取代独立 18765 端口）。
+    """CDP extension WebSocket using mandatory explicit auth protocol 2.
 
-    仅 cdp-bridge 支持。扩展在消息体里带 token（ext_ready/tabs_update 的 data.token），
-    driver 的 get_context 按 token 做会话池隔离与鉴权（未授权 token 抛错，忽略该消息）。
+    The first frame must be ``{"type":"auth","protocol":2,"token":...}``.
+    The token determines the authoritative client ID (its ``instance_key``).
+    Legacy MCP-user tokens and unauthenticated ``ext_ready`` first frames are rejected.
     """
     if service_name != "cdp-bridge":
         await websocket.close(code=4404)
+        return
+    plugin = registry.get(service_name)
+    if not plugin or not plugin.ctx.enabled:
+        await websocket.close(code=4403, reason="service disabled")
+        return
+    if not plugin.ctx.auth_enabled:
+        await websocket.close(code=4403, reason="CDP Bridge requires MCP user authentication")
         return
     try:
         from mcp_builtin.cdp_bridge.server import get_driver
@@ -381,13 +477,21 @@ async def ext_session(websocket: WebSocket, service_name: str):
     loop = asyncio.get_running_loop()
     adapter = _ExtWsAdapter(websocket, loop)
     try:
+        first = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        if not await _authenticate_ext_frame(first, websocket, driver, adapter):
+            await websocket.close(code=4401)
+            return
         while True:
             raw = await websocket.receive_text()
-            # 聊天帧（网页侧对话面板）不走 driver 状态机，单独处理。
+            # Re-check the persisted hash snapshot on every frame so a runtime
+            # reload after revoke/rotation invalidates the live connection.
+            if not adapter._token or adapter._token not in driver.token_manager.clients_by_hash:
+                await _send_ws_protocol(websocket, "auth_error", code="revoked", message="client authorization revoked")
+                await websocket.close(code=4403)
+                return
             if _is_chat_frame(raw):
-                await _handle_chat_frame(raw, websocket)
+                await _handle_chat_frame(raw, websocket, adapter, driver)
                 continue
-            # ingest_message 内含阻塞逻辑，丢线程池避免堵事件循环。
             await asyncio.to_thread(driver.ingest_message, raw, adapter)
     except WebSocketDisconnect:
         pass

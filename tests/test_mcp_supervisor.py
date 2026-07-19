@@ -248,6 +248,33 @@ def test_crash_loop_gives_up():
     assert len(d.spawned) <= 4
 
 
+def test_manual_restart_rejected_when_supervisor_stopped():
+    d = Driver(default_health=True, max_ticks=1)
+    s = d.build()
+    result = asyncio.run(s.restart_now())
+    assert result["ok"] is False
+    assert result["state"] == "stopped"
+    assert d.spawned == []
+
+
+def test_manual_restart_replaces_runtime_process():
+    d = Driver(default_health=True, max_ticks=1)
+    s = d.build()
+
+    async def scenario():
+        s._stop = False
+        await s._spawn_into_starting()
+        old = s._proc
+        result = await s.restart_now()
+        assert result == {"ok": True, "state": "running", "pid": s._proc.pid}
+        assert old.terminated is True
+        assert s._proc is not old
+        assert len(d.spawned) == 2
+        assert s.state == RuntimeState.RUNNING
+
+    asyncio.run(scenario())
+
+
 # ── stop() 后循环干净退出 ──────────────────────────────────────────────
 def test_stop_terminates_and_marks_stopped():
     d = Driver(default_health=True, max_ticks=3)

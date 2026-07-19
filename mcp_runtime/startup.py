@@ -13,6 +13,7 @@ from loguru import logger
 import mcp_plugin_store
 from .registry import registry
 from .plugin_loader import PluginLoadError
+from .configuration import build_builtin_snapshot
 
 
 async def restore_active_plugins() -> None:
@@ -26,21 +27,22 @@ async def restore_active_plugins() -> None:
             continue
         sid = service["id"]
         name = service["name"]
-        env = await mcp_plugin_store.get_service_env(sid)
-        if not env:
-            env = dict(service.get("env_template") or {})
-        auth = await mcp_plugin_store.get_service_auth(sid)
-        cfg: dict = {
-            "env": env,
-            "auth_enabled": auth["auth_enabled"],
-            "allowed_tokens": auth["allowed_tokens"],
+        try:
+            snapshot = await build_builtin_snapshot(service)
+        except Exception as exc:
+            await mcp_plugin_store.mark_runtime_error(sid, str(exc))
+            logger.error(f"[mcp-runtime] build builtin snapshot failed service={name}: {exc}")
+            continue
+        builtin_config[name] = {
+            "env": snapshot.env,
+            "resources": snapshot.resources,
+            "enabled": snapshot.enabled,
+            "auth_enabled": snapshot.auth_enabled,
+            "allowed_tokens": snapshot.allowed_tokens,
         }
-        if name == "cdp-bridge":
-            cfg["session_grants"] = await mcp_plugin_store.get_session_grants_by_token(sid)
-        builtin_config[name] = cfg
         builtin_service_ids[name] = sid
 
-    registered = await registry.register_builtins(builtin_config)
+    registered = await registry.register_builtins(builtin_config, configured_only=True)
     for name, plugin in registered.items():
         sid = builtin_service_ids.get(name)
         if sid is None:

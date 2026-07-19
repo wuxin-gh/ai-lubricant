@@ -33,17 +33,23 @@ class ProviderLimitState:
             return LimitDecision(await self.provider.check_message(model_id, messages))
         return await LimitManager.account_available_locked(account_client, model_id, messages, is_test=bool((context or {}).get("is_test")))
 
-    async def reserve(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+    async def reserve_with_decision(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
         is_test = bool((context or {}).get("is_test"))
         if not model_id:
-            return None
+            from .rules import LimitReservation
+            return LimitReservation(None, LimitDecision(False, "model_missing"))
         account_client = self._account_client(context)
         if account_client is None:
+            from .rules import LimitLease, LimitReservation, LimitSubject
             if not await self.provider.check_message(model_id, messages):
-                return None
+                return LimitReservation(None, LimitDecision(False, "provider_message_quota_exceeded"))
             await self.provider.record_message(model_id, messages)
-            return None
-        return await LimitManager.acquire_account_locked(account_client, model_id, messages, is_test=is_test)
+            return LimitReservation(LimitLease(LimitSubject(model=model_id), "provider-only"), LimitDecision(True))
+        return await LimitManager.acquire_account(account_client, model_id, messages, is_test=is_test)
+
+    async def reserve(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+        result = await self.reserve_with_decision(model_id, messages, context)
+        return result.lease
 
     async def release(self, lease=None, context: dict | None = None) -> None:
         account_client = self._account_client(context)

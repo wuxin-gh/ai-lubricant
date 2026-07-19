@@ -32,8 +32,11 @@ def test_hourly_stats_tables_migrate_actual_model_column():
 
 def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
     db = load_source("db.py")
-    assert "ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING" in db
-    assert "parent_log_id IS NULL" in db
+    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    assert "ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING" in body
+    # 计费口径：统计带 usage 的渠道尝试，不再看 parent_log_id 父子关系。
+    assert "parent_log_id" not in body
+    assert "total_tokens > 0" in body
 
 
 def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
@@ -77,6 +80,22 @@ def test_dashboard_stats_live_range_does_not_overlap_hourly_aggregate():
     assert "live_start = current_hour" in body
     assert "add_raw_range(aggregate_start, prefix_end" not in body
     assert "add_raw_range(aggregate_end, end_dt" not in body
+
+
+def test_dashboard_stats_raw_queries_include_archived_logs():
+    db = load_source("db.py")
+    body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    raw_range = body[body.index("def add_raw_range"):body.index("            # 实时段：")]
+    fallback = body[body.index("if not parts:"):body.index("            combined_sql")]
+    raw_source = body[body.index("raw_source ="):body.index("def add_raw_range")]
+    assert "FROM request_logs" in raw_source
+    assert "FROM request_logs_archive" in raw_source
+    assert "UNION ALL" in raw_source
+    for query in (raw_range, fallback):
+        assert "FROM ({raw_source}) src" in query
+        assert "total_tokens > 0" in query
+        # 看板统计的是带 usage 的渠道尝试，不能误改成仅统计顶层请求。
+        assert "parent_log_id IS NULL" not in query
 
 
 def test_dashboard_stats_returns_token_component_series():

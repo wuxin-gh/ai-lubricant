@@ -32,6 +32,8 @@ class EaiChatProvider(BaseProvider):
     LOGIN_URL = "https://desk.ctyun.cn"
     GWY_URL = 'https://gwyilian.ctyun.cn'
     PROVIDER_NAME = "eaichat"
+    # ssid/token 缺失时自动 login()；过期可自愈。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     # 类级别共享：模型 keyModel 映射 & 清除对话锁
     _model_key_map: dict[str, str] = {}
@@ -77,14 +79,22 @@ class EaiChatProvider(BaseProvider):
 
     # ==================== 认证相关 ====================
     async def init_auth(self, is_check: bool = False) -> bool:
-        """初始化认证 - 直接使用配置中的 cookie"""
+        """初始化认证；失效时用现有登录凭据自动重新获取 cookie。"""
         if self.ssid is None or self.token is None:
             await self.login()
         if not self.tenant_id:
             self.tenant_id = await self.get_tenant_info()
-        if is_check:
-            return await self.check_auth()
-        return True
+        if not is_check or await self.check_auth():
+            return True
+
+        # 已加载的 cookie 失效时，清空内存态并重新走 login()。login() 会优先复用
+        # Redis ticket，必要时用账号密码获取新的 ticket，供定时体检自动自愈。
+        self.token = None
+        self.ssid = None
+        self.tenant_id = ""
+        await self.login()
+        self.tenant_id = await self.get_tenant_info()
+        return await self.check_auth()
 
     def is_init(self):
         return self.token is not None and self.tenant_id is not None
@@ -215,6 +225,19 @@ class EaiChatProvider(BaseProvider):
 
     # ==================== 聊天接口 ====================
 
+    def build_tools_prompt(self, tools: list[dict]) -> str:
+        tools_prompt = super().build_tools_prompt(tools)
+        if not tools_prompt:
+            return ""
+        return (
+            tools_prompt
+            + "\n\n"
+            + "EaiChat provider note: the available tools above are local client tools. "
+              "Do not call or emit EaiChat/server-side function_call messages for these tools. "
+              "When a local tool is needed, output only the XML tool_call format described above, "
+              "using exactly one listed tool name, then stop."
+        )
+
     def _raise_error_json(self, err) -> None:
         """根据上游错误体抛出 HTTPException —— 供流式 JSON / SSE error 帧使用。
 
@@ -260,12 +283,16 @@ class EaiChatProvider(BaseProvider):
         logger.debug(f"[EaiChat] stream chat: model_id={model_id}, key_model={key_model}")
 
         tools = kwargs.get('tools')
+        source_messages = self.prepare_provider_messages(
+            messages,
+            self.build_tools_prompt(tools) if tools else "",
+        )
 
         data = {
             "key_model": key_model,
             "messages": [
                 dict(i, verify_id=str(uuid.uuid4()), ref=dict(type="file", file=[]))
-                for i in messages
+                for i in source_messages
             ],
             "stream": True,
             "client_retry": True,
@@ -273,8 +300,6 @@ class EaiChatProvider(BaseProvider):
             "tenantId": self.tenant_id,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
-        if tools is not None:
-            data["tools"] = tools
         self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"
@@ -386,12 +411,16 @@ class EaiChatProvider(BaseProvider):
         logger.debug(f"[EaiChat] non-stream chat: model_id={model_id}, key_model={key_model}")
 
         tools = kwargs.get('tools')
+        source_messages = self.prepare_provider_messages(
+            messages,
+            self.build_tools_prompt(tools) if tools else "",
+        )
 
         data = {
             "key_model": key_model,
             "messages": [
                 dict(i, verify_id=str(uuid.uuid4()), ref=dict(type="file", file=[]))
-                for i in messages
+                for i in source_messages
             ],
             "stream": True,
             "client_retry": False,
@@ -399,8 +428,6 @@ class EaiChatProvider(BaseProvider):
             "tenantId": self.tenant_id,
             "enable_thinking": kwargs.get('thinking_enabled', False),
         }
-        if tools is not None:
-            data["tools"] = tools
         self.apply_common_payload_params(data, kwargs)
 
         url = f"{self.BASE_URL}/ai/portal/v3/openai/chat/completions"

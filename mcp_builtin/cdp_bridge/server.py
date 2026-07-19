@@ -27,53 +27,31 @@ mcp = _NoopMCP()
 
 current_token: ContextVar[str] = ContextVar("current_token", default="")
 
-from .TMWebDriver import TMWebDriver, TokenManager, UserContext
+from .TMWebDriver import TMWebDriver
 driver: TMWebDriver | None = None
 
 
-def init_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None, external_ws: bool = False) -> TMWebDriver:
-    """首次建立进程内 driver 单例（幂等）。已存在则原样返回，不重建。
-
-    driver 是进程级单例：WebSocket/HTTP server 只启动一次，扩展会话池长存。
-    配置变更走 apply_config()，不重建 driver。
-    """
+def init_driver(clients: list[dict] | None = None, external_ws: bool = True) -> TMWebDriver:
+    """Create the runtime-owned driver. Standalone bridge listeners are disabled."""
+    if not external_ws:
+        raise RuntimeError("standalone CDP bridge server is removed; use MCP runtime")
     global driver
     if driver is None:
-        driver = TMWebDriver(port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens, external_ws=external_ws)
-        if session_grants:
-            driver.set_session_grants(session_grants)
+        driver = TMWebDriver(clients=clients, external_ws=True)
     return driver
 
 
-def apply_config(multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> TMWebDriver:
-    """把新的鉴权/授权/会话分配下发给活着的 driver（热更新，不重建、不断连接）。
-
-    driver 尚未初始化时先 init 再下发（防御异常路径）。
-    """
-    d = driver if driver is not None else init_driver(multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants, external_ws=True)
-    if multi_user and not d.multi_user:
-        d.multi_user = True
-        d.token_manager = TokenManager(allowed_tokens=allowed_tokens)
-    elif multi_user and d.multi_user:
-        d.token_manager.allowed_tokens = set(allowed_tokens) if allowed_tokens else None
-    elif not multi_user and d.multi_user:
-        d.multi_user = False
-        d._default_ctx = UserContext("__default__")
-    if session_grants is not None:
-        d.set_session_grants(session_grants)
+def apply_config(clients: list[dict] | None = None) -> TMWebDriver:
+    """Apply current CDP clients and disconnect revoked or rotated identities."""
+    d = driver if driver is not None else init_driver(clients=clients)
+    d.apply_clients(clients or [])
     return d
 
-
-def configure_driver(websocket_port: int = 18765, multi_user: bool = False, allowed_tokens: list[str] | None = None, session_grants: dict[str, set[str]] | None = None, external_ws: bool = False) -> TMWebDriver:
-    """兼容薄封装：首次建单例 + 下发配置。"""
-    first = driver is None
-    d = init_driver(websocket_port=websocket_port, multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants, external_ws=external_ws)
-    if not first:
-        apply_config(multi_user=multi_user, allowed_tokens=allowed_tokens, session_grants=session_grants)
-    return d
 
 def get_driver():
-    return configure_driver()
+    if driver is None:
+        raise RuntimeError("CDP bridge is not initialized by MCP runtime")
+    return driver
 
 def _get_token() -> str | None:
     """Get the current request token from ContextVar."""
@@ -88,17 +66,25 @@ def _ensure_sessions(d: TMWebDriver, token: str | None = None) -> list[dict[str,
     return sessions
 
 
-def _normalize_tab_id(tab_id: str | int | None) -> int | None:
+def _normalize_tab_id(tab_id: str | int | None) -> str | None:
     if tab_id is None or tab_id == "":
         return None
-    return int(tab_id)
+    return str(tab_id)
 
 
-def _extension_command(d: TMWebDriver, cmd: dict[str, Any], tab_id: str | int | None = None, timeout: float = 15, token: str | None = None) -> Any:
-    normalized_tab_id = _normalize_tab_id(tab_id)
-    if normalized_tab_id is not None and "tabId" not in cmd:
-        cmd["tabId"] = normalized_tab_id
-    result = d.execute_js(json.dumps(cmd, ensure_ascii=False), timeout=timeout, token=token)
+def _resolve_tab(d: TMWebDriver, tab_id: str | int | None, token: int | None = None):
+    """Resolve a public session key and return its extension-native raw tab ID."""
+    page, raw_tab_id = d.raw_tab_id(_normalize_tab_id(tab_id), token=token)
+    d.get_context(token).default_session_id = page.id
+    return page, raw_tab_id
+
+
+def _extension_command(d: TMWebDriver, cmd: dict[str, Any], tab_id: str | int | None = None, timeout: float = 15, token: int | None = None) -> Any:
+    command = dict(cmd)
+    requested = tab_id if tab_id not in (None, "") else command.get("tabId")
+    page, raw_tab_id = _resolve_tab(d, requested, token)
+    command["tabId"] = raw_tab_id
+    result = d.execute_js(json.dumps(command, ensure_ascii=False), timeout=timeout, session_id=page.id, token=token)
     return result.get("data", result)
 
 
@@ -134,7 +120,7 @@ async def browser_scan(tabs_only: bool = False, switch_tab_id: str = "", text_on
             return json.dumps({"status": "error", "msg": "No browser tabs connected. Ensure Chrome extension is running."}, ensure_ascii=False)
 
         if switch_tab_id:
-            ctx.default_session_id = switch_tab_id
+            ctx.default_session_id = d.resolve_session(switch_tab_id, token).id
 
         tabs = []
         for sess in d.get_all_sessions(token=token):
@@ -170,7 +156,7 @@ async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: b
         if len(d.get_all_sessions(token=token)) == 0:
             return json.dumps({"status": "error", "msg": "No browser tabs connected."}, ensure_ascii=False)
         if switch_tab_id:
-            ctx.default_session_id = switch_tab_id
+            ctx.default_session_id = d.resolve_session(switch_tab_id, token).id
         importlib.reload(simphtml)
         result = simphtml.execute_js_rich(script, d, no_monitor=no_monitor, token=token)
         return json.dumps(result, ensure_ascii=False, default=str)
@@ -189,14 +175,12 @@ async def browser_switch_tab(tab_id: str) -> str:
         d = get_driver()
         ctx = d.get_context(token)
         _ensure_sessions(d, token=token)
-        ctx.default_session_id = tab_id
-        session = ctx.sessions.get(tab_id)
-        if not session or not session.is_active():
-            return json.dumps({"status": "error", "msg": f"Tab {tab_id} not found or disconnected."}, ensure_ascii=False)
+        page = d.resolve_session(tab_id, token)
+        ctx.default_session_id = page.id
         return json.dumps({
             "status": "success",
-            "active_tab": tab_id,
-            "url": session.info.get('url', ''),
+            "active_tab": page.id,
+            "url": page.info.get('url', ''),
         }, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 
@@ -217,23 +201,24 @@ async def browser_focus_tab(tab_id: str) -> str:
     Args:
         tab_id: The tab ID to focus (from browser_get_tabs).
     """
+    token = _get_token()
     def _run():
         d = get_driver()
-        _ensure_sessions(d)
-        normalized = _normalize_tab_id(tab_id)
-        if normalized is None:
-            return json.dumps({"status": "error", "msg": "tab_id is required"}, ensure_ascii=False)
+        _ensure_sessions(d, token=token)
+        page, raw_tab_id = _resolve_tab(d, tab_id, token)
         result = _extension_command(
             d,
-            {"cmd": "tabs", "method": "switch", "tabId": normalized},
+            {"cmd": "tabs", "method": "switch"},
+            tab_id=page.id,
             timeout=10,
+            token=token,
         )
         # User asked us to bring this tab to the front — they will most likely
         # operate on it next, so sync the MCP-side active session too.
-        d.default_session_id = tab_id
+        d.get_context(token).default_session_id = page.id
         return json.dumps({
             "status": "success",
-            "focused_tab": tab_id,
+            "focused_tab": page.id,
             "extension_response": result,
         }, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
@@ -274,7 +259,7 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
         ctx = d.get_context(token)
         _ensure_sessions(d, token=token)
         if switch_tab_id:
-            ctx.default_session_id = switch_tab_id
+            ctx.default_session_id = d.resolve_session(switch_tab_id, token).id
         deadline = time.time() + max(timeout, 0)
         last_value = None
         last_error = None
@@ -399,10 +384,9 @@ async def browser_screenshot(tab_id: str = "") -> str:
         if len(d.get_all_sessions(token=token)) == 0:
             return json.dumps({"status": "error", "msg": "No browser tabs connected."}, ensure_ascii=False)
         cmd = {"cmd": "cdp", "method": "Page.captureScreenshot", "params": {"format": "png"}}
-        if tab_id:
-            cmd["tabId"] = int(tab_id)
-        result = d.execute_js(json.dumps(cmd), token=token)
-        data = result.get('data', {})
+        target = tab_id or d.get_context(token).default_session_id
+        result = _extension_command(d, cmd, tab_id=target, token=token)
+        data = result
         if isinstance(data, dict) and 'data' in data:
             return json.dumps({"status": "success", "format": "png", "base64": data['data']}, ensure_ascii=False)
         return json.dumps({"status": "success", "data": data}, ensure_ascii=False, default=str)

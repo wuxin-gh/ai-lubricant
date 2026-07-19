@@ -1,9 +1,14 @@
 """配置存储抽象。"""
 import asyncio
 import json
-from pathlib import Path
 from typing import Protocol
+from bootstrap_config import ConfigurationError
 from db import PostgresClient
+
+
+
+def _main_config_missing_error() -> ConfigurationError:
+    return ConfigurationError("PostgreSQL 缺少必填主配置 app_config['main']，请先完成初始化配置")
 
 class ConfigStore(Protocol):
     def read_main(self) -> dict:
@@ -22,30 +27,8 @@ class ConfigStore(Protocol):
         ...
 
 
-class FileConfigStore:
-    def __init__(self, config_file: Path):
-        self.config_file = config_file
-
-    def read_main(self) -> dict:
-        return self._read_json(self.config_file)
-
-    def write_main(self, data: dict) -> None:
-        self._write_json(self.config_file, data)
-
-    @staticmethod
-    def _read_json(path: Path) -> dict:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-
-    @staticmethod
-    def _write_json(path: Path, data: dict) -> None:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-
-
 class PostgresConfigStore:
-    def __init__(self, fallback: FileConfigStore):
-        self.fallback = fallback
+    def __init__(self):
         self._main_cache: dict | None = None
         self._providers_cache: dict[str, dict] | None = None
 
@@ -54,12 +37,11 @@ class PostgresConfigStore:
         await self.refresh_cache()
 
     async def refresh_cache(self):
-        self._main_cache = await PostgresClient.get_config("main") or self.fallback.read_main()
+        data = await PostgresClient.get_config("main")
+        if data is None:
+            raise _main_config_missing_error()
+        self._main_cache = data
         self._providers_cache = await PostgresClient.list_provider_configs()
-
-    @staticmethod
-    def _bootstrap_main(data: dict) -> dict:
-        return {k: v for k, v in data.items() if k in ("postgres", "redis", "server")}
 
     def _run(self, coro):
         try:
@@ -72,18 +54,15 @@ class PostgresConfigStore:
         if self._main_cache is not None:
             return self._main_cache
         if PostgresClient.pool is None:
-            self._main_cache = self.fallback.read_main()
-            return self._main_cache
+            raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
         data = self._run(PostgresClient.get_config("main"))
         if data is None:
-            data = self.fallback.read_main()
-            self._run(PostgresClient.set_config("main", data))
+            raise _main_config_missing_error()
         self._main_cache = data
         return self._main_cache
 
     def write_main(self, data: dict) -> None:
         self._main_cache = data
-        self.fallback.write_main(self._bootstrap_main(data))
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -136,14 +115,12 @@ class PostgresConfigStore:
     async def read_main_async(self) -> dict:
         data = await PostgresClient.get_config("main")
         if data is None:
-            data = self.fallback.read_main()
-            await PostgresClient.set_config("main", data)
+            raise _main_config_missing_error()
         self._main_cache = data
         return self._main_cache
 
     async def write_main_async(self, data: dict) -> None:
         await self._write_main_storage(data)
-        self.fallback.write_main(self._bootstrap_main(data))
         self._main_cache = data
 
     async def _write_main_storage(self, data: dict) -> None:

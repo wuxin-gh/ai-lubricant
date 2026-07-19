@@ -3,7 +3,7 @@ import { Alert, Card, Empty, Skeleton, Space, Table, Tag, Typography } from 'ant
 import type { ColumnsType } from 'antd/es/table'
 import { AdminPage } from '../shared/AdminPage'
 import { getProviders } from '../../api/providers'
-import type { ProviderSummary } from '../../types/admin'
+import type { ProviderLite } from '../../types/admin'
 
 interface ModelInfo {
   name: string
@@ -114,8 +114,8 @@ export function UsageGuide() {
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    getProviders()
-      .then((providers: ProviderSummary[]) => {
+    getProviders({ lite: true })
+      .then((providers: ProviderLite[]) => {
         if (cancelled) return
         const modelMap = new Map<string, string[]>()
         for (const provider of providers) {

@@ -725,26 +725,32 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
-        async with self._make_session() as session:
-            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                headers_with_status = dict(response.headers)
-                headers_with_status[":status"] = str(response.status)
-                await self.record_response_headers(headers_with_status, kwargs)
-                text = await response.text()
-                await self.record_router_response_body(text, kwargs)
-                if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
-                try:
-                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                except Exception as e:
-                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                body = self._parse_json_response(text)
-                self._raise_upstream_error_from_body(body)
-                if self._is_restricted_client_response(body):
-                    raise EmptyNonStreamResponseError("upstream returned restricted-client message with zero usage")
-                if self._is_empty_non_stream_response(body):
-                    raise EmptyNonStreamResponseError("upstream returned stop response with empty output")
-                return body
+        session = self._get_session()
+        async with session.post(
+            chat_url,
+            headers=request_headers,
+            json=data,
+            proxy=self.proxy,
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+        ) as response:
+            headers_with_status = dict(response.headers)
+            headers_with_status[":status"] = str(response.status)
+            await self.record_response_headers(headers_with_status, kwargs)
+            text = await response.text()
+            await self.record_router_response_body(text, kwargs)
+            if response.status != 200:
+                raise HTTPException(status_code=response.status, detail=text)
+            try:
+                await self.on_response_headers(dict(response.headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+            body = self._parse_json_response(text)
+            self._raise_upstream_error_from_body(body)
+            if self._is_restricted_client_response(body):
+                raise EmptyNonStreamResponseError("upstream returned restricted-client message with zero usage")
+            if self._is_empty_non_stream_response(body):
+                raise EmptyNonStreamResponseError("upstream returned stop response with empty output")
+            return body
 
     @staticmethod
     def _is_restricted_client_message(text: str) -> bool:
@@ -955,22 +961,28 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
-        async with self._make_session() as session:
-            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                headers_with_status = dict(response.headers)
-                headers_with_status[":status"] = str(response.status)
-                await self.record_response_headers(headers_with_status, kwargs)
-                text = await response.text()
-                await self.record_router_response_body(text, kwargs)
-                if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
-                try:
-                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                except Exception as e:
-                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = self._parse_json_response(text)
-                if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
-                    self._raise_upstream_error(resp.get("error") or resp)
+        session = self._get_session()
+        async with session.post(
+            chat_url,
+            headers=request_headers,
+            json=data,
+            proxy=self.proxy,
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+        ) as response:
+            headers_with_status = dict(response.headers)
+            headers_with_status[":status"] = str(response.status)
+            await self.record_response_headers(headers_with_status, kwargs)
+            text = await response.text()
+            await self.record_router_response_body(text, kwargs)
+            if response.status != 200:
+                raise HTTPException(status_code=response.status, detail=text)
+            try:
+                await self.on_response_headers(dict(response.headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+            resp = self._parse_json_response(text)
+            if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
+                self._raise_upstream_error(resp.get("error") or resp)
         upstream_usage = resp.get("usage") if isinstance(resp, dict) else {}
         return {
             "_passthrough_anthropic": True,
@@ -1085,22 +1097,28 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
-        async with self._make_session() as session:
-            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                headers_with_status = dict(response.headers)
-                headers_with_status[":status"] = str(response.status)
-                await self.record_response_headers(headers_with_status, kwargs)
-                text = await response.text()
-                await self.record_router_response_body(text, kwargs)
-                if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
-                try:
-                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                except Exception as e:
-                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = self._parse_json_response(text)
-                if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
-                    self._raise_upstream_error(resp.get("error") or resp)
+        session = self._get_session()
+        async with session.post(
+            chat_url,
+            headers=request_headers,
+            json=data,
+            proxy=self.proxy,
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+        ) as response:
+            headers_with_status = dict(response.headers)
+            headers_with_status[":status"] = str(response.status)
+            await self.record_response_headers(headers_with_status, kwargs)
+            text = await response.text()
+            await self.record_router_response_body(text, kwargs)
+            if response.status != 200:
+                raise HTTPException(status_code=response.status, detail=text)
+            try:
+                await self.on_response_headers(dict(response.headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+            resp = self._parse_json_response(text)
+            if isinstance(resp, dict) and (resp.get("type") == "error" or resp.get("error")):
+                self._raise_upstream_error(resp.get("error") or resp)
 
         content_parts = []
         thinking_parts = []
@@ -1199,23 +1217,29 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         await self.record_router_request_path(url, kwargs)
         try:
-            async with self._make_session() as session:
-                async with session.post(url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                    headers_with_status = dict(response.headers)
-                    headers_with_status[":status"] = str(response.status)
-                    await self.record_response_headers(headers_with_status, kwargs)
-                    text = await response.text()
-                    await self.record_router_response_body(text, kwargs)
-                    if response.status != 200:
-                        raise HTTPException(status_code=response.status, detail=text[:500])
-                    try:
-                        await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                    except Exception as e:
-                        await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                    body = self._parse_json_response(text)
-                    if isinstance(body, dict) and body.get("error"):
-                        self._raise_upstream_error(body["error"])
-                    return gemini_response_to_openai(body, model_id)
+            session = self._get_session()
+            async with session.post(
+                url,
+                headers=request_headers,
+                json=data,
+                proxy=self.proxy,
+                timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+            ) as response:
+                headers_with_status = dict(response.headers)
+                headers_with_status[":status"] = str(response.status)
+                await self.record_response_headers(headers_with_status, kwargs)
+                text = await response.text()
+                await self.record_router_response_body(text, kwargs)
+                if response.status != 200:
+                    raise HTTPException(status_code=response.status, detail=text[:500])
+                try:
+                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
+                except Exception as e:
+                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+                body = self._parse_json_response(text)
+                if isinstance(body, dict) and body.get("error"):
+                    self._raise_upstream_error(body["error"])
+                return gemini_response_to_openai(body, model_id)
         except HTTPException:
             raise
         except Exception as e:
@@ -1290,22 +1314,28 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
-        async with self._make_session() as session:
-            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                headers_with_status = dict(response.headers)
-                headers_with_status[":status"] = str(response.status)
-                await self.record_response_headers(headers_with_status, kwargs)
-                text = await response.text()
-                await self.record_router_response_body(text, kwargs)
-                if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
-                try:
-                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                except Exception as e:
-                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = self._parse_json_response(text)
-                if isinstance(resp, dict) and resp.get("error"):
-                    self._raise_upstream_error(resp.get("error"))
+        session = self._get_session()
+        async with session.post(
+            chat_url,
+            headers=request_headers,
+            json=data,
+            proxy=self.proxy,
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+        ) as response:
+            headers_with_status = dict(response.headers)
+            headers_with_status[":status"] = str(response.status)
+            await self.record_response_headers(headers_with_status, kwargs)
+            text = await response.text()
+            await self.record_router_response_body(text, kwargs)
+            if response.status != 200:
+                raise HTTPException(status_code=response.status, detail=text)
+            try:
+                await self.on_response_headers(dict(response.headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+            resp = self._parse_json_response(text)
+            if isinstance(resp, dict) and resp.get("error"):
+                self._raise_upstream_error(resp.get("error"))
         upstream_usage = resp.get("usage") if isinstance(resp, dict) else {}
         return {
             "_passthrough_responses": True,
@@ -1389,22 +1419,28 @@ class CustomProvider(BaseProvider):
         await self.record_router_request_headers(request_headers, kwargs)
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
-        async with self._make_session() as session:
-            async with session.post(chat_url, headers=request_headers, json=data, proxy=self.proxy) as response:
-                headers_with_status = dict(response.headers)
-                headers_with_status[":status"] = str(response.status)
-                await self.record_response_headers(headers_with_status, kwargs)
-                text = await response.text()
-                await self.record_router_response_body(text, kwargs)
-                if response.status != 200:
-                    raise HTTPException(status_code=response.status, detail=text)
-                try:
-                    await self.on_response_headers(dict(response.headers), model_id, kwargs)
-                except Exception as e:
-                    await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
-                resp = self._parse_json_response(text)
-                if isinstance(resp, dict) and resp.get("error"):
-                    self._raise_upstream_error(resp.get("error"))
+        session = self._get_session()
+        async with session.post(
+            chat_url,
+            headers=request_headers,
+            json=data,
+            proxy=self.proxy,
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+        ) as response:
+            headers_with_status = dict(response.headers)
+            headers_with_status[":status"] = str(response.status)
+            await self.record_response_headers(headers_with_status, kwargs)
+            text = await response.text()
+            await self.record_router_response_body(text, kwargs)
+            if response.status != 200:
+                raise HTTPException(status_code=response.status, detail=text)
+            try:
+                await self.on_response_headers(dict(response.headers), model_id, kwargs)
+            except Exception as e:
+                await self.on_response_headers_failed(dict(response.headers), model_id, kwargs, e)
+            resp = self._parse_json_response(text)
+            if isinstance(resp, dict) and resp.get("error"):
+                self._raise_upstream_error(resp.get("error"))
         return responses_to_openai_response(resp, model_id)
 
     @staticmethod
@@ -2234,7 +2270,7 @@ class CustomProvider(BaseProvider):
 
     @classmethod
     def _check_openai_sse_error(cls, event_str: str) -> None:
-        """检测 OpenAI 兼容 SSE 事件中的错误（``error`` 或 Cloudflare ``errors``），命中即抛。"""
+        """检测 OpenAI 兼容 SSE 事件及裸 JSON 尾帧中的上游错误。"""
         for line in event_str.strip().split("\n"):
             if not line.startswith("data:"):
                 continue
@@ -2247,6 +2283,22 @@ class CustomProvider(BaseProvider):
                 continue
             if isinstance(obj, dict) and (obj.get("error") or obj.get("errors")):
                 cls._raise_upstream_error_from_body(obj)
+
+        # 部分上游会先发 SSE 心跳，最后以 HTTP 200 返回不带 data: 的 JSON 错误。
+        # 仅识别“去掉注释后恰好一个完整 JSON 错误对象”，避免扩大普通 SSE 的解析范围。
+        bare_lines = [
+            line.strip()
+            for line in event_str.splitlines()
+            if line.strip() and not line.strip().startswith(":")
+        ]
+        if len(bare_lines) != 1 or bare_lines[0].startswith(("data:", "event:", "id:", "retry:")):
+            return
+        try:
+            obj = json.loads(bare_lines[0])
+        except (json.JSONDecodeError, ValueError):
+            return
+        if isinstance(obj, dict) and (obj.get("error") or obj.get("errors")):
+            raise HTTPException(status_code=502, detail=obj)
 
     @property
     def invitation_interval(self):

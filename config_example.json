@@ -1,16 +1,16 @@
 {
   "postgres": {
-    "host": "10.31.2.56",
-    "port": 15432,
-    "user": "docmost",
-    "password": "123456",
+    "host": "postgres.example.internal",
+    "port": 5432,
+    "user": "model_api",
+    "password": "set-a-strong-password",
     "database": "model-api"
   },
   "redis": {
     "prefix_key": "marsview",
-    "host": "10.31.2.56",
-    "port": 6479,
-    "db": 8,
+    "host": "redis.example.internal",
+    "port": 6379,
+    "db": 0,
     "decode_responses": true,
     "max_connections": 500
   },

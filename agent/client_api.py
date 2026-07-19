@@ -1,9 +1,11 @@
 """Token-scoped agent endpoints for the cdp-bridge webpage chat panel.
 
 These endpoints are called only by mcp_runtime (via X-Internal-Token), not by browsers.
-The caller's MCP user is identified by X-Cdp-User-Token (mcpu_...). Endpoints enforce:
+The MCP/CDP identity is injected by the authenticated runtime connection; chat frames
+never carry credentials. Endpoints enforce:
 - user exists / enabled / chat_enabled
 - requested agent is bound to that user (agents.mcp_user_id)
+- client/session identity is coherent and conversations remain page-owned
 
 Conversation system_prompt is injected with cdp context (client, tab, url) so the
 agent knows which browser session it is operating.
@@ -33,15 +35,18 @@ def _require_internal(authorization: str | None, internal_token: str | None) -> 
         raise HTTPException(status_code=401, detail="invalid internal token")
 
 
-async def _require_chat_user(cdp_user_token: str | None) -> dict:
+async def _require_chat_user(user_id: str | int | None) -> dict:
     import mcp_plugin_store
 
-    token = (cdp_user_token or "").strip()
-    if not token:
-        raise HTTPException(status_code=401, detail="missing cdp user token")
-    user = await mcp_plugin_store.get_mcp_user_by_token(token)
+    try:
+        parsed_user_id = int(user_id) if user_id is not None else None
+    except (TypeError, ValueError):
+        parsed_user_id = None
+    if parsed_user_id is None:
+        raise HTTPException(status_code=401, detail="missing cdp user identity")
+    user = await mcp_plugin_store.get_mcp_user(parsed_user_id, mask_token=False)
     if not user or not user.get("enabled"):
-        raise HTTPException(status_code=401, detail="invalid cdp user token")
+        raise HTTPException(status_code=401, detail="invalid cdp user identity")
     if not user.get("chat_enabled"):
         raise HTTPException(status_code=403, detail="chat is disabled for this client")
     return user
@@ -58,12 +63,12 @@ async def _require_bound_agent(user_id: int, agent_id: int) -> dict:
     return agent
 
 
-def _build_cdp_system_prompt(agent: dict, *, client_name: str, tab_id: Any, url: str, title: str) -> str:
+def _build_cdp_system_prompt(agent: dict, *, client_alias: str, session_key: str, url: str, title: str) -> str:
     base = (agent.get("system_prompt") or "").strip()
     cdp = (
         "你正通过 cdp-bridge 插件操作用户浏览器。"
-        f"当前客户端={client_name or 'unknown'}；"
-        f"会话 tab={tab_id if tab_id is not None else 'unknown'} "
+        f"当前客户端={client_alias or 'unknown'}；"
+        f"会话 key={session_key or 'unknown'} "
         f"打开的页面 url={url or 'unknown'} title={title or ''}。"
         "请使用 browser_* 工具操作该浏览器会话；优先操作当前标签页，不要切换到其它用户的会话。"
     )
@@ -77,18 +82,17 @@ class ClientSendMessageRequest(BaseModel):
     url: str = ""
     title: str = ""
     conversation_id: str = ""
-    client_name: str = ""
     max_turns: int | None = Field(default=None, ge=1)
 
 
 @router.get("/agents")
 async def client_list_agents(
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_token: str | None = Header(None, alias="X-Cdp-User-Token"),
+    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
     authorization: str | None = Header(None),
 ) -> dict:
     _require_internal(authorization, x_internal_token)
-    user = await _require_chat_user(x_cdp_user_token)
+    user = await _require_chat_user(x_cdp_user_id)
     import mcp_plugin_store
 
     agents = await mcp_plugin_store.list_agents_for_mcp_user(int(user["id"]))
@@ -99,7 +103,10 @@ async def client_list_agents(
 async def client_send_message(
     request: ClientSendMessageRequest,
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_token: str | None = Header(None, alias="X-Cdp-User-Token"),
+    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
+    x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
+    x_cdp_client_alias: str | None = Header(None, alias="X-Cdp-Client-Alias"),
+    x_cdp_session_key: str | None = Header(None, alias="X-Cdp-Session-Key"),
     authorization: str | None = Header(None),
 ):
     """Create (or continue) a conversation and stream agent events as SSE.
@@ -111,13 +118,18 @@ async def client_send_message(
     from db import PostgresClient
 
     _require_internal(authorization, x_internal_token)
-    user = await _require_chat_user(x_cdp_user_token)
+    user = await _require_chat_user(x_cdp_user_id)
+    client_id = (x_cdp_client_id or "").strip()
+    client_alias = (x_cdp_client_alias or "").strip()
+    session_key = (x_cdp_session_key or "").strip()
+    if not client_id or not session_key or not session_key.startswith(f"{client_id}:"):
+        raise HTTPException(status_code=403, detail="invalid cdp client/session identity")
     agent = await _require_bound_agent(int(user["id"]), int(request.agent_id))
 
     system_prompt = _build_cdp_system_prompt(
         agent,
-        client_name=request.client_name or user.get("name") or "",
-        tab_id=request.tab_id,
+        client_alias=client_alias or client_id,
+        session_key=session_key,
         url=request.url,
         title=request.title,
     )
@@ -129,6 +141,18 @@ async def client_send_message(
             raise HTTPException(status_code=404, detail="conversation not found")
         if conv.get("agent_id") != request.agent_id:
             raise HTTPException(status_code=403, detail="conversation agent mismatch")
+        ownership = conv.get("chat_settings") or {}
+        if isinstance(ownership, str):
+            try:
+                ownership = json.loads(ownership)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                ownership = {}
+        if (
+            ownership.get("cdp_user_id") != int(user["id"])
+            or ownership.get("cdp_client_id") != client_id
+            or ownership.get("cdp_session_key") != session_key
+        ):
+            raise HTTPException(status_code=403, detail="conversation does not belong to this page")
         # 每轮刷新 system_prompt，使当前 URL 保持最新。
         await PostgresClient.update_conversation(conv_id, system_prompt=system_prompt)
     else:
@@ -137,6 +161,12 @@ async def client_send_message(
             system_prompt=system_prompt,
             model=agent.get("model") or "",
             agent_id=request.agent_id,
+            chat_settings={
+                "cdp_user_id": int(user["id"]),
+                "cdp_client_id": client_id,
+                "cdp_client_alias": client_alias or client_id,
+                "cdp_session_key": session_key,
+            },
         )
         conv_id = conv["id"]
 
@@ -272,11 +302,30 @@ async def client_send_message(
 async def client_abort_conversation(
     conv_id: str,
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_token: str | None = Header(None, alias="X-Cdp-User-Token"),
+    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
+    x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
+    x_cdp_session_key: str | None = Header(None, alias="X-Cdp-Session-Key"),
     authorization: str | None = Header(None),
 ) -> dict:
+    from db import PostgresClient
+
     _require_internal(authorization, x_internal_token)
-    await _require_chat_user(x_cdp_user_token)
+    user = await _require_chat_user(x_cdp_user_id)
+    conv = await PostgresClient.get_conversation(conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    ownership = conv.get("chat_settings") or {}
+    if isinstance(ownership, str):
+        try:
+            ownership = json.loads(ownership)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            ownership = {}
+    if (
+        ownership.get("cdp_user_id") != int(user["id"])
+        or ownership.get("cdp_client_id") != (x_cdp_client_id or "").strip()
+        or ownership.get("cdp_session_key") != (x_cdp_session_key or "").strip()
+    ):
+        raise HTTPException(status_code=403, detail="conversation does not belong to this page")
     task = _CONV_TASKS.get(conv_id)
     if task and not task.done():
         task.cancel()

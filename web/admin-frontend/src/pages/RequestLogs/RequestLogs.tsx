@@ -34,7 +34,7 @@ import { getApiKeys } from '../../api/apiKeys'
 import { UnifiedProviderModal } from '../Channels/Channels'
 import type {
   ApiKey,
-  ProviderSummary,
+  ProviderLite,
   RequestLog,
   RequestLogAttempt,
   RequestLogDetail,
@@ -97,7 +97,7 @@ function clientTypeLabel(type: string | null): string {
   return type || '-'
 }
 
-function formatSeconds(ms: number | null): string {
+function formatSeconds(ms: number | null | undefined): string {
   if (ms == null) return '-'
   return `${(ms / 1000).toFixed(2)}s`
 }
@@ -776,7 +776,7 @@ function AttemptsView({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       {[...attempts]
-        .sort((a, b) => (a.time || 0) - (b.time || 0))
+        .sort((a, b) => (a.attempt_no || a.time || 0) - (b.attempt_no || b.time || 0))
         .map((attempt, index) => {
           const ok = !!attempt.success
           const status = ok ? '成功' : attempt.status || '失败'
@@ -789,6 +789,9 @@ function AttemptsView({
                 {index > 0 && (
                   <Typography.Text type="secondary">→</Typography.Text>
                 )}
+                <Tag color="processing">
+                  Attempt {attempt.attempt_no ?? index + 1}
+                </Tag>
                 {attempt.id === currentLogId ? (
                   <Tag>DB #{attempt.id}</Tag>
                 ) : (
@@ -806,6 +809,16 @@ function AttemptsView({
                   {attempt.provider_name || '-'} /{' '}
                   {attempt.account_username || '-'} / {attempt.model || '-'}
                 </Tag>
+                {attempt.archived && (
+                  <Tooltip title="该 attempt 已归档，仅保留元数据，正文为空">
+                    <Tag>已归档</Tag>
+                  </Tooltip>
+                )}
+                {attempt.payload_truncated && (
+                  <Tooltip title="写入队列压力下正文被剥离，仅保留元数据">
+                    <Tag color="orange">正文省略</Tag>
+                  </Tooltip>
+                )}
               </Space>
               <Space size={6} wrap>
                 <Typography.Text type="secondary">
@@ -935,21 +948,27 @@ function DetailModal({
           ),
         },
         {
-          key: 'parent',
-          label: '父日志 ID',
-          children:
-            detail.parent_log_id != null ? (
-              <Button
-                size="small"
-                type="link"
-                style={{ padding: 0 }}
-                onClick={() => onNavigate(detail.parent_log_id as number)}
-              >
-                #{detail.parent_log_id}
-              </Button>
-            ) : (
-              <Typography.Text type="secondary">顶层</Typography.Text>
-            ),
+          key: 'attempt',
+          label: '尝试序号',
+          children: (() => {
+            const totalAttempts = (detail.attempts?.length ?? 0) + 1
+            const no = detail.attempt_no ?? 1
+            return (
+              <Space size={4} wrap>
+                <Typography.Text code>
+                  第 {no} / {totalAttempts} 次
+                </Typography.Text>
+                {totalAttempts > 1 && (
+                  <Tag color="warning">共 {totalAttempts} 次</Tag>
+                )}
+                {detail.payload_truncated && (
+                  <Tooltip title="该条日志因写入队列压力被剥离正文（请求/响应体、请求头），仅保留元数据">
+                    <Tag color="orange">正文省略</Tag>
+                  </Tooltip>
+                )}
+              </Space>
+            )
+          })(),
         },
         {
           key: 'provider',
@@ -1028,7 +1047,49 @@ function DetailModal({
         {
           key: 'duration',
           label: '耗时 / 首字',
-          children: `${formatSeconds(detail.duration_ms)} / ${formatSeconds(detail.first_token_ms)}`,
+          children: (
+            <Space size={4} wrap>
+              <Typography.Text>
+                渠道 {formatSeconds(detail.duration_ms)} / TTFT {formatSeconds(detail.first_token_ms)}
+              </Typography.Text>
+              <Tag color={(detail.route_duration_ms || 0) > 1000 ? 'warning' : 'default'}>
+                选路 {formatSeconds(detail.route_duration_ms)}
+              </Tag>
+              {detail.routing_redis_degraded && (
+                <Tooltip title={`Redis 选路已降级${detail.redis_timeout_stage ? `：${detail.redis_timeout_stage}` : ''}`}>
+                  <Tag color="error">Redis 降级</Tag>
+                </Tooltip>
+              )}
+            </Space>
+          ),
+        },
+        {
+          key: 'routing_timing',
+          label: '选路分段',
+          children: (
+            <Space size={4} wrap>
+              <Tag>候选 {formatSeconds(detail.candidate_collect_ms)}</Tag>
+              <Tag>策略 {formatSeconds(detail.strategy_select_ms)}</Tag>
+              <Tag>预占 {formatSeconds(detail.account_reserve_ms)}</Tag>
+            </Space>
+          ),
+        },
+        {
+          key: 'routing_detail',
+          label: '候选准备细分',
+          children: (
+            <Space size={4} wrap>
+              <Tag>组判断 {formatSeconds(detail.routing_detail?.model_group_check_ms)}</Tag>
+              <Tag>策略配置 {formatSeconds(detail.routing_detail?.strategy_config_ms)}</Tag>
+              <Tag>组成员 {formatSeconds(detail.routing_detail?.candidate_group_members_ms)}</Tag>
+              <Tag>元数据 {formatSeconds(detail.routing_detail?.candidate_metadata_ms)}</Tag>
+              <Tag>渠道过滤 {formatSeconds(detail.routing_detail?.provider_filter_ms)}</Tag>
+              <Tag>模型 TPM 内存 {formatSeconds(detail.routing_detail?.candidate_tpm_check_ms)}</Tag>
+              <Tag>能力检查 {formatSeconds(detail.routing_detail?.candidate_operation_check_ms)}</Tag>
+              <Tag>流量因子 {formatSeconds(detail.routing_detail?.candidate_volume_factor_ms)}</Tag>
+              <Tag>候选扫描 {formatSeconds(detail.routing_detail?.candidate_scan_ms)}</Tag>
+            </Space>
+          ),
         },
         {
           key: 'stream',
@@ -1238,7 +1299,7 @@ export function RequestLogs() {
     source: 'live' as 'live' | 'archive' | 'all',
   })
 
-  const [providers, setProviders] = useState<ProviderSummary[]>([])
+  const [providers, setProviders] = useState<ProviderLite[]>([])
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -1250,12 +1311,12 @@ export function RequestLogs() {
   } | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
   const [editingProvider, setEditingProvider] =
-    useState<ProviderSummary | null>(null)
+    useState<ProviderLite | null>(null)
 
   // 加载渠道列表
   useEffect(() => {
     let cancelled = false
-    getProviders()
+    getProviders({ lite: true })
       .then((value) => {
         if (!cancelled) setProviders(value)
       })
@@ -1568,18 +1629,28 @@ export function RequestLogs() {
             ? formatSeconds(record.first_token_ms)
             : '-'
         return (
-          <div>
-            <Typography.Text strong>
-              {formatSeconds(record.duration_ms)}
-            </Typography.Text>
-            <Typography.Text type="secondary" style={{ marginLeft: 4 }}>
-              / {ttft}
-            </Typography.Text>
-            {record.stream && (
-              <Tag color="processing" style={{ marginLeft: 4 }}>
-                流
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'center' }}>
+            <div>
+              <Typography.Text strong>
+                {formatSeconds(record.duration_ms)}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ marginLeft: 4 }}>
+                / {ttft}
+              </Typography.Text>
+              {record.stream && (
+                <Tag color="processing" style={{ marginLeft: 4 }}>
+                  流
+                </Tag>
+              )}
+            </div>
+            <Tooltip
+              title={`候选 ${formatSeconds(record.candidate_collect_ms)} / 策略 ${formatSeconds(record.strategy_select_ms)} / 预占 ${formatSeconds(record.account_reserve_ms)}`}
+            >
+              <Tag color={(record.route_duration_ms || 0) > 1000 ? 'warning' : 'default'}>
+                选路 {formatSeconds(record.route_duration_ms)}
               </Tag>
-            )}
+            </Tooltip>
+            {record.routing_redis_degraded && <Tag color="error">Redis 降级</Tag>}
           </div>
         )
       },
@@ -1626,26 +1697,30 @@ export function RequestLogs() {
       },
     },
     {
-      title: '父ID',
-      dataIndex: 'parent_log_id',
+      title: '尝试',
+      dataIndex: 'attempt_no',
       width: 100,
       align: 'center',
-      render: (_: unknown, record: RequestLog) => (
-        <div
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 3,
-            alignItems: 'center',
-          }}
-        >
-          {record.parent_log_id != null ? (
-            <Tag color="processing">父 #{record.parent_log_id}</Tag>
-          ) : (
-            <Typography.Text type="secondary">-</Typography.Text>
-          )}
-        </div>
-      ),
+      render: (_: unknown, record: RequestLog) => {
+        const no = record.attempt_no ?? 1
+        return (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              alignItems: 'center',
+            }}
+          >
+            <Tag color={no > 1 ? 'warning' : 'default'}>第 {no} 次</Tag>
+            {record.payload_truncated && (
+              <Tooltip title="写入队列压力下正文被剥离，仅保留元数据">
+                <Tag color="orange">正文省略</Tag>
+              </Tooltip>
+            )}
+          </div>
+        )
+      },
     },
     {
       title: '结果',

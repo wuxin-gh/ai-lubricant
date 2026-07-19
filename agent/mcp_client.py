@@ -27,15 +27,18 @@ MCPTransport = Literal["stdio", "streamable-http"]
 def _runtime_base() -> str:
     """Base URL of the MCP runtime subprocess (SSE gateway lives here).
 
-    Agent clients always connect to the loopback address; the runtime may bind
-    0.0.0.0 but there is no reason for in-process callers to leave localhost.
+    Agent clients always connect through loopback. The port comes from MCP
+    settings (falling back to MCP_RUNTIME_PORT / 8003), so changing the port in
+    the admin UI affects both the supervisor and in-process Agent clients.
     """
-    host = os.environ.get("MCP_RUNTIME_HOST", "127.0.0.1")
-    # 若 runtime 绑定 0.0.0.0，客户端仍连回环，不跟随通配地址。
-    if host in ("0.0.0.0", "::", ""):
-        host = "127.0.0.1"
     port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
-    return f"http://{host}:{port}"
+    try:
+        import config
+        main_config = config.CONFIG_STORE.read_main()
+        port = int((main_config.get("mcp_runtime") or {}).get("port") or port)
+    except Exception:
+        pass
+    return f"http://127.0.0.1:{port}"
 
 
 @dataclass

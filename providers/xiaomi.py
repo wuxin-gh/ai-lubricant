@@ -89,7 +89,7 @@ class XiaomiProvider(BaseProvider):
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 if resp.get('code') != 0:
-                    logger.warning(f"[Xiaomi.clear] {self.username} check auth failed: {resp}")
+                    logger.warning(f"[Xiaomi.auth] {self.username} check auth failed: {resp}")
                     return False
         return True
 
@@ -102,7 +102,9 @@ class XiaomiProvider(BaseProvider):
         Returns:
             删除的对话数量
         """
-        await self.init_auth()
+        if not await self.init_auth():
+            logger.info(f"[Xiaomi.clear] {self.username} skip: authentication failed")
+            return 0
 
         # 获取对话列表
         url = f"{self.BASE_URL}/open-apis/chat/conversation/list"

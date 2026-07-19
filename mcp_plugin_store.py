@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from typing import Any
 
 
@@ -305,88 +306,300 @@ async def mark_runtime_status(
     return service_row_to_dict(row) if row else None
 
 
-# ── 环境变量独立业务表 ──
+# ── MCP Runtime 统一配置 ──
+
+ALLOWED_RUNTIME_CONFIG_TYPES = frozenset({"env_var", "mail_account", "mail_address", "cdp_driver", "cdp_client"})
+_RUNTIME_META_KEYS = {"id", "service_id", "config_type", "instance_key", "revision", "token_hash", "token_hint", "created_at", "updated_at", "_secrets"}
+_SECRET_FIELDS = {"env_var": frozenset({"value"}), "mail_account": frozenset({"password", "secret_key"})}
 
 
-async def list_service_env_vars(service_id: int, *, mask_secret: bool = True) -> list[dict]:
-    """返回服务的环境变量；secret 值默认脱敏。"""
+def hash_runtime_token(token: str) -> str:
+    """Return the only representation of a CDP client token that may be persisted."""
+    import hashlib
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_runtime_token() -> str:
+    """Generate a high-entropy token. Callers must return it once and never persist it."""
+    import secrets
+    return "cdp_" + secrets.token_urlsafe(32)
+
+
+def runtime_token_hint(token: str) -> str:
+    return f"{token[:8]}...{token[-4:]}"
+
+
+def _require_config_type(config_type: str) -> str:
+    if config_type not in ALLOWED_RUNTIME_CONFIG_TYPES:
+        raise ValueError(f"unsupported MCP runtime config type: {config_type}")
+    return config_type
+
+
+def runtime_config_row_to_dict(row, *, include_secrets: bool = False) -> dict:
+    envelope = dict(row)
+    data = _json_value(envelope.get("data"), {})
+    secret_data = _json_value(envelope.get("secret_data"), {})
+    result = {**data, "id": envelope["id"], "service_id": envelope["service_id"], "config_type": envelope["config_type"], "instance_key": envelope["instance_key"], "revision": int(envelope.get("revision") or 1), "token_hash": envelope.get("token_hash"), "token_hint": envelope.get("token_hint"), "_secrets": {key: {"state": "set" if bool(value) else "unset"} for key, value in secret_data.items()}}
+    if include_secrets:
+        result.update(secret_data)
+    for key in ("created_at", "updated_at"):
+        if envelope.get(key) is not None:
+            result[key] = envelope[key].isoformat()
+    return result
+
+
+async def list_runtime_configs(service_id: int, config_type: str, *, include_secrets: bool = False) -> list[dict]:
     from db import PostgresClient
-
+    _require_config_type(config_type)
     if not PostgresClient.pool:
         return []
     async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id, key, value, secret, description, updated_at FROM mcp_service_env_vars WHERE service_id=$1 ORDER BY id",
-            service_id,
-        )
-    out: list[dict] = []
-    for r in rows:
-        item = {
-            "id": r["id"],
-            "key": r["key"],
-            "value": "" if (r["secret"] and mask_secret) else r["value"],
-            "secret": bool(r["secret"]),
-            "description": r["description"] or "",
-            "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
-            "masked": bool(r["secret"]) and mask_secret,
-        }
-        out.append(item)
-    return out
+        rows = await conn.fetch("SELECT * FROM mcp_runtime_configs WHERE service_id=$1 AND config_type=$2 ORDER BY id", service_id, config_type)
+    return [runtime_config_row_to_dict(row, include_secrets=include_secrets) for row in rows]
+
+
+async def get_runtime_config(config_id: int, *, include_secrets: bool = False) -> dict | None:
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_runtime_configs WHERE id=$1", config_id)
+    return runtime_config_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+
+async def get_runtime_config_by_key(service_id: int, config_type: str, instance_key: str, *, include_secrets: bool = False) -> dict | None:
+    from db import PostgresClient
+    _require_config_type(config_type)
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM mcp_runtime_configs WHERE service_id=$1 AND config_type=$2 AND instance_key=$3", service_id, config_type, instance_key)
+    return runtime_config_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+
+def _split_runtime_value(config_type: str, value: dict, existing_secrets: dict | None = None) -> tuple[dict, dict]:
+    secret_fields = _SECRET_FIELDS.get(config_type, frozenset())
+    data, secrets = {}, dict(existing_secrets or {})
+    env_value_is_secret = config_type == "env_var" and bool(value.get("secret"))
+    for key, raw in value.items():
+        if key in _RUNTIME_META_KEYS:
+            continue
+        is_secret = key in secret_fields and (config_type != "env_var" or env_value_is_secret)
+        if is_secret:
+            if raw not in (None, ""):
+                secrets[key] = raw
+            data.pop(key, None)
+        else:
+            if key in secret_fields and raw in (None, "") and key in secrets:
+                continue
+            data[key] = raw
+            if key in secret_fields:
+                secrets.pop(key, None)
+    return data, secrets
+
+
+async def create_runtime_config(service_id: int, config_type: str, value: dict, *, instance_key: str | None = None, token_hash: str | None = None, token_hint: str | None = None) -> dict:
+    from db import PostgresClient
+    _require_config_type(config_type)
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    key = str(instance_key or uuid.uuid4().hex)
+    data, secret_data = _split_runtime_value(config_type, value)
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO mcp_runtime_configs(service_id,config_type,instance_key,data,secret_data,token_hash,token_hint) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7) RETURNING *", service_id, config_type, key, json.dumps(data, ensure_ascii=False), json.dumps(secret_data, ensure_ascii=False), token_hash, token_hint)
+    return runtime_config_row_to_dict(row)
+
+
+async def update_runtime_config(config_id: int, patch: dict, *, expected_revision: int | None = None, replace_token: bool = False) -> dict | None:
+    from db import PostgresClient
+    current = await get_runtime_config(config_id, include_secrets=True)
+    if current is None or not PostgresClient.pool:
+        return None
+    data, secret_data = _split_runtime_value(current["config_type"], current)
+    patch_data, secret_data = _split_runtime_value(current["config_type"], patch, secret_data)
+    data.update(patch_data)
+    revision = int(expected_revision if expected_revision is not None else current["revision"])
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("UPDATE mcp_runtime_configs SET data=$2::jsonb,secret_data=$3::jsonb,token_hash=CASE WHEN $7 THEN $4 ELSE COALESCE($4,token_hash) END,token_hint=CASE WHEN $7 THEN $5 ELSE COALESCE($5,token_hint) END,revision=revision+1,updated_at=now() WHERE id=$1 AND revision=$6 RETURNING *", config_id, json.dumps(data, ensure_ascii=False), json.dumps(secret_data, ensure_ascii=False), patch.get("token_hash"), patch.get("token_hint"), revision, replace_token)
+    if row is None and expected_revision is not None:
+        raise ValueError("MCP runtime config revision conflict")
+    return runtime_config_row_to_dict(row) if row else None
+
+
+async def upsert_runtime_singleton(service_id: int, config_type: str, patch: dict, *, defaults: dict | None = None, expected_revision: int | None = None) -> dict:
+    current = await get_runtime_config_by_key(service_id, config_type, "singleton", include_secrets=True)
+    if current:
+        return await update_runtime_config(current["id"], patch, expected_revision=expected_revision) or current
+    if expected_revision is not None:
+        raise ValueError("MCP runtime config revision conflict")
+    return await create_runtime_config(service_id, config_type, {**(defaults or {}), **patch}, instance_key="singleton")
+
+
+async def delete_runtime_config(config_id: int, *, expected_revision: int | None = None) -> bool:
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return False
+    current = await get_runtime_config(config_id)
+    if not current:
+        return False
+    revision = int(expected_revision if expected_revision is not None else current["revision"])
+    if expected_revision is not None and revision != int(current["revision"]):
+        raise ValueError("MCP runtime config revision conflict")
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            result = await conn.execute(
+                "DELETE FROM mcp_runtime_configs WHERE id=$1 AND revision=$2", config_id, revision,
+            )
+            deleted = not result.endswith("0")
+            if deleted and current.get("config_type") == "mail_account":
+                await conn.execute(
+                    "DELETE FROM mcp_runtime_configs WHERE service_id=$1 AND config_type='mail_address' AND data->>'parent_instance_key'=$2",
+                    int(current["service_id"]), str(current["instance_key"]),
+                )
+    if not deleted and expected_revision is not None:
+        raise ValueError("MCP runtime config revision conflict")
+    return deleted
+
+
+async def replace_runtime_configs(service_id: int, config_type: str, items: list[dict]) -> list[dict]:
+    from db import PostgresClient
+    _require_config_type(config_type)
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    prepared = []
+    for item in items:
+        key = str(item.get("instance_key") or item.get("key") or item.get("session_id") or uuid.uuid4().hex)
+        data, secret_data = _split_runtime_value(config_type, item)
+        prepared.append((key, data, secret_data, item.get("token_hash"), item.get("token_hint")))
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM mcp_runtime_configs WHERE service_id=$1 AND config_type=$2", service_id, config_type)
+            for key, data, secret_data, token_hash, token_hint in prepared:
+                await conn.execute("INSERT INTO mcp_runtime_configs(service_id,config_type,instance_key,data,secret_data,token_hash,token_hint) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7)", service_id, config_type, key, json.dumps(data, ensure_ascii=False), json.dumps(secret_data, ensure_ascii=False), token_hash, token_hint)
+    return await list_runtime_configs(service_id, config_type)
+
+
+# ── 环境变量兼容 API（只读写统一表） ──
+
+async def list_service_env_vars(service_id: int, *, mask_secret: bool = True) -> list[dict]:
+    rows = await list_runtime_configs(service_id, "env_var", include_secrets=not mask_secret)
+    for row in rows:
+        secret = bool(row.get("secret"))
+        row["key"] = str(row.get("key") or row["instance_key"])
+        row["value"] = "" if secret and mask_secret else str(row.get("value") or "")
+        row["description"] = row.get("description") or ""
+        row["masked"] = secret and mask_secret
+    return rows
 
 
 async def get_service_env(service_id: int) -> dict[str, str]:
-    """返回服务环境变量的 key->value（含 secret 真实值），供 runtime 激活时注入。"""
-    from db import PostgresClient
-
-    if not PostgresClient.pool:
-        return {}
-    async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT key, value FROM mcp_service_env_vars WHERE service_id=$1",
-            service_id,
-        )
-    return {r["key"]: r["value"] for r in rows}
+    rows = await list_runtime_configs(service_id, "env_var", include_secrets=True)
+    return {str(row.get("key") or row["instance_key"]): str(row.get("value") or "") for row in rows}
 
 
 async def replace_service_env_vars(service_id: int, items: list[dict]) -> list[dict]:
-    """全量替换服务的环境变量。items: [{key,value,secret,description}]。"""
-    from db import PostgresClient
-
-    if not PostgresClient.pool:
-        raise RuntimeError("Database not available")
-    async with PostgresClient.pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("DELETE FROM mcp_service_env_vars WHERE service_id=$1", service_id)
-            for item in items:
-                key = (item.get("key") or "").strip()
-                if not key:
-                    continue
-                await conn.execute(
-                    """
-                    INSERT INTO mcp_service_env_vars(service_id, key, value, secret, description)
-                    VALUES($1, $2, $3, $4, $5)
-                    """,
-                    service_id,
-                    key,
-                    item.get("value") or "",
-                    bool(item.get("secret")),
-                    item.get("description") or "",
-                )
+    cleaned = []
+    for item in items:
+        key = (item.get("key") or "").strip()
+        if key:
+            cleaned.append({"instance_key": key, "key": key, "value": item.get("value") or "", "secret": bool(item.get("secret")), "description": item.get("description") or ""})
+    await replace_runtime_configs(service_id, "env_var", cleaned)
     return await list_service_env_vars(service_id, mask_secret=False)
 
 
 async def delete_service_env_var(service_id: int, key: str) -> bool:
-    from db import PostgresClient
+    row = await get_runtime_config_by_key(service_id, "env_var", key)
+    return await delete_runtime_config(row["id"]) if row else False
 
-    if not PostgresClient.pool:
+
+# ── 内置邮件 MCP：只读写统一表 ──
+
+def _mail_config_to_dict(row: dict, *, mask_secret: bool = True) -> dict:
+    data = dict(row)
+    states = data.get("_secrets") or {}
+    for key in ("password", "secret_key"):
+        if mask_secret:
+            data[key] = ""
+            data[f"{key}_masked"] = states.get(key, {}).get("state") == "set"
+    return data
+
+
+async def list_mail_configs(service_id: int, *, mask_secret: bool = True) -> list[dict]:
+    return [_mail_config_to_dict(row, mask_secret=mask_secret) for row in await list_runtime_configs(service_id, "mail_account", include_secrets=not mask_secret)]
+
+
+async def get_mail_config(config_id: int, *, mask_secret: bool = True) -> dict | None:
+    row = await get_runtime_config(config_id, include_secrets=not mask_secret)
+    return _mail_config_to_dict(row, mask_secret=mask_secret) if row and row.get("config_type") == "mail_account" else None
+
+
+async def create_mail_config(service_id: int, item: dict) -> dict:
+    value = {"display_name": (item.get("display_name") or "").strip(), "username": (item.get("username") or "").strip(), "password": item.get("password") or "", "base_url": (item.get("base_url") or "").strip().rstrip("/"), "secret_key": item.get("secret_key") or "", "enabled": bool(item.get("enabled", True))}
+    return _mail_config_to_dict(await create_runtime_config(service_id, "mail_account", value), mask_secret=True)
+
+
+async def update_mail_config(config_id: int, item: dict) -> dict | None:
+    patch = {key: item[key] for key in ("display_name", "username", "base_url", "enabled", "password", "secret_key", "revision") if key in item and item[key] is not None}
+    for key in ("display_name", "username", "base_url"):
+        if key in patch:
+            patch[key] = str(patch[key]).strip()
+    if "base_url" in patch:
+        patch["base_url"] = patch["base_url"].rstrip("/")
+    row = await update_runtime_config(config_id, patch, expected_revision=patch.get("revision"))
+    return _mail_config_to_dict(row, mask_secret=True) if row else None
+
+
+async def delete_mail_config(config_id: int) -> bool:
+    if not await get_mail_config(config_id):
         return False
-    async with PostgresClient.pool.acquire() as conn:
-        result = await conn.execute(
-            "DELETE FROM mcp_service_env_vars WHERE service_id=$1 AND key=$2",
-            service_id,
-            key,
-        )
-    return result.endswith("0") is False
+    for address in await list_mail_addresses(config_id):
+        await delete_runtime_config(address["id"])
+    return await delete_runtime_config(config_id)
+
+
+async def list_mail_addresses(config_id: int) -> list[dict]:
+    account = await get_runtime_config(config_id)
+    if not account or account.get("config_type") != "mail_account":
+        return []
+    rows = await list_runtime_configs(int(account["service_id"]), "mail_address")
+    return sorted((row for row in rows if row.get("parent_instance_key") == account["instance_key"]), key=lambda row: (not bool(row.get("is_primary")), int(row["id"])))
+
+
+async def create_mail_address(config_id: int, item: dict) -> dict:
+    account = await get_runtime_config(config_id)
+    if not account or account.get("config_type") != "mail_account":
+        raise ValueError("mail config not found")
+    value = {"parent_instance_key": account["instance_key"], "address": (item.get("address") or "").strip().lower(), "source_address": (item.get("source_address") or "").strip().lower(), "is_primary": bool(item.get("is_primary", False))}
+    return await create_runtime_config(int(account["service_id"]), "mail_address", value)
+
+
+async def update_mail_address(address_id: int, item: dict) -> dict | None:
+    patch = {key: item[key] for key in ("address", "source_address", "is_primary", "revision") if key in item and item[key] is not None}
+    for key in ("address", "source_address"):
+        if key in patch:
+            patch[key] = str(patch[key]).strip().lower()
+    return await update_runtime_config(address_id, patch, expected_revision=patch.get("revision"))
+
+
+async def delete_mail_address(address_id: int) -> bool:
+    return await delete_runtime_config(address_id)
+
+
+async def get_mail_address_for_service(service_id: int, address: str) -> dict | None:
+    normalized = (address or "").strip().lower()
+    accounts = {row["id"]: row for row in await list_mail_configs(service_id, mask_secret=False) if row.get("enabled")}
+    for account_id, account in accounts.items():
+        for mapping in await list_mail_addresses(account_id):
+            if str(mapping.get("address") or "").lower() == normalized:
+                return {"address_id": mapping["id"], "address": mapping.get("address"), "source_address": mapping.get("source_address"), "is_primary": mapping.get("is_primary", False), "config_id": account["id"], "display_name": account.get("display_name"), "username": account.get("username"), "password": account.get("password"), "base_url": account.get("base_url"), "secret_key": account.get("secret_key"), "enabled": True}
+    return None
+
+
+async def get_mail_runtime_configs(service_id: int) -> list[dict]:
+    configs = await list_mail_configs(service_id, mask_secret=False)
+    for config in configs:
+        config["addresses"] = await list_mail_addresses(config["id"])
+    return configs
 
 
 # ── MCP 用户体系 + 服务鉴权 ──
@@ -505,11 +718,17 @@ async def update_mcp_user(
     sets.append("updated_at=now()")
     params.append(user_id)
     async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
-            "RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at",
-            *params,
-        )
+        async with conn.transaction():
+            if enabled is False:
+                await conn.execute(
+                    "DELETE FROM mcp_runtime_configs WHERE config_type='cdp_client' AND data->>'user_id'=$1",
+                    str(user_id),
+                )
+            row = await conn.fetchrow(
+                f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
+                "RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at",
+                *params,
+            )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
 
 
@@ -572,7 +791,12 @@ async def delete_mcp_user(user_id: int) -> bool:
     if not PostgresClient.pool:
         return False
     async with PostgresClient.pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM mcp_users WHERE id=$1", user_id)
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM mcp_runtime_configs WHERE config_type='cdp_client' AND data->>'user_id'=$1",
+                str(user_id),
+            )
+            result = await conn.execute("DELETE FROM mcp_users WHERE id=$1", user_id)
     return result.endswith("0") is False
 
 
@@ -590,6 +814,53 @@ async def list_service_users(service_id: int) -> list[int]:
     return [r["user_id"] for r in rows]
 
 
+async def list_services_for_mcp_user(user_id: int) -> list[int]:
+    """Return service ids currently authorized for one shared MCP user."""
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT service_id FROM mcp_service_users WHERE user_id=$1 ORDER BY service_id", user_id
+        )
+    return [row["service_id"] for row in rows]
+
+
+async def set_services_for_mcp_user(user_id: int, service_ids: list[int]) -> tuple[list[int], list[int]]:
+    """Atomically replace one user's allowed services and return (before, after)."""
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    unique_ids = list(dict.fromkeys(int(service_id) for service_id in service_ids))
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            before_rows = await conn.fetch(
+                "SELECT service_id FROM mcp_service_users WHERE user_id=$1", user_id
+            )
+            before = [row["service_id"] for row in before_rows]
+            if unique_ids:
+                found_rows = await conn.fetch(
+                    "SELECT id FROM mcp_services WHERE id=ANY($1::int[])", unique_ids
+                )
+                found = {row["id"] for row in found_rows}
+                missing = sorted(set(unique_ids) - found)
+                if missing:
+                    raise ValueError(f"MCP services not found: {missing}")
+            removed = set(before) - set(unique_ids)
+            if removed:
+                await conn.execute(
+                    "DELETE FROM mcp_runtime_configs WHERE config_type='cdp_client' AND data->>'user_id'=$1 AND service_id=ANY($2::int[])",
+                    str(user_id), list(removed),
+                )
+            await conn.execute("DELETE FROM mcp_service_users WHERE user_id=$1", user_id)
+            for service_id in unique_ids:
+                await conn.execute(
+                    "INSERT INTO mcp_service_users(service_id, user_id) VALUES($1, $2)",
+                    service_id, user_id,
+                )
+    return before, unique_ids
+
+
 async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
     """全量替换某服务的授权用户（事务内 DELETE + INSERT）。"""
     from db import PostgresClient
@@ -599,6 +870,15 @@ async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
     unique_ids = list(dict.fromkeys(int(u) for u in user_ids))
     async with PostgresClient.pool.acquire() as conn:
         async with conn.transaction():
+            before_rows = await conn.fetch(
+                "SELECT user_id FROM mcp_service_users WHERE service_id=$1", service_id,
+            )
+            removed = {row["user_id"] for row in before_rows} - set(unique_ids)
+            if removed:
+                await conn.execute(
+                    "DELETE FROM mcp_runtime_configs WHERE service_id=$1 AND config_type='cdp_client' AND (data->>'user_id')::int=ANY($2::int[])",
+                    service_id, list(removed),
+                )
             await conn.execute("DELETE FROM mcp_service_users WHERE service_id=$1", service_id)
             for uid in unique_ids:
                 await conn.execute(
@@ -625,21 +905,22 @@ async def set_service_auth_enabled(service_id: int, enabled: bool) -> dict | Non
 
 
 async def get_service_auth(service_id: int) -> dict:
-    """返回服务鉴权快照：{auth_enabled, allowed_tokens}。
+    """Return the service auth snapshot and non-secret authorized user IDs.
 
-    allowed_tokens 只含 enabled=TRUE 的用户 token，供 runtime activate 时快照。
+    ``allowed_tokens`` is runtime-only authentication material. API responses may
+    use ``allowed_user_ids`` to expose identities without serializing tokens.
     """
     from db import PostgresClient
 
     if not PostgresClient.pool:
-        return {"auth_enabled": False, "allowed_tokens": set()}
+        return {"auth_enabled": False, "allowed_tokens": set(), "allowed_user_ids": set()}
     async with PostgresClient.pool.acquire() as conn:
         enabled = await conn.fetchval(
             "SELECT auth_enabled FROM mcp_services WHERE id=$1", service_id
         )
         rows = await conn.fetch(
             """
-            SELECT u.token FROM mcp_service_users su
+            SELECT u.id, u.token FROM mcp_service_users su
             JOIN mcp_users u ON u.id = su.user_id
             WHERE su.service_id=$1 AND u.enabled=TRUE
             """,
@@ -648,78 +929,9 @@ async def get_service_auth(service_id: int) -> dict:
     return {
         "auth_enabled": bool(enabled),
         "allowed_tokens": {r["token"] for r in rows},
+        "allowed_user_ids": {r["id"] for r in rows},
     }
 
 
-# ── CDP 会话分配：把 cdp-bridge 的浏览器会话分配给某 MCP 用户控制 ──
-
-async def list_session_grants(service_id: int) -> list[dict]:
-    """返回某服务的会话→用户分配列表：[{session_id, user_id}]。"""
-    from db import PostgresClient
-
-    if not PostgresClient.pool:
-        return []
-    async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT session_id, user_id FROM mcp_cdp_session_grants WHERE service_id=$1 ORDER BY session_id",
-            service_id,
-        )
-    return [{"session_id": r["session_id"], "user_id": r["user_id"]} for r in rows]
-
-
-async def set_session_grants(service_id: int, grants: list[dict], *, granted_by: str = "") -> list[dict]:
-    """全量替换某服务的会话分配。grants: [{session_id, user_id}]。
-
-    user_id 为空/None 的项视为撤销该会话分配（不写入）。事务内 DELETE + INSERT。
-    """
-    from db import PostgresClient
-
-    if not PostgresClient.pool:
-        raise RuntimeError("Database not available")
-    # 去重：同一 session_id 只保留最后一次分配。
-    cleaned: dict[str, int] = {}
-    for g in grants or []:
-        sid = str(g.get("session_id") or "").strip()
-        uid = g.get("user_id")
-        if not sid or uid is None:
-            continue
-        cleaned[sid] = int(uid)
-    async with PostgresClient.pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("DELETE FROM mcp_cdp_session_grants WHERE service_id=$1", service_id)
-            for sid, uid in cleaned.items():
-                await conn.execute(
-                    "INSERT INTO mcp_cdp_session_grants(service_id, session_id, user_id, granted_by) "
-                    "VALUES($1, $2, $3, $4) "
-                    "ON CONFLICT(service_id, session_id) DO UPDATE SET user_id=EXCLUDED.user_id, granted_by=EXCLUDED.granted_by, granted_at=now()",
-                    service_id,
-                    sid,
-                    uid,
-                    granted_by or "",
-                )
-    return await list_session_grants(service_id)
-
-
-async def get_session_grants_by_token(service_id: int) -> dict[str, set[str]]:
-    """返回 {user_token: {session_id, ...}} 快照，供 CDP driver 做会话访问过滤。
-
-    只含 enabled=TRUE 的用户。
-    """
-    from db import PostgresClient
-
-    if not PostgresClient.pool:
-        return {}
-    async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT u.token AS token, g.session_id AS session_id
-            FROM mcp_cdp_session_grants g
-            JOIN mcp_users u ON u.id = g.user_id
-            WHERE g.service_id=$1 AND u.enabled=TRUE
-            """,
-            service_id,
-        )
-    out: dict[str, set[str]] = {}
-    for r in rows:
-        out.setdefault(r["token"], set()).add(r["session_id"])
-    return out
+# CDP session grants were removed: pages are owned exclusively by their
+# authenticated client and cannot be borrowed across clients or users.

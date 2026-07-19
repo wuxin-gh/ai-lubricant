@@ -34,6 +34,8 @@ BROWSER_HEADERS = {
 class KimiAiProvider(CustomProvider):
     PROVIDER_NAME = "kimi-ai"
     SUPPORTS_MULTI_MESSAGES = True
+    # 无需凭据：自动抓取页面 nonce，认证永不需要人工干预。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     _nonce_cache: dict[str, Any] = {"value": None, "created_at": 0.0, "failures": 0}
 

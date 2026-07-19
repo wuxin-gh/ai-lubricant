@@ -5,9 +5,20 @@
   },
   "postgres": {
     "host": "10.31.2.56",
-    "port": 15433,
+    "port": 15432,
     "user": "docmost",
     "database": "model-api",
-    "password": "123456"
+    "password": "123456",
+    "pool_max_size": 50,
+    "pool_min_size": 20
+
+  },
+  "redis": {
+    "host": "10.31.2.56",
+    "port": 6479,
+    "prefix_key": "marsview",
+    "db": 8,
+    "decode_responses": true,
+    "max_connections": 500
   }
 }

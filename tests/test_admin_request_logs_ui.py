@@ -176,7 +176,8 @@ def test_stream_attempt_log_keeps_provider_usage_chunk_when_summary_has_no_usage
 
     assert 'if attempt_stream_summary is not None and attempt_usage_body is None:' in retry_body
     assert 'summary_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)' not in retry_body
-    assert 'usage=_usage(attempt_usage_body, {"messages": messages}, estimate=False)' in retry_body
+    assert 'finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)' in retry_body
+    assert 'usage=_usage(\n                    finalize_usage_body,' in retry_body
 
 
 def test_request_log_backend_query_exposes_requested_and_actual_model_aliases():

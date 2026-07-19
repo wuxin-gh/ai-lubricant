@@ -2,7 +2,8 @@
 
 设计（见重构方案 Part 基础 / Part 三）：
 - 事件模型：发布 ``{type, name, version}`` 到单一频道；订阅端按 ``type`` 分发到注册的
-  handler，handler 负责从 DB/Redis 重读**单条**并更新本实例内存（消息不带全量数据）。
+  handler。channel/model 等事件可按 ``name`` 重读单条；metadata/group 事件携带具名变更
+  （``__all__`` / ``__default__`` / 模型或组名），接收端据此记录原因并原子重载目录快照。
 - 丢消息兜底：Redis pub/sub 发后即忘、断线期间的消息全丢。60s 对账循环按版本/更新时间
   拉回漏掉的变更，pub/sub 管"快"、对账管"最终一致"。
 - 乱序：消息带 version（updated_at 或时间戳），收到旧于内存已见版本的直接丢弃。
@@ -10,7 +11,7 @@
 - 启动空窗：调用方负责"先订阅、再全量加载"（见 main.py lifespan）。
 - Redis 不可用：publish/订阅均降级为 no-op，单实例靠直接内存更新照常工作。
 
-事件类型：channel / account / model / metadata / group / apikey / cooldown。
+事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy。
 """
 
 from __future__ import annotations
@@ -34,8 +35,9 @@ EVENT_METADATA = "metadata"
 EVENT_GROUP = "group"
 EVENT_APIKEY = "apikey"
 EVENT_COOLDOWN = "cooldown"
+EVENT_PROXY = "proxy"
 
-# type -> handler(name: str | None, payload: dict)；handler 负责重读单条 + 更新内存
+# type -> handler(name: str | None, payload: dict)；name 可为实体名或 __all__/__default__ 哨兵
 Handler = Callable[[str | None, dict], Awaitable[None]]
 _handlers: dict[str, list[Handler]] = {}
 
@@ -51,6 +53,7 @@ _INSTANCE_ID = f"{time.time()}:{id(object())}"
 
 _subscriber_task: asyncio.Task | None = None
 _reconcile_task: asyncio.Task | None = None
+_subscribed = asyncio.Event()
 _started = False
 
 
@@ -125,11 +128,13 @@ async def _subscribe_loop() -> None:
     redis = _redis()
     if redis is None:
         logger.info("[runtime_sync] 无 Redis，跳过订阅（单实例模式）")
+        _subscribed.set()
         return
     channel = _channel()
     while True:
         try:
             async with redis.pubsub(channels=[channel], ignore_subscribe_messages=True) as ps:
+                _subscribed.set()
                 logger.info(f"[runtime_sync] 已订阅同步频道 {channel}")
                 async for message in ps:
                     if message is None:
@@ -172,8 +177,13 @@ async def start(reconcile_interval_seconds: int = 60) -> None:
     if _started:
         return
     _started = True
+    _subscribed.clear()
     _subscriber_task = asyncio.create_task(_subscribe_loop())
     _reconcile_task = asyncio.create_task(_reconcile_loop(reconcile_interval_seconds))
+    try:
+        await asyncio.wait_for(_subscribed.wait(), timeout=5.0)
+    except asyncio.TimeoutError:
+        logger.warning("[runtime_sync] 等待 Redis 订阅就绪超时，继续启动并依赖重连/对账")
     logger.info("[runtime_sync] 已启动订阅与对账任务")
 
 
@@ -188,4 +198,5 @@ async def stop() -> None:
                 pass
     _subscriber_task = None
     _reconcile_task = None
+    _subscribed.clear()
     _started = False

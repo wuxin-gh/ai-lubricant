@@ -6,13 +6,15 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import mcp_plugin_store
 from .registry import registry
 from .security_review import run_security_check
 from .plugin_loader import PluginLoadError
+from .configuration import build_builtin_snapshot, _manifest_for_service
 
 router = APIRouter(prefix="/mcp/admin", tags=["mcp-runtime-admin"])
 
@@ -23,23 +25,14 @@ async def _require_admin(request: Request) -> None:
 
 
 async def _service_env(service: dict) -> dict:
-    """读取服务环境变量：优先新表，回退旧 env_template。"""
+    """读取 custom 服务环境变量；builtin 统一走配置 snapshot builder。"""
     env = await mcp_plugin_store.get_service_env(service["id"])
-    if not env:
-        env = dict(service.get("env_template") or {})
-    return env
+    return env or dict(service.get("env_template") or {})
 
 
 async def _service_auth(service: dict) -> dict:
-    """读取服务鉴权快照：{auth_enabled, allowed_tokens}。"""
+    """读取 custom 服务鉴权快照；builtin 统一走配置 snapshot builder。"""
     return await mcp_plugin_store.get_service_auth(service["id"])
-
-
-async def _service_session_grants(service: dict) -> dict[str, set[str]]:
-    """读取会话分配快照：{requester_token: {session_id, ...}}，仅 cdp-bridge 使用。"""
-    if service.get("name") != "cdp-bridge":
-        return {}
-    return await mcp_plugin_store.get_session_grants_by_token(service["id"])
 
 
 @router.post("/services/{service_id}/start")
@@ -55,10 +48,14 @@ async def start_service(service_id: int, request: Request):
     if not service:
         raise HTTPException(404, "service not found")
     name = service["name"]
-    env = await _service_env(service)
-    auth = await _service_auth(service)
-    session_grants = await _service_session_grants(service)
     is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
+    if is_builtin:
+        snapshot = await build_builtin_snapshot(service)
+        env = snapshot.env
+        auth = {"auth_enabled": snapshot.auth_enabled, "allowed_tokens": snapshot.allowed_tokens}
+    else:
+        env = await _service_env(service)
+        auth = await _service_auth(service)
 
     try:
         if is_builtin:
@@ -66,16 +63,18 @@ async def start_service(service_id: int, request: Request):
             if existing is not None:
                 plugin = await registry.update_builtin_config(
                     name, env=env,
+                    resources=snapshot.resources,
+                    enabled=snapshot.enabled,
                     auth_enabled=auth["auth_enabled"],
                     allowed_tokens=auth["allowed_tokens"],
-                    session_grants=session_grants,
                 )
             else:
                 plugin = await registry.activate_builtin(
                     name, env=env,
+                    resources=snapshot.resources,
+                    enabled=snapshot.enabled,
                     auth_enabled=auth["auth_enabled"],
                     allowed_tokens=auth["allowed_tokens"],
-                    session_grants=session_grants,
                 )
         else:
             version = await mcp_plugin_store.get_active_version(service_id)
@@ -89,7 +88,6 @@ async def start_service(service_id: int, request: Request):
                 name, version["code"], env=env,
                 auth_enabled=auth["auth_enabled"],
                 allowed_tokens=auth["allowed_tokens"],
-                session_grants=session_grants,
             )
     except PluginLoadError as e:
         await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
@@ -226,7 +224,7 @@ async def deactivate(service_id: int, request: Request):
 async def reload_service(service_id: int, request: Request):
     """更新 MCP 服务运行配置。
 
-    - builtin：常驻内置能力，不重建工具、不重新注册；仅把 env/auth/session_grants
+    - builtin：常驻内置能力，不重建工具、不重新注册；仅把 env/auth/resources
       原地下发给 live driver 与 PluginContext。
     - custom：用当前 active version 的代码重新 activate_custom，env/auth 即时生效。
     """
@@ -235,10 +233,14 @@ async def reload_service(service_id: int, request: Request):
     if not service:
         raise HTTPException(404, "service not found")
     name = service["name"]
-    env = await _service_env(service)
-    auth = await _service_auth(service)
-    session_grants = await _service_session_grants(service)
     is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
+    if is_builtin:
+        snapshot = await build_builtin_snapshot(service)
+        env = snapshot.env
+        auth = {"auth_enabled": snapshot.auth_enabled, "allowed_tokens": snapshot.allowed_tokens}
+    else:
+        env = await _service_env(service)
+        auth = await _service_auth(service)
 
     # 内置服务未注册（异常路径）→ 退化为 start（首次注册）。
     if is_builtin and registry.get(name) is None:
@@ -248,9 +250,9 @@ async def reload_service(service_id: int, request: Request):
         if is_builtin:
             plugin = await registry.update_builtin_config(
                 name, env=env,
+                resources=snapshot.resources,
                 auth_enabled=auth["auth_enabled"],
                 allowed_tokens=auth["allowed_tokens"],
-                session_grants=session_grants,
             )
         else:
             version = await mcp_plugin_store.get_active_version(service_id)
@@ -262,7 +264,6 @@ async def reload_service(service_id: int, request: Request):
                 name, version["code"], env=env,
                 auth_enabled=auth["auth_enabled"],
                 allowed_tokens=auth["allowed_tokens"],
-                session_grants=session_grants,
             )
     except PluginLoadError as e:
         await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
@@ -285,36 +286,43 @@ async def reload_service(service_id: int, request: Request):
     return {"ok": True, "status": "reloaded", "tools": len(plugin.tools)}
 
 
-@router.get("/services/{service_name}/clients")
-async def list_service_clients(service_name: str, request: Request):
-    """返回某服务当前活跃客户端/会话快照（只读）。
 
-    目前仅 cdp-bridge 实现：从 TMWebDriver.snapshot_contexts() 读取，并按
-    mcp_users 的 token -> name 映射补 user_name。其它服务返回空列表。
-    """
-    await _require_admin(request)
-    plugin = registry.get(service_name)
-    if plugin is None:
-        raise HTTPException(404, f"service not loaded: {service_name}")
 
-    # 仅 cdp-bridge 有 driver 快照；其它服务暂无可展示的活跃客户端概念。
-    if service_name != "cdp-bridge":
-        return {"service_name": service_name, "contexts": [], "note": "该服务暂不支持客户端快照"}
-
+async def _dispatch_service_capability(service_id: int, kind: str, key: str, arguments: dict) -> dict:
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, "service not found")
+    manifest = _manifest_for_service(service)
+    declared = ((manifest.get("config") or {}).get(f"{kind}s") or {})
+    definition = declared.get(key)
+    if not isinstance(definition, dict):
+        raise HTTPException(404, f"未知配置{'动作' if kind == 'action' else '视图'}: {key}")
+    binding = str(definition.get("binding") or "")
+    if not binding or binding.split(".")[-1] != key:
+        raise HTTPException(500, f"配置{'动作' if kind == 'action' else '视图'} binding 无效: {binding}")
     try:
-        from mcp_builtin.cdp_bridge import server as cdp_server
-        driver = getattr(cdp_server, "driver", None)
-    except Exception:
-        driver = None
-    if driver is None:
-        return {"service_name": service_name, "contexts": [], "note": "driver 未初始化"}
+        if kind == "action":
+            return await registry.call_action(service["name"], key, arguments)
+        return await registry.query_view(service["name"], key, arguments)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
-    # token -> user_name 映射；raw token 只在 resolver 闭包内使用，不离开本函数。
-    users = await mcp_plugin_store.list_mcp_users(mask_token=False)
-    token_to_name = {u["token"]: u["name"] for u in users if u.get("token")}
 
-    def _resolver(raw_token: str):
-        return token_to_name.get(raw_token)
+@router.post("/services/{service_id}/actions/{action_key}")
+async def execute_service_action(service_id: int, action_key: str, request: Request, response: Response):
+    await _require_admin(request)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    payload = await request.json()
+    arguments = payload.get("value", payload) if isinstance(payload, dict) else {}
+    data = await _dispatch_service_capability(service_id, "action", action_key, arguments)
+    return {"data": data, "meta": {"realtime": True}}
 
-    contexts = driver.snapshot_contexts(token_resolver=_resolver)
-    return {"service_name": service_name, "contexts": contexts}
+
+@router.get("/services/{service_id}/views/{view_key}")
+async def query_service_view(service_id: int, view_key: str, request: Request):
+    await _require_admin(request)
+    data = await _dispatch_service_capability(service_id, "view", view_key, dict(request.query_params))
+    return {"data": data, "meta": {"realtime": True}}

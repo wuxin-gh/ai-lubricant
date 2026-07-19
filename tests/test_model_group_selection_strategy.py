@@ -193,6 +193,12 @@ class _StubAccountClient:
         self.reserved_for.append(model)
         return True
 
+    async def reserve_with_decision(self, model, messages):
+        from limits.rules import LimitDecision, LimitLease, LimitReservation, LimitSubject
+        allowed = await self.reserve(model, messages)
+        lease = LimitLease(LimitSubject(model=model), f"test:{self.username}") if allowed else None
+        return LimitReservation(lease, LimitDecision(allowed, "" if allowed else "reservation_denied"))
+
     async def release(self):
         return None
 
@@ -260,6 +266,41 @@ def test_media_operation_filters_chat_only_provider(monkeypatch):
         ModelClientPool._get_available_client_with_provider("g1", messages=[])
     )
     assert client.username == "u1"
+
+
+def test_group_retries_another_account_after_reservation_denial(monkeypatch):
+    first, second = _setup_two_members_two_accounts(monkeypatch, "sequential")
+    first._cooldown_until = 1
+    monkeypatch.setattr(ModelClientPool, "_pick_start_index", classmethod(lambda cls, s, n: 0))
+
+    import asyncio
+    _, _, client = asyncio.run(ModelClientPool._get_available_client_with_provider("g1", messages=[]))
+
+    assert client is second
+    assert second.reserved_for
+
+
+def test_explicit_route_retries_another_account_in_same_entry(monkeypatch):
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, model: _async_return(False)))
+    monkeypatch.setattr(config.Config, "get_api_key_strategy", classmethod(lambda cls, api_key: _async_return("sequential")))
+    _install_routes(monkeypatch, {"m1": [{"provider": "p1", "upstream_model_id": "m1"}]})
+    first = _StubAccountClient("u1", priority=0)
+    second = _StubAccountClient("u2", priority=1)
+    first._cooldown_until = 1
+    pool = type("Pool", (), {})()
+    pool.clients = [first, second]
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
+
+    import asyncio
+    _, _, client = asyncio.run(ModelClientPool._get_available_client_with_provider(
+        "m1",
+        messages=[],
+        route={"entries": [{"provider": "p1", "accounts": ["u1", "u2"]}]},
+    ))
+
+    assert client is second
 
 
 def test_random_member_strategy_picks_different_start_member_across_calls(monkeypatch):

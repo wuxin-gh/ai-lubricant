@@ -4,16 +4,11 @@ import json
 import secrets
 import os
 import time
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any
 from loguru import logger
-DEFAULT_DB_CONFIG = {
-    "host": "127.0.0.1",
-    "port": 15432,
-    "user": "docmost",
-    "password": "123456",
-    "database": "model-api",
-}
+from bootstrap_config import get_postgres_config, get_postgres_pool_limits
 
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
@@ -21,19 +16,12 @@ DEFAULT_SELECTION_STRATEGY = "intelligent"
 
 
 def get_db_config() -> dict:
-    try:
-        import config
-        file_cfg = config.Config._load().get("postgres", {})
-    except Exception:
-        file_cfg = {}
+    return get_postgres_config()
 
-    return {
-        "host": os.getenv("POSTGRES_HOST", file_cfg.get("host", DEFAULT_DB_CONFIG["host"])),
-        "port": int(os.getenv("POSTGRES_PORT", file_cfg.get("port", DEFAULT_DB_CONFIG["port"]))),
-        "user": os.getenv("POSTGRES_USER", file_cfg.get("user", DEFAULT_DB_CONFIG["user"])),
-        "password": os.getenv("POSTGRES_PASSWORD", file_cfg.get("password", DEFAULT_DB_CONFIG["password"])),
-        "database": os.getenv("POSTGRES_DATABASE", os.getenv("POSTGRES_DB", file_cfg.get("database", "postgres"))),
-    }
+
+def get_pool_limits() -> dict:
+    """读取启动配置中的连接池大小。"""
+    return get_postgres_pool_limits()
 
 
 class PostgresClient:
@@ -59,7 +47,7 @@ class PostgresClient:
         logger.debug("import asyncpg")
         import asyncpg
         logger.debug("asyncpg import success")
-        cls.pool = await asyncpg.create_pool(**get_db_config(), min_size=1, max_size=10)
+        cls.pool = await asyncpg.create_pool(**get_db_config(), **get_pool_limits())
         # 建表全部幂等，轻量与完整模式都要执行（mcp_* 表在 create_multi_agent_tables 里）。
         await cls.create_tables()
         await cls.create_agent_tables()
@@ -134,7 +122,8 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS request_logs (
                     id BIGSERIAL PRIMARY KEY,
                     request_id TEXT NOT NULL,
-                    parent_log_id BIGINT REFERENCES request_logs(id),
+                    attempt_key TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     api_key TEXT,
                     api_key_name TEXT,
@@ -166,7 +155,14 @@ class PostgresClient:
                     router_request_path TEXT,
                     response_headers JSONB,
                     upstream_status TEXT,
-                    error TEXT
+                    error TEXT,
+                    payload_truncated BOOLEAN NOT NULL DEFAULT false,
+                    route_duration_ms INTEGER NOT NULL DEFAULT 0,
+                    candidate_collect_ms INTEGER NOT NULL DEFAULT 0,
+                    strategy_select_ms INTEGER NOT NULL DEFAULT 0,
+                    account_reserve_ms INTEGER NOT NULL DEFAULT 0,
+                    routing_redis_degraded BOOLEAN NOT NULL DEFAULT false,
+                    routing_detail JSONB
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
@@ -175,6 +171,13 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS reasoning_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_headers JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS payload_truncated BOOLEAN NOT NULL DEFAULT false")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS route_duration_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS candidate_collect_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS strategy_select_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS account_reserve_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS routing_redis_degraded BOOLEAN NOT NULL DEFAULT false")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS routing_detail JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_path TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_status TEXT")
@@ -182,12 +185,34 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS actual_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS attempt_key TEXT")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS attempt_no INTEGER")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS client_type TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS session_id TEXT")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id")
             await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS retry_path")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_parent_log_id ON request_logs(parent_log_id)")
+            # 历史记录按已有 request_id 保留流程关系；空 request_id 绝不合并。
+            await conn.execute("UPDATE request_logs SET attempt_key='legacy:' || id::text WHERE attempt_key IS NULL OR attempt_key=''" )
+            await conn.execute("""
+                WITH numbered AS (
+                    SELECT id, row_number() OVER (
+                        PARTITION BY CASE WHEN request_id IS NULL OR request_id='' THEN 'legacy:' || id::text ELSE request_id END
+                        ORDER BY created_at, id
+                    ) AS n
+                    FROM request_logs
+                    WHERE attempt_no IS NULL
+                )
+                UPDATE request_logs r SET attempt_no=numbered.n FROM numbered WHERE r.id=numbered.id
+            """)
+            await conn.execute("ALTER TABLE request_logs ALTER COLUMN attempt_key SET NOT NULL")
+            await conn.execute("ALTER TABLE request_logs ALTER COLUMN attempt_no SET NOT NULL")
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_request_logs_attempt_key ON request_logs(attempt_key)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_request_attempt ON request_logs(request_id, attempt_no, created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_request_id ON request_logs(request_id)")
+            # parent_log_id 只是旧日志技术关联，流程聚合统一改由 request_id 完成。
+            await conn.execute("ALTER TABLE request_logs DROP CONSTRAINT IF EXISTS request_logs_parent_log_id_fkey")
+            await conn.execute("DROP INDEX IF EXISTS idx_request_logs_parent_log_id")
+            await conn.execute("ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_log_id")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_account ON request_logs(account_username)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_api_key ON request_logs(api_key)")
@@ -200,7 +225,8 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS request_logs_archive (
                     id BIGINT PRIMARY KEY,
                     request_id TEXT,
-                    parent_log_id BIGINT,
+                    attempt_key TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL,
                     api_key TEXT,
                     api_key_name TEXT,
@@ -226,6 +252,13 @@ class PostgresClient:
                     router_request_path TEXT,
                     upstream_status TEXT,
                     error TEXT,
+                    payload_truncated BOOLEAN NOT NULL DEFAULT false,
+                    route_duration_ms INTEGER NOT NULL DEFAULT 0,
+                    candidate_collect_ms INTEGER NOT NULL DEFAULT 0,
+                    strategy_select_ms INTEGER NOT NULL DEFAULT 0,
+                    account_reserve_ms INTEGER NOT NULL DEFAULT 0,
+                    routing_redis_degraded BOOLEAN NOT NULL DEFAULT false,
+                    routing_detail JSONB,
                     archived_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
@@ -233,7 +266,34 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_provider ON request_logs_archive(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_account ON request_logs_archive(account_username)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_api_key ON request_logs_archive(api_key)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_parent ON request_logs_archive(parent_log_id)")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS attempt_key TEXT")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS attempt_no INTEGER")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS payload_truncated BOOLEAN NOT NULL DEFAULT false")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS route_duration_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS candidate_collect_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS strategy_select_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS account_reserve_ms INTEGER NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS routing_redis_degraded BOOLEAN NOT NULL DEFAULT false")
+            await conn.execute("ALTER TABLE request_logs_archive ADD COLUMN IF NOT EXISTS routing_detail JSONB")
+            await conn.execute("UPDATE request_logs_archive SET attempt_key='legacy:' || id::text WHERE attempt_key IS NULL OR attempt_key=''" )
+            await conn.execute("""
+                WITH numbered AS (
+                    SELECT id, row_number() OVER (
+                        PARTITION BY CASE WHEN request_id IS NULL OR request_id='' THEN 'legacy:' || id::text ELSE request_id END
+                        ORDER BY created_at, id
+                    ) AS n
+                    FROM request_logs_archive
+                    WHERE attempt_no IS NULL
+                )
+                UPDATE request_logs_archive r SET attempt_no=numbered.n FROM numbered WHERE r.id=numbered.id
+            """)
+            await conn.execute("ALTER TABLE request_logs_archive ALTER COLUMN attempt_key SET NOT NULL")
+            await conn.execute("ALTER TABLE request_logs_archive ALTER COLUMN attempt_no SET NOT NULL")
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_rla_attempt_key ON request_logs_archive(attempt_key)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_request_attempt ON request_logs_archive(request_id, attempt_no, created_at DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_request_id ON request_logs_archive(request_id)")
+            await conn.execute("DROP INDEX IF EXISTS idx_rla_parent")
+            await conn.execute("ALTER TABLE request_logs_archive DROP COLUMN IF EXISTS parent_log_id")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_rla_archived_at ON request_logs_archive(archived_at DESC)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS hourly_log_stats (
@@ -897,8 +957,34 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_plugin_versions_service ON mcp_plugin_versions(service_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_plugin_versions_security ON mcp_plugin_versions(security_status)")
 
-            # ── mcp_service_env_vars 表：把环境变量从 env_template JSON 拆成独立业务配置 ──
-            # key/value/secret/描述，secret 值在列表接口里脱敏；runtime 激活时从本表读取注入。
+            # Runtime 配置迁移需要读取服务鉴权旧值；旧库先补齐该列。
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS auth_enabled BOOLEAN NOT NULL DEFAULT TRUE")
+
+            # ── MCP Runtime 统一配置表 ──
+            # 固定 envelope：config_type/instance_key 定位配置实例；公开字段与
+            # secret 分库存放；token 只保留 hash/hint；revision 用于乐观并发与热更新。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_runtime_configs (
+                    id BIGSERIAL PRIMARY KEY,
+                    service_id INTEGER NOT NULL REFERENCES mcp_services(id) ON DELETE CASCADE,
+                    config_type VARCHAR(100) NOT NULL,
+                    instance_key TEXT NOT NULL,
+                    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    secret_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    token_hash TEXT,
+                    token_hint TEXT,
+                    revision BIGINT NOT NULL DEFAULT 1,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(service_id, config_type, instance_key)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_runtime_configs_type ON mcp_runtime_configs(service_id, config_type, id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_runtime_configs_token_hash ON mcp_runtime_configs(token_hash) WHERE token_hash IS NOT NULL")
+
+            # ── migration-only legacy tables ──
+            # Retained during the observation period solely as idempotent migration
+            # sources. Runtime and admin business paths must never read or write them.
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS mcp_service_env_vars (
                     id SERIAL PRIMARY KEY,
@@ -913,6 +999,82 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_service_env_vars_service ON mcp_service_env_vars(service_id)")
+
+            # migration-only: legacy mail tables retained as idempotent sources.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_mail_configs (
+                    id SERIAL PRIMARY KEY,
+                    service_id INTEGER NOT NULL REFERENCES mcp_services(id) ON DELETE CASCADE,
+                    display_name VARCHAR(200) NOT NULL,
+                    username VARCHAR(320) NOT NULL,
+                    password TEXT NOT NULL DEFAULT '',
+                    base_url VARCHAR(500) NOT NULL,
+                    secret_key TEXT NOT NULL DEFAULT '',
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_mail_configs_service ON mcp_mail_configs(service_id)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_mail_addresses (
+                    id SERIAL PRIMARY KEY,
+                    mail_config_id INTEGER NOT NULL REFERENCES mcp_mail_configs(id) ON DELETE CASCADE,
+                    address VARCHAR(320) NOT NULL,
+                    source_address VARCHAR(320) NOT NULL,
+                    is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(mail_config_id, address)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_mail_addresses_lookup ON mcp_mail_addresses(lower(address))")
+
+            await conn.execute("CREATE TABLE IF NOT EXISTS _mcp_migration_flags(key TEXT PRIMARY KEY)")
+            _runtime_config_migrated = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='runtime_configs_envelope_v1'"
+            )
+            if not _runtime_config_migrated:
+                await conn.execute("""
+                    INSERT INTO mcp_runtime_configs(service_id, config_type, instance_key, data, secret_data, created_at, updated_at)
+                    SELECT service_id, 'env_var', key,
+                           jsonb_build_object('key', key, 'secret', secret, 'description', description),
+                           jsonb_build_object('value', value), created_at, updated_at
+                    FROM mcp_service_env_vars
+                    ON CONFLICT(service_id, config_type, instance_key) DO NOTHING
+                """)
+                await conn.execute("""
+                    INSERT INTO mcp_runtime_configs(service_id, config_type, instance_key, data, secret_data, created_at, updated_at)
+                    SELECT service_id, 'mail_account', id::text,
+                           jsonb_build_object('display_name', display_name, 'username', username,
+                                              'base_url', base_url, 'enabled', enabled),
+                           jsonb_build_object('password', password, 'secret_key', secret_key),
+                           created_at, updated_at
+                    FROM mcp_mail_configs
+                    ON CONFLICT(service_id, config_type, instance_key) DO NOTHING
+                """)
+                await conn.execute("""
+                    INSERT INTO mcp_runtime_configs(service_id, config_type, instance_key, data, created_at, updated_at)
+                    SELECT c.service_id, 'mail_address', a.id::text,
+                           jsonb_build_object('account_instance_key', c.id::text, 'address', a.address,
+                                              'source_address', a.source_address, 'is_primary', a.is_primary),
+                           a.created_at, a.updated_at
+                    FROM mcp_mail_addresses a JOIN mcp_mail_configs c ON c.id=a.mail_config_id
+                    ON CONFLICT(service_id, config_type, instance_key) DO NOTHING
+                """)
+                await conn.execute("""
+                    INSERT INTO mcp_runtime_configs(service_id, config_type, instance_key, data)
+                    SELECT id, 'cdp_driver', 'singleton',
+                           jsonb_build_object('external_ws', true)
+                    FROM mcp_services WHERE name='cdp-bridge'
+                    ON CONFLICT(service_id, config_type, instance_key) DO NOTHING
+                """)
+                await conn.execute(
+                    "INSERT INTO _mcp_migration_flags(key) VALUES('runtime_configs_envelope_v1') ON CONFLICT DO NOTHING"
+                )
+
+            # v2 repairs the first unified-envelope migration without reusing its flag.
+            # It is idempotent and runs after identity/authorization tables exist below.
 
             # ── MCP 服务鉴权：服务级开关 + MCP 用户体系 ──
             # auth_enabled 是独立开关；新建服务默认开启，连接 MCP 时需携带用户 token。
@@ -961,8 +1123,44 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_service_users_service ON mcp_service_users(service_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_service_users_user ON mcp_service_users(user_id)")
 
-            # mcp_cdp_session_grants：把 cdp-bridge 的浏览器会话（Chrome 扩展标签页）
-            # 分配给某个 MCP 用户控制。session_id 来自 driver 快照，动态、断开即失效。
+            _runtime_config_v2 = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='runtime_configs_envelope_v2'"
+            )
+            if not _runtime_config_v2:
+                async with conn.transaction():
+                    await conn.execute("""
+                        UPDATE mcp_runtime_configs
+                        SET data=(data - 'account_instance_key') || jsonb_build_object(
+                            'parent_instance_key', COALESCE(data->>'parent_instance_key', data->>'account_instance_key')
+                        )
+                        WHERE config_type='mail_address'
+                          AND COALESCE(data->>'parent_instance_key', data->>'account_instance_key') IS NOT NULL
+                    """)
+                    await conn.execute("""
+                        UPDATE mcp_runtime_configs
+                        SET data=data || jsonb_build_object('value', secret_data->'value'),
+                            secret_data=secret_data - 'value'
+                        WHERE config_type='env_var' AND COALESCE((data->>'secret')::boolean, false)=false
+                          AND secret_data ? 'value'
+                    """)
+                    await conn.execute("UPDATE mcp_services SET auth_enabled=TRUE WHERE name='cdp-bridge'")
+                    await conn.execute("""
+                        UPDATE mcp_runtime_configs c
+                        SET data=c.data || jsonb_build_object('enabled', false),
+                            token_hash=NULL, token_hint=NULL, revision=revision+1, updated_at=now()
+                        WHERE c.config_type='cdp_client' AND NOT EXISTS (
+                            SELECT 1 FROM mcp_users u
+                            JOIN mcp_service_users su ON su.user_id=u.id AND su.service_id=c.service_id
+                            WHERE u.enabled=TRUE AND u.id::text=c.data->>'user_id'
+                        )
+                    """)
+                    await conn.execute(
+                        "INSERT INTO _mcp_migration_flags(key) VALUES('runtime_configs_envelope_v2') ON CONFLICT DO NOTHING"
+                    )
+
+            # migration-only: legacy session-grant DDL is retained during the
+            # observation period. Session grants/borrowing are not migrated into
+            # runtime configuration and no business path may read or write this table.
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS mcp_cdp_session_grants (
                     id SERIAL PRIMARY KEY,
@@ -1205,21 +1403,32 @@ class PostgresClient:
                 await conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {idx_def}")
 
             # ── 插入系统内置 MCP 服务（vendored in-tree，不可删除） ──
-            # cdp-bridge 源码已内置在 mcp_builtin/cdp_bridge，由 mcp_runtime 直接加载，
+            # cdp-bridge / mail 的源码已内置在 mcp_builtin，由 mcp_runtime 直接加载，
             # 不再依赖 uvx 联网拉取，因此 command/install_command 留空，kind='builtin'。
-            await conn.execute("""
-                INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url, kind)
-                VALUES('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', 'sse', '', true, false, 'system', '0.1.19', 'Unagi-cq', '', 'https://github.com/unagi-cq/cdp-bridge', 'builtin')
-                ON CONFLICT(name) DO UPDATE SET
-                    builtin=TRUE,
-                    template=FALSE,
-                    source='system',
-                    kind='builtin',
-                    command='',
-                    install_command='',
-                    updated_at=now()
-                WHERE mcp_services.builtin=TRUE
-            """)
+            builtin_services = [
+                ('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', '0.1.19', 'Unagi-cq', 'https://github.com/unagi-cq/cdp-bridge'),
+                ('mail', '邮件读取', 'Read configured upstream mailboxes by their primary address or configured forwarding alias.', 'media', '1.0.0', 'model-api', ''),
+            ]
+            for name, display_name, description, category, version, author, docs_url in builtin_services:
+                await conn.execute("""
+                    INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url, kind)
+                    VALUES($1, $2, $3, $4, 'sse', '', true, false, 'system', $5, $6, '', $7, 'builtin')
+                    ON CONFLICT(name) DO UPDATE SET
+                        display_name=EXCLUDED.display_name,
+                        description=EXCLUDED.description,
+                        category=EXCLUDED.category,
+                        transport='sse',
+                        builtin=TRUE,
+                        template=FALSE,
+                        source='system',
+                        kind='builtin',
+                        command='',
+                        install_command='',
+                        version=EXCLUDED.version,
+                        author=EXCLUDED.author,
+                        docs_url=EXCLUDED.docs_url,
+                        updated_at=now()
+                """, name, display_name, description, category, version, author, docs_url)
 
             # ── 插入 MCP 市场精选目录（template=true，仅作为安装模板，需用户主动安装） ──
             catalog = [
@@ -1953,56 +2162,126 @@ class PostgresClient:
         return [cls._row_to_limit_policy(row) for row in rows]
 
     @classmethod
-    async def insert_request_log(cls, data: dict):
-        if not cls.pool:
-            return
+    def _request_log_insert_params(cls, data: dict) -> tuple:
         created_at = data.get("created_at")
         if isinstance(created_at, (int, float)):
             created_at = datetime.fromtimestamp(created_at, timezone.utc)
         elif created_at is None:
             created_at = datetime.now(timezone.utc)
-        parent_log_id = data.get("parent_log_id")
-        if parent_log_id is not None:
-            try:
-                parent_log_id = int(parent_log_id)
-            except (TypeError, ValueError):
-                parent_log_id = None
+        attempt_key = str(data.get("attempt_key") or f"direct:{uuid.uuid4().hex}")
+        attempt_no = int(data.get("attempt_no") or 1)
+        return (
+            data.get("request_id") or f"legacy:{attempt_key}", attempt_key, attempt_no, created_at,
+            data.get("api_key"), data.get("api_key_name"), data.get("provider_name"), data.get("account_username"),
+            data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
+            bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
+            data.get("first_token_ms"), data.get("client_type"), data.get("session_id") or data.get("client_session_id"),
+            int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
+            int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
+            int(data.get("reasoning_tokens") or 0),
+            cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
+            cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
+            cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
+            cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
+            cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
+            cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
+            cls._clean_text(data.get("router_request_path")),
+            cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else cls._clean_text(data.get("upstream_status")),
+            cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
+            cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
+            bool(data.get("payload_truncated")),
+            int(data.get("route_duration_ms") or 0),
+            int(data.get("candidate_collect_ms") or 0),
+            int(data.get("strategy_select_ms") or 0),
+            int(data.get("account_reserve_ms") or 0),
+            bool(data.get("routing_redis_degraded")),
+            cls._dumps(data.get("routing_detail")) if data.get("routing_detail") is not None else None,
+        )
+
+    _REQUEST_LOG_INSERT_SQL = """
+        INSERT INTO request_logs(
+            request_id, attempt_key, attempt_no, created_at, api_key, api_key_name, provider_name, account_username,
+            model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type, session_id,
+            prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
+            request_body, router_request_body, router_response_body, response_body,
+            request_headers, router_request_headers, router_request_path, upstream_status, response_headers, error, payload_truncated,
+            route_duration_ms, candidate_collect_ms, strategy_select_ms, account_reserve_ms, routing_redis_degraded,
+            routing_detail
+        ) VALUES(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb,$31::jsonb,$32,$33,$34::jsonb,$35,$36,$37,$38,$39,$40,$41,$42::jsonb
+        ) ON CONFLICT (attempt_key) DO NOTHING
+    """
+
+    @classmethod
+    async def insert_request_log_batch(cls, rows: list[dict]) -> list[str]:
+        if not cls.pool or not rows:
+            return []
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO request_logs(
-                    request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, account_username,
-                    model, actual_model, upstream_returned_model, endpoint, success, status, stream, duration_ms, first_token_ms, client_type, session_id,
-                    prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
-                    request_body, router_request_body, router_response_body, response_body,
-                    request_headers, router_request_headers, router_request_path, upstream_status, response_headers, error
-                ) VALUES(
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb,$31,$32,$33::jsonb,$34
-                )
-                RETURNING id
-                """,
-                data.get("request_id"),
-                parent_log_id,
-                created_at,
-                data.get("api_key"), data.get("api_key_name"),
-                data.get("provider_name"), data.get("account_username"), data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
-                bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
-                data.get("first_token_ms"), data.get("client_type"), data.get("session_id") or data.get("client_session_id"),
-                int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
-                int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
-                int(data.get("reasoning_tokens") or 0),
-                cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
+            await conn.executemany(cls._REQUEST_LOG_INSERT_SQL, [cls._request_log_insert_params(row) for row in rows])
+        return [str(row.get("attempt_key")) for row in rows if row.get("attempt_key")]
+
+    @classmethod
+    async def finalize_request_log_batch(cls, rows: list[dict]) -> list[str]:
+        if not cls.pool or not rows:
+            return []
+        params = []
+        for data in rows:
+            key = data.get("attempt_key")
+            if not key:
+                continue
+            params.append((
+                str(key), bool(data.get("success")), data.get("status"), data.get("actual_model"),
+                data.get("upstream_returned_model"), int(data.get("duration_ms") or 0), data.get("first_token_ms"),
+                int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0), int(data.get("total_tokens") or 0),
+                int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0), int(data.get("reasoning_tokens") or 0),
                 cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
                 cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
                 cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
-                cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
                 cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
                 cls._clean_text(data.get("router_request_path")),
-                cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else cls._clean_text(data.get("upstream_status")),
                 cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
+                cls._clean_text(data.get("upstream_status")), data.get("client_type"),
                 cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
-            )
-            return row["id"] if row else None
+                bool(data.get("payload_truncated")),
+                int(data.get("route_duration_ms") or 0),
+                int(data.get("candidate_collect_ms") or 0),
+                int(data.get("strategy_select_ms") or 0),
+                int(data.get("account_reserve_ms") or 0),
+                bool(data.get("routing_redis_degraded")),
+                cls._dumps(data.get("routing_detail")) if data.get("routing_detail") is not None else None,
+            ))
+        if not params:
+            return []
+        async with cls.pool.acquire() as conn:
+            await conn.executemany("""
+                UPDATE request_logs SET
+                    success=$2, status=$3, actual_model=$4, upstream_returned_model=$5,
+                    duration_ms=$6, first_token_ms=$7, prompt_tokens=$8, completion_tokens=$9,
+                    total_tokens=$10, cached_tokens=$11, cache_creation_tokens=$12, reasoning_tokens=$13,
+                    router_request_body=$14::jsonb, router_response_body=$15::jsonb, response_body=$16::jsonb,
+                    router_request_headers=$17::jsonb, router_request_path=$18, response_headers=$19::jsonb,
+                    upstream_status=$20, client_type=$21, error=$22, payload_truncated=$23,
+                    route_duration_ms=$24, candidate_collect_ms=$25, strategy_select_ms=$26,
+                    account_reserve_ms=$27, routing_redis_degraded=$28, routing_detail=$29::jsonb
+                WHERE attempt_key=$1
+            """, params)
+        return [str(row.get("attempt_key")) for row in rows if row.get("attempt_key")]
+
+    @classmethod
+    async def insert_request_log(cls, data: dict):
+        """Legacy direct insert for non-request-path callers (e.g. security events)."""
+        if not cls.pool:
+            return None
+        row_data = dict(data)
+        row_data.setdefault("attempt_key", f"direct:{uuid.uuid4().hex}")
+        row_data.setdefault("attempt_no", 1)
+        sql = cls._REQUEST_LOG_INSERT_SQL.replace(
+            "ON CONFLICT (attempt_key) DO NOTHING",
+            "ON CONFLICT (attempt_key) DO UPDATE SET attempt_key=EXCLUDED.attempt_key RETURNING id",
+        )
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(sql, *cls._request_log_insert_params(row_data))
+        return row["id"] if row else None
 
     @classmethod
     async def update_request_log(cls, log_id: int, data: dict):
@@ -2098,10 +2377,12 @@ class PostgresClient:
         source = (filters.get("source") or "live").lower()
         # 两表共有的元数据列，供 all 的 UNION ALL 对齐（归档表无 body 列，故不含 body）
         raw_cols = (
-            "id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name, "
+            "id, request_id, attempt_key, attempt_no, created_at, api_key, api_key_name, provider_name, "
             "account_username, model, actual_model, upstream_returned_model, endpoint, success, status, "
             "stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens, "
-            "total_tokens, cached_tokens, cache_creation_tokens, upstream_status, error"
+            "total_tokens, cached_tokens, cache_creation_tokens, upstream_status, error, payload_truncated, "
+            "route_duration_ms, candidate_collect_ms, strategy_select_ms, account_reserve_ms, routing_redis_degraded, "
+            "routing_detail"
         )
         if source == "archive":
             source_expr = "request_logs_archive"
@@ -2117,11 +2398,13 @@ class PostgresClient:
             total = await conn.fetchval(f"SELECT count(*) FROM {source_expr} {where_sql}", *count_args)
             rows = await conn.fetch(
                 f"""
-                SELECT id, request_id, parent_log_id, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
+                SELECT id, request_id, attempt_key, attempt_no, extract(epoch from created_at)::float AS time, api_key_name, provider_name,
                        account_username, model, model AS requested_model, coalesce(actual_model, model) AS actual_model, upstream_returned_model,
                        endpoint, success, status, stream, duration_ms, first_token_ms, client_type, session_id,
                        upstream_status,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                       payload_truncated, route_duration_ms, candidate_collect_ms, strategy_select_ms,
+                       account_reserve_ms, routing_redis_degraded, routing_detail,
                        error IS NOT NULL AND error <> '' AS has_error,
                        CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
                 FROM {source_expr}
@@ -2237,6 +2520,39 @@ class PostgresClient:
             return
 
     @classmethod
+    async def _upsert_model_group_on_connection(cls, conn, normalized: dict):
+        return await conn.fetchrow(
+            """
+            INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at, updated_at)
+            VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, $11, clock_timestamp(), now())
+            ON CONFLICT(name) DO UPDATE SET
+                enabled=EXCLUDED.enabled,
+                remark=EXCLUDED.remark,
+                models=EXCLUDED.models,
+                aliases=EXCLUDED.aliases,
+                provider_whitelist=EXCLUDED.provider_whitelist,
+                provider_blacklist=EXCLUDED.provider_blacklist,
+                selection_strategy=EXCLUDED.selection_strategy,
+                backup_group=EXCLUDED.backup_group,
+                response_model=EXCLUDED.response_model,
+                metadata_model=EXCLUDED.metadata_model,
+                updated_at=now()
+            RETURNING name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at
+            """,
+            normalized["name"],
+            normalized["enabled"],
+            normalized["remark"],
+            cls._dumps(normalized["models"]),
+            cls._dumps(normalized["aliases"]),
+            cls._dumps(normalized["provider_whitelist"]),
+            cls._dumps(normalized["provider_blacklist"]),
+            normalized["selection_strategy"],
+            normalized["backup_model_group"],
+            normalized["response_model"],
+            normalized["metadata_model"],
+        )
+
+    @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at FROM model_groups ORDER BY created_at ASC, name")
@@ -2254,39 +2570,37 @@ class PostgresClient:
         if normalized is None:
             raise ValueError("model group name and models are required")
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, updated_at)
-                VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, $11, now())
-                ON CONFLICT(name) DO UPDATE SET
-                    enabled=EXCLUDED.enabled,
-                    remark=EXCLUDED.remark,
-                    models=EXCLUDED.models,
-                    aliases=EXCLUDED.aliases,
-                    provider_whitelist=EXCLUDED.provider_whitelist,
-                    provider_blacklist=EXCLUDED.provider_blacklist,
-                    selection_strategy=EXCLUDED.selection_strategy,
-                    backup_group=EXCLUDED.backup_group,
-                    response_model=EXCLUDED.response_model,
-                    metadata_model=EXCLUDED.metadata_model,
-                    updated_at=now()
-                RETURNING name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at
-                """,
-                normalized["name"],
-                normalized["enabled"],
-                normalized["remark"],
-                cls._dumps(normalized["models"]),
-                cls._dumps(normalized["aliases"]),
-                cls._dumps(normalized["provider_whitelist"]),
-                cls._dumps(normalized["provider_blacklist"]),
-                normalized["selection_strategy"],
-                normalized["backup_model_group"],
-                normalized["response_model"],
-                normalized["metadata_model"],
-            )
-            if normalized["name"] != name:
-                await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
+            async with conn.transaction():
+                row = await cls._upsert_model_group_on_connection(conn, normalized)
+                if normalized["name"] != name:
+                    await conn.execute("DELETE FROM model_groups WHERE name=$1", name)
         result = cls._model_group_row(row)
+        await cls._refresh_model_routing_cache()
+        return result
+
+    @classmethod
+    async def replace_model_groups(cls, groups: dict[str, dict]) -> dict[str, dict]:
+        """Atomically replace all model groups while preserving input order."""
+        if not isinstance(groups, dict):
+            raise ValueError("model groups must be a mapping")
+        normalized_groups: list[dict] = []
+        names: set[str] = set()
+        for name, data in groups.items():
+            normalized = cls.normalize_model_group(name, data or {})
+            if normalized is None:
+                raise ValueError(f"model group {name!r} requires name and models")
+            if normalized["name"] in names:
+                raise ValueError(f"duplicate model group name: {normalized['name']}")
+            names.add(normalized["name"])
+            normalized_groups.append(normalized)
+
+        rows = []
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM model_groups")
+                for normalized in normalized_groups:
+                    rows.append(await cls._upsert_model_group_on_connection(conn, normalized))
+        result = {row["name"]: cls._model_group_row(row) for row in rows}
         await cls._refresh_model_routing_cache()
         return result
 
@@ -2370,6 +2684,7 @@ class PostgresClient:
             if not row:
                 return None
             data = dict(row)
+            data["routing_detail"] = cls._loads_json(data.get("routing_detail"), {})
             data["archived"] = archived
             data["source"] = "archive" if archived else "live"
             if archived:
@@ -2386,39 +2701,53 @@ class PostgresClient:
                 data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})
                 data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
 
-            if archived:
-                # 归档表子请求：无 body 列，仅元数据。body 相关字段返回 {}
+            # 流程聚合：同一 request_id 的全部 attempt 视为一次客户端请求的完整流程。
+            # 旧 parent_log_id 已删除；空/异常 request_id 回退为单行（不合并到其他组）。
+            request_id = data.get("request_id")
+            if request_id:
                 attempt_rows = await conn.fetch(
                     """
-                    SELECT id, request_id, extract(epoch from created_at)::float AS time,
+                    SELECT id, request_id, attempt_key, attempt_no, extract(epoch from created_at)::float AS time,
                            provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
                            duration_ms, first_token_ms, client_type, session_id, upstream_status,
                            prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                           router_request_path,
+                           payload_truncated, route_duration_ms, candidate_collect_ms, strategy_select_ms,
+                           account_reserve_ms, routing_redis_degraded, routing_detail,
+                           request_body, router_request_body, router_response_body, response_body,
+                           router_request_headers, router_request_path, response_headers,
                            error IS NOT NULL AND error <> '' AS has_error,
-                           CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
-                    FROM request_logs_archive
-                    WHERE parent_log_id = $1
-                    ORDER BY created_at ASC, id ASC
+                           CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview,
+                           source
+                    FROM (
+                        SELECT id, request_id, attempt_key, attempt_no, created_at,
+                               provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
+                               duration_ms, first_token_ms, client_type, session_id, upstream_status,
+                               prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                               payload_truncated, route_duration_ms, candidate_collect_ms, strategy_select_ms,
+                               account_reserve_ms, routing_redis_degraded, routing_detail,
+                               request_body, router_request_body, router_response_body, response_body,
+                               router_request_headers, router_request_path, response_headers,
+                               error, 'live' AS source
+                        FROM request_logs WHERE request_id=$1 AND id <> $2
+                        UNION ALL
+                        SELECT id, request_id, attempt_key, attempt_no, created_at,
+                               provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
+                               duration_ms, first_token_ms, client_type, session_id, upstream_status,
+                               prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                               payload_truncated, route_duration_ms, candidate_collect_ms, strategy_select_ms,
+                               account_reserve_ms, routing_redis_degraded, routing_detail,
+                               NULL, NULL, NULL, NULL,
+                               NULL, router_request_path, NULL,
+                               error, 'archive' AS source
+                        FROM request_logs_archive WHERE request_id=$1 AND id <> $2
+                    ) t
+                    ORDER BY attempt_no ASC, created_at ASC, id ASC
                     """,
+                    request_id,
                     log_id,
                 )
             else:
-                attempt_rows = await conn.fetch(
-                    """
-                    SELECT id, request_id, extract(epoch from created_at)::float AS time,
-                           provider_name, account_username, model, actual_model, upstream_returned_model, endpoint, success, status, stream,
-                           duration_ms, first_token_ms, client_type, session_id, upstream_status,
-                           prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
-                           request_body, router_request_body, router_response_body, response_body, router_request_headers, router_request_path, response_headers,
-                           error IS NOT NULL AND error <> '' AS has_error,
-                           CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview
-                    FROM request_logs
-                    WHERE parent_log_id = $1
-                    ORDER BY created_at ASC, id ASC
-                    """,
-                    log_id,
-                )
+                attempt_rows = []
 
             # 关联安全事件：通过 request_log_id 直接关联，或回退到 request_id 匹配
             security_rows = await conn.fetch(
@@ -2443,7 +2772,8 @@ class PostgresClient:
         attempts = []
         for r in attempt_rows:
             item = dict(r)
-            if archived:
+            item["routing_detail"] = cls._loads_json(item.get("routing_detail"), {})
+            if item.get("source") == "archive":
                 item["archived"] = True
                 for _f in ("request_body", "router_request_body", "router_response_body",
                            "response_body", "router_request_headers", "response_headers"):
@@ -2771,6 +3101,18 @@ class PostgresClient:
                     WHERE {where}
                 """.format(where=' AND '.join(where_parts)))
 
+            raw_source = """
+                SELECT created_at, provider_name, account_username, api_key_name, model, actual_model,
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                       reasoning_tokens, success, error, status, duration_ms
+                FROM request_logs
+                UNION ALL
+                SELECT created_at, provider_name, account_username, api_key_name, model, actual_model,
+                       prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
+                       reasoning_tokens, success, error, status, duration_ms
+                FROM request_logs_archive
+            """
+
             def add_raw_range(range_start: datetime | None, range_end: datetime | None, end_inclusive: bool = True):
                 if range_start is not None and range_end is not None and range_start > range_end:
                     return
@@ -2810,10 +3152,10 @@ class PostgresClient:
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                            coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                            coalesce(sum(duration_ms), 0) AS total_duration_ms
-                    FROM request_logs
+                    FROM ({raw_source}) src
                     WHERE {where}
                     GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
-                """.format(where=' AND '.join(raw_where)))
+                """.format(raw_source=raw_source, where=' AND '.join(raw_where)))
 
             # 实时段：只覆盖当前小时及之后（预聚合段已覆盖 [aggregate_start, aggregate_end)，
             # 且 aggregate_end <= current_hour）。live_start 取 max(current_hour, start_dt)，
@@ -2857,10 +3199,10 @@ class PostgresClient:
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                            coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
                            coalesce(sum(duration_ms), 0) AS total_duration_ms
-                    FROM request_logs
+                    FROM ({raw_source}) src
                     WHERE {where}
                     GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
-                """.format(where=' AND '.join(fallback_where)))
+                """.format(raw_source=raw_source, where=' AND '.join(fallback_where)))
 
             combined_sql = " UNION ALL ".join(parts)
             combined_cte = f"WITH combined AS ({combined_sql})"
@@ -3043,11 +3385,11 @@ class PostgresClient:
                 FROM (
                     SELECT total_tokens, prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens
                     FROM request_logs
-                    WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
+                    WHERE api_key=$1 AND success=true AND total_tokens > 0
                     UNION ALL
                     SELECT total_tokens, prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens
                     FROM request_logs_archive
-                    WHERE api_key=$1 AND success=true AND parent_log_id IS NULL
+                    WHERE api_key=$1 AND success=true AND total_tokens > 0
                 ) t
                 """,
                 api_key,
@@ -3069,7 +3411,7 @@ class PostgresClient:
                 SELECT extract(epoch from created_at) AS time, api_key, api_key_name, model, endpoint,
                        status, prompt_tokens, completion_tokens, total_tokens, duration_ms, error, client_type
                 FROM request_logs
-                WHERE parent_log_id IS NULL
+                WHERE success=true AND total_tokens > 0
                 ORDER BY created_at DESC
                 LIMIT $1
                 """,
@@ -3084,9 +3426,9 @@ class PostgresClient:
             value = await conn.fetchval(
                 """
                 SELECT count(*) FROM (
-                    SELECT id FROM request_logs        WHERE success=true AND parent_log_id IS NULL
+                    SELECT id FROM request_logs        WHERE success=true AND total_tokens > 0
                     UNION ALL
-                    SELECT id FROM request_logs_archive WHERE success=true AND parent_log_id IS NULL
+                    SELECT id FROM request_logs_archive WHERE success=true AND total_tokens > 0
                 ) t
                 """
             )
@@ -3107,11 +3449,11 @@ class PostgresClient:
                 FROM (
                     SELECT api_key_name, api_key, total_tokens, prompt_tokens, completion_tokens,
                            cached_tokens, cache_creation_tokens
-                    FROM request_logs        WHERE success=true AND parent_log_id IS NULL
+                    FROM request_logs        WHERE success=true AND total_tokens > 0
                     UNION ALL
                     SELECT api_key_name, api_key, total_tokens, prompt_tokens, completion_tokens,
                            cached_tokens, cache_creation_tokens
-                    FROM request_logs_archive WHERE success=true AND parent_log_id IS NULL
+                    FROM request_logs_archive WHERE success=true AND total_tokens > 0
                 ) t
                 GROUP BY coalesce(api_key_name, api_key, 'anonymous')
                 ORDER BY requests DESC
@@ -3134,7 +3476,7 @@ class PostgresClient:
         day = date or datetime.now(timezone.utc)
         start = day.replace(hour=0, minute=0, second=0, microsecond=0)
         end = start + timedelta(days=1)
-        where = "account_username=$1 AND success=true AND parent_log_id IS NOT NULL AND created_at >= $2 AND created_at < $3"
+        where = "account_username=$1 AND success=true AND total_tokens > 0 AND created_at >= $2 AND created_at < $3"
         args = [username, start, end]
         if provider_name:
             where += " AND provider_name=$4"
@@ -4190,6 +4532,45 @@ class PostgresClient:
         return cleaned
 
     @classmethod
+    async def load_model_catalog_source(cls) -> dict:
+        """Read the complete model catalog from one consistent DB snapshot."""
+        if not cls.pool:
+            return {"groups": {}, "metadata": [], "default": {}}
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction(
+                isolation="repeatable_read",
+                readonly=True,
+            ):
+                group_rows = await conn.fetch(
+                    "SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, created_at "
+                    "FROM model_groups ORDER BY created_at ASC, name"
+                )
+                metadata_rows = await conn.fetch(
+                    "SELECT model_id, data FROM model_metadata ORDER BY model_id"
+                )
+                default_row = await conn.fetchrow(
+                    "SELECT data FROM app_config WHERE key=$1",
+                    cls.MODEL_METADATA_DEFAULT_KEY,
+                )
+
+        groups = {
+            row["name"]: cls._model_group_row(row)
+            for row in group_rows
+        }
+        metadata = []
+        for row in metadata_rows:
+            data = cls._loads_json(row["data"], {})
+            data = dict(data) if isinstance(data, dict) else {}
+            data["model_id"] = row["model_id"]
+            metadata.append(data)
+        default = cls._loads_json(default_row["data"], {}) if default_row else {}
+        return {
+            "groups": groups,
+            "metadata": metadata,
+            "default": default if isinstance(default, dict) else {},
+        }
+
+    @classmethod
     async def list_model_metadata(cls) -> list[dict]:
         if not cls.pool:
             return []
@@ -4313,10 +4694,10 @@ class PostgresClient:
         return n if n > 0 else None
 
     @classmethod
-    async def list_provider_models(cls, provider: str | None = None) -> list[dict]:
+    async def list_provider_models(cls, provider: str | None = None, lite: bool = False) -> list[dict]:
         if not cls.pool:
             return []
-        fields = "provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config"
+        fields = "upstream_model_id, model_id" if lite else "provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config"
         async with cls.pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
@@ -4530,17 +4911,21 @@ class PostgresClient:
                         ),
                         moved AS (
                             INSERT INTO request_logs_archive (
-                                id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name,
+                                id, request_id, attempt_key, attempt_no, created_at, api_key, api_key_name, provider_name,
                                 account_username, model, actual_model, upstream_returned_model, endpoint, success, status,
                                 stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens,
                                 total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
-                                router_request_path, upstream_status, error
+                                router_request_path, upstream_status, error, payload_truncated,
+                                route_duration_ms, candidate_collect_ms, strategy_select_ms, account_reserve_ms, routing_redis_degraded,
+                                routing_detail
                             )
-                            SELECT id, request_id, parent_log_id, created_at, api_key, api_key_name, provider_name,
+                            SELECT id, request_id, attempt_key, attempt_no, created_at, api_key, api_key_name, provider_name,
                                 account_username, model, actual_model, upstream_returned_model, endpoint, success, status,
                                 stream, duration_ms, first_token_ms, client_type, session_id, prompt_tokens, completion_tokens,
                                 total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
-                                router_request_path, upstream_status, error
+                                router_request_path, upstream_status, error, payload_truncated,
+                                route_duration_ms, candidate_collect_ms, strategy_select_ms, account_reserve_ms, routing_redis_degraded,
+                                routing_detail
                             FROM request_logs WHERE id IN (SELECT id FROM victims)
                             ON CONFLICT (id) DO NOTHING
                             RETURNING id

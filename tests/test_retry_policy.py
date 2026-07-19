@@ -764,9 +764,8 @@ def test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary():
 
 def test_channel_attempt_log_endpoint_uses_client_request_path():
     log_data = main._build_channel_attempt_log(
-        parent_log_id=None,
         request_id="req_1",
-        route_info={"provider": "p1", "account": "a1", "routed_model": "m1"},
+        route_info={"provider": "p1", "account": "a1", "routed_model": "m1", "attempt_key": "k1", "attempt_no": 1},
         model="m1",
         messages=[{"role": "user", "content": "hi"}],
         stream=False,
@@ -796,27 +795,36 @@ def test_query_request_logs_lists_all_rows_not_filtered_by_parent_log_id():
     assert "jsonb_array_length" not in body
 
 
-def test_request_logs_schema_uses_parent_log_id_not_parent_request_id():
+def test_request_logs_schema_uses_attempt_identity_not_parent_log_id():
     source = open("db.py", encoding="utf-8").read()
     create_start = source.index("CREATE TABLE IF NOT EXISTS request_logs")
     create_end = source.index(")\n            \"\"\"", create_start)
     create_body = source[create_start:create_end]
 
-    assert "parent_log_id BIGINT REFERENCES request_logs(id)" in create_body
+    assert "attempt_key TEXT NOT NULL" in create_body
+    assert "attempt_no INTEGER NOT NULL" in create_body
+    assert "parent_log_id" not in create_body
     assert "parent_request_id" not in create_body
     assert "retry_path" not in create_body
 
-    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS parent_log_id BIGINT REFERENCES request_logs(id)" in source
+    # 旧库升级：加 attempt_key/attempt_no 列、回填、建唯一索引，再删除 parent_log_id。
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS attempt_key TEXT" in source
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS attempt_no INTEGER" in source
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_request_logs_attempt_key ON request_logs(attempt_key)" in source
+    assert "ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_log_id" in source
     assert "ALTER TABLE request_logs DROP COLUMN IF EXISTS parent_request_id" in source
     assert "ALTER TABLE request_logs DROP COLUMN IF EXISTS retry_path" in source
 
 
-def test_insert_request_log_writes_parent_log_id_column():
+def test_insert_request_log_writes_attempt_identity_columns():
     source = open("db.py", encoding="utf-8").read()
     body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
 
-    assert "parent_log_id" in body
+    assert "attempt_key" in body
+    assert "attempt_no" in body
     assert "upstream_returned_model" in body
+    assert "ON CONFLICT (attempt_key) DO NOTHING" in body
+    assert "parent_log_id" not in body
     assert "parent_request_id" not in body
     assert "retry_path" not in body
 
@@ -871,11 +879,12 @@ def test_insert_request_log_serializes_structured_error(monkeypatch):
     assert json.loads(captured["args"][-3]) == {"status": 500}
 
 
-def test_get_request_log_detail_loads_attempts_via_parent_log_id():
+def test_get_request_log_detail_loads_attempts_via_request_id():
     source = open("db.py", encoding="utf-8").read()
     body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
 
-    assert "parent_log_id = $1" in body
+    assert "request_id=$1 AND id <> $2" in body
+    assert "parent_log_id = $1" not in body
     assert "parent_request_id" not in body
     assert "WHERE request_id = ANY" not in body
     assert "retry_path" not in body
@@ -904,28 +913,32 @@ def test_dashboard_stats_filters_by_positive_total_tokens_only():
     assert "retry_path" not in body
 
 
-def test_usage_endpoints_still_reference_parent_log_id_where_required():
+def test_usage_endpoints_use_successful_positive_token_usage():
     db_source = open("db.py", encoding="utf-8").read()
     for method in ("billing_usage", "recent_logs", "total_successful_request_count", "token_stats", "account_daily_usage"):
         start = db_source.index(f"async def {method}")
         end = db_source.index("    @classmethod", start + 1)
         body = db_source[start:end]
-        assert "parent_log_id" in body, f"{method} should reference parent_log_id"
+        assert "total_tokens > 0" in body, f"{method} should filter billable usage by tokens"
+        assert "success=true" in body, f"{method} should require successful usage rows"
+        assert "parent_log_id" not in body, f"{method} should not reference parent_log_id"
         assert "parent_request_id" not in body
         assert "retry_path" not in body
 
 
-def test_main_does_not_insert_separate_main_row_and_attempts_use_parent_log_id():
+def test_main_does_not_insert_separate_main_row_and_attempts_use_writer_queue():
     main_source = open("main.py", encoding="utf-8").read()
 
     assert "_channel_attempt_request_id" not in main_source
-    assert "parent_log_id" in main_source
+    assert "parent_log_id" not in main_source
     assert "parent_request_id" not in main_source
     assert "retry_path" not in main_source
     assert "_insert_main_request_log" not in main_source
     assert "main_log_id" not in main_source
-    assert "first_attempt_log_id" in main_source
-    assert "attempt_parent_log_id" in main_source
+    assert "first_attempt_log_id" not in main_source
+    assert "attempt_parent_log_id" not in main_source
+    assert "request_log_writer.enqueue_started" in main_source
+    assert "request_log_writer.enqueue_finalized" in main_source
 
 
 def test_admin_test_request_writes_parent_log_id_null():
@@ -1024,11 +1037,10 @@ def test_admin_test_account_overwrites_header_status_with_exception_status(monke
     assert logs[0]["upstream_status"] == "502"
 
 
-def test_build_channel_attempt_log_uses_parent_log_id():
-    route_info = {"provider": "p1", "account": "a1", "retry": 0}
+def test_build_channel_attempt_log_uses_attempt_identity():
+    route_info = {"provider": "p1", "account": "a1", "retry": 0, "attempt_key": "k_1", "attempt_no": 2}
 
     log = main._build_channel_attempt_log(
-        parent_log_id=42,
         request_id="req_parent",
         route_info=route_info,
         model="m1",
@@ -1045,20 +1057,21 @@ def test_build_channel_attempt_log_uses_parent_log_id():
         error="",
     )
 
-    assert log["parent_log_id"] == 42
+    assert log["attempt_key"] == "k_1"
+    assert log["attempt_no"] == 2
     assert log["request_id"] == "req_parent"
     assert log["status"] == "requesting"
     assert log["success"] is False
     assert log["duration_ms"] == 0
+    assert "parent_log_id" not in log
     assert "retry_path" not in log
     assert "parent_request_id" not in log
 
 
 def test_build_channel_attempt_log_includes_router_request_headers():
-    route_info = {"provider": "p1", "account": "a1", "router_request_headers": {"Authorization": "***", "x-app": "cli"}}
+    route_info = {"provider": "p1", "account": "a1", "router_request_headers": {"Authorization": "***", "x-app": "cli"}, "attempt_key": "k_1", "attempt_no": 1}
 
     log = main._build_channel_attempt_log(
-        parent_log_id=42,
         request_id="req_parent",
         route_info=route_info,
         model="m1",
@@ -1078,17 +1091,15 @@ def test_build_channel_attempt_log_includes_router_request_headers():
     assert log["router_request_headers"] == {"Authorization": "***", "x-app": "cli"}
 
 
-def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
+def test_finalize_channel_attempt_log_enqueues_finalized_event(monkeypatch):
     import asyncio
 
-    updates = []
-    inserts = []
+    finalized = []
 
-    async def fake_update(log_id, data):
-        updates.append((log_id, data))
+    def fake_enqueue_finalized(*, request_id, attempt_key, attempt_no, payload):
+        finalized.append({"request_id": request_id, "attempt_key": attempt_key, "attempt_no": attempt_no, "payload": payload})
 
-    monkeypatch.setattr(main.PostgresClient, "update_request_log", fake_update)
-    monkeypatch.setattr(main, "_schedule_log_request", inserts.append)
+    monkeypatch.setattr(main.request_log_writer, "enqueue_finalized", fake_enqueue_finalized)
 
     route_info = {
         "provider": "p1",
@@ -1096,11 +1107,11 @@ def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
         "requested_model": "m1",
         "routed_model": "m1",
         "retry": 0,
-        "log_id": 42,
+        "attempt_key": "k_final",
+        "attempt_no": 1,
     }
 
     asyncio.run(main._finalize_channel_attempt_log(
-        parent_log_id=7,
         request_id="req_parent",
         route_info=route_info,
         model="m1",
@@ -1117,83 +1128,37 @@ def test_finalize_channel_attempt_log_updates_existing_attempt_log(monkeypatch):
         usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cached_tokens": 0, "cache_creation_tokens": 0},
     ))
 
-    assert inserts == []
-    assert len(updates) == 1
-    assert updates[0][0] == 42
-    assert updates[0][1]["status"] == "ok"
-    assert updates[0][1]["success"] is True
-    assert updates[0][1]["parent_log_id"] == 7
+    assert len(finalized) == 1
+    event = finalized[0]
+    assert event["request_id"] == "req_parent"
+    assert event["attempt_key"] == "k_final"
+    assert event["attempt_no"] == 1
+    assert event["payload"]["status"] == "ok"
+    assert event["payload"]["success"] is True
+    assert event["payload"]["total_tokens"] == 3
 
 
-def test_finalize_channel_attempt_log_waits_for_pending_insert_then_updates(monkeypatch):
+def test_finalize_channel_attempt_log_carries_attempt_identity(monkeypatch):
     import asyncio
 
-    updates = []
-    scheduled = []
-
-    async def fake_update(log_id, data):
-        updates.append((log_id, data))
-
-    async def pending_insert():
-        return 42
-
-    monkeypatch.setattr(main.PostgresClient, "update_request_log", fake_update)
-    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
-
-    async def run():
-        route_info = {
-            "provider": "p1",
-            "account": "a1",
-            "requested_model": "m1",
-            "routed_model": "m1",
-            "retry": 0,
-            "log_id_task": asyncio.create_task(pending_insert()),
-        }
-        await main._finalize_channel_attempt_log(
-            parent_log_id=None,
-            request_id="req_parent",
-            route_info=route_info,
-            model="m1",
-            messages=[{"role": "user", "content": "hi"}],
-            stream=False,
-            api_key=None,
-            api_key_name="",
-            request_headers={},
-            attempt_start=100.0,
-            success=False,
-            status="error",
-            response_body={"error": main.UPSTREAM_ZERO_COMPLETION_MESSAGE},
-            error=main.UPSTREAM_ZERO_COMPLETION_MESSAGE,
-        )
-        assert route_info["log_id"] == 42
-        assert "log_id_task" not in route_info
-
-    asyncio.run(run())
-
-    assert scheduled == []
-    assert len(updates) == 1
-    assert updates[0][0] == 42
-    assert updates[0][1]["status"] == "error"
-    assert updates[0][1]["error"] == main.UPSTREAM_ZERO_COMPLETION_MESSAGE
-
-
-def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
-    import asyncio
-
-    scheduled = []
-    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
+    finalized = []
+    monkeypatch.setattr(
+        main.request_log_writer,
+        "enqueue_finalized",
+        lambda *, request_id, attempt_key, attempt_no, payload: finalized.append(payload),
+    )
 
     route_info = {
         "provider": "p1",
         "account": "a1",
         "requested_model": "m1",
         "routed_model": "m1",
-        "retry": 0,
-        "status": "success",
+        "retry": 1,
+        "attempt_key": "k_err",
+        "attempt_no": 2,
     }
 
     asyncio.run(main._finalize_channel_attempt_log(
-        parent_log_id=11,
         request_id="req_parent",
         route_info=route_info,
         model="m1",
@@ -1203,27 +1168,31 @@ def test_finalize_channel_attempt_log_schedules_one_attempt_log(monkeypatch):
         api_key_name="",
         request_headers={},
         attempt_start=100.0,
-        success=True,
-        status="ok",
-        response_body={"id": "resp"},
-        error="",
-        usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cached_tokens": 0, "cache_creation_tokens": 0},
+        success=False,
+        status="error",
+        response_body={"error": main.UPSTREAM_ZERO_COMPLETION_MESSAGE},
+        error=main.UPSTREAM_ZERO_COMPLETION_MESSAGE,
     ))
 
-    assert len(scheduled) == 1
-    assert scheduled[0]["request_id"] == "req_parent"
-    assert scheduled[0]["parent_log_id"] == 11
-    assert scheduled[0]["success"] is True
+    assert len(finalized) == 1
+    payload = finalized[0]
+    assert payload["attempt_key"] == "k_err"
+    assert payload["attempt_no"] == 2
+    assert payload["status"] == "error"
+    assert payload["error"] == main.UPSTREAM_ZERO_COMPLETION_MESSAGE
 
 
 def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
     import asyncio
 
-    scheduled = []
-    monkeypatch.setattr(main, "_schedule_log_request", scheduled.append)
+    finalized = []
+    monkeypatch.setattr(
+        main.request_log_writer,
+        "enqueue_finalized",
+        lambda *, request_id, attempt_key, attempt_no, payload: finalized.append(payload),
+    )
 
     asyncio.run(main._finalize_channel_attempt_log(
-        parent_log_id=None,
         request_id="req_parent",
         route_info={"retry": 0, "status": "error"},
         model="m1",
@@ -1239,7 +1208,7 @@ def test_finalize_channel_attempt_log_skips_without_provider(monkeypatch):
         error="no provider",
     ))
 
-    assert scheduled == []
+    assert finalized == []
 
 
 def test_stream_error_chunk_normalizes_degraded_function_message():
@@ -1394,6 +1363,110 @@ def test_upstream_server_errors_are_retryable():
         assert not main._is_non_retryable_upstream_error(error)
 
 
+def test_request_4xx_does_not_cool_account_but_rate_limit_and_server_errors_do(monkeypatch):
+    class Client:
+        username = "acct"
+
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        async def chat(self, *args, **kwargs):
+            if self.status_code is None:
+                yield {"choices": [{"message": {"content": "ok"}}]}
+                return
+            raise HTTPException(status_code=self.status_code, detail="upstream rejected request")
+            yield
+
+        chat_anthropic = chat
+
+    class Account:
+        def __init__(self):
+            self.last_route_info = {
+                "provider": "p",
+                "account": "acct",
+                "routed_model": "m",
+            }
+
+        async def release(self):
+            return None
+
+    class Pool:
+        def __init__(self):
+            self.cooldown_until = 0
+            self.calls = []
+
+        def handle_response_error(self, username, status_code, detail):
+            self.calls.append((username, status_code, detail))
+            self.cooldown_until = 1
+            return "cooldown"
+
+    current_status = 400
+    pool = Pool()
+
+    async def acquire(**kwargs):
+        return (Client(current_status), "p", Account()), {}
+
+    async def false_group(cls, model, snapshot=None):
+        return False
+
+    async def rate_codes(provider):
+        return []
+
+    async def finalize(**kwargs):
+        return None
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(main, "_finalize_channel_attempt_log", finalize)
+    monkeypatch.setattr(main, "_is_non_retryable_upstream_error", lambda error: False)
+    monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
+    monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_group))
+    monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: 0)
+    monkeypatch.setattr(main.config.Config, "get_rate_limit_status_codes", rate_codes)
+    monkeypatch.setattr(main.config.Config, "stream_incomplete_error_enabled", lambda: False)
+    monkeypatch.setattr(main.ModelClientPool, "get_model_providers", lambda model: ["p"])
+    monkeypatch.setattr(main.ModelClientPool, "get_provider_pool", lambda provider: pool)
+    monkeypatch.setattr(main.ModelClientPool, "resolve_upstream_id", lambda provider, model: model)
+    monkeypatch.setattr(main.ModelClientPool, "record_channel_failure", lambda *args, **kwargs: None)
+    account_failures = []
+    monkeypatch.setattr(
+        main.ModelClientPool,
+        "record_account_failure",
+        lambda *args, **kwargs: account_failures.append((args, kwargs)),
+    )
+
+    async def invoke(status_code):
+        nonlocal current_status
+        current_status = status_code
+        try:
+            async for _ in main._chat_with_retry_for_model("m", [], False):
+                pass
+        except HTTPException:
+            pass
+
+    asyncio.run(invoke(400))
+    assert pool.calls == []
+    assert pool.cooldown_until == 0
+    assert account_failures == []
+
+    # A new Anthropic request can immediately select and use the same primary account.
+    current_status = None
+
+    async def collect_anthropic():
+        return [chunk async for chunk in main._chat_with_retry_for_model(
+            "m", [], False, chat_method="chat_anthropic"
+        )]
+
+    chunks = asyncio.run(collect_anthropic())
+    assert chunks[0]["choices"][0]["message"]["content"] == "ok"
+    assert pool.calls == []
+
+    asyncio.run(invoke(429))
+    asyncio.run(invoke(503))
+    assert [call[1] for call in pool.calls] == [429, 503]
+    assert len(account_failures) == 2
+    assert pool.cooldown_until == 1
+
+
 def test_responses_route_error_uses_openai_not_found_shape_for_unknown_model(monkeypatch):
     async def false_async(*args, **kwargs):
         return False
@@ -1544,18 +1617,26 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
                 async def fetchrow(self, *args):
                     return {
                         "id": 1,
-                        "request_id": "parent",
+                        "request_id": "req_group",
                         "created_at": 0,
                         "time": 0,
-                        "parent_log_id": None,
+                        "attempt_key": "k_1",
+                        "attempt_no": 1,
                         "model": "m1",
                     }
 
-                async def fetch(self, query, log_id):
-                    assert log_id == 1
-                    assert "parent_log_id = $1" in query
+                async def fetch(self, query, *args):
+                    # 安全事件查询按 log_id 传入，attempt 查询按 request_id + log_id 传入。
+                    if "security_events" in query:
+                        return []
+                    # 流程聚合按 request_id 关联，不再依赖 parent_log_id。
+                    assert "request_id=$1 AND id <> $2" in query
+                    assert "parent_log_id" not in query
+                    assert args[0] == "req_group"
+                    assert args[1] == 1
                     return [
-                        {"id": 9, "request_id": "child", "model": "m1", "time": 1.0},
+                        {"id": 9, "request_id": "req_group", "attempt_key": "k_2",
+                         "attempt_no": 2, "model": "m1", "time": 1.0, "source": "live"},
                     ]
 
             return FakeConn()
@@ -1574,7 +1655,8 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
     assert len(detail["attempts"]) == 1
     attempt = detail["attempts"][0]
     assert attempt["id"] == 9
-    assert attempt["request_id"] == "child"
+    assert attempt["request_id"] == "req_group"
+    assert attempt["attempt_no"] == 2
     assert attempt["model"] == "m1"
     assert attempt["time"] == 1.0
     assert detail["requested_model"] == "m1"

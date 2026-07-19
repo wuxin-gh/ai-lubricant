@@ -12,8 +12,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from functools import wraps
-from typing import Any, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+from typing import Any, Literal, Optional
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, HTTPException, Header, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -30,6 +30,13 @@ from providers.copilot import default_copilot_config
 from providers.codebuddy import CodeBuddyProvider, default_codebuddy_config
 from providers.cloudflare import CloudflareProvider
 from providers.mimocode_free import default_mimocode_free_config, MimoCodeFreeProvider
+from proxy_utils import (
+    canonical_proxy,
+    find_proxy as _find_proxy,
+    proxy_effective_url as _proxy_effective_url,
+    resolve_account_proxy,
+    runtime_accounts,
+)
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
 from limits.backend import RedisLimitBackend
 from db import PostgresClient
@@ -174,7 +181,7 @@ async def _list_pending_device_code_tasks() -> list[tuple[str, dict]]:
     redis = _get_redis()
     if redis is not None:
         try:
-            async for raw_key in redis.scan_iter(match=f"{ACCOUNT_AUTH_STATE_PREFIX}:*"):
+            async for raw_key in redis.scan_iter(match=f"{ACCOUNT_AUTH_STATE_PREFIX}:*", count=200):
                 key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
                 state = key.rsplit(":", 1)[-1]
                 if state in seen:
@@ -868,61 +875,19 @@ def _normalize_proxies(items) -> list[dict]:
     return result
 
 
-def _proxy_effective_url(proxy: dict | None) -> str:
-    if not proxy:
-        return ""
-    url = (proxy.get("url") or "").strip()
-    username = (proxy.get("username") or "").strip()
-    password = proxy.get("password") or ""
-    if not url or not username:
-        return url
-    parts = urlsplit(url)
-    if not parts.scheme or not parts.netloc:
-        return url
-    host = parts.hostname or ""
-    if not host:
-        return url
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    if parts.port:
-        host = f"{host}:{parts.port}"
-    auth = quote(username, safe="")
-    if password:
-        auth += ":" + quote(str(password), safe="")
-    return urlunsplit((parts.scheme, f"{auth}@{host}", parts.path, parts.query, parts.fragment))
-
-
 def _read_proxies() -> list[dict]:
     cfg = _read_json(CONFIG_FILE)
     return _normalize_proxies(cfg.get("proxies", []))
 
 
-def _find_proxy(proxies: list[dict], ref: str | None) -> dict | None:
-    value = (ref or "").strip()
-    if not value:
-        return None
-    for proxy in proxies or []:
-        if value in {proxy.get("id"), proxy.get("name"), proxy.get("url")}:
-            return proxy
-    return None
-
-
-def _resolve_account_proxy(acc: dict, proxies: list[dict] | None = None) -> str:
+def _resolve_account_proxy(acc: dict, proxies: list[dict] | None = None) -> str | None:
     proxies = proxies if proxies is not None else _read_proxies()
-    proxy = _find_proxy(proxies, acc.get("proxy_id") or acc.get("proxy"))
-    if proxy:
-        return _proxy_effective_url(proxy)
-    return (acc.get("proxy") or "").strip()
+    return resolve_account_proxy(acc, proxies)
 
 
 def _runtime_accounts(accounts: list[dict], proxies: list[dict] | None = None) -> list[dict]:
     proxies = proxies if proxies is not None else _read_proxies()
-    result = []
-    for acc in accounts or []:
-        item = dict(acc)
-        item["proxy"] = _resolve_account_proxy(item, proxies)
-        result.append(item)
-    return result
+    return runtime_accounts(accounts, proxies)
 
 
 def _normalize_account_proxy_ref(acc: dict, proxies: list[dict]) -> dict:
@@ -930,9 +895,14 @@ def _normalize_account_proxy_ref(acc: dict, proxies: list[dict]) -> dict:
     ref = (item.get("proxy_id") or item.get("proxy") or "").strip()
     if ref:
         proxy = _find_proxy(proxies, ref)
-        if not proxy:
-            raise HTTPException(status_code=400, detail=f"代理不存在: {ref}")
-        item["proxy_id"] = proxy["id"]
+        if proxy:
+            item["proxy_id"] = proxy["id"]
+        else:
+            # 代理引用已失效（代理被删/改名，账号仍持旧 ref）。运行时路径 resolve_account_proxy
+            # 对失效引用是容忍回退的，持久化路径也应对齐：不阻断保存，清空引用，账号回退到无代理。
+            # 否则前端编辑该账号（表单预填的就是失效 ref）会永远 400，UI 改不掉。
+            logger.warning(f"[admin] 账号 {item.get('username')} 代理引用失效已清空: {ref}")
+            item.pop("proxy_id", None)
     else:
         item.pop("proxy_id", None)
     item.pop("proxy", None)
@@ -944,6 +914,63 @@ def _sanitize_proxy_for_log(proxy: dict) -> dict:
     if item.get("password"):
         item["password"] = _mask_secret(item["password"])
     return item
+
+
+def _hot_update_proxy_pool(proxies: list[dict] | None = None) -> dict:
+    """代理池变更后原地刷新运行中账号的传输代理，不重建账号池。
+
+    - 以最新规范化代理列表为准，遍历各 ProviderPool 的账号；
+    - 从渠道持久化配置按 (provider, username) 找回账号的 proxy_id 引用，
+      复用 _resolve_account_proxy 重新生成有效代理 URL（含认证、正确编码）；
+    - 仅原地赋值 client.provider.proxy，保留限流窗口/认证/冷却/路由等运行态；
+    - 代理被删除但账号仍保留 proxy_id 时清空运行时代理（与全新加载语义一致）；
+    - 未受代理池管理的旧式字面量代理保持不变（resolve 返回原值，前后一致不改）。
+
+    返回 {"changed": n, "accounts": [...]} 供日志/接口/测试断言。
+    """
+    proxies = proxies if proxies is not None else _read_proxies()
+    try:
+        providers_cfg = CONFIG_STORE.list_providers() or {}
+    except Exception as exc:
+        logger.warning(f"[admin] 代理池热更新读取渠道配置失败: {exc}")
+        return {"changed": 0, "accounts": []}
+
+    changed: list[str] = []
+    for provider_name in ModelClientPool.get_provider_names():
+        pool = ModelClientPool.get_provider_pool(provider_name)
+        if pool is None:
+            continue
+        cfg = providers_cfg.get(provider_name) or {}
+        accounts_by_user = {
+            a.get("username"): a
+            for a in cfg.get("accounts", [])
+            if isinstance(a, dict) and a.get("username")
+        }
+        for client in pool.clients:
+            account = accounts_by_user.get(client.username)
+            if account is None:
+                # 无持久化账号配置（例如未落库的兜底渠道）无法确定 proxy_id，跳过。
+                continue
+            new_proxy = _resolve_account_proxy(account, proxies)
+            provider = client.provider
+            if canonical_proxy(getattr(provider, "proxy", None)) != new_proxy:
+                provider.proxy = new_proxy
+                changed.append(f"{provider_name}:{client.username}")
+
+    if changed:
+        logger.info(f"[admin] 代理池变更已同步 {len(changed)} 个运行中账号: {', '.join(changed)}")
+    return {"changed": len(changed), "accounts": changed}
+
+
+async def _publish_proxy_event() -> None:
+    """广播代理池变更（其它实例据此重读主配置代理列表 + 原地刷新运行态代理）。
+
+    不在事件中携带代理 URL / 用户名 / 密码，接收方一律回读权威配置。
+    """
+    try:
+        await runtime_sync.publish(runtime_sync.EVENT_PROXY)
+    except Exception:
+        pass
 
 
 def _find_duplicate_account_tokens(accounts: list[dict]) -> list[dict]:
@@ -1436,8 +1463,73 @@ def _get_provider_class(name: str, cfg: dict | None = None):
 
 # ==================== 热更新辅助 ====================
 
+# 账号级凭据字段：热更新时就地写回到现有 provider 实例（不重建），
+# 保证 token/api_key 轮换下一次请求即生效。password/proxy 单独处理。
+_ACCOUNT_CREDENTIAL_KEYS = {
+    "token", "access_token", "refresh_token", "id_token",
+    "github_token", "api_key", "authorization", "cookie",
+    "cookies", "session", "access_token_expires_at_ms",
+}
+
+
+def _account_limit_from(acc: dict, key: str, per_account_key: str, rate_limit_extra: dict) -> int:
+    return int(acc.get(key, acc.get(per_account_key, rate_limit_extra.get(per_account_key, 0))) or 0)
+
+
+def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
+                                   rate_limit_extra: dict, is_disabled: bool):
+    """就地更新现有 AccountClient/provider 的账号级字段，保留运行态。
+
+    保留：_in_flight / 冷却 / RPM·TPM 滑窗 / auth 缓存 / 智能路由统计。
+    仅当凭据（password/proxy/token 等）确有变化时才触发重新认证。
+    """
+    provider = client.provider
+
+    # ---- 凭据就地写回 + 变更检测 ----
+    creds_changed = False
+    new_proxy = runtime_acc.get("proxy")
+    if new_proxy != getattr(provider, "proxy", None):
+        provider.proxy = new_proxy
+        creds_changed = True
+    if "password" in runtime_acc:
+        new_pw = runtime_acc.get("password") or ""
+        if new_pw and new_pw != getattr(provider, "password", ""):
+            provider.password = new_pw
+            creds_changed = True
+    for key in _ACCOUNT_CREDENTIAL_KEYS:
+        if key not in runtime_acc or not hasattr(provider, key):
+            continue
+        new_val = runtime_acc.get(key)
+        if new_val not in (None, "") and new_val != getattr(provider, key, None):
+            setattr(provider, key, new_val)
+            creds_changed = True
+
+    # ---- 账号级限额：改阈值，不动运行态窗口 ----
+    client.rpm_limit = rpm
+    client.tpm_limit = _account_limit_from(runtime_acc, "tpm_limit", "tpm_per_account", rate_limit_extra)
+    client.concurrent_limit = _account_limit_from(runtime_acc, "concurrent_limit", "concurrent_per_account", rate_limit_extra)
+    if runtime_acc.get("rpd_limit") is not None:
+        client.rpd_limit = int(runtime_acc.get("rpd_limit") or 0)
+    if runtime_acc.get("balance") is not None:
+        client.balance = float(runtime_acc.get("balance") or 0)
+    client.balance_threshold = float(runtime_acc.get("balance_threshold") or 0)
+    client.is_frozen = bool(runtime_acc.get("is_frozen") or False)
+
+    # ---- 发送门禁（switch）----
+    client.disabled = is_disabled
+    client.disable_reason = "switch_off" if is_disabled else ""
+
+    # 凭据变了才重新认证；否则保留 auth 缓存/冷却/统计/in_flight。
+    channel_enabled = getattr(pool.channel, "enabled", True) if pool.channel is not None else True
+    if creds_changed and channel_enabled and not client.disabled:
+        asyncio.create_task(_refresh_models_after_account_init(provider, client))
+
+
 def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict):
     """将单个账号热加载到运行中的 ProviderPool。
+
+    账号已存在则**就地更新字段**（保留 in_flight/冷却/统计/auth 缓存），
+    仅新账号才创建新 provider + AccountClient 入池。
 
     注意：switch=False 的账号仍会加载入池（用 disabled=True 软跳过发送路由），
     以便手动测试、拉模型列表、认证等 Path A/B 操作依然可用。
@@ -1447,11 +1539,18 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
         return
 
     username = acc.get("username", "")
-    # 移除旧账号
-    pool.clients = [c for c in pool.clients if c.username != username]
-
     runtime_acc = dict(acc)
     runtime_acc["proxy"] = _resolve_account_proxy(acc)
+    is_disabled = acc.get("switch") is False
+    rate_limit_extra = extra.get("rate_limit", {}) if isinstance(extra.get("rate_limit"), dict) else {}
+
+    existing = next((c for c in pool.clients if c.username == username), None)
+    if existing is not None:
+        # 已有账号：就地字段级更新，保留运行态。
+        _apply_account_update_in_place(pool, existing, runtime_acc, rpm, rate_limit_extra, is_disabled)
+        return
+
+    # 新账号：构建 provider + AccountClient 入池。
     extra_copy = {k: v for k, v in extra.items() if k != "proxies"}
     extra_copy.setdefault("provider_name", provider_name)
     extra_copy.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
@@ -1464,13 +1563,11 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     )
     if pool.channel is not None:
         provider.attach_channel(pool.channel)
-    is_disabled = acc.get("switch") is False
-    rate_limit_extra = extra.get("rate_limit", {}) if isinstance(extra.get("rate_limit"), dict) else {}
     client = AccountClient(
         provider,
         rpm,
-        tpm_limit=int(acc.get("tpm_limit", acc.get("tpm_per_account", rate_limit_extra.get("tpm_per_account", 0))) or 0),
-        concurrent_limit=int(acc.get("concurrent_limit", acc.get("concurrent_per_account", rate_limit_extra.get("concurrent_per_account", 0))) or 0),
+        tpm_limit=_account_limit_from(runtime_acc, "tpm_limit", "tpm_per_account", rate_limit_extra),
+        concurrent_limit=_account_limit_from(runtime_acc, "concurrent_limit", "concurrent_per_account", rate_limit_extra),
         balance=float(acc.get("balance") or 0) if acc.get("balance") is not None else None,
         balance_threshold=float(acc.get("balance_threshold") or 0),
         is_frozen=bool(acc.get("is_frozen") or False),
@@ -1660,13 +1757,66 @@ async def admin_provider_page(name: str):
 
 # ==================== 主配置 ====================
 
+_MAIN_CONFIG_PATCH_FIELDS = {
+    "admin": {"session_duration_hours": None},
+    "system": {"debug": None},
+    "model_refresh": {"interval_minutes": None},
+    "message_delete": {"enabled": None, "interval_minutes": None},
+    "log_retention": {"max_entries": None},
+    "data_retention": {"log_days": None, "archive_keep_entries": None, "cleanup_hour": None},
+    "retry": {
+        "max_retries": None,
+        "non_retryable_parameter_errors": {
+            "status_codes": None,
+            "types": None,
+            "codes": None,
+            "params": None,
+            "markers": None,
+        },
+    },
+    "stream": {"incomplete_error_enabled": None},
+    "rate_limit": {"status_codes": None, "cooldown_seconds": None, "exception_cooldown_seconds": None},
+}
+
+
+def _strip_bootstrap_config(data: dict) -> dict:
+    result = dict(data)
+    result.pop("postgres", None)
+    result.pop("redis", None)
+    return result
+
+
+def _merge_main_config_patch(current: dict, patch: dict, allowed: dict = _MAIN_CONFIG_PATCH_FIELDS) -> dict:
+    if not isinstance(patch, dict):
+        raise HTTPException(status_code=400, detail="主配置更新必须是对象")
+    merged = dict(current)
+    for key, value in patch.items():
+        allowed_value = allowed.get(key)
+        if allowed_value is None and key not in allowed:
+            raise HTTPException(status_code=400, detail=f"不允许通过主配置接口修改 {key}")
+        if isinstance(allowed_value, dict):
+            if not isinstance(value, dict):
+                raise HTTPException(status_code=400, detail=f"{key} 必须是对象")
+            existing = merged.get(key)
+            if existing is None:
+                existing = {}
+            if not isinstance(existing, dict):
+                raise HTTPException(status_code=400, detail=f"当前配置 {key} 必须是对象")
+            merged[key] = _merge_main_config_patch(existing, value, allowed_value)
+        else:
+            if value is None:
+                raise HTTPException(status_code=400, detail=f"{key} 不能为 null")
+            merged[key] = value
+    return merged
+
+
 @router.get("/config/main")
 async def get_main_config(token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    data = _read_json(CONFIG_FILE)
-    # 合并不可重试规则默认值：配置文件未设置时返回后端默认值
+    data = _strip_bootstrap_config(_read_json(CONFIG_FILE))
+    # 合并不可重试规则默认值：配置未设置时返回后端默认值
     # （兼容旧 key non_retryable_upstream_errors）
-    retry = data.get("retry") or {}
+    retry = dict(data.get("retry") or {})
     if "non_retryable_parameter_errors" not in retry and "non_retryable_upstream_errors" not in retry:
         retry["non_retryable_parameter_errors"] = dict(config.DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS)
         data["retry"] = retry
@@ -1677,8 +1827,12 @@ async def get_main_config(token: str = Header(None, alias="Authorization")):
 async def update_main_config(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     try:
-        _write_json(CONFIG_FILE, data)
-        return {"ok": True}
+        current = await _read_json_async(CONFIG_FILE)
+        merged = _merge_main_config_patch(current, data)
+        await _write_json_async(CONFIG_FILE, merged)
+        return _strip_bootstrap_config(merged)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1818,15 +1972,6 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
     return {"ok": True}
 
 
-@router.put("/config/main/postgres")
-async def update_postgres_config(host: str = "", port: int = 5432, user: str = "", password: str = "", database: str = "", token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    cfg["postgres"] = {"host": host, "port": port, "user": user, "password": password, "database": database}
-    _write_json(CONFIG_FILE, cfg)
-    return {"ok": True}
-
-
 @router.put("/config/main/log-retention")
 async def update_log_retention(max_entries: int = 200, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -1942,15 +2087,6 @@ async def archive_logs_now(token: str = Header(None, alias="Authorization")):
 async def trim_logs_now(token: str = Header(None, alias="Authorization")):
     """兼容别名：转发到日志归档（旧「瘦身」入口）。返回结构与 /archive-logs 一致。"""
     return await _trigger_archive_logs(token)
-
-
-@router.put("/config/main/redis")
-async def update_redis_config(data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    cfg["redis"] = data
-    _write_json(CONFIG_FILE, cfg)
-    return {"ok": True}
 
 
 def _clean_non_retryable_rules(raw) -> dict:
@@ -2287,13 +2423,17 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
     }
 
 
-async def _after_metadata_write():
-    """模型元数据变更：本实例重建 /v1/models 缓存 + 广播 metadata 事件。"""
-    await ModelClientPool.rebuild_model_response_cache()
+async def _after_metadata_write(name: str):
+    """模型元数据变更：重载本实例目录、置脏 /v1/models 并广播具名事件。"""
+    import model_catalog
+
+    changed = await model_catalog.reload_from_db(reason=f"admin:metadata:{name}")
+    if changed:
+        ModelClientPool._mark_models_dirty()
     try:
-        await runtime_sync.publish(runtime_sync.EVENT_METADATA)
-    except Exception:
-        pass
+        await runtime_sync.publish(runtime_sync.EVENT_METADATA, name)
+    except Exception as exc:
+        logger.warning(f"[admin] 广播 metadata/{name} 事件失败: {exc}")
 
 
 async def _reload_provider_models_local(name: str):
@@ -2312,16 +2452,18 @@ async def _reload_provider_models_local(name: str):
         pass
 
 
-async def _after_model_routing_write():
-    await config.Config.refresh_model_routing_cache()
-    await _mm.invalidate_cache()
-    # 模型组变更只置脏 /v1/models 缓存（下次读惰性重建）+ 广播 group 事件，
-    # 不再全局 refresh_models（打上游 + 全站重拉）。
-    ModelClientPool._mark_models_dirty()
+async def _after_model_routing_write(name: str, *, old_name: str | None = None):
+    """模型组变更：重载本实例目录、置脏 /v1/models 并广播具名事件。"""
+    import model_catalog
+
+    changed = await model_catalog.reload_from_db(reason=f"admin:group:{name}")
+    if changed:
+        ModelClientPool._mark_models_dirty()
+    extra = {"old_name": old_name} if old_name and old_name != name else None
     try:
-        await runtime_sync.publish(runtime_sync.EVENT_GROUP)
-    except Exception:
-        pass
+        await runtime_sync.publish(runtime_sync.EVENT_GROUP, name, extra=extra)
+    except Exception as exc:
+        logger.warning(f"[admin] 广播 group/{name} 事件失败: {exc}")
 
 
 async def _validate_model_group_write(name: str, group: dict) -> dict:
@@ -2348,7 +2490,7 @@ async def create_model_group(data: dict, token: str = Header(None, alias="Author
         group = await PostgresClient.upsert_model_group(name, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_routing_write()
+    await _after_model_routing_write(group.get("name", name))
     await _log_operation(token, "create_model_group", "model_group", group.get("name", name), None, group)
     return {"ok": True, "model_group": group}
 
@@ -2372,7 +2514,7 @@ async def update_model_group(name: str, data: dict, token: str = Header(None, al
         group = await PostgresClient.upsert_model_group(name, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await _after_model_routing_write()
+    await _after_model_routing_write(group.get("name", new_name), old_name=name)
     await _log_operation(token, "update_model_group", "model_group", name, old_group, group)
     return {"ok": True, "model_group": group}
 
@@ -2386,7 +2528,7 @@ async def delete_model_group(name: str, token: str = Header(None, alias="Authori
     deleted = await PostgresClient.delete_model_group(name)
     if not deleted:
         raise HTTPException(status_code=404, detail="model group not found")
-    await _after_model_routing_write()
+    await _after_model_routing_write(name)
     await _log_operation(token, "delete_model_group", "model_group", name, old_group, None)
     return {"ok": True}
 
@@ -2424,12 +2566,16 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "metadata_model": (str(group.get("metadata_model")) if group.get("metadata_model") is not None else existing_group.get("metadata_model", "")).strip(),
         }
 
-    for name, group in normalized_groups.items():
-        await PostgresClient.upsert_model_group(name, {"name": name, **group})
-    for name in existing_group_names - set(normalized_groups.keys()):
-        await PostgresClient.delete_model_group(name)
+    replace_groups = getattr(PostgresClient, "replace_model_groups", None)
+    if callable(replace_groups):
+        await replace_groups(normalized_groups)
+    else:
+        for name, group in normalized_groups.items():
+            await PostgresClient.upsert_model_group(name, {"name": name, **group})
+        for name in existing_group_names - set(normalized_groups.keys()):
+            await PostgresClient.delete_model_group(name)
 
-    await _after_model_routing_write()
+    await _after_model_routing_write("__all__")
     old_data = {"model_groups": {"groups": existing_groups}}
     new_data = {"model_groups": {"groups": normalized_groups}}
     await _log_operation(token, "update_model_routing", "model_routing", "model_routing", old_data, new_data)
@@ -2501,64 +2647,6 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "models": _provider_models(name),
     }
     return response
-
-
-async def _get_account_model_cooldowns(provider_name: str, username: str) -> list[dict]:
-    """查询账号在各模型上的冷却状态；返回 list[dict] 每项含 model/remaining/until/reason。"""
-    redis = RedisLimitBackend.redis()
-    if redis is None:
-        return []
-    pattern = f"limit:cooldown:{provider_name}:{username}:model:*"
-    try:
-        scan_method = getattr(redis, "scan_iter", None)
-        if scan_method:
-            keys_iter = scan_method(match=pattern)
-            keys = []
-            if hasattr(keys_iter, "__aiter__"):
-                async for key in keys_iter:
-                    keys.append(key)
-            else:
-                keys = list(keys_iter)
-        else:
-            keys_fn = getattr(redis, "keys", None)
-            if keys_fn is None:
-                return []
-            keys = keys_fn(pattern)
-            if inspect.isawaitable(keys):
-                keys = await keys
-
-        now = time.time()
-        result = []
-        for key in keys:
-            if isinstance(key, bytes):
-                key = key.decode("utf-8", errors="replace")
-            key_str = str(key)
-            prefix = f"limit:cooldown:{provider_name}:{username}:model:"
-            if not key_str.startswith(prefix):
-                continue
-            model_id = key_str[len(prefix):]
-            if not model_id:
-                continue
-
-            ttl = await redis.ttl(key)
-            remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
-            if remaining <= 0:
-                continue
-
-            raw_reason = await redis.get(key)
-            if isinstance(raw_reason, bytes):
-                raw_reason = raw_reason.decode("utf-8", errors="replace")
-            reason = str(raw_reason or "")
-
-            result.append({
-                "model": model_id,
-                "remaining": remaining,
-                "until": int(now + remaining),
-                "reason": reason,
-            })
-        return result
-    except Exception:
-        return []
 
 
 async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
@@ -2697,10 +2785,68 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     return accounts
 
 
-def _provider_account_status_response(name: str, cooldowns_all: dict) -> dict:
-    cooldowns_all = cooldowns_all or {}
-    account_cooldowns = (cooldowns_all.get("accounts") or {}).get(name, {})
-    model_cooldowns = (cooldowns_all.get("models") or {}).get(name, {})
+def _configured_account_usernames(cfg: dict) -> list[str]:
+    usernames: list[str] = []
+    seen: set[str] = set()
+    for account in cfg.get("accounts", []):
+        if not isinstance(account, dict):
+            continue
+        username = str(account.get("username") or "").strip()
+        if username and username not in seen:
+            seen.add(username)
+            usernames.append(username)
+    return usernames
+
+
+async def _provider_lite_accounts_response(name: str, cfg: dict) -> list[dict]:
+    usernames = _configured_account_usernames(cfg)
+    account_cooldowns, model_cooldowns = await asyncio.gather(
+        RedisLimitBackend.batch_get_account_cooldowns(name, usernames),
+        RedisLimitBackend.batch_get_provider_model_cooldowns(name),
+    )
+    accounts_by_username: dict[str, dict] = {}
+    for account in cfg.get("accounts", []):
+        if not isinstance(account, dict):
+            continue
+        username = str(account.get("username") or "").strip()
+        if username and username not in accounts_by_username:
+            accounts_by_username[username] = account
+    return [
+        {
+            "username": username,
+            "switch": accounts_by_username[username].get("switch") is not False,
+            "cooldown": username in account_cooldowns or bool(model_cooldowns.get(username)),
+        }
+        for username in usernames
+    ]
+
+
+def _provider_copy_accounts_response(cfg: dict) -> list[dict]:
+    accounts_by_username: dict[str, dict] = {}
+    for account in cfg.get("accounts", []):
+        if not isinstance(account, dict):
+            continue
+        username = str(account.get("username") or "").strip()
+        if username and username not in accounts_by_username:
+            accounts_by_username[username] = account
+    return [
+        {
+            "username": username,
+            "password": account.get("password"),
+            "api_key": account.get("api_key"),
+            "key": account.get("key"),
+        }
+        for username, account in accounts_by_username.items()
+    ]
+
+
+def _provider_account_status_response(
+    name: str,
+    account_cooldowns: dict[str, dict] | None = None,
+    model_cooldowns: dict[str, list[dict]] | None = None,
+) -> dict:
+    account_cooldowns = account_cooldowns or {}
+    model_cooldowns = model_cooldowns or {}
     usernames = sorted(set(account_cooldowns.keys()) | set(model_cooldowns.keys()))
     accounts = []
     for username in usernames:
@@ -2719,6 +2865,19 @@ def _provider_account_status_response(name: str, cooldowns_all: dict) -> dict:
     return {"ok": True, "provider": name, "accounts": accounts}
 
 
+def _provider_lite_response(name: str, cfg: dict, models: list[str]) -> dict:
+    return {
+        "id": name,
+        "name": name,
+        "remark": cfg.get("remark", ""),
+        "enabled": cfg.get("enabled", True),
+        "custom_channel": _is_custom_provider_config(cfg),
+        "builtin_type": cfg.get("builtin_type", ""),
+        "protocol": cfg.get("protocol"),
+        "models": models,
+    }
+
+
 def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = None, cooldowns_all: dict | None = None) -> dict:
     pool = ModelClientPool.get_provider_pool(name)
     clients = pool.clients if pool else []
@@ -2729,6 +2888,19 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
     model_cooldowns_map = (cooldowns_all.get("models") or {}).get(name, {})
     frozen_usernames = set(account_cooldowns_map.keys()) | set(model_cooldowns_map.keys())
     cooldown_account_count = len(frozen_usernames)
+    # 认证口径与账号明细（/accounts 的 auth 字段）统一到 client.auth_ok 真实体检结果，
+    # 而非 is_init()（后者只表示"凭据字段存在"，token/cookie 过期时仍为 True，会让
+    # 徽章误报"正常"）。auth_ok: True=认证通过 / False=认证失败 / None=尚未体检。
+    # 只统计已启用（未 switch off）账号，避免禁用账号污染徽章判断。
+    active_clients = [c for c in clients if not getattr(c, "disabled", False)]
+    auth_account_count = sum(1 for c in active_clients if getattr(c, "auth_ok", None) is True)
+    auth_failed_account_count = sum(1 for c in active_clients if getattr(c, "auth_ok", None) is False)
+    checking_account_count = sum(1 for c in active_clients if getattr(c, "auth_ok", None) is None)
+    # 渠道能否自动刷新 token：可自动刷新的渠道账号过期只是暂时状态（定时任务/下次
+    # 请求会自愈），前端显示"已过期"（黄）；只能人工更新凭据的渠道显示"异常"（红）。
+    supports_token_auto_refresh = any(
+        getattr(c.provider, "SUPPORTS_TOKEN_AUTO_REFRESH", False) for c in clients
+    )
     return {
         "id": name,
         "name": name,
@@ -2741,7 +2913,10 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
         "base_url": cfg.get("base_url"),
         "account_count": len(accounts_cfg),
         "enabled_account_count": len(enabled_accounts),
-        "auth_account_count": sum(1 for c in clients if getattr(c.provider, "is_init", lambda: False)()),
+        "auth_account_count": auth_account_count,
+        "auth_failed_account_count": auth_failed_account_count,
+        "checking_account_count": checking_account_count,
+        "supports_token_auto_refresh": supports_token_auto_refresh,
         "requesting_account_count": sum(1 for c in clients if getattr(c, "_in_flight", 0) > 0),
         "cooldown_account_count": cooldown_account_count,
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
@@ -2751,16 +2926,24 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
 
 
 @router.get("/providers")
-async def list_providers(token: str = Header(None, alias="Authorization")):
+async def list_providers(
+    lite: bool = False,
+    token: str = Header(None, alias="Authorization"),
+):
     await _require_admin(token)
     provider_configs = await config.Config.get_providers()
     # 仅返回已在 Postgres 持久化（即真正“已创建”）的渠道。
     # 不要并入 ModelClientPool 运行时注册的内置渠道模板，否则未创建的渠道也会出现在列表中。
     names = sorted((provider_configs or {}).keys())
     models_map = _build_provider_models_map()
+    if lite:
+        return [
+            _provider_lite_response(name, provider_configs.get(name, {}), models_map.get(name, []))
+            for name in names
+        ]
     # 一次 SCAN 拿到所有冻结 key（账号级 + 账号-模型级），冻结布尔以 key 存在性为准
     cooldowns_all = await RedisLimitBackend.scan_all_cooldowns()
-    results = [
+    return [
         _provider_summary_response(
             name, provider_configs.get(name, {}),
             models=models_map.get(name, []),
@@ -2768,7 +2951,6 @@ async def list_providers(token: str = Header(None, alias="Authorization")):
         )
         for name in names
     ]
-    return results
 
 
 @router.delete("/providers/{name}")
@@ -3215,9 +3397,17 @@ async def refresh_provider_account_auth(name: str, username: str, token: str = H
 
 
 @router.get("/providers/{name}/accounts")
-async def get_provider_accounts(name: str, token: str = Header(None, alias="Authorization")):
+async def get_provider_accounts(
+    name: str,
+    view: Literal["full", "lite", "copy"] = "full",
+    token: str = Header(None, alias="Authorization"),
+):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
+    if view == "lite":
+        return await _provider_lite_accounts_response(name, cfg)
+    if view == "copy":
+        return _provider_copy_accounts_response(cfg)
     return await _provider_accounts_response(name, cfg)
 
 
@@ -3231,10 +3421,14 @@ async def get_provider_duplicate_tokens(name: str, token: str = Header(None, ali
 
 @router.get("/providers/{name}/accounts/status")
 async def get_provider_account_status(name: str, token: str = Header(None, alias="Authorization")):
-    """返回渠道下所有冻结账号状态（账号级 + 账号-模型级），冻结以 Redis key 存在性为准。"""
+    """返回渠道下所有冻结账号状态（账号级 + 账号-模型级）。"""
     await _require_admin(token)
-    cooldowns_all = await RedisLimitBackend.scan_all_cooldowns()
-    return _provider_account_status_response(name, cooldowns_all)
+    cfg = await _read_provider_config(name)
+    account_cooldowns, model_cooldowns = await asyncio.gather(
+        RedisLimitBackend.batch_get_account_cooldowns(name, _configured_account_usernames(cfg)),
+        RedisLimitBackend.batch_get_provider_model_cooldowns(name),
+    )
+    return _provider_account_status_response(name, account_cooldowns, model_cooldowns)
 
 
 def _apply_policy_to_runtime(provider_name: str, policy: dict):
@@ -4170,17 +4364,27 @@ async def delete_relay_channel_binding(site_id: int, binding_id: int, token: str
 # ==================== Provider 操作 (热更新) ====================
 
 
+async def _check_provider_accounts_in_background(name: str, pool) -> None:
+    try:
+        await pool.check_account(force=True)
+    except Exception:
+        logger.exception(f"渠道 {name} 启用后的账号状态检查失败")
+
+
 @router.put("/providers/{name}/enabled")
 async def toggle_provider(name: str, enabled: bool, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     old_cfg = dict(cfg)
+    was_enabled = cfg.get("enabled", True) is not False
     cfg["enabled"] = enabled
     await _write_provider_base(name, cfg)
     # 只翻转渠道启用状态：运行池账号不重建，正式发送/定时任务从 pool.channel.enabled 读取。
     pool = ModelClientPool.get_provider_pool(name)
     if pool and pool.channel is not None:
         pool.channel.update(_provider_extra(name, cfg))
+    if pool and not was_enabled and enabled:
+        asyncio.create_task(_check_provider_accounts_in_background(name, pool))
     await _log_operation(token, "toggle_provider", "provider", name, old_cfg, {"enabled": enabled})
     return {"ok": True}
 
@@ -4195,10 +4399,14 @@ async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int
 
 
 @router.get("/providers/{name}/models")
-async def list_provider_models_endpoint(name: str, authorization: Optional[str] = Header(None)):
+async def list_provider_models_endpoint(
+    name: str,
+    lite: bool = False,
+    authorization: Optional[str] = Header(None),
+):
     """读取该渠道在 provider_models 表中的全部行。"""
     await _require_admin(authorization)
-    rows = await PostgresClient.list_provider_models(name)
+    rows = await PostgresClient.list_provider_models(name, lite=lite)
     return {"ok": True, "provider": name, "models": rows}
 
 
@@ -4493,13 +4701,13 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
 
 @router.post("/providers/{name}/check-accounts")
 async def check_provider_accounts(name: str, authorization: Optional[str] = Header(None)):
-    """手动触发渠道所有账号状态检查"""
+    """手动检查渠道所有已启用账号的状态"""
     await _require_admin(authorization)
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    asyncio.create_task(pool.check_account())
-    return {"ok": True, "message": "账号状态检查已触发，请稍后刷新查看结果"}
+    await pool.check_account(force=True)
+    return {"ok": True, "message": "账号状态检查已完成"}
 
 
 def _format_admin_error(error) -> str:
@@ -5266,6 +5474,11 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 c.auth_error = "" if ok else "初始化失败"
                 if not ok:
                     raise HTTPException(status_code=400, detail="账号初始化失败")
+            if c.auth_ok is False:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"账号认证异常：{c.auth_error or '认证未通过'}",
+                )
 
             # 一次性把入参构造成「目标客户端真实发来的请求」形态：headers/body/协议全在这里定死，
             # 下发不再有任何 test_type 特判。测试与真实的唯一差异 = is_test 跳过筛选 + 白名单锁定目标。
@@ -5785,8 +5998,11 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
     cfg = _read_json(CONFIG_FILE)
     proxies = _normalize_proxies(data)
     cfg["proxies"] = proxies
-    _write_json(CONFIG_FILE, cfg)
-    return {"ok": True, "count": len(proxies)}
+    # 异步等待持久化 + 配置缓存刷新完成，再原地刷新运行态代理并广播跨实例事件。
+    await _write_json_async(CONFIG_FILE, cfg)
+    update_result = _hot_update_proxy_pool(proxies)
+    await _publish_proxy_event()
+    return {"ok": True, "count": len(proxies), "hot_reloaded": update_result["changed"]}
 
 
 # ==================== 通知中心 ====================
@@ -6034,7 +6250,7 @@ async def update_model_metadata_default(data: dict, token: str = Header(None, al
     await _require_admin(token)
     cleaned = _clean_metadata_payload(data)
     new_default = await _mm.update_default_async(cleaned)
-    await _after_metadata_write()
+    await _after_metadata_write("__default__")
     await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
     return {"ok": True, "default": new_default}
 
@@ -6155,7 +6371,7 @@ async def sync_from_openrouter(data: dict, token: str = Header(None, alias="Auth
         results.append({"openrouter_id": openrouter_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    await _after_metadata_write()
+    await _after_metadata_write("__all__")
     await _log_operation(token, "sync_model_metadata_openrouter", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -6228,7 +6444,7 @@ async def sync_from_modelsdev(data: dict, token: str = Header(None, alias="Autho
         results.append({"provider": provider_key, "source_id": source_id, "model_id": model_id, "ok": True})
 
     imported = await _mm.bulk_import_async(items) if items else 0
-    await _after_metadata_write()
+    await _after_metadata_write("__all__")
     await _log_operation(token, "sync_model_metadata_modelsdev", "model_metadata", "sync", None, {"imported": imported, "results": results})
     return {"ok": True, "imported": imported, "results": results}
 
@@ -6241,7 +6457,7 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
         raise HTTPException(status_code=400, detail="model_id 必填")
     cleaned = _clean_metadata_payload(data)
     merged = await _mm.upsert_metadata_async(model_id, cleaned)
-    await _after_metadata_write()
+    await _after_metadata_write(model_id)
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}
 
@@ -6252,7 +6468,7 @@ async def delete_model_metadata_entry(model_id: str, token: str = Header(None, a
     ok = await _mm.delete_metadata_async(model_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"模型 '{model_id}' 不存在")
-    await _after_metadata_write()
+    await _after_metadata_write(model_id)
     await _log_operation(token, "delete_model_metadata", "model_metadata", model_id, None, None)
     return {"ok": True}
 

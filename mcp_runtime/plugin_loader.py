@@ -42,16 +42,33 @@ class ToolDef:
 
 
 @dataclass
+class ActionDef:
+    name: str
+    description: str
+    params: dict
+    handler: Callable[[dict, "PluginContext"], Awaitable[Any]]
+
+
+@dataclass
+class ViewDef:
+    name: str
+    description: str
+    params: dict
+    handler: Callable[[dict, "PluginContext"], Awaitable[Any]]
+
+
+@dataclass
 class PluginContext:
     """注入给工具函数的运行时上下文。"""
     plugin_name: str
     env: dict = field(default_factory=dict)
+    # Schema-v2 resource bindings supplied by the runtime.
+    resources: dict[str, Any] = field(default_factory=dict)
     log = logger  # loguru logger，类属性即可
-    # 鉴权快照：服务 activate 时从 DB 快照，SSE Gateway 校验。
+    # Logical availability is separate from registry residency for built-ins.
+    enabled: bool = True
     auth_enabled: bool = False
     allowed_tokens: set[str] = field(default_factory=set)
-    # 浏览器会话分配快照：{requester_token: {session_id, ...}}，仅 cdp-bridge 使用。
-    session_grants: dict[str, set[str]] = field(default_factory=dict)
 
     def http_session(self):
         """共享的 aiohttp session 工厂，避免每个插件各自管理连接池。"""
@@ -66,33 +83,49 @@ class PluginContext:
 class PluginRegistrar:
     """register(reg) 执行期间收集工具定义。"""
 
-    def __init__(self, plugin_name: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None):
+    def __init__(self, plugin_name: str, env: dict | None = None, *, resources: dict[str, Any] | None = None, auth_enabled: bool = False, allowed_tokens: set[str] | None = None):
         self.plugin_name = plugin_name
         self.env = env or {}
+        self.resources = resources or {}
         self.auth_enabled = auth_enabled
         self.allowed_tokens = set(allowed_tokens or set())
-        self.session_grants = {k: set(v) for k, v in (session_grants or {}).items()}
         self.tools: list[ToolDef] = []
-        self._names: set[str] = set()
+        self.actions: list[ActionDef] = []
+        self.views: list[ViewDef] = []
+        # Names are unique within a capability kind; the same public name may
+        # intentionally be exposed as a tool, action, and/or view.
+        self._names: dict[str, set[str]] = {"tool": set(), "action": set(), "view": set()}
 
-    def tool(self, name: str, *, description: str = "", params: dict | None = None):
+    def _register(self, kind: str, definition_type, name: str, description: str, params: dict | None):
         if not name or not isinstance(name, str):
-            raise PluginLoadError(f"invalid tool name: {name!r}")
-        if name in self._names:
-            raise PluginLoadError(f"duplicate tool name in plugin: {name}")
-        self._names.add(name)
+            raise PluginLoadError(f"invalid {kind} name: {name!r}")
+        names = self._names[kind]
+        if name in names:
+            raise PluginLoadError(f"duplicate {kind} name in plugin: {name}")
+        names.add(name)
         if params is None:
             params = {"type": "object", "properties": {}}
         if not isinstance(params, dict):
-            raise PluginLoadError(f"tool {name} params must be a JSON Schema dict")
+            raise PluginLoadError(f"{kind} {name} params must be a JSON Schema dict")
 
         def deco(fn: Callable[[dict, PluginContext], Awaitable[Any]]):
             if not callable(fn):
-                raise PluginLoadError(f"tool {name} handler is not callable")
-            self.tools.append(ToolDef(name=name, description=description, params=params, handler=fn))
+                raise PluginLoadError(f"{kind} {name} handler is not callable")
+            getattr(self, f"{kind}s").append(
+                definition_type(name=name, description=description, params=params, handler=fn)
+            )
             return fn
 
         return deco
+
+    def tool(self, name: str, *, description: str = "", params: dict | None = None):
+        return self._register("tool", ToolDef, name, description, params)
+
+    def action(self, name: str, *, description: str = "", params: dict | None = None):
+        return self._register("action", ActionDef, name, description, params)
+
+    def view(self, name: str, *, description: str = "", params: dict | None = None):
+        return self._register("view", ViewDef, name, description, params)
 
 
 def load_plugin_source(code: str, plugin_name: str, env: dict | None = None) -> PluginRegistrar:
@@ -124,7 +157,7 @@ def load_plugin_source(code: str, plugin_name: str, env: dict | None = None) -> 
     except Exception as e:
         raise PluginLoadError(f"register() failed: {type(e).__name__}: {e}") from e
 
-    if not registrar.tools:
-        raise PluginLoadError("register() did not register any tool")
+    if not registrar.tools and not registrar.actions and not registrar.views:
+        raise PluginLoadError("register() did not register any capability")
 
     return registrar

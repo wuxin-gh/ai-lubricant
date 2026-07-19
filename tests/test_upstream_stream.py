@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import pytest
 from fastapi import HTTPException
 from message_utils import make_openai_response
 from providers.custom import CustomProvider
@@ -51,6 +52,32 @@ def test_stream_openai_error_payload_normalizes_degraded_function():
             "code": "upstream_function_degraded",
         }
     }
+
+
+def test_openai_sse_error_detects_bare_json_after_heartbeat():
+    upstream_error = {
+        "error": {
+            "message": (
+                "This model's maximum context length is 202752 tokens. "
+                "However, your messages resulted in 364164 tokens."
+            ),
+            "type": "bad_response_status_code",
+            "param": "",
+            "code": "bad_response_status_code",
+        }
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        CustomProvider._check_openai_sse_error(
+            ": PING\n\n" + json.dumps(upstream_error)
+        )
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == upstream_error
+
+
+def test_openai_sse_error_ignores_non_error_bare_json():
+    CustomProvider._check_openai_sse_error(': PING\n\n{"status":"ok"}')
 
 
 class CloudflareErrorsProvider(CustomProvider):
@@ -139,7 +166,48 @@ def test_stream_client_simulates_stream_when_upstream_stream_disabled():
 # 流式结束兜底应按内容估算 usage，非流式应删除零 usage 交给 _usage 估算。
 # 只有「无内容 + 零 completion」才视为上游空响应。
 # ---------------------------------------------------------------------------
-from main import _validate_upstream_usage_payload, EmptyNonStreamResponseError  # noqa: E402
+from main import (  # noqa: E402
+    _chunk_has_stream_content,
+    _validate_stream_completion,
+    _validate_upstream_usage_payload,
+    EmptyNonStreamResponseError,
+    IncompleteStreamError,
+)
+
+
+def test_stream_content_detection_accepts_reasoning_dict_chunks():
+    # 部分 provider 会先把上游 SSE 解析成 dict，再交给主链路。
+    # content 为空但 thinking/reasoning_content 非空，仍属于真实模型输出。
+    assert _chunk_has_stream_content({
+        "content": "",
+        "thinking": "These",
+        "tool_calls": [],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+    })
+    assert _chunk_has_stream_content({
+        "choices": [{"delta": {"content": "", "reasoning_content": " two"}}],
+        "usage": None,
+    })
+
+    # 已见 reasoning 输出后，结束帧的零 completion usage 不应再判为空流。
+    _validate_stream_completion(
+        {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+        had_content=True,
+    )
+
+
+def test_stream_content_detection_keeps_empty_dict_chunk_invalid():
+    assert not _chunk_has_stream_content({
+        "content": "",
+        "thinking": "",
+        "tool_calls": [],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+    })
+    with pytest.raises(IncompleteStreamError):
+        _validate_stream_completion(
+            {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+            had_content=False,
+        )
 
 
 def test_validate_upstream_usage_skips_zero_completion_when_content_present():
@@ -447,6 +515,50 @@ def test_anthropic_stream_chat_raises_on_openai_style_error_frame():
 
     assert exc_info.value.status_code == 429
     assert "Rate limit exceeded" in exc_info.value.detail
+
+
+
+def test_eai_chat_tools_are_injected_locally_not_sent_upstream():
+    from providers.eaichat import EaiChatProvider
+
+    class _TestEaiChat(EaiChatProvider):
+        def __init__(self, username="test", password="test", **kwargs):
+            super().__init__(username, password, **kwargs)
+            self.tenant_id = "test-tenant"
+            EaiChatProvider._model_key_map["eaichat-model"] = "eaichat-model"
+            self.payload = None
+
+        async def init_auth(self, is_check=False):
+            return True
+
+        async def send_sse_request(self, method, url, headers, **kwargs):
+            self.payload = json.loads(kwargs["data"])
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+
+    provider = _TestEaiChat()
+
+    async def collect():
+        async for _ in provider._do_stream_chat(
+            "eaichat-model",
+            [{"role": "user", "content": "hi"}],
+            tools=[{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "lookup data",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }],
+        ):
+            pass
+
+    asyncio.run(collect())
+
+    assert provider.payload is not None
+    assert "tools" not in provider.payload
+    assert provider.payload["messages"][0]["role"] == "system"
+    assert "<tool_instructions" in provider.payload["messages"][0]["content"]
+    assert provider.payload["messages"][1]["content"] == "hi"
 
 
 def test_eai_chat_stream_raises_on_bare_json_error():

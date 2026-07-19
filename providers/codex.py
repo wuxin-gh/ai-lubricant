@@ -101,6 +101,8 @@ def default_codex_config() -> dict:
 class CodexProvider(CustomProvider):
     PROVIDER_NAME = "codex"
     SUPPORTS_MULTI_MESSAGES = True
+    # refresh_token 自动刷新 access_token（_ensure_access_token）。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     @classmethod
     def account_schema(cls) -> dict:

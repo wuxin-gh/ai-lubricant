@@ -291,14 +291,14 @@ function setByPath(
   return root
 }
 
-function createDraftConfig(data: MainConfigType): Record<string, unknown> {
-  let draft = deepClone(data) as Record<string, unknown>
+function createConfigPatch(data: MainConfigType): Record<string, unknown> {
+  let patch: Record<string, unknown> = {}
+  const source = data as Record<string, unknown>
   for (const field of EDITABLE_FIELDS) {
-    if (getByPath(draft, field.path) === undefined) {
-      draft = setByPath(draft, field.path, deepClone(field.defaultValue))
-    }
+    const value = getByPath(source, field.path)
+    patch = setByPath(patch, field.path, value === undefined ? deepClone(field.defaultValue) : deepClone(value))
   }
-  return draft
+  return patch
 }
 
 function arrayToText(value: unknown): string {
@@ -635,7 +635,7 @@ export function MainConfig() {
     try {
       const data = await getMainConfig()
       setConfig(data)
-      setFormData(createDraftConfig(data))
+      setFormData(createConfigPatch(data))
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载配置失败')
     } finally {
@@ -657,14 +657,14 @@ export function MainConfig() {
 
   const handleEnterEdit = () => {
     if (config) {
-      setFormData(createDraftConfig(config))
+      setFormData(createConfigPatch(config))
       setSaveError(null)
       setEditing(true)
     }
   }
 
   const handleCancel = () => {
-    setFormData(config ? createDraftConfig(config) : null)
+    setFormData(config ? createConfigPatch(config) : null)
     setSaveError(null)
     setEditing(false)
   }
@@ -683,7 +683,7 @@ export function MainConfig() {
       // 保存成功后用返回数据更新本地状态
       const fresh = await getMainConfig()
       setConfig(fresh)
-      setFormData(createDraftConfig(fresh))
+      setFormData(createConfigPatch(fresh))
       setEditing(false)
       setToast('配置保存成功')
     } catch (err) {
@@ -829,7 +829,7 @@ export function MainConfig() {
 
   // ── 渲染单个配置组卡片 ──────────────────────────────────────────────────
   const renderGroup = (group: FieldGroup) => {
-    const draft = formData ?? (config ? createDraftConfig(config) : null)
+    const draft = formData ?? (config ? createConfigPatch(config) : null)
 
     return (
       <SectionCard
@@ -988,7 +988,7 @@ export function MainConfig() {
                 <tbody>
                   {activeConfig.groups.flatMap((group) =>
                     group.fields.map((field) => {
-                      const draft = formData ?? (config ? createDraftConfig(config) : null)
+                      const draft = formData ?? (config ? createConfigPatch(config) : null)
                       const value = draft ? getByPath(draft, field.path) : field.defaultValue
                       const isToggle = field.type === 'toggle'
                       const displayValue = isToggle

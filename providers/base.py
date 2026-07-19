@@ -52,7 +52,11 @@ def validate_upstream_context_budget(model: str, payload: dict, model_info: dict
     _validate(model, payload, model_info)
 
 
-def make_insecure_connector() -> aiohttp.TCPConnector:
+def make_insecure_connector(
+    limit: int = 100,
+    limit_per_host: int = 32,
+    keepalive_timeout: float = 60.0,
+) -> aiohttp.TCPConnector:
     ssl_context = ssl.create_default_context()
     ssl_context.check_hostname = False
     ssl_context.verify_mode = ssl.CERT_NONE
@@ -61,7 +65,14 @@ def make_insecure_connector() -> aiohttp.TCPConnector:
         ssl_context.set_ciphers("DEFAULT:@SECLEVEL=0")
     except ssl.SSLError:
         pass
-    return aiohttp.TCPConnector(ssl=ssl_context)
+    # limit_per_host 防止单个热点账号/上游把连接吃爆；keepalive_timeout 让空闲连接
+    # 在 60s 后自然回收（连接级空闲回收，不需要后台定时器强关 session）。
+    return aiohttp.TCPConnector(
+        ssl=ssl_context,
+        limit=limit,
+        limit_per_host=limit_per_host,
+        keepalive_timeout=keepalive_timeout,
+    )
 
 
 UPSTREAM_DEGRADED_FUNCTION_MESSAGE = "上游函数临时不可用，已按上游异常处理"
@@ -202,6 +213,10 @@ class BaseProvider(ABC):
     PROVIDER_NAME: str = ""
     SUPPORTS_MULTI_MESSAGES: bool = False
     NEEDS_STREAM_TOOL_FALLBACK: bool = False
+    # 账号凭据过期后能否由系统自动恢复（重新登录 / refresh_token 刷新 / 自动 bootstrap）。
+    # True：账号失效只是暂时的，定时任务或下次请求会自愈，前端标记为“已过期（等待自动刷新）”。
+    # False：凭据（cookie/token/PAT）只能人工重新获取，前端标记为“异常（需人工处理）”。
+    SUPPORTS_TOKEN_AUTO_REFRESH: bool = False
     # 周期任务是否拉取该渠道的上游模型列表。生效值一律以渠道配置 auto_update_models
     # 为准（见下方 property）；此类属性仅作为渠道未注入 / 未显式配置时的兜底默认，
     # 子类可覆盖默认值（如 MimoCodeFreeProvider 设为 False）。
@@ -259,6 +274,17 @@ class BaseProvider(ABC):
         t = self._stream_request_timeout()
         return t if t is not None else aiohttp.ClientTimeout(total=None)
 
+    def _get_session(self) -> aiohttp.ClientSession:
+        """返回账号级复用 session；空闲连接由 connector keepalive_timeout 自动回收。"""
+        session = self._session
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(
+                timeout=self._stream_client_timeout(),
+                connector=make_insecure_connector(),
+            )
+            self._session = session
+        return session
+
     async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
         return True
 
@@ -273,6 +299,9 @@ class BaseProvider(ABC):
 
     async def reserve_limits(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
         return await self.limits.reserve(model_id, messages, context)
+
+    async def reserve_limits_with_decision(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
+        return await self.limits.reserve_with_decision(model_id, messages, context)
 
     async def release_limits(self, lease=None, context: dict | None = None) -> None:
         await self.limits.release(lease, context)
@@ -561,17 +590,10 @@ class BaseProvider(ABC):
             assistant_msg_count = sum(1 for m in messages if m.get("role") == "assistant")
             system_msg_count = sum(1 for m in messages if m.get("role") == "system")
             tool_msg_count = sum(1 for m in messages if m.get("role") == "tool")
-            user_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "user")
-            assistant_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "assistant")
-            system_content_len = sum(len(json.dumps(m.get("content", ""), ensure_ascii=False)) for m in messages if m.get("role") == "system")
-            total_msg_len = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
-            tool_defs_len = sum(len(json.dumps(t, ensure_ascii=False)) for t in (kwargs.get('tools') or []))
 
             logger.info(f"[Base.stream_start] ======== 渠道开始流式请求 ======== completion_id={completion_id}, model={model_id}, provider={self.PROVIDER_NAME}, "
                         f"messages_count={len(messages)} (system={system_msg_count}, user={user_msg_count}, assistant={assistant_msg_count}, tool={tool_msg_count}), "
                         f"tools_count={len(kwargs.get('tools') or [])}, "
-                        f"system_content_len={system_content_len}, user_content_len={user_content_len}, assistant_content_len={assistant_content_len}, "
-                        f"total_msg_len={total_msg_len}, tool_defs_len={tool_defs_len}, "
                         f"max_tokens={kwargs.get('max_tokens')}, thinking_enabled={kwargs.get('thinking_enabled')}")
             # 调用渠道的流式实现
             try:
@@ -1062,13 +1084,7 @@ class BaseProvider(ABC):
             on_headers = _record_headers
         buffer = b''
 
-        session = self._session
-        if session is None or session.closed:
-            session = aiohttp.ClientSession(
-                timeout=self._stream_client_timeout(),
-                connector=make_insecure_connector(),
-            )
-            self._session = session
+        session = self._get_session()
         try:
             request_context = session.request(
                 method, url,

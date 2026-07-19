@@ -74,7 +74,19 @@ class LimitLease:
     acquired_at: float = field(default_factory=time.time)
     expires_at: float | None = None
     concurrency_acquired: bool = False
+    local_fallback: bool = False
     acquired_keys: list[str] = field(default_factory=list)
+    renewal_task: object | None = None
+
+
+@dataclass(slots=True)
+class LimitReservation:
+    lease: LimitLease | None
+    decision: LimitDecision
+
+    @property
+    def allowed(self) -> bool:
+        return self.lease is not None and self.decision.allowed
 
 
 @dataclass(slots=True)

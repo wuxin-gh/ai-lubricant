@@ -123,6 +123,16 @@ function providerFilterSummary(record: Record<string, unknown>): string {
   return '不限制渠道'
 }
 
+// 渠道白/黑名单搜索：同时按内部 name 与备注 remark 过滤，避免输入备注名时过滤不到
+function providerFilterOption(input: string, option?: unknown): boolean {
+  const keyword = String(input ?? '').trim().toLowerCase()
+  if (!keyword) return true
+  const opt = (option ?? {}) as { value?: string; label?: string }
+  const value = String(opt.value ?? '').toLowerCase()
+  const label = String(opt.label ?? '').toLowerCase()
+  return value.includes(keyword) || label.includes(keyword)
+}
+
 // ==================== 样式 ====================
 
 const gridStyle: CSSProperties = {
@@ -447,6 +457,7 @@ export function ModelRouting() {
               onChange={(values) => setGroupDraft((current) => ({ ...current, provider_whitelist: values }))}
               placeholder="不限制（留空）"
               options={providerOptions}
+              filterOption={providerFilterOption}
               style={{ width: '100%' }}
             />
           </Field>
@@ -457,6 +468,7 @@ export function ModelRouting() {
               onChange={(values) => setGroupDraft((current) => ({ ...current, provider_blacklist: values }))}
               placeholder="不限制（留空）"
               options={providerOptions}
+              filterOption={providerFilterOption}
               style={{ width: '100%' }}
             />
           </Field>

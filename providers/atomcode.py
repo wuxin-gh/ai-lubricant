@@ -80,6 +80,8 @@ def default_atomcode_config() -> dict:
 class AtomcodeProvider(CustomProvider):
     PROVIDER_NAME = "atomcode"
     SUPPORTS_MULTI_MESSAGES = True
+    # refresh_token 自动刷新 access_token（_ensure_access_token）。
+    SUPPORTS_TOKEN_AUTO_REFRESH = True
 
     @classmethod
     def account_schema(cls) -> dict:

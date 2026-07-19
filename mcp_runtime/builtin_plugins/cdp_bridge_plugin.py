@@ -7,9 +7,9 @@ spawning it as a stdio subprocess, we import its tool functions directly and
 re-register them with the runtime's ``PluginRegistrar`` so they are callable
 through the SSE gateway like any other loaded plugin.
 
-The WebSocket/HTTP bridge to the Chrome extension is started lazily by
-``configure_driver()`` on first use (daemon threads), so activating this
-plugin is cheap and does not require a connected browser.
+The Chrome-extension WebSocket endpoint is owned by ``mcp_runtime`` and uses
+mandatory auth protocol 2. Activating this adapter only creates the in-process
+driver state; it never starts standalone HTTP/WebSocket listeners.
 """
 from __future__ import annotations
 
@@ -79,19 +79,27 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
     return _CDP_TOOLS
 
 
-def _driver_config(env: dict | None, auth_enabled: bool, allowed_tokens, session_grants) -> dict:
-    """把 PluginContext / registrar 的鉴权快照换算成 driver 配置 kwargs。"""
-    env = env or {}
-    tokens_env = env.get("CDP_BRIDGE_TOKENS") or os.environ.get("CDP_BRIDGE_TOKENS", "")
-    env_tokens = {t.strip() for t in tokens_env.split(",") if t.strip()}
-    tokens = set(allowed_tokens or set()) | env_tokens
-    multi_user = bool(auth_enabled)
-    grants = {k: set(v) for k, v in (session_grants or {}).items()}
-    return {
-        "multi_user": multi_user,
-        "allowed_tokens": list(tokens) if multi_user else None,
-        "session_grants": grants,
-    }
+def _driver_config(resources: dict | None, auth_enabled: bool, allowed_tokens) -> dict:
+    """Translate materialized CDP client hashes into live driver configuration.
+
+    Runtime snapshots normally contain ``user_id`` already. Keep rows without it
+    in this translation layer for compatibility with configuration inspection;
+    authentication still rejects them until a valid integer owner is present.
+    """
+    resources = resources or {}
+    clients = []
+    for item in resources.get("clients") or []:
+        if not item.get("enabled", True) or not item.get("token_hash"):
+            continue
+        if item.get("user_id") is None:
+            clients.append(dict(item))
+            continue
+        try:
+            user_id = int(item["user_id"])
+        except (TypeError, ValueError):
+            continue
+        clients.append({**item, "user_id": user_id})
+    return {"clients": clients}
 
 
 def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], Awaitable[Any]]:
@@ -108,9 +116,12 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
     from mcp_runtime.plugin_loader import current_request_token
 
-    async def handler(args: dict, _ctx: PluginContext) -> Any:
+    async def handler(args: dict, ctx: PluginContext) -> Any:
         token = current_request_token.get("")
-        tok = cdp_current_token.set(token)
+        user_id = (ctx.resources.get("_mcp_user_ids_by_token") or {}).get(token)
+        if user_id is None:
+            raise ValueError("MCP user token is not mapped to a CDP user")
+        tok = cdp_current_token.set(int(user_id))
         try:
             result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
         finally:
@@ -249,6 +260,17 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
 ]
 
 
+async def _sessions_view(_args: dict, ctx: PluginContext) -> dict:
+    from mcp_builtin.cdp_bridge import server as cdp_server
+    driver = cdp_server.driver
+    service_id = ctx.resources.get("service_id")
+    if driver is None:
+        return {"service_id": service_id, "contexts": [], "note": "driver 未初始化"}
+
+    contexts = driver.snapshot_contexts()
+    return {"service_id": service_id, "contexts": contexts}
+
+
 def register(reg: PluginRegistrar) -> None:
     """Register all cdp-bridge tools with the runtime registrar.
 
@@ -257,30 +279,22 @@ def register(reg: PluginRegistrar) -> None:
     use apply_config(ctx) and do not rebuild tools or restart connections.
     """
     tools = _load_cdp_bridge_tools()
-    # ws_port 仅遗留兼容；WS 现在由 runtime FastAPI 在 8003 上持有（external_ws=True）。
-    ws_port = int((reg.env or {}).get("CDP_BRIDGE_WS_PORT") or os.environ.get("CDP_BRIDGE_WS_PORT", "18765"))
-    cfg = _driver_config(reg.env, reg.auth_enabled, reg.allowed_tokens, getattr(reg, "session_grants", None))
+    cfg = _driver_config(reg.resources, reg.auth_enabled, reg.allowed_tokens)
     tools["init_driver"](
-        websocket_port=ws_port,
-        multi_user=cfg["multi_user"],
-        allowed_tokens=cfg["allowed_tokens"],
-        session_grants=cfg["session_grants"],
+        clients=cfg["clients"],
         external_ws=True,
     )
 
     for name, fn_key, description, params in _TOOLS:
         reg.tool(name=name, description=description, params=params)(_wrap(tools[fn_key]))
+    reg.view(name="sessions", description="Runtime browser session snapshot")(_sessions_view)
 
 
 def apply_config(ctx: PluginContext) -> None:
     """Push updated auth/session config into the live cdp-bridge driver."""
     tools = _load_cdp_bridge_tools()
-    cfg = _driver_config(ctx.env, ctx.auth_enabled, ctx.allowed_tokens, ctx.session_grants)
-    tools["apply_config"](
-        multi_user=cfg["multi_user"],
-        allowed_tokens=cfg["allowed_tokens"],
-        session_grants=cfg["session_grants"],
-    )
+    cfg = _driver_config(ctx.resources, ctx.auth_enabled, ctx.allowed_tokens) if ctx.enabled else {"clients": []}
+    tools["apply_config"](clients=cfg["clients"])
 
 
 __all__ = ["register", "apply_config"]

@@ -196,9 +196,10 @@ def test_try_reserve_records_provider_recent_pick_and_history(monkeypatch):
     monkeypatch.setattr(ModelClientPool, "_provider_recent_picks", {})
     monkeypatch.setattr(ModelClientPool, "_provider_pick_history", [])
 
-    result = asyncio.run(ModelClientPool._try_reserve(candidate, []))
+    result, decision = asyncio.run(ModelClientPool._try_reserve(candidate, []))
 
     assert result is not None
+    assert decision.allowed
     assert len(acc._recent_picks) == 1
     assert len(ModelClientPool._provider_recent_picks["p1"]) == 1
     assert len(ModelClientPool._provider_pick_history) == 1

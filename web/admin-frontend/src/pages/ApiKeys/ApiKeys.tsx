@@ -34,7 +34,7 @@ import {
   updateApiKey,
 } from '../../api/apiKeys'
 import { getProviders } from '../../api/providers'
-import type { ApiKey, ApiKeyConfig, ApiKeyUsageItem, ProviderSummary } from '../../types/admin'
+import type { ApiKey, ApiKeyConfig, ApiKeyUsageItem, ProviderLite } from '../../types/admin'
 
 interface KeyFormValues {
   name: string
@@ -273,7 +273,7 @@ export function ApiKeys() {
   const [error, setError] = useState<string | null>(null)
   const [config, setConfig] = useState<ApiKeyConfig | null>(null)
   const [usage, setUsage] = useState<ApiKeyUsageItem[]>([])
-  const [providers, setProviders] = useState<ProviderSummary[]>([])
+  const [providers, setProviders] = useState<ProviderLite[]>([])
   const [modalOpen, setModalOpen] = useState(false)
   const [editingKey, setEditingKey] = useState<ApiKey | null>(null)
   const [saving, setSaving] = useState(false)
@@ -297,7 +297,7 @@ export function ApiKeys() {
       const [configData, usageData, providersData] = await Promise.all([
         getApiKeys(),
         getApiKeyUsage(),
-        getProviders().catch(() => []),
+        getProviders({ lite: true }).catch(() => []),
       ])
       setConfig(configData)
       setUsage(usageData)

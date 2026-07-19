@@ -44,6 +44,113 @@ class RedisLimitBackend:
             return key[len(prefix) + 1:]
         return key
 
+    # ==================== 冻结索引（渠道级 / 账号级 / 模型级） ====================
+    # 目的：查询"哪些渠道/账号/模型被冻结"时，只读该渠道范围的索引集合 + 精确 key 校验，
+    # 彻底避免全库 SCAN（SCAN MATCH 无论命中几个 key 都要遍历整库）。
+    # 索引集合（成员就是冻结主体，key 存在性由精确 cooldown key 的 TTL 最终裁定）：
+    #   limit:cooldown_index:providers            成员 = {provider}          有任一冻结的渠道
+    #   limit:cooldown_index:{provider}:accounts  成员 = {username}          账号级冻结
+    #   limit:cooldown_index:{provider}:models    成员 = {username}\x1f{m}   账号-模型级冻结
+    # 冷却 key 会随 TTL 自然过期，索引成员因此可能残留；读取时按精确 key TTL 惰性 SREM 清理，
+    # 保证展示自愈。是否冻结的权威判定始终以精确 cooldown key 的 TTL 为准，索引仅用于缩小扫描范围。
+    # 注意：sadd/srem/smembers/scard 是 coredis 原生方法，不经 RedisJdbc.get_key 加前缀，
+    # 因此这里所有索引 key 都必须显式走 cls._key() 补前缀（与 _key 文档一致）。
+
+    _INDEX_PROVIDERS = "limit:cooldown_index:providers"
+    _MODEL_SEP = "\x1f"
+
+    @classmethod
+    def _index_accounts_key(cls, provider: str) -> str:
+        return f"limit:cooldown_index:{provider}:accounts"
+
+    @classmethod
+    def _index_models_key(cls, provider: str) -> str:
+        return f"limit:cooldown_index:{provider}:models"
+
+    @classmethod
+    async def _index_mark(cls, provider: str, username: str, model: str | None) -> None:
+        """写入冻结索引：账号级传 model=None，账号-模型级传具体 model。"""
+        redis = cls.redis()
+        if redis is None or not provider or not username:
+            return
+        try:
+            if model is None:
+                await redis.sadd(cls._key(cls._index_accounts_key(provider)), [username])
+            elif model:
+                await redis.sadd(
+                    cls._key(cls._index_models_key(provider)),
+                    [f"{username}{cls._MODEL_SEP}{model}"],
+                )
+            await redis.sadd(cls._key(cls._INDEX_PROVIDERS), [provider])
+        except Exception:
+            pass
+
+    @classmethod
+    async def _index_unmark_account(cls, provider: str, username: str) -> None:
+        """清除账号级 + 该账号所有模型级索引成员；若渠道再无冻结成员则从渠道索引摘除。"""
+        redis = cls.redis()
+        if redis is None or not provider or not username:
+            return
+        acc_key = cls._key(cls._index_accounts_key(provider))
+        mdl_key = cls._key(cls._index_models_key(provider))
+        try:
+            await redis.srem(acc_key, [username])
+            # 移除该账号名下的所有模型级成员（成员形如 {username}\x1f{model}）
+            members = await redis.smembers(mdl_key)
+            prefix = f"{username}{cls._MODEL_SEP}"
+            to_remove = []
+            for m in members or []:
+                if isinstance(m, bytes):
+                    m = m.decode("utf-8", errors="replace")
+                if str(m).startswith(prefix):
+                    to_remove.append(str(m))
+            if to_remove:
+                await redis.srem(mdl_key, to_remove)
+            await cls._index_prune_provider(provider)
+        except Exception:
+            pass
+
+    @classmethod
+    async def _index_unmark_model(cls, provider: str, username: str, model: str) -> None:
+        redis = cls.redis()
+        if redis is None or not provider or not username or not model:
+            return
+        try:
+            await redis.srem(
+                cls._key(cls._index_models_key(provider)),
+                [f"{username}{cls._MODEL_SEP}{model}"],
+            )
+            await cls._index_prune_provider(provider)
+        except Exception:
+            pass
+
+    @classmethod
+    async def _index_clear_provider(cls, provider: str) -> None:
+        """整渠道解冻：删除该渠道的账号 / 模型索引集合，并从渠道索引摘除。"""
+        redis = cls.redis()
+        if redis is None or not provider:
+            return
+        try:
+            await redis.delete(cls._index_accounts_key(provider))
+            await redis.delete(cls._index_models_key(provider))
+            await redis.srem(cls._key(cls._INDEX_PROVIDERS), [provider])
+        except Exception:
+            pass
+
+    @classmethod
+    async def _index_prune_provider(cls, provider: str) -> None:
+        """若渠道的账号索引与模型索引都空了，则把渠道从 providers 索引里摘除。"""
+        redis = cls.redis()
+        if redis is None or not provider:
+            return
+        try:
+            acc = await redis.scard(cls._key(cls._index_accounts_key(provider)))
+            mdl = await redis.scard(cls._key(cls._index_models_key(provider)))
+            if not int(acc or 0) and not int(mdl or 0):
+                await redis.srem(cls._key(cls._INDEX_PROVIDERS), [provider])
+        except Exception:
+            pass
+
     @classmethod
     async def count_events(cls, key: str, window_seconds: int) -> int | None:
         redis = cls.redis()
@@ -93,7 +200,7 @@ class RedisLimitBackend:
         return 1
         """
         try:
-            result = await redis.eval(script, 1, redis_key, now, window_seconds, limit, member)
+            result = await redis.eval(script, keys=[redis_key], args=[now, window_seconds, limit, member])
             return bool(int(result))
         except Exception:
             return None
@@ -122,7 +229,7 @@ class RedisLimitBackend:
         return {v, ttl}
         """
         try:
-            result = await redis.eval(script, 1, redis_key, amount, ttl_seconds)
+            result = await redis.eval(script, keys=[redis_key], args=[amount, ttl_seconds])
             count = int(result[0])
             ttl = int(result[1])
             # ttl 可能是 -1（无过期，异常）/-2（不存在）；兜底成窗口长，避免冻结时长算成负数
@@ -138,6 +245,112 @@ class RedisLimitBackend:
         if amount <= 0:
             return None
         return await cls.incr_window(key, ttl_seconds, amount)
+
+    @classmethod
+    async def record_tpm_and_freeze(
+        cls,
+        *,
+        account_key: str,
+        model_id: str,
+        tokens: int,
+        ttl_seconds: int,
+        account_limit: int,
+        model_limit: int,
+        account_freeze_key: str,
+        model_freeze_key: str,
+    ) -> dict | None:
+        """原子累加账号/模型 TPM，并在触线时同时写冻结 Key。"""
+        if tokens <= 0:
+            return None
+        redis = cls.redis()
+        if redis is None:
+            return None
+        account_window = cls._key(f"limit:window:{account_key}:tpm")
+        model_window = cls._key(f"limit:window:model:{model_id}:tpm")
+        account_freeze = cls._key(account_freeze_key)
+        model_freeze = cls._key(model_freeze_key)
+        script = """
+        local amount = tonumber(ARGV[1])
+        local ttl_seconds = tonumber(ARGV[2])
+        local account_limit = tonumber(ARGV[3])
+        local model_limit = tonumber(ARGV[4])
+        local account_used = 0
+        local model_used = 0
+        local account_ttl = 0
+        local model_ttl = 0
+
+        if account_limit > 0 then
+            account_used = redis.call('INCRBY', KEYS[1], amount)
+            if account_used == amount then redis.call('EXPIRE', KEYS[1], ttl_seconds) end
+            account_ttl = redis.call('TTL', KEYS[1])
+            if account_used >= account_limit and account_ttl > 0 then
+                redis.call('SET', KEYS[3], 'tpm', 'EX', account_ttl)
+            end
+        end
+        if model_limit > 0 then
+            model_used = redis.call('INCRBY', KEYS[2], amount)
+            if model_used == amount then redis.call('EXPIRE', KEYS[2], ttl_seconds) end
+            model_ttl = redis.call('TTL', KEYS[2])
+            if model_used >= model_limit and model_ttl > 0 then
+                redis.call('SET', KEYS[4], 'tpm', 'EX', model_ttl)
+            end
+        end
+        return {account_used, account_ttl, model_used, model_ttl}
+        """
+        try:
+            result = await redis.eval(
+                script,
+                keys=[account_window, model_window, account_freeze, model_freeze],
+                args=[tokens, ttl_seconds, account_limit, model_limit],
+            )
+            return {
+                "account_used": int(result[0] or 0),
+                "account_ttl": max(0, int(result[1] or 0)),
+                "model_used": int(result[2] or 0),
+                "model_ttl": max(0, int(result[3] or 0)),
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    async def record_model_tpm_window(
+        cls,
+        model_id: str,
+        tokens: int,
+        ttl_seconds: int = 60,
+    ) -> tuple[int, int] | None:
+        """响应后原子累加模型固定窗口 token；TTL 从本窗口首次 token 回写开始计算。"""
+        return await cls.incrby_window(f"model:{model_id}:tpm", tokens, ttl_seconds)
+
+    @classmethod
+    async def list_model_tpm_windows(cls) -> list[tuple[str, int, int]]:
+        """启动恢复用：返回仍存活的模型 TPM 窗口 (model_id, used, ttl)。不进请求热路径。"""
+        redis = cls.redis()
+        if redis is None:
+            return []
+        prefix = cls._key("limit:window:model:")
+        suffix = ":tpm"
+        result: list[tuple[str, int, int]] = []
+        try:
+            async for raw_key in redis.scan_iter(match=f"{prefix}*{suffix}", count=200):
+                if isinstance(raw_key, bytes):
+                    raw_key = raw_key.decode("utf-8", errors="replace")
+                full_key = str(raw_key)
+                if not full_key.startswith(prefix) or not full_key.endswith(suffix):
+                    continue
+                model_id = full_key[len(prefix):-len(suffix)]
+                if not model_id:
+                    continue
+                bare_key = cls._bare_key(full_key)
+                raw_value = await redis.get(bare_key)
+                ttl = await redis.ttl(full_key)
+                used = int(raw_value or 0)
+                remaining = int(ttl or 0)
+                if used > 0 and remaining > 0:
+                    result.append((model_id, used, remaining))
+        except Exception:
+            return []
+        return result
 
     @classmethod
     async def get_window(cls, key: str) -> tuple[int, int]:
@@ -156,26 +369,172 @@ class RedisLimitBackend:
             return 0, 0
 
     @classmethod
-    async def sum_events(cls, key: str, window_seconds: int) -> int | None:
+    async def reserve_account_limits(
+        cls,
+        account_key: str,
+        lease_id: str,
+        *,
+        freeze_key: str,
+        model_freeze_key: str,
+        account_model_freeze_key: str,
+        concurrent_limit: int = 0,
+        concurrency_ttl: int = 900,
+        rpm_limit: int = 0,
+        rpm_ttl: int = 60,
+        rpd_limit: int = 0,
+        rpd_ttl: int = 86400,
+    ) -> dict | None:
+        """原子预占账号并发与请求窗口；触线请求放行并在 Lua 内冻结后续请求。"""
         redis = cls.redis()
         if redis is None:
             return None
-        redis_key = f"limit:events:{key}"
+        base = f"limit:account-reserve:{account_key}"
+        concurrency_key = cls._key(f"{base}:concurrency")
+        rpm_key = cls._key(f"{base}:rpm")
+        rpd_key = cls._key(f"{base}:rpd")
+        freeze_redis_key = cls._key(freeze_key)
+        model_freeze_redis_key = cls._key(model_freeze_key)
+        account_model_freeze_redis_key = cls._key(account_model_freeze_key)
         now = time.time()
+        script = """
+        local freeze_ttl = redis.call('TTL', KEYS[4])
+        if freeze_ttl > 0 then
+            return {0, 'frozen', freeze_ttl, 0, 0}
+        end
+        local model_freeze_ttl = redis.call('TTL', KEYS[5])
+        if model_freeze_ttl > 0 then
+            return {0, 'model_frozen', model_freeze_ttl, 0, 0}
+        end
+        local account_model_freeze_ttl = redis.call('TTL', KEYS[6])
+        if account_model_freeze_ttl > 0 then
+            return {0, 'account_model_frozen', account_model_freeze_ttl, 0, 0}
+        end
+
+        local concurrent_limit = tonumber(ARGV[2])
+        if concurrent_limit > 0 then
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, ARGV[1])
+            local concurrent_used = redis.call('ZCARD', KEYS[1])
+            if concurrent_used >= concurrent_limit then
+                local earliest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+                local retry_after = 1
+                if earliest[2] then
+                    retry_after = math.max(1, math.ceil(tonumber(earliest[2]) - tonumber(ARGV[1])))
+                end
+                return {0, 'concurrent', retry_after, 0, 0, concurrent_used, 0}
+            end
+        end
+
+        local rpm = 0
+        local rpd = 0
+        local freeze_reason = ''
+        local freeze_for = 0
+        local rpm_limit = tonumber(ARGV[5])
+        local rpd_limit = tonumber(ARGV[7])
+
+        if rpm_limit > 0 then
+            rpm = redis.call('INCR', KEYS[2])
+            if rpm == 1 then redis.call('EXPIRE', KEYS[2], ARGV[6]) end
+            if rpm >= rpm_limit then
+                freeze_reason = 'rpm'
+                freeze_for = redis.call('TTL', KEYS[2])
+            end
+        end
+        if rpd_limit > 0 then
+            rpd = redis.call('INCR', KEYS[3])
+            if rpd == 1 then redis.call('EXPIRE', KEYS[3], ARGV[8]) end
+            if rpd >= rpd_limit then
+                local ttl = redis.call('TTL', KEYS[3])
+                if freeze_for == 0 or ttl > freeze_for then
+                    freeze_reason = 'rpd'
+                    freeze_for = ttl
+                end
+            end
+        end
+
+        if freeze_for > 0 then
+            redis.call('SET', KEYS[4], freeze_reason, 'EX', freeze_for)
+        end
+        local lease_expires_at = 0
+        if concurrent_limit > 0 then
+            lease_expires_at = tonumber(ARGV[1]) + tonumber(ARGV[3])
+            redis.call('ZADD', KEYS[1], lease_expires_at, ARGV[4])
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 60)
+        end
+        return {1, freeze_reason, freeze_for, rpm, rpd, 0, lease_expires_at}
+        """
         try:
-            await redis.zremrangebyscore(redis_key, 0, now - window_seconds)
-            members = await redis.zrange(redis_key, 0, -1)
-            total = 0
-            for member in members or []:
-                if isinstance(member, bytes):
-                    member = member.decode("utf-8")
-                parts = str(member).split(":")
-                if len(parts) >= 2:
-                    try:
-                        total += int(parts[1])
-                    except ValueError:
-                        pass
-            return total
+            result = await redis.eval(
+                script,
+                keys=[
+                    concurrency_key,
+                    rpm_key,
+                    rpd_key,
+                    freeze_redis_key,
+                    model_freeze_redis_key,
+                    account_model_freeze_redis_key,
+                ],
+                args=[
+                    now,
+                    concurrent_limit,
+                    concurrency_ttl,
+                    lease_id,
+                    rpm_limit,
+                    rpm_ttl,
+                    rpd_limit,
+                    rpd_ttl,
+                ],
+            )
+            reason = str(result[1] or "")
+            raw_ttl = max(0, int(result[2] or 0))
+            return {
+                "allowed": bool(int(result[0])),
+                "reason": reason,
+                "ttl": 0 if reason == "concurrent" else raw_ttl,
+                "retry_after": raw_ttl if reason == "concurrent" else 0,
+                "rpm": int(result[3] or 0),
+                "rpd": int(result[4] or 0),
+                "concurrent_used": int(result[5] or 0) if len(result) > 5 else 0,
+                "lease_expires_at": float(result[6] or 0) if len(result) > 6 else 0,
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    async def renew_account_reservation(
+        cls,
+        account_key: str,
+        lease_id: str,
+        ttl_seconds: int,
+    ) -> float | None:
+        redis = cls.redis()
+        if redis is None or not lease_id or ttl_seconds <= 0:
+            return None
+        key = cls._key(f"limit:account-reserve:{account_key}:concurrency")
+        now = time.time()
+        script = """
+        if redis.call('ZSCORE', KEYS[1], ARGV[1]) == false then
+            return 0
+        end
+        local expires_at = tonumber(ARGV[2]) + tonumber(ARGV[3])
+        redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 60)
+        return expires_at
+        """
+        try:
+            result = await redis.eval(script, keys=[key], args=[lease_id, now, ttl_seconds])
+            expires_at = float(result or 0)
+            return expires_at if expires_at > 0 else None
+        except Exception:
+            return None
+
+    @classmethod
+    async def release_account_reservation(cls, account_key: str, lease_id: str) -> bool | None:
+        redis = cls.redis()
+        if redis is None or not lease_id:
+            return None
+        key = cls._key(f"limit:account-reserve:{account_key}:concurrency")
+        try:
+            return bool(await redis.zrem(key, lease_id))
         except Exception:
             return None
 
@@ -201,13 +560,8 @@ class RedisLimitBackend:
         try:
             result = await redis.eval(
                 script,
-                1,
-                redis_key,
-                now,
-                limit,
-                now + ttl_seconds,
-                lease_id,
-                ttl_seconds + 60,
+                keys=[redis_key],
+                args=[now, limit, now + ttl_seconds, lease_id, ttl_seconds + 60],
             )
             return bool(int(result))
         except Exception:
@@ -248,6 +602,7 @@ class RedisLimitBackend:
                 reason or "",
                 ex=seconds,
             )
+            await cls._index_mark(provider, username, None)
         except Exception:
             pass
 
@@ -320,6 +675,8 @@ class RedisLimitBackend:
                             pass
         except Exception as exc:
             logger.warning(f"[RedisLimitBackend] 清除 {provider}:{username} 模型级冷却失败: {exc}")
+        # 同步摘除该账号的冻结索引（账号级 + 名下所有模型级）
+        await cls._index_unmark_account(provider, username)
 
     @classmethod
     async def clear_all_provider_cooldowns(cls, provider: str) -> int:
@@ -357,6 +714,8 @@ class RedisLimitBackend:
                             pass
         except Exception as exc:
             logger.warning(f"[RedisLimitBackend] 批量清除 {provider} 冷却失败: {exc}")
+        # 整渠道解冻：清空该渠道的冻结索引集合
+        await cls._index_clear_provider(provider)
         return deleted
 
     @classmethod
@@ -377,6 +736,7 @@ class RedisLimitBackend:
                 reason or "",
                 ex=seconds,
             )
+            await cls._index_mark(provider, username, model)
         except Exception:
             pass
 
@@ -410,6 +770,7 @@ class RedisLimitBackend:
             await redis.delete(f"limit:cooldown:{provider}:{username}:model:{model}")
         except Exception:
             pass
+        await cls._index_unmark_model(provider, username, model)
 
     @classmethod
     async def get_account_model_cooldown_remaining(cls, provider: str, username: str, model: str) -> int:
@@ -421,113 +782,75 @@ class RedisLimitBackend:
     async def batch_get_provider_model_cooldowns(cls, provider: str) -> dict[str, list[dict]]:
         """获取单个渠道下所有账号的模型级冷却状态（给渠道详情页用）。
 
-        单次 SCAN + pipeline，只扫描该渠道的 key。
+        从渠道冻结索引读取，不再全局 SCAN。
         返回 {username: [{model, remaining, until, reason}, ...]}
         """
         redis = cls.redis()
-        if redis is None:
+        if redis is None or not provider:
             return {}
-        pattern = cls._key(f"limit:cooldown:{provider}:*:model:*")
         try:
-            keys = []
-            async for key in redis.scan_iter(match=pattern):
-                if isinstance(key, bytes):
-                    key = key.decode("utf-8", errors="replace")
-                keys.append(str(key))
-            if not keys:
+            # 1. 从渠道模型冻结索引取成员
+            members = await redis.smembers(cls._key(cls._index_models_key(provider)))
+            if not members:
+                return {}
+
+            # 2. 构造精确 cooldown key → pipeline TTL + GET
+            member_tuples: list[tuple[str, str, str]] = []  # (member_str, username, model)
+            full_keys: list[str] = []
+            for m in members:
+                if isinstance(m, bytes):
+                    m = m.decode("utf-8", errors="replace")
+                m_str = str(m)
+                sep = cls._MODEL_SEP
+                sep_pos = m_str.find(sep)
+                if sep_pos < 0:
+                    continue
+                username = m_str[:sep_pos]
+                model_id = m_str[sep_pos + len(sep):]
+                if not username or not model_id:
+                    continue
+                bare_key = f"limit:cooldown:{provider}:{username}:model:{model_id}"
+                full_keys.append(cls._key(bare_key))
+                member_tuples.append((m_str, username, model_id))
+
+            if not full_keys:
                 return {}
 
             async with redis.pipeline(transaction=False) as pipe:
-                for key in keys:
-                    pipe.ttl(key)
-                    pipe.get(key)
+                for k in full_keys:
+                    pipe.ttl(k)
+                    pipe.get(k)
 
+            # 3. 解析结果 + 惰性清理过期成员
             now = time.time()
             result: dict[str, list[dict]] = {}
+            stale_members: list[str] = []
             raw_results = pipe._results or ()
-            for i, key in enumerate(keys):
+            for i, (m_str, username, model_id) in enumerate(member_tuples):
                 ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
                 raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
                 remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
                 if remaining <= 0:
+                    stale_members.append(m_str)
                     continue
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 reason = str(raw or "")
-                bare_key = cls._bare_key(key)
-                prefix = f"limit:cooldown:{provider}:"
-                suffix_start = bare_key.find(":model:")
-                if suffix_start < 0:
-                    continue
-                username = bare_key[len(prefix):suffix_start]
-                model_id = bare_key[suffix_start + 7:]
-                if not username or not model_id:
-                    continue
                 result.setdefault(username, []).append({
                     "model": model_id,
                     "remaining": remaining,
                     "until": int(now + remaining),
                     "reason": reason,
                 })
-            return result
-        except Exception:
-            return {}
 
-    @classmethod
-    async def batch_get_all_model_cooldowns(cls) -> dict[str, dict[str, list[dict]]]:
-        """一次 SCAN + 一次 pipeline，获取所有渠道的模型级冷却状态。
+            # 惰性清除已过期的索引成员；清完后若渠道再无冻结则从渠道索引摘除
+            if stale_members:
+                try:
+                    await redis.srem(cls._key(cls._index_models_key(provider)), stale_members)
+                    await cls._index_prune_provider(provider)
+                except Exception:
+                    pass
 
-        返回 {provider: {username: [{model, remaining, until, reason}, ...]}}
-        """
-        redis = cls.redis()
-        if redis is None:
-            return {}
-        try:
-            keys = []
-            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*:model:*")):
-                if isinstance(key, bytes):
-                    key = key.decode("utf-8", errors="replace")
-                keys.append(str(key))
-            if not keys:
-                return {}
-
-            async with redis.pipeline(transaction=False) as pipe:
-                for key in keys:
-                    pipe.ttl(key)
-                    pipe.get(key)
-
-            now = time.time()
-            result: dict[str, dict[str, list[dict]]] = {}
-            raw_results = pipe._results or ()
-            for i, key in enumerate(keys):
-                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
-                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
-                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
-                if remaining <= 0:
-                    continue
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8", errors="replace")
-                reason = str(raw or "")
-                # key: limit:cooldown:{provider}:{username}:model:{model_id}
-                bare_key = cls._bare_key(key)
-                suffix_start = bare_key.find(":model:")
-                if suffix_start < 0:
-                    continue
-                rest = bare_key[len("limit:cooldown:"):suffix_start]
-                colon = rest.find(":")
-                if colon < 0:
-                    continue
-                provider = rest[:colon]
-                username = rest[colon + 1:]
-                model_id = bare_key[suffix_start + 7:]
-                if not provider or not username or not model_id:
-                    continue
-                result.setdefault(provider, {}).setdefault(username, []).append({
-                    "model": model_id,
-                    "remaining": remaining,
-                    "until": int(now + remaining),
-                    "reason": reason,
-                })
             return result
         except Exception:
             return {}
@@ -583,81 +906,12 @@ class RedisLimitBackend:
             return {}
 
     @classmethod
-    async def batch_get_all_account_cooldowns(cls) -> dict[str, dict[str, dict]]:
-        """一次 SCAN + 一次 pipeline，获取所有渠道的账号级冷却状态。
-
-        返回 {provider: {username: {until, remaining, reason}}}
-        """
-        redis = cls.redis()
-        if redis is None:
-            return {}
-        try:
-            # 只取不含 :model: 的冷却 key
-            keys = []
-            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*")):
-                if isinstance(key, bytes):
-                    key = key.decode("utf-8", errors="replace")
-                key_str = str(key)
-                if ":model:" in key_str:
-                    continue
-                keys.append(key_str)
-            if not keys:
-                return {}
-
-            async with redis.pipeline(transaction=False) as pipe:
-                for key in keys:
-                    pipe.ttl(key)
-                    pipe.get(key)
-
-            now = time.time()
-            result: dict[str, dict[str, dict]] = {}
-            raw_results = pipe._results or ()
-            for i, key in enumerate(keys):
-                ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
-                raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
-                remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
-                if remaining <= 0:
-                    continue
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8")
-                value = str(raw or "")
-                reason = value
-                if value.strip().startswith("{"):
-                    try:
-                        data = json.loads(value)
-                        reason = str(data.get("reason") or "")
-                    except Exception:
-                        reason = ""
-                else:
-                    try:
-                        float(value)
-                        reason = ""
-                    except (TypeError, ValueError):
-                        pass
-                # key: limit:cooldown:{provider}:{username}
-                rest = cls._bare_key(key)[len("limit:cooldown:"):]
-                colon = rest.find(":")
-                if colon < 0:
-                    continue
-                provider = rest[:colon]
-                username = rest[colon + 1:]
-                if not provider or not username:
-                    continue
-                result.setdefault(provider, {})[username] = {
-                    "until": now + remaining,
-                    "remaining": remaining,
-                    "reason": reason,
-                }
-            return result
-        except Exception:
-            return {}
-
-    @classmethod
     async def scan_all_cooldowns(cls) -> dict[str, dict[str, dict]]:
-        """一次 SCAN 获取所有账号级和账号-模型级冻结状态。
+        """获取所有账号级和账号-模型级冻结状态（给渠道总览用）。
 
-        冻结布尔以 SCAN 时 key 是否存在为准；TTL 仅作为展示字段，
-        不参与是否冻结判断，避免扫描到的 key 被 TTL 竞态过滤掉。
+        改为读冻结索引（providers → 各渠道 accounts/models 集合）+ 单次 pipeline 校验精确
+        key 的 TTL，彻底避免全库 SCAN。是否冻结以精确 cooldown key 的 TTL 为准；索引里
+        已失效的成员在读取后惰性 SREM 清理，保证自愈。
         返回结构：
         {
           "accounts": {provider: {username: {remaining, until, reason}}},
@@ -668,65 +922,118 @@ class RedisLimitBackend:
         if redis is None:
             return {"accounts": {}, "models": {}}
         try:
-            keys = []
-            async for key in redis.scan_iter(match=cls._key("limit:cooldown:*")):
-                if isinstance(key, bytes):
-                    key = key.decode("utf-8", errors="replace")
-                key_str = str(key)
-                bare = cls._bare_key(key_str)
-                if not bare.startswith("limit:cooldown:") or not bare[len("limit:cooldown:"):]:
-                    continue
-                keys.append(key_str)
-            if not keys:
+            providers_raw = await redis.smembers(cls._key(cls._INDEX_PROVIDERS))
+            providers = []
+            for p in providers_raw or []:
+                if isinstance(p, bytes):
+                    p = p.decode("utf-8", errors="replace")
+                p = str(p)
+                if p:
+                    providers.append(p)
+            if not providers:
+                return {"accounts": {}, "models": {}}
+
+            # 收集每个渠道的账号级 / 模型级索引成员，拼出精确 cooldown key 列表
+            # entries: [(kind, provider, username, model_or_None, exact_bare_key)]
+            entries: list[tuple] = []
+            for provider in providers:
+                acc_members = await redis.smembers(cls._key(cls._index_accounts_key(provider)))
+                for u in acc_members or []:
+                    if isinstance(u, bytes):
+                        u = u.decode("utf-8", errors="replace")
+                    u = str(u)
+                    if not u:
+                        continue
+                    entries.append((
+                        "account", provider, u, None,
+                        f"limit:cooldown:{provider}:{u}",
+                    ))
+                mdl_members = await redis.smembers(cls._key(cls._index_models_key(provider)))
+                for m in mdl_members or []:
+                    if isinstance(m, bytes):
+                        m = m.decode("utf-8", errors="replace")
+                    m = str(m)
+                    if cls._MODEL_SEP not in m:
+                        continue
+                    username, model_id = m.split(cls._MODEL_SEP, 1)
+                    if not username or not model_id:
+                        continue
+                    entries.append((
+                        "model", provider, username, model_id,
+                        f"limit:cooldown:{provider}:{username}:model:{model_id}",
+                    ))
+            if not entries:
                 return {"accounts": {}, "models": {}}
 
             async with redis.pipeline(transaction=False) as pipe:
-                for key in keys:
-                    pipe.ttl(key)
-                    pipe.get(key)
+                for entry in entries:
+                    pipe.ttl(cls._key(entry[4]))
+                    pipe.get(cls._key(entry[4]))
 
             now = time.time()
             accounts: dict[str, dict[str, dict]] = {}
             models: dict[str, dict[str, list[dict]]] = {}
+            # 惰性清理：按渠道归集失效成员，读后一次性 SREM
+            stale_accounts: dict[str, list[str]] = {}
+            stale_models: dict[str, list[str]] = {}
             raw_results = pipe._results or ()
-            for i, key in enumerate(keys):
+            for i, entry in enumerate(entries):
+                kind, provider, username, model_id, _bare = entry
                 ttl_val = raw_results[i * 2] if i * 2 < len(raw_results) else None
                 raw = raw_results[i * 2 + 1] if i * 2 + 1 < len(raw_results) else None
                 remaining = int(ttl_val) if isinstance(ttl_val, (int, float)) and ttl_val > 0 else 0
+                if remaining <= 0:
+                    # 精确 key 已过期 → 索引成员失效，标记清理
+                    if kind == "account":
+                        stale_accounts.setdefault(provider, []).append(username)
+                    else:
+                        stale_models.setdefault(provider, []).append(
+                            f"{username}{cls._MODEL_SEP}{model_id}")
+                    continue
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
-                reason = str(raw or "")
+                value = str(raw or "")
+                reason = value
+                # 账号级兼容旧格式（JSON / 纯时间戳）
+                if kind == "account":
+                    if value.strip().startswith("{"):
+                        try:
+                            reason = str(json.loads(value).get("reason") or "")
+                        except Exception:
+                            reason = ""
+                    else:
+                        try:
+                            float(value)
+                            reason = ""
+                        except (TypeError, ValueError):
+                            pass
                 status = {
                     "remaining": remaining,
-                    "until": int(now + remaining) if remaining > 0 else 0,
+                    "until": int(now + remaining),
                     "reason": reason,
                 }
-
-                rest = cls._bare_key(key)[len("limit:cooldown:"):]
-                model_marker = ":model:"
-                if model_marker in rest:
-                    subject, model_id = rest.split(model_marker, 1)
-                    colon = subject.find(":")
-                    if colon < 0:
-                        continue
-                    provider = subject[:colon]
-                    username = subject[colon + 1:]
-                    if not provider or not username or not model_id:
-                        continue
+                if kind == "account":
+                    accounts.setdefault(provider, {})[username] = status
+                else:
                     models.setdefault(provider, {}).setdefault(username, []).append({
                         "model": model_id,
                         **status,
                     })
-                    continue
 
-                colon = rest.find(":")
-                if colon < 0:
-                    continue
-                provider = rest[:colon]
-                username = rest[colon + 1:]
-                if not provider or not username:
-                    continue
-                accounts.setdefault(provider, {})[username] = status
+            # 惰性清理失效索引成员，并对空渠道摘除 providers 索引
+            for provider, usernames in stale_accounts.items():
+                try:
+                    await redis.srem(cls._key(cls._index_accounts_key(provider)), usernames)
+                except Exception:
+                    pass
+            for provider, members in stale_models.items():
+                try:
+                    await redis.srem(cls._key(cls._index_models_key(provider)), members)
+                except Exception:
+                    pass
+            for provider in set(list(stale_accounts.keys()) + list(stale_models.keys())):
+                await cls._index_prune_provider(provider)
+
             return {"accounts": accounts, "models": models}
         except Exception:
             return {"accounts": {}, "models": {}}

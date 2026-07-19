@@ -98,23 +98,17 @@ export function UsageChart({ metric, scope, series, filters, chartType, title }:
         return { data: projected.data, names: projected.names, max: projected.max, decimals, unit, tooltip, fixedColor: undefined }
       }
       case 'token': {
-        if (scope === 'summary') {
-          sourceRows = series.model_token_distribution ?? []
-          keepSeries = false
-          singleName = 'Token消耗'
-        } else if (scope === 'provider') {
-          sourceRows = series.provider_token_distribution ?? []
-          keepSeries = false
-          singleName = 'Token消耗'
-        } else {
-          sourceRows = series.model_token_distribution ?? []
-          keepSeries = false
-          singleName = 'Token消耗'
-        }
+        // 后端 dashboard_stats 只产出 model_* 维度的序列（已按 provider 等过滤），
+        // 不存在 provider_token_distribution：所有 scope 统一取 model_token_distribution，
+        // keepSeries=false 时 projectSeries 会把同一 bucket 内各模型求和为单一序列。
+        sourceRows = series.model_token_distribution ?? []
+        keepSeries = false
+        singleName = 'Token消耗'
         break
       }
       case 'calls': {
-        sourceRows = series.model_call_distribution ?? series.provider_call_distribution ?? []
+        // 同上：provider_call_distribution 不存在，统一用 model_call_distribution。
+        sourceRows = series.model_call_distribution ?? []
         keepSeries = false
         singleName = '请求次数'
         break
@@ -166,7 +160,7 @@ export function UsageChart({ metric, scope, series, filters, chartType, title }:
       height: 300,
       scale: { color: { range: palette } },
       axis: {
-        x: { title: false, labelAutoHide: false, labelAutoRotate: true },
+        x: { title: false, labelAutoHide: true, labelAutoRotate: false },
         y: {
           title: false,
           labelFormatter: (value: number) => `${formatValue(Number(value), decimals)}${unit}`,

@@ -1,4 +1,5 @@
 """智能选择增强的单元测试：连续失败指数降权+秒级熔断、计费滑动偏好+余量联动、session 亲和/反亲和。"""
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -8,7 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from rate_limiter import AccountClient, ModelClientPool
+from rate_limiter import (
+    AccountClient,
+    ModelClientPool,
+    begin_routing_timing,
+    end_routing_timing,
+)
 
 
 def _make_provider(provider_name: str = "custom", username: str = "acct1") -> SimpleNamespace:
@@ -44,7 +50,57 @@ def _reset_session_state():
     ModelClientPool._provider_pick_history.clear()
 
 
-# ── 一、连续失败指数降权 + 秒级熔断 ──────────────────────────────
+@pytest.mark.asyncio
+async def test_model_group_records_candidate_collection_before_selection(monkeypatch):
+    """模型组普通策略必须在选择前写入完整候选准备耗时。"""
+    async def _is_group(model_id):
+        return True
+
+    async def _strategy(api_key):
+        return "sequential"
+
+    async def _candidate_models(cls, model_id, route=None, *, is_group=None):
+        await asyncio.sleep(0.002)
+        return ["member-1"]
+
+    async def _filters(model_id):
+        return set(), set()
+
+    async def _volume(api_key):
+        return 0.0
+
+    async def _collect(cls, *args, **kwargs):
+        await asyncio.sleep(0.002)
+        return ([{"route_info": {}, "account_client": object(), "provider_name": "custom",
+                  "routed_model": "member-1", "upstream_model_id": "member-1"}], [], {})
+
+    async def _select(cls, candidates, messages, session_id=None):
+        return candidates[0]
+
+    async def _reserve(cls, candidate, messages, *, is_test=False):
+        from limits.rules import LimitDecision
+        return (object(), "custom", object()), LimitDecision(True)
+
+    monkeypatch.setattr("rate_limiter.config.Config.is_model_group", _is_group)
+    monkeypatch.setattr("rate_limiter.config.Config.get_api_key_strategy", _strategy)
+    monkeypatch.setattr("rate_limiter.config.Config.get_model_group_provider_filter", _filters)
+    monkeypatch.setattr(ModelClientPool, "_candidate_models", classmethod(_candidate_models))
+    monkeypatch.setattr(ModelClientPool, "_api_key_volume_factor", classmethod(lambda cls, key: _volume(key)))
+    monkeypatch.setattr(ModelClientPool, "_collect_candidates", classmethod(_collect))
+    monkeypatch.setattr(ModelClientPool, "_select_sequential", classmethod(_select))
+    monkeypatch.setattr(ModelClientPool, "_try_reserve", classmethod(_reserve))
+
+    timing = {}
+    token = begin_routing_timing(timing)
+    try:
+        result = await ModelClientPool._get_available_client_with_provider("group-1")
+    finally:
+        end_routing_timing(token)
+
+    assert result[1] == "custom"
+    assert timing["candidate_collect_ms"] >= 2
+    assert "strategy_select_ms" in timing
+
 
 def test_consecutive_failures_exponential_decay():
     """连续失败 3 次，error_score 应乘 0.8**3；score 显著低于无失败账号。"""

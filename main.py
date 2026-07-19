@@ -4,7 +4,6 @@ import base64
 import json
 import re
 import time
-import traceback
 import uuid
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
@@ -16,21 +15,50 @@ from fastapi.responses import Response, StreamingResponse, JSONResponse, FileRes
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 import config
+import model_catalog
 import model_metadata
 from channel import chat_protocols_from_legacy, _LEGACY_CHAT_KEYS
 from admin import router as admin_router
 from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider, QoderProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider, AtomcodeProvider, CodeBuddyProvider, CodeBuddyProvider, CodeBuddyProvider
 from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError, normalize_upstream_error_message
-from rate_limiter import RateLimiter, ModelClientPool, NoAvailableAccountError
+from proxy_utils import runtime_accounts
+from rate_limiter import (
+    RateLimiter,
+    ModelClientPool,
+    NoAvailableAccountError,
+    begin_routing_timing,
+    end_routing_timing,
+)
+from limits.manager import begin_routing_redis_scope, end_routing_redis_scope, routing_redis_state
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
 from db import PostgresClient
+from request_log_writer import request_log_writer
 from usage_utils import normalize_usage, usage_value, estimate_usage, set_tokenizer_rules_getter, estimate_request_part_tokens
 from relay_admin import RelayTaskScheduler
 from shared_init import init_shared_services
 from agent.config import AgentConfig
 from agent.runner import AgentTaskRunner
+import attempt_builder
+import retry_policy
+from request_reservations import ApiKeyReservation, CandidateReservation
+from request_state import RequestContext, AttemptContext, CandidateKey
+
+
+def _unsupported_snapshot_keyword(exc: TypeError) -> bool:
+    message = str(exc)
+    return "unexpected keyword argument" in message and "snapshot" in message
+
+
+async def _catalog_call(callable_, *args, snapshot):
+    """Call a snapshot-aware catalog API, tolerating legacy test monkeypatches only."""
+    try:
+        return await callable_(*args, snapshot=snapshot)
+    except TypeError as exc:
+        if not _unsupported_snapshot_keyword(exc):
+            raise
+        return await callable_(*args)
 
 
 def _merge_default_request_params(*sources: dict | None) -> dict:
@@ -46,8 +74,8 @@ def _merge_default_request_params(*sources: dict | None) -> dict:
     return merged
 
 
-async def _request_defaults_from_metadata(model: str) -> dict:
-    metadata, _ = await model_metadata.get_model_metadata(model)
+async def _request_defaults_from_metadata(model: str, *, snapshot=None) -> dict:
+    metadata, _ = await model_metadata.get_model_metadata(model, snapshot=snapshot)
     defaults = metadata.get("default_parameters") or metadata.get("parameters") or {}
     defaults = _merge_default_request_params(defaults if isinstance(defaults, dict) else {})
     try:
@@ -70,8 +98,11 @@ def _apply_request_defaults(kwargs: dict, defaults: dict | None) -> dict:
     return kwargs
 
 
-async def _apply_global_request_defaults(model: str, kwargs: dict) -> dict:
-    return _apply_request_defaults(kwargs, await _request_defaults_from_metadata(model))
+async def _apply_global_request_defaults(model: str, kwargs: dict, *, snapshot=None) -> dict:
+    return _apply_request_defaults(
+        kwargs,
+        await _request_defaults_from_metadata(model, snapshot=snapshot),
+    )
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -124,6 +155,7 @@ async def lifespan(_app: FastAPI):
     logger.debug(f"Starting lifespan")
 
     await init_shared_services()
+    request_log_writer.start()
 
     # 先订阅、再全量加载：注册 pubsub handler + 启动订阅/对账，避免加载空窗期漏消息。
     import runtime_sync
@@ -132,6 +164,8 @@ async def lifespan(_app: FastAPI):
     await runtime_sync.start()
 
     await model_metadata.init_cache()
+    # 元数据迁移完成后发布首个一致目录快照；provider 注册/初始化只能看到该版本。
+    await model_catalog.reload_from_db(reason="startup")
 
     # 灌渠道配置内存快照（get_providers 之后全部读内存，不再查库）。
     await config.Config.reload_from_db()
@@ -212,14 +246,14 @@ async def lifespan(_app: FastAPI):
             ModelClientPool.register_provider(provider_name, CustomProvider)
 
     # 添加账号：渠道禁用只影响发送消息路由，不影响账号加载/认证/初始化/测试/模型同步。
+    main_config = config.Config._load()
+    proxies = main_config.get("proxies", [])
     for provider_name, provider_config in provider_configs.items():
-        accounts = provider_config.get("accounts", [])
+        accounts = runtime_accounts(provider_config.get("accounts", []), proxies)
         await ModelClientPool.add_accounts(provider_name, accounts)
 
     # 初始化账号与模型管理器
-    asyncio.create_task(
-        ModelClientPool.initialize(),
-    )
+    await ModelClientPool.initialize()
 
     logger.info("服务启动完成")
     RelayTaskScheduler.start()
@@ -264,6 +298,7 @@ async def lifespan(_app: FastAPI):
     await _shutdown_step("agent_task_runner", AgentTaskRunner.stop())
     await _shutdown_step("relay_task_scheduler", RelayTaskScheduler.stop())
     await _shutdown_step("model_client_pool", ModelClientPool.stop())
+    await _shutdown_step("request_log_writer", request_log_writer.stop(), timeout=10.0)
     await _shutdown_step("postgres", PostgresClient.close())
     logger.info("服务关闭")
 
@@ -344,15 +379,20 @@ async def _extract_api_key(request: Request, authorization: Optional[str], suppo
 
 
 async def _acquire_api_key_limit(request: Request, api_key: str | None) -> None:
-    if api_key and config.Config.api_keys_enabled():
-        request.state.api_key_limit_lease = await RateLimiter.acquire(api_key)
+    # 请求级预占只执行一次。幂等句柄统一管理并发释放，内部渠道重试不会重复占用 API Key。
+    reservation = await ApiKeyReservation.acquire(
+        api_key,
+        enabled=bool(api_key and config.Config.api_keys_enabled()),
+    )
+    request.state.api_key_limit_reservation = reservation
 
 
 async def _release_api_key_limit(request: Request) -> None:
-    lease = getattr(request.state, "api_key_limit_lease", None)
-    if lease:
-        request.state.api_key_limit_lease = None
-        await RateLimiter.release(lease)
+    reservation = getattr(request.state, "api_key_limit_reservation", None)
+    if reservation is None:
+        return
+    request.state.api_key_limit_reservation = None
+    await reservation.release()
 
 
 def _openai_error(message: str, error_type: str = "invalid_request_error", code: str | None = None, param: str | None = None) -> dict:
@@ -594,6 +634,43 @@ async def _record_api_key_usage(api_key: str | None, usage: dict) -> None:
         await RateLimiter.record_usage(api_key, usage.get("total_tokens", 0))
 
 
+async def _finalize_request_success_stats(
+    *,
+    api_key: str | None,
+    requested_model: str,
+    endpoint: str,
+    usage: dict,
+    last_route_info: dict | None,
+) -> None:
+    """成功请求统计的单一入口，stream / non-stream 共用。"""
+    await _record_api_key_usage(api_key, usage)
+    if not api_key:
+        return
+    update_token_stats(
+        api_key,
+        usage.get("prompt_tokens", 0),
+        usage.get("completion_tokens", 0),
+        usage.get("cached_tokens", 0),
+        usage.get("cache_creation_tokens", 0),
+        usage.get("total_tokens", 0),
+    )
+    routed_model = _last_route_field(last_route_info, "routed_model", requested_model)
+    await ModelClientPool.record_token_usage(
+        routed_model,
+        _last_route_field(last_route_info, "provider"),
+        _last_route_field(last_route_info, "account"),
+        usage.get("total_tokens", 0),
+    )
+    _add_recent_log(
+        api_key, requested_model, endpoint, "ok",
+        usage.get("prompt_tokens", 0),
+        usage.get("completion_tokens", 0),
+        usage.get("cached_tokens", 0),
+        usage.get("cache_creation_tokens", 0),
+        usage.get("total_tokens", 0),
+    )
+
+
 def _request_max_tokens(body: dict) -> int:
     raw = body.get("max_tokens")
     if raw in (None, ""):
@@ -609,6 +686,7 @@ def _request_max_tokens(body: dict) -> int:
 
 async def _validate_chat_request(body: dict, api_key: str | None = None):
     """校验 chat 请求的 model、messages、max_tokens 参数，返回 (model, messages)"""
+    catalog_snapshot = model_catalog.current_snapshot()
     model = body.get("model")
     if not model:
         logger.warning("缺少 model 参数")
@@ -622,15 +700,15 @@ async def _validate_chat_request(body: dict, api_key: str | None = None):
     # 访问控制按请求名（组主名/别名/真实模型名）匹配 API Key 的模型白/黑名单。
     if not await config.Config.api_key_allows_model(api_key, model):
         raise HTTPException(status_code=403, detail=f"API Key 无权使用模型 '{model}'")
-    if await config.Config.is_model_group(model):
-        if not await model_metadata.has_explicit_metadata(model):
+    if await _catalog_call(config.Config.is_model_group, model, snapshot=catalog_snapshot):
+        if not await _catalog_call(model_metadata.has_explicit_metadata, model, snapshot=catalog_snapshot):
             raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
-        if not await ModelClientPool.get_model_group_available_members(model):
+        if not await ModelClientPool.get_model_group_available_members(model, snapshot=catalog_snapshot):
             raise HTTPException(status_code=429, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
     else:
         if not ModelClientPool.get_model_routes(model):
             raise HTTPException(status_code=404, detail=f"模型 '{model}' 不存在")
-        if not await model_metadata.has_explicit_metadata(model):
+        if not await _catalog_call(model_metadata.has_explicit_metadata, model, snapshot=catalog_snapshot):
             raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
 
     requested_max_tokens = _request_max_tokens(body)
@@ -906,7 +984,6 @@ def _channel_attempt_endpoint(provider_name: str | None, username: str | None) -
 
 def _build_channel_attempt_log(
     *,
-    parent_log_id: int | None,
     request_id: str,
     route_info: dict,
     model: str,
@@ -936,7 +1013,8 @@ def _build_channel_attempt_log(
         request_body = {"model": model, "stream": stream, "path": client_request_path, "client_type": client_type}
     log_data = {
         "request_id": request_id,
-        "parent_log_id": parent_log_id,
+        "attempt_key": route_info.get("attempt_key") or f"legacy:{uuid.uuid4().hex}",
+        "attempt_no": int(route_info.get("attempt_no") or route_info.get("retry", 0) + 1),
         "created_at": start_time,
         "api_key": api_key,
         "api_key_name": api_key_name,
@@ -962,6 +1040,23 @@ def _build_channel_attempt_log(
         "request_headers": request_headers,
         "response_headers": route_info.get("response_headers"),
         "upstream_status": route_info.get("upstream_status"),
+        "route_duration_ms": int(route_info.get("route_duration_ms") or 0),
+        "candidate_collect_ms": int(route_info.get("candidate_collect_ms") or 0),
+        "strategy_select_ms": int(route_info.get("strategy_select_ms") or 0),
+        "account_reserve_ms": int(route_info.get("account_reserve_ms") or 0),
+        "routing_redis_degraded": bool(route_info.get("routing_redis_degraded")),
+        "redis_timeout_stage": route_info.get("redis_timeout_stage") or "",
+        "routing_detail": {
+            "model_group_check_ms": int(route_info.get("model_group_check_ms") or 0),
+            "strategy_config_ms": int(route_info.get("strategy_config_ms") or 0),
+            "candidate_group_members_ms": int(route_info.get("candidate_group_members_ms") or 0),
+            "candidate_metadata_ms": int(route_info.get("candidate_metadata_ms") or 0),
+            "provider_filter_ms": int(route_info.get("provider_filter_ms") or 0),
+            "candidate_tpm_check_ms": int(route_info.get("candidate_tpm_check_ms") or 0),
+            "candidate_operation_check_ms": int(route_info.get("candidate_operation_check_ms") or 0),
+            "candidate_volume_factor_ms": int(route_info.get("candidate_volume_factor_ms") or 0),
+            "candidate_scan_ms": int(route_info.get("candidate_scan_ms") or 0),
+        },
         "error": error,
     }
     log_data.update(usage or _zero_usage())
@@ -985,9 +1080,37 @@ async def _ensure_route_log_id(route_info: dict) -> int | None:
     return None
 
 
+async def _acquire_client_with_routing_timing(
+    *, model, tried_accounts, messages, route, api_key, session_id,
+    request_protocol, provider_whitelist, provider_blacklist,
+    account_whitelist, is_test, catalog_snapshot,
+) -> tuple:
+    routing_timing: dict = {}
+    route_started = time.monotonic()
+    timing_token = begin_routing_timing(routing_timing)
+    redis_token = begin_routing_redis_scope(routing_timing)
+    try:
+        result = await ModelClientPool.acquire_client_with_provider(
+            model, tried_accounts, messages, route, api_key,
+            session_id=session_id, request_protocol=request_protocol,
+            provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist, is_test=is_test,
+            snapshot=catalog_snapshot,
+        )
+        routing_timing["route_duration_ms"] = max(0, int((time.monotonic() - route_started) * 1000))
+        redis_state = routing_redis_state()
+        if redis_state:
+            routing_timing["routing_redis_degraded"] = bool(redis_state.get("degraded"))
+            if redis_state.get("timeout_stage"):
+                routing_timing["redis_timeout_stage"] = redis_state["timeout_stage"]
+        return result, routing_timing
+    finally:
+        end_routing_redis_scope(redis_token)
+        end_routing_timing(timing_token)
+
+
 async def _finalize_channel_attempt_log(
     *,
-    parent_log_id: int | None,
     request_id: str | None = None,
     route_info: dict,
     model: str,
@@ -1008,7 +1131,6 @@ async def _finalize_channel_attempt_log(
     if not request_id or not route_info.get("provider"):
         return
     log_data = _build_channel_attempt_log(
-        parent_log_id=parent_log_id,
         request_id=request_id,
         route_info=route_info,
         model=model,
@@ -1027,10 +1149,181 @@ async def _finalize_channel_attempt_log(
         client_request_path=client_request_path,
         client_request_body=client_request_body,
     )
-    if route_info.get("log_id") or route_info.get("log_id_task") is not None:
-        await _finalize_after_route_log_id(route_info, log_data)
-        return
-    _schedule_log_request(log_data)
+    request_log_writer.enqueue_finalized(
+        request_id=request_id,
+        attempt_key=log_data["attempt_key"],
+        attempt_no=log_data["attempt_no"],
+        payload=log_data,
+    )
+
+
+async def _finalize_failed_attempt(
+    *,
+    error: Exception,
+    route_info: dict,
+    provider_name: str | None,
+    username: str | None,
+    model: str,
+    retry_count: int,
+    request_id: str | None,
+    messages: list,
+    stream: bool,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    client_request_path: str | None,
+    client_request_body: dict | None,
+    attempt_start: float,
+    attempt_stream_summary: dict | None = None,
+    status: str = "error",
+) -> dict:
+    """统一完成一次失败/取消 attempt 的路由信息与渠道日志。"""
+    detail = error.detail if isinstance(error, HTTPException) else str(error)
+    error_text = _error_message_from_detail(detail) if isinstance(error, HTTPException) else str(error)
+    route_info.setdefault("provider", provider_name)
+    route_info.setdefault("account", username)
+    route_info.setdefault("requested_model", model)
+    route_info.setdefault("routed_model", route_info.get("routed_model") or model)
+    route_info.setdefault("retry", retry_count)
+    route_info["status"] = status
+    route_info["error"] = error_text
+    if isinstance(error, HTTPException):
+        route_info["upstream_status"] = str(error.status_code)
+    error_code = getattr(error, "code", None)
+    if error_code:
+        route_info["error_code"] = error_code
+    usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
+    await _finalize_channel_attempt_log(
+        request_id=request_id,
+        route_info=route_info,
+        model=model,
+        messages=messages,
+        stream=stream,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        request_headers=request_headers,
+        client_request_path=client_request_path,
+        client_request_body=client_request_body,
+        attempt_start=attempt_start,
+        success=False,
+        status=status,
+        response_body=usage_body or {"error": detail},
+        error=error_text,
+        usage=_usage(usage_body, {"messages": messages}, estimate=False) if usage_body else None,
+    )
+    return dict(route_info)
+
+
+async def _handle_attempt_failure(
+    *,
+    error: Exception,
+    route_info: dict,
+    provider_name: str | None,
+    username: str | None,
+    model: str,
+    retry_count: int,
+    total_attempts: int,
+    request_id: str | None,
+    messages: list,
+    stream: bool,
+    downstream_started: bool,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    client_request_path: str | None,
+    client_request_body: dict | None,
+    attempt_start: float,
+    attempt_stream_summary: dict | None,
+    client,
+    session_id: str | None,
+    is_test: bool,
+    tried_accounts: list[tuple[str, str]],
+) -> tuple[retry_policy.FailureDecision, dict]:
+    """一次失败的统一收口：日志、健康度、冻结/排除和重试决策各只执行一处。"""
+    error_text = _error_message_from_detail(error.detail) if isinstance(error, HTTPException) else str(error)
+    rate_codes = (
+        set(await config.Config.get_rate_limit_status_codes(provider_name))
+        if provider_name and isinstance(error, HTTPException)
+        else set()
+    )
+    is_rate_limit = isinstance(error, HTTPException) and (
+        error.status_code == 429 or error.status_code in rate_codes
+    )
+    retryable_status = (
+        not isinstance(error, HTTPException)
+        or is_rate_limit
+        or error.status_code >= 500
+    )
+
+    if provider_name:
+        if not is_test:
+            ModelClientPool.record_channel_failure(provider_name, username, error_text)
+            if retryable_status:
+                ModelClientPool.record_account_failure(
+                    provider_name, username, error_text, session_id=session_id
+                )
+        route_info = await _finalize_failed_attempt(
+            error=error,
+            route_info=route_info,
+            provider_name=provider_name,
+            username=username,
+            model=model,
+            retry_count=retry_count,
+            request_id=request_id,
+            messages=messages,
+            stream=stream,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=client_request_path,
+            client_request_body=client_request_body,
+            attempt_start=attempt_start,
+            attempt_stream_summary=attempt_stream_summary,
+            status="empty_non_stream" if isinstance(error, EmptyNonStreamResponseError) else "error",
+        )
+        if client is not None and not is_test:
+            tried_accounts.append((provider_name, username))
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            if pool:
+                if isinstance(error, HTTPException):
+                    if retryable_status:
+                        pool.handle_response_error(username, error.status_code, error_text)
+                else:
+                    pool.mark_account_exception(
+                        username,
+                        reason=error_text,
+                        error_code=getattr(error, "code", None),
+                        model_id=route_info.get("routed_model") or model,
+                    )
+    else:
+        route_info = {
+            "provider": None,
+            "account": None,
+            "requested_model": model,
+            "routed_model": model,
+            "retry": retry_count,
+            "status": "error",
+            "error": error_text,
+        }
+        if isinstance(error, HTTPException):
+            route_info["upstream_status"] = str(error.status_code)
+
+    non_retryable_override = None
+    if isinstance(error, HTTPException):
+        non_retryable_override = False if is_rate_limit else _is_non_retryable_upstream_error(error)
+    decision = retry_policy.classify_failure(retry_policy.FailureInput(
+        is_http_exception=isinstance(error, HTTPException),
+        status_code=error.status_code if isinstance(error, HTTPException) else None,
+        detail=error.detail if isinstance(error, HTTPException) else str(error),
+        downstream_started=bool(stream and downstream_started),
+        stream=stream,
+        cancelled=False,
+        candidates_remaining=retry_count < total_attempts - 1,
+        upstream_started=client is not None,
+        non_retryable_override=non_retryable_override,
+        rate_limit_status_codes=rate_codes,
+    ))
+    return decision, route_info
 
 
 async def _api_key_name(api_key: str | None) -> str:
@@ -1515,7 +1808,7 @@ def _chunk_has_stream_content(chunk) -> bool:
     Responses API（response.output_text.delta / response.output_item.added）等格式。
     """
     if isinstance(chunk, dict):
-        return False
+        return _response_has_content(chunk) or _has_first_token_content(chunk)
     if not isinstance(chunk, str):
         return False
     has_event_line = False
@@ -1980,6 +2273,7 @@ async def _raise_responses_route_error(model: str, api_key: str | None, api_key_
 
 
 async def _validate_responses_request(body: dict, api_key: str | None = None):
+    catalog_snapshot = model_catalog.current_snapshot()
     model = body.get("model")
     if not model:
         raise HTTPException(status_code=400, detail="缺少 model 参数")
@@ -1989,20 +2283,19 @@ async def _validate_responses_request(body: dict, api_key: str | None = None):
         api_key_name = await _api_key_name(api_key)
         if not await config.Config.api_key_allows_model(api_key, model):
             await _raise_responses_route_error(model, api_key, api_key_name, "api_key_not_allowed_for_model")
-        if await config.Config.is_model_group(model):
-            if not await model_metadata.has_explicit_metadata(model):
+        if await _catalog_call(config.Config.is_model_group, model, snapshot=catalog_snapshot):
+            if not await _catalog_call(model_metadata.has_explicit_metadata, model, snapshot=catalog_snapshot):
                 raise HTTPException(status_code=400, detail=f"模型组 '{model}' 未配置元数据，不可使用")
-            if not await ModelClientPool.get_model_group_available_members(model):
+            if not await ModelClientPool.get_model_group_available_members(model, snapshot=catalog_snapshot):
                 raise HTTPException(status_code=429, detail=f"模型组 '{model}' 没有已配置元数据的可用成员")
         else:
             if not ModelClientPool.get_model_routes(model):
                 await _raise_responses_route_error(model, api_key, api_key_name, "model_not_found")
-            if not await model_metadata.has_explicit_metadata(model):
+            if not await _catalog_call(model_metadata.has_explicit_metadata, model, snapshot=catalog_snapshot):
                 raise HTTPException(status_code=400, detail=f"模型 '{model}' 未配置元数据，不可使用")
     openai_messages, kwargs = responses_to_openai_messages(body)
     if body.get("reasoning") is not None:
         kwargs["_thinking_explicit"] = True
-    await _apply_global_request_defaults(model, kwargs)
     if not openai_messages:
         raise HTTPException(status_code=400, detail="input 不能为空")
     await _validate_context_budget(model, body, "responses")
@@ -2032,7 +2325,7 @@ async def dispatch_entry(
     ``account_whitelist`` + ``is_test`` 直接调用。返回一个 dispatch 结果 dict：
 
     - 对话（``operation`` 为 None/"chat"）：``{"kind": "chat", "stream": bool,
-      "generator": async-gen, "model": str, "parent_log_id": int|None,
+      "generator": async-gen, "model": str,
       "request_id": str, "start_time": float}``。调用方负责迭代生成器 + 包
       Streaming/JSON + 统计。
     - 媒体（``operation`` in image/video/tts_generation）：``{"kind": operation,
@@ -2116,18 +2409,18 @@ async def dispatch_entry(
         full_kwargs = _build_protocol_kwargs(body, "openai", "anthropic")
         full_kwargs.update(conv_kwargs)
         _post_process_anthropic_kwargs(full_kwargs, body)
-        await _apply_global_request_defaults(model, full_kwargs)
         full_kwargs["_raw_anthropic_body"] = body
         full_kwargs["_client_protocol"] = "anthropic"
     else:
         model, messages = await _validate_chat_request(body, api_key)
         full_kwargs = _build_protocol_kwargs(body, "openai", "openai")
-        await _apply_global_request_defaults(model, full_kwargs)
 
     stream = _request_stream_enabled(body)
     request_id = _new_request_id()
+    session_context = _extract_client_session_context(headers if headers is not None else {})
+    full_kwargs.update(session_context)
+    # 保留 dispatch 既有 kwargs 契约；orchestrator 会从 RequestContext 再写同值，避免调用方漂移。
     full_kwargs["request_id"] = request_id
-    full_kwargs.update(_extract_client_session_context(headers if headers is not None else {}))
     full_kwargs["request_headers"] = request_headers
     full_kwargs["client_request_path"] = endpoint
     full_kwargs["client_type"] = client_type
@@ -2141,41 +2434,27 @@ async def dispatch_entry(
     for k, v in extra_kwargs.items():
         full_kwargs[k] = v
 
-    # responses 端点历史上会预建父日志，其它协议不建（首个渠道尝试即顶层日志）。
-    parent_log_id = None
-    if proto == "responses" and not is_test:
-        parent_log_id = await _log_request({
-            "request_id": request_id,
-            "created_at": start_time,
-            "api_key": api_key,
-            "api_key_name": api_key_name,
-            "provider_name": "",
-            "account_username": "",
-            "model": model,
-            "actual_model": model,
-            "upstream_returned_model": "",
-            "endpoint": endpoint,
-            "client_type": client_type,
-            "session_id": full_kwargs.get("session_id"),
-            "success": False,
-            "status": "requesting",
-            "stream": stream,
-            "duration_ms": 0,
-            "first_token_ms": None,
-            "request_body": body,
-            "request_headers": request_headers,
-            "response_body": None,
-            "error": "",
-            **_zero_usage(),
-        })
-        if parent_log_id:
-            full_kwargs["parent_log_id"] = parent_log_id
-
-    generator = _chat_with_retry(
-        model, messages, stream,
-        api_key=api_key, api_key_name=api_key_name, chat_method=chat_method,
-        **full_kwargs,
+    context = RequestContext(
+        request_id=request_id,
+        original_body=attempt_builder.build_attempt_body(body),
+        original_model=model,
+        messages=messages,
+        request_protocol=proto,
+        chat_method=chat_method,
+        stream=stream,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        provider_whitelist=set(provider_whitelist),
+        provider_blacklist=set(provider_blacklist),
+        account_whitelist=account_whitelist,
+        client_type=client_type,
+        session_id=session_context.get("session_id") or session_context.get("client_session_id"),
+        request_headers=request_headers,
+        client_request_path=endpoint,
+        is_test=is_test,
+        base_kwargs=full_kwargs,
     )
+    generator = _run_request_orchestrator(context)
     return {
         "kind": "chat",
         "stream": stream,
@@ -2183,7 +2462,7 @@ async def dispatch_entry(
         "model": model,
         "messages": messages,
         "kwargs": full_kwargs,
-        "parent_log_id": parent_log_id,
+        "context": context,
         "request_id": request_id,
         "start_time": start_time,
     }
@@ -2296,29 +2575,13 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 if status == "ok":
                     usage_body = _stream_summary_to_openai_response(model, response_summary) or {}
                     usage_for_stats = _usage(usage_body, body)
-                    await _record_api_key_usage(api_key, usage_for_stats)
-                    if api_key:
-                        update_token_stats(
-                            api_key,
-                            usage_for_stats.get("prompt_tokens", 0),
-                            usage_for_stats.get("completion_tokens", 0),
-                            usage_for_stats.get("cached_tokens", 0),
-                            usage_for_stats.get("cache_creation_tokens", 0),
-                            usage_for_stats.get("total_tokens", 0)
-                        )
-                        routed_model = _last_route_field(last_route_info, "routed_model", model)
-                        await ModelClientPool.record_token_usage(
-                            routed_model,
-                            _last_route_field(last_route_info, "provider"),
-                            _last_route_field(last_route_info, "account"),
-                            usage_for_stats.get("total_tokens", 0)
-                        )
-                        _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
-                                        usage_for_stats.get("prompt_tokens", 0),
-                                        usage_for_stats.get("completion_tokens", 0),
-                                        usage_for_stats.get("cached_tokens", 0),
-                                        usage_for_stats.get("cache_creation_tokens", 0),
-                                        usage_for_stats.get("total_tokens", 0))
+                    await _finalize_request_success_stats(
+                        api_key=api_key,
+                        requested_model=model,
+                        endpoint="/v1/chat/completions",
+                        usage=usage_for_stats,
+                        last_route_info=last_route_info,
+                    )
                 else:
                     if api_key:
                         _add_recent_log(api_key, model, "/v1/chat/completions", status, duration_ms=_duration_ms(start_time), error=error)
@@ -2343,123 +2606,48 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     result.pop("_first_token_ms", None) if isinstance(result, dict) else None
 
     usage_for_stats = _usage(result, body)
-    await _record_api_key_usage(api_key, usage_for_stats)
-    if api_key:
-        update_token_stats(
-            api_key,
-            usage_for_stats.get("prompt_tokens", 0),
-            usage_for_stats.get("completion_tokens", 0),
-            usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0),
-            usage_for_stats.get("total_tokens", 0)
-        )
-        routed_model = _last_route_field(last_route_info, "routed_model", model)
-        await ModelClientPool.record_token_usage(
-            routed_model,
-            _last_route_field(last_route_info, "provider"),
-            _last_route_field(last_route_info, "account"),
-            usage_for_stats.get("total_tokens", 0)
-        )
-        _add_recent_log(api_key, model, "/v1/chat/completions", "ok",
-                        usage_for_stats.get("prompt_tokens", 0),
-                        usage_for_stats.get("completion_tokens", 0),
-                        usage_for_stats.get("cached_tokens", 0),
-                        usage_for_stats.get("cache_creation_tokens", 0),
-                        usage_for_stats.get("total_tokens", 0))
+    await _finalize_request_success_stats(
+        api_key=api_key,
+        requested_model=model,
+        endpoint="/v1/chat/completions",
+        usage=usage_for_stats,
+        last_route_info=last_route_info,
+    )
 
     await _release_api_key_limit(request)
     return JSONResponse(result)
 
 
+# 错误分类的单一事实源在 retry_policy（纯函数，规则参数注入）。这里保留同名薄封装
+# 维持既有调用方/测试签名不变；配置读取（get_non_retryable_parameter_errors）留在此处。
 def _parse_error_detail(detail) -> tuple[str, str, str, str]:
-    if isinstance(detail, dict):
-        data = detail
-    elif isinstance(detail, str):
-        try:
-            data = json.loads(detail)
-        except (json.JSONDecodeError, ValueError):
-            return "", "", "", detail.lower()
-    else:
-        return "", "", "", str(detail).lower()
-
-    error = data.get("error") if isinstance(data, dict) else None
-    if isinstance(error, dict):
-        err_type = str(error.get("type") or "").lower()
-        code = str(error.get("code") or "").lower()
-        param = str(error.get("param") or "").lower()
-        message = str(error.get("message") or data).lower()
-        return err_type, code, param, message
-    return str(data.get("type") or "").lower(), str(data.get("code") or "").lower(), str(data.get("param") or "").lower(), str(data).lower()
+    return retry_policy.parse_error_detail(detail)
 
 
 def _as_lower_str_list(value) -> list[str]:
-    if isinstance(value, (str, int)):
-        value = [value]
-    if not isinstance(value, list):
-        return []
-    return [str(item).strip().lower() for item in value if str(item).strip()]
+    return retry_policy.as_lower_str_list(value)
 
 
 def _as_int_set(value) -> set[int]:
-    if isinstance(value, (str, int)):
-        value = [value]
-    if not isinstance(value, list):
-        return set()
-    codes = set()
-    for item in value:
-        try:
-            codes.add(int(item))
-        except (TypeError, ValueError):
-            continue
-    return codes
+    return retry_policy.as_int_set(value)
 
 
 def _is_protocol_parameter_error(err_type: str, code: str, param: str, message: str) -> bool:
-    haystack = f"{err_type} {code} {param} {message}"
-    parameter_markers = (
-        "invalid_request_error",
-        "invalid_request",
-        "invalid parameter",
-        "invalid_param",
-        "unsupported parameter",
-        "unsupported_param",
-        "unsupported value",
-        "invalid value",
-        "invalid messages",
-        "invalid message",
-        "invalid tools",
-        "invalid tool",
-        "invalid schema",
-        "json schema",
-        "context_too_large",
-        "context_length_exceeded",
-        "context window",
-        "context length",
-        "maximum context",
-        "too many tokens",
-        "max tokens",
-        "token limit",
-        "request too large",
-        "payload too large",
-    )
-    return bool(param) or any(marker in haystack for marker in parameter_markers)
+    return retry_policy.is_protocol_parameter_error(err_type, code, param, message)
 
 
 def _is_non_retryable_upstream_error(error: HTTPException) -> bool:
-    err_type, code, param, message = _parse_error_detail(getattr(error, "detail", ""))
-    if not _is_protocol_parameter_error(err_type, code, param, message):
+    # 先做纯参数类短路；普通 401/403/404/5xx/纯文本 unsupported 不读取配置，
+    # 与旧行为一致，也避免无关错误把 config store IO 带进重试热路径。
+    err_type, code, param, message = retry_policy.parse_error_detail(
+        getattr(error, "detail", "")
+    )
+    if not retry_policy.is_protocol_parameter_error(err_type, code, param, message):
         return False
     rules = config.Config.get_non_retryable_parameter_errors()
-    if error.status_code in _as_int_set(rules.get("status_codes")):
-        return True
-    if err_type and err_type in _as_lower_str_list(rules.get("types")):
-        return True
-    if code and code in _as_lower_str_list(rules.get("codes")):
-        return True
-    if param and param in _as_lower_str_list(rules.get("params")):
-        return True
-    haystack = f"{err_type} {code} {param} {message}"
-    return any(marker in haystack for marker in _as_lower_str_list(rules.get("markers")))
+    return retry_policy.is_non_retryable_upstream_error(
+        getattr(error, "status_code", None), getattr(error, "detail", ""), rules
+    )
 
 
 def _attach_last_route(error: Exception, last_route_info: dict | None = None):
@@ -2484,6 +2672,111 @@ def _retryable_client_status(is_rate_limit: bool, upstream_status: int | None = 
     return 429
 
 
+async def _run_group_fallback_pipeline(
+    model, messages, stream,
+    *, api_key: str | None, api_key_name: str | None, chat_method: str,
+    base_kwargs: dict,
+):
+    """组回退单循环：当前组账号重试耗尽后，按 catalog snapshot 解析一个备选组继续，
+    visited 防环；备选也耗尽则抛 NoAvailableAccountError / 429。
+
+    这是请求编排的**单一事实源**——_chat_with_retry（兼容签名）与 _run_request_orchestrator
+    （RequestContext 入口）都委托本 generator，避免组回退逻辑两处分叉。
+    """
+    initial_snapshot = model_catalog.current_snapshot()
+    initial_group = await _catalog_call(config.Config.resolve_model_group, model, snapshot=initial_snapshot)
+    stable_response_model = None
+    if initial_group:
+        stable_response_model = await _catalog_call(
+            config.Config.get_model_group_response_model, model, snapshot=initial_snapshot
+        ) or model
+
+    current_model = model
+    visited: set[str] = set()
+    last_exc: NoAvailableAccountError | None = None
+    while current_model:
+        selection_snapshot = model_catalog.current_snapshot()
+        group = await _catalog_call(
+            config.Config.resolve_model_group, current_model, snapshot=selection_snapshot
+        )
+        canonical = str((group or {}).get("name") or current_model)
+        if canonical in visited:
+            break
+        visited.add(canonical)
+
+        attempt_kwargs = dict(base_kwargs)
+        if stable_response_model is not None:
+            attempt_kwargs["_stable_response_model"] = stable_response_model
+        attempt_kwargs["_response_model_source"] = model
+        attempt_kwargs["_group_request_identity"] = bool(initial_group)
+        generator = _chat_with_retry_for_model(
+            current_model, messages, stream,
+            api_key=api_key, api_key_name=api_key_name, chat_method=chat_method,
+            **attempt_kwargs,
+        )
+        try:
+            async for chunk in generator:
+                yield chunk
+            return
+        except NoAvailableAccountError as exc:
+            last_exc = exc
+            logger.warning(
+                f"[模型组不可用] group='{canonical}', generation={selection_snapshot.generation}, "
+                f"status={exc.status_code}, detail={exc.detail}"
+            )
+        finally:
+            try:
+                await generator.aclose()
+            except Exception:
+                pass
+
+        # Resolve exactly one next hop after this group is exhausted. A concurrent
+        # catalog update may therefore change the next hop, but never this selection.
+        fresh_snapshot = model_catalog.current_snapshot()
+        fresh_group = await _catalog_call(
+            config.Config.resolve_model_group, canonical, snapshot=fresh_snapshot
+        )
+        backup = str((fresh_group or {}).get("backup_group") or "").strip()
+        if not backup:
+            break
+        backup_group = await _catalog_call(
+            config.Config.resolve_model_group, backup, snapshot=fresh_snapshot
+        )
+        backup_canonical = str((backup_group or {}).get("name") or backup)
+        if not backup_group or backup_canonical in visited:
+            break
+        logger.info(f"[备份组回退] 主组 '{canonical}' 全部不可用，切换到备份组 '{backup}'")
+        current_model = backup
+
+    if last_exc is not None:
+        raise last_exc
+    raise HTTPException(status_code=429, detail={"message": "所有模型组（含备份组）均不可用"})
+
+
+async def _run_request_orchestrator(context: RequestContext):
+    """统一请求编排入口（run_request_pipeline）。
+
+    RequestContext 持请求级固定状态；模型组/备选组解析每次取最新 catalog snapshot。
+    组回退单循环在 _run_group_fallback_pipeline，账号重试在 _chat_with_retry_for_model，
+    AttemptContext 在每次 attempt 内承载候选身份/body/预占/lifecycle——三者合成真正单 pipeline，
+    不再有"外层组回退 + 内层账号重试"两层裸堆叠。
+    base_kwargs 已由 dispatch_entry 组装，这里做一次深拷贝隔离后整组透传。
+    """
+    kwargs = attempt_builder.build_attempt_body(context.base_kwargs)
+    async for chunk in _run_group_fallback_pipeline(
+        context.original_model,
+        context.messages,
+        context.stream,
+        api_key=context.api_key,
+        api_key_name=context.api_key_name,
+        chat_method=context.chat_method,
+        base_kwargs=kwargs,
+    ):
+        if isinstance(chunk, dict) and "_last_route_info" in chunk:
+            context.last_route_info = chunk.get("_last_route_info") or context.last_route_info
+        yield chunk
+
+
 async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
     """带 429 自动切换账号的 chat 请求
 
@@ -2496,9 +2789,24 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     provider_blacklist = kwargs.pop("provider_blacklist", None) or set()
     account_whitelist = kwargs.pop("account_whitelist", None)
     is_test = bool(kwargs.pop("is_test", False))
+    stable_response_model = kwargs.pop("_stable_response_model", None)
+    response_model_source = kwargs.pop("_response_model_source", None)
+    group_request_identity = kwargs.pop("_group_request_identity", None)
+    initial_catalog_snapshot = model_catalog.current_snapshot()
+    initial_is_group = await _catalog_call(
+        config.Config.is_model_group, model, snapshot=initial_catalog_snapshot
+    )
+    if group_request_identity is None:
+        group_request_identity = initial_is_group
+    if stable_response_model is None and initial_is_group:
+        stable_response_model = await _catalog_call(
+            config.Config.get_model_group_response_model, model, snapshot=initial_catalog_snapshot
+        ) or model
     model_providers = ModelClientPool.get_model_providers(model)
-    if not model_providers and await config.Config.is_model_group(model):
-        for group_model in await config.Config.get_model_group_models(model):
+    if not model_providers and initial_is_group:
+        for group_model in await _catalog_call(
+            config.Config.get_model_group_models, model, snapshot=initial_catalog_snapshot
+        ):
             model_providers = ModelClientPool.get_model_providers(group_model)
             if model_providers:
                 break
@@ -2508,8 +2816,6 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     tried_accounts = []
     last_error = None
     request_id = kwargs.get("request_id")
-    first_attempt_log_id = None
-    first_attempt_log_task = None
     last_route_info = {}
     request_headers = kwargs.pop("request_headers", None)
     client_request_path = kwargs.pop("client_request_path", None)
@@ -2517,40 +2823,65 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     session_id = kwargs.pop("session_id", None) or kwargs.pop("client_session_id", None)
     client_request_body = kwargs.pop("client_request_body", None)
     request_protocol = kwargs.pop("request_protocol", None)
-    parent_log_id = kwargs.pop("parent_log_id", None)
-    first_attempt_log_id = parent_log_id
 
     client = None
     account_client = None
+    candidate_reservation = None
+    downstream_started = False
     for retry_count in range(total_attempts):
+        catalog_snapshot = model_catalog.current_snapshot()
         provider_name = None
         username = None
         route_info = {}
-        if first_attempt_log_id is None and first_attempt_log_task is not None:
-            try:
-                first_attempt_log_id = await first_attempt_log_task
-            except Exception as e:
-                logger.warning(f"等待首个请求日志写入失败: {e}")
-            first_attempt_log_task = None
-        attempt_parent_log_id = first_attempt_log_id
+        attempt_start = time.time()
+        attempt_logged = False
+        attempt_stream_summary = None
         try:
-            client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
-                model, tried_accounts, messages, route, api_key, session_id=session_id, request_protocol=request_protocol,
-                provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
-                account_whitelist=account_whitelist, is_test=is_test,
+            (client, provider_name, account_client), routing_timing = await _acquire_client_with_routing_timing(
+                model=model,
+                tried_accounts=tried_accounts,
+                messages=messages,
+                route=route,
+                api_key=api_key,
+                session_id=session_id,
+                request_protocol=request_protocol,
+                provider_whitelist=provider_whitelist,
+                provider_blacklist=provider_blacklist,
+                account_whitelist=account_whitelist,
+                is_test=is_test,
+                catalog_snapshot=catalog_snapshot,
             )
             username = getattr(client, 'username', None)
+            candidate_reservation = CandidateReservation(
+                provider_name=provider_name,
+                account_client=account_client,
+                provider=client,
+            )
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
+            route_info.update(routing_timing)
             route_info.setdefault("provider", provider_name)
             route_info.setdefault("account", username)
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
+            route_info.setdefault("catalog_generation", catalog_snapshot.generation)
             route_info["client_type"] = client_type
             route_info["session_id"] = session_id
             route_info["retry"] = retry_count
-            attempt_start = time.time()
+            route_info["attempt_no"] = retry_count + 1
+            route_info["attempt_key"] = uuid.uuid4().hex
+            # AttemptContext 真正驱动每次 attempt：载入 (provider,account,model) 身份、
+            # 预占句柄、模型身份、route_info 与 lifecycle。后续 try 块读写它而非散装局部变量。
+            attempt = AttemptContext(
+                attempt_no=retry_count + 1,
+                candidate_key=CandidateKey(
+                    provider=provider_name or "",
+                    account=username or "",
+                    model=route_info.get("routed_model") or model,
+                ),
+                reservation=candidate_reservation,
+                route_info=route_info,
+            )
             ttft_recorded = False
-            attempt_logged = False
             upstream_headers = {}
             attempt_response_body = None
             attempt_usage_body = None
@@ -2577,7 +2908,53 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             def router_response_body_callback(payload):
                 _append_limited_router_response(route_info, payload)
 
-            attempt_kwargs = dict(kwargs)
+            # 选中具体 (渠道,账号,模型) 后才决定四种模型身份和模型默认参数。
+            # 每次从请求级 kwargs 深拷贝重建，避免失败 attempt 的 raw body/thinking/max_tokens
+            # 改写污染下一次重试。
+            resolved_upstream_id = ModelClientPool.resolve_upstream_id(
+                provider_name, route_info.get("routed_model") or model
+            )
+            # response_model 也按本次候选选择使用的 catalog snapshot 决定；下一次
+            # attempt 会重新取 snapshot，因此重试期间的模型组配置修改可以生效。
+            attempt_response_model = stable_response_model
+            attempt_group_identity = bool(group_request_identity)
+            if response_model_source:
+                current_group = await _catalog_call(
+                    config.Config.resolve_model_group,
+                    response_model_source,
+                    snapshot=catalog_snapshot,
+                )
+                attempt_group_identity = bool(current_group)
+                if current_group:
+                    attempt_response_model = await _catalog_call(
+                        config.Config.get_model_group_response_model,
+                        response_model_source,
+                        snapshot=catalog_snapshot,
+                    ) or response_model_source
+                else:
+                    attempt_response_model = None
+            model_identity = attempt_builder.resolve_model_identity(
+                requested_model=model,
+                route_info=route_info,
+                resolved_upstream_id=resolved_upstream_id,
+                stable_response_model=attempt_response_model,
+            )
+            attempt.public_model_id = model_identity.routed_model
+            attempt.upstream_model_id = model_identity.upstream_model
+            attempt.response_model = model_identity.response_model
+            public_model_id = attempt.public_model_id
+            upstream_model_id = attempt.upstream_model_id
+            client_response_model = attempt.response_model
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
+            route_info["response_model"] = client_response_model
+
+            attempt_kwargs = attempt_builder.build_attempt_body(kwargs)
+            attempt.request_body = attempt_kwargs
+            attempt.upstream_started = True
+            await _apply_global_request_defaults(
+                public_model_id, attempt_kwargs, snapshot=catalog_snapshot
+            )
             effective_max_tokens = _effective_route_max_tokens(route_info, attempt_kwargs.get("max_tokens"))
             if effective_max_tokens > 0:
                 attempt_kwargs["max_tokens"] = effective_max_tokens
@@ -2620,27 +2997,12 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
             attempt_kwargs["client_type"] = client_type
-            # 渠道模型级客户端模拟：优先级高于渠道 client_preset（服务端配置无条件覆盖）。
-            _per_model_preset = route_info.get("client_preset")
             if route_info.get("endpoint_config"):
                 attempt_kwargs["_endpoint_config"] = route_info.get("endpoint_config")
             logger.info(f"[重试调度._chat_with_retry] >>调用渠道 model={model}, provider={provider_name}, account={username}, attempt={retry_count + 1}/{total_attempts}, chat_method={chat_method}")
             chat_callable = getattr(client, chat_method)
-            public_model_id = route_info.get("routed_model") or model
-            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
-            route_info["public_model_id"] = public_model_id
-            route_info["upstream_model_id"] = upstream_model_id
-            # 客户端可见的返回模型名：自定义模型可配置 response_model 覆盖，留空则用自定义模型名（请求名）。
-            # 仅影响回给客户端的 model 字段，不改变 provider 侧逻辑 / 计费 / 上游解析所用的 public_model_id。
-            # 自定义模型才改写嵌套 model（Anthropic message.model / Responses response.model / 直通 body.model），
-            # 直连模型保持同协议原始直通不变。
-            is_group_request = await config.Config.is_model_group(model)
-            client_response_model = public_model_id
-            if is_group_request:
-                client_response_model = await config.Config.get_model_group_response_model(model) or model
-            route_info["response_model"] = client_response_model
+            is_group_request = attempt_group_identity
             pending_log = _build_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -2658,13 +3020,17 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 client_request_path=client_request_path,
                 client_request_body=client_request_body,
             )
-            route_info["log_id_task"] = _schedule_log_request(pending_log)
-            if first_attempt_log_id is None and first_attempt_log_task is None:
-                first_attempt_log_task = route_info["log_id_task"]
+            request_log_writer.enqueue_started(
+                request_id=request_id,
+                attempt_key=pending_log["attempt_key"],
+                attempt_no=pending_log["attempt_no"],
+                payload=pending_log,
+            )
             attempt_kwargs["public_model_id"] = public_model_id
             accumulated_usage = {}
             stream_had_content = False
             nonstream_had_content = False
+            downstream_started = False
             async for chunk in chat_callable(upstream_model_id, messages, stream=stream, **attempt_kwargs):
                 raw_chunk = chunk
                 if stream:
@@ -2694,6 +3060,11 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     ttft_recorded = True
                 if attempt_client_response_body is not None and isinstance(chunk, str):
                     _append_stream_log_body(attempt_client_response_body, chunk)
+                if stream and not (isinstance(chunk, dict) and "_last_route_info" in chunk):
+                    downstream_started = True
+                    attempt.downstream_started = True
+                    if attempt.first_byte_at is None:
+                        attempt.first_byte_at = time.time()
                 yield chunk
             if stream and accumulated_usage:
                 _validate_stream_completion(accumulated_usage, stream_had_content)
@@ -2715,7 +3086,6 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             attempt_logged = True
             finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
             await _finalize_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -2736,314 +3106,112 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     {"messages": messages, "tools": attempt_kwargs.get("tools")},
                 ) if finalize_usage_body else None,
             )
+            if candidate_reservation is not None:
+                await candidate_reservation.commit()
+                attempt.reservation = candidate_reservation
+            attempt.finalized = True
             yield {"_last_route_info": last_route_info}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
             return
         except NoAvailableAccountError:
-            # acquisition 阶段失败：无可用账号，继续重试
-            if retry_count < total_attempts - 1:
-                continue
+            # 选择/预占阶段已经确认没有可用 (渠道,账号,模型)。不重复做相同 acquire；
+            # 立即交给外层模型组编排切备选组，备选也耗尽后统一返回 429。
             raise
-        except IncompleteStreamError as e:
+        except Exception as e:
             last_error = e
-            error_text = str(e)
-            if provider_name:
-                route_info.setdefault("provider", provider_name)
-                route_info.setdefault("account", username)
-                route_info.setdefault("requested_model", model)
-                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
-                route_info.setdefault("retry", retry_count)
-                if not is_test:  # 测试失败不改健康度
-                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
-                route_info["status"] = "error"
-                route_info["error"] = error_text
-                route_info["error_code"] = e.code
-                if route_info:
-                    last_route_info = dict(route_info)
-                attempt_logged = True
-                await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
-                    route_info=route_info,
-                    model=model,
-                    messages=messages,
-                    stream=stream,
-                    api_key=api_key,
-                    api_key_name=api_key_name,
-                    request_headers=request_headers,
-                    client_request_path=client_request_path,
-                    client_request_body=client_request_body,
-                    attempt_start=attempt_start,
-                    success=False,
-                    status="error",
-                    response_body={"error": error_text},
-                    error=error_text,
-                )
-                if client is not None and not is_test:  # 测试失败不冻结/冷却
-                    tried_accounts.append((provider_name, username))
-                    pool = ModelClientPool.get_provider_pool(provider_name)
-                    if pool:
-                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
-            setattr(e, "_last_route_info", last_route_info)
-            yield {"_last_route_info": last_route_info}
-            continue
-        except EmptyNonStreamResponseError as e:
-            last_error = e
-            error_text = str(e)
-            if provider_name:
-                route_info.setdefault("provider", provider_name)
-                route_info.setdefault("account", username)
-                route_info.setdefault("requested_model", model)
-                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
-                route_info.setdefault("retry", retry_count)
-                if not is_test:  # 测试失败不改健康度
-                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
-                route_info["status"] = "empty_non_stream"
-                route_info["error"] = error_text
-                route_info["error_code"] = e.code
-                if route_info:
-                    last_route_info = dict(route_info)
-                attempt_logged = True
-                await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
-                    route_info=route_info,
-                    model=model,
-                    messages=messages,
-                    stream=stream,
-                    api_key=api_key,
-                    api_key_name=api_key_name,
-                    request_headers=request_headers,
-                    client_request_path=client_request_path,
-                    client_request_body=client_request_body,
-                    attempt_start=attempt_start,
-                    success=False,
-                    status="error",
-                    response_body={"error": error_text},
-                    error=error_text,
-                )
-                if client is not None and not is_test:  # 测试失败不冻结、不打冷却
-                    tried_accounts.append((provider_name, username))
-                    pool = ModelClientPool.get_provider_pool(provider_name)
-                    if pool:
-                        pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
-            continue
-        except HTTPException as e:
-            last_error = e
-            if provider_name:
-                route_info.setdefault("provider", provider_name)
-                route_info.setdefault("account", username)
-                route_info.setdefault("requested_model", model)
-                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
-                route_info.setdefault("retry", retry_count)
-                if not is_test:  # 测试失败不改健康度
-                    ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
-                    ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
-                route_info["status"] = "error"
-                route_info["error"] = str(e.detail)
-                route_info["upstream_status"] = str(e.status_code)
-                if route_info:
-                    last_route_info = dict(route_info)
-                attempt_logged = True
-                await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
-                    route_info=route_info,
-                    model=model,
-                    messages=messages,
-                    stream=stream,
-                    api_key=api_key,
-                    api_key_name=api_key_name,
-                    request_headers=request_headers,
-                    client_request_path=client_request_path,
-                    client_request_body=client_request_body,
-                    attempt_start=attempt_start,
-                    success=False,
-                    status="error",
-                    response_body={"error": e.detail},
-                    error=str(e.detail),
-                )
-            else:
-                last_route_info = {
-                    "provider": None,
-                    "account": None,
-                    "requested_model": model,
-                    "routed_model": model,
-                    "retry": retry_count,
-                    "status": "error",
-                    "error": str(e.detail),
-                            "upstream_status": str(e.status_code),
-                }
-            rate_codes = await config.Config.get_rate_limit_status_codes(provider_name) if provider_name else []
-            is_rate_limit = e.status_code == 429 or e.status_code in rate_codes
-            if _is_non_retryable_upstream_error(e) and not is_rate_limit:
-                yield {"_last_route_info": last_route_info}
-                logger.info(f"[重试调度._chat_with_retry] 上游返回不可重试请求错误，直接返回客户端，不冻结账号: provider={provider_name}, account={username}, status={e.status_code}, error={e.detail}")
-                raise _attach_last_route(e, last_route_info)
-            if e.status_code == 403 and config.Config.system_debug_enabled():
+            decision, last_route_info = await _handle_attempt_failure(
+                error=e, route_info=route_info, provider_name=provider_name, username=username,
+                model=model, retry_count=retry_count, total_attempts=total_attempts,
+                request_id=request_id, messages=messages, stream=stream,
+                downstream_started=downstream_started, api_key=api_key, api_key_name=api_key_name,
+                request_headers=request_headers, client_request_path=client_request_path,
+                client_request_body=client_request_body, attempt_start=attempt_start,
+                attempt_stream_summary=attempt_stream_summary, client=client,
+                session_id=session_id, is_test=is_test, tried_accounts=tried_accounts,
+            )
+            attempt_logged = True
+            if isinstance(e, IncompleteStreamError):
+                setattr(e, "_last_route_info", last_route_info)
+            if isinstance(e, HTTPException) and e.status_code == 403 and config.Config.system_debug_enabled():
                 logger.warning(
                     f"[重试调度._chat_with_retry] 上游 403: provider={provider_name}, account={username}, "
                     f"requested_model={model}, routed_model={route_info.get('routed_model')}, "
                     f"upstream_model={route_info.get('upstream_model_id')}, detail={e.detail}, "
                     f"headers={route_info.get('response_headers')}, body={route_info.get('router_response_body')}"
                 )
-            if client is not None and not is_test:  # 测试失败不冻结、不打冷却
-                tried_accounts.append((provider_name, username))
-                pool = ModelClientPool.get_provider_pool(provider_name)
-                if pool:
-                    kind = pool.handle_response_error(username, e.status_code, str(e.detail))
-                    if kind:
-                        logger.info(f"[重试调度._chat_with_retry] 账号 {username} 遇到 {e.status_code} ({kind})，切换账号重试 (attempt={retry_count + 1}/{total_attempts})")
-            # 可恢复上游错误（限频/服务异常）触发重试；retry 耗尽后由循环外统一包装
-            continue
-        except Exception as e:
-            last_error = e
-            if provider_name:
-                route_info.setdefault("provider", provider_name)
-                route_info.setdefault("account", username)
-                route_info.setdefault("requested_model", model)
-                route_info.setdefault("routed_model", route_info.get("routed_model") or model)
-                route_info.setdefault("retry", retry_count)
-                error_text = str(e)
-                if not is_test:  # 测试失败不改健康度
-                    ModelClientPool.record_channel_failure(provider_name, username, error_text)
-                    ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
-                route_info["status"] = "error"
-                route_info["error"] = error_text
-                if route_info:
-                    last_route_info = dict(route_info)
-                attempt_logged = True
-                await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
-                    route_info=route_info,
-                    model=model,
-                    messages=messages,
-                    stream=stream,
-                    api_key=api_key,
-                    api_key_name=api_key_name,
-                    request_headers=request_headers,
-                    client_request_path=client_request_path,
-                    client_request_body=client_request_body,
-                    attempt_start=attempt_start,
-                    success=False,
-                    status="error",
-                    response_body={"error": error_text},
-                    error=error_text,
-                )
-                if client is not None:
-                    tried_accounts.append((provider_name, username))
-                    if not is_test:  # 测试失败不冻结、不打冷却
-                        pool = ModelClientPool.get_provider_pool(provider_name)
-                        if pool:
-                            pool.mark_account_exception(username, reason=error_text, error_code=getattr(e, "code", None), model_id=route_info.get("routed_model") or model)
-                logger.warning(f"[重试调度._chat_with_retry] 账号 {username} 遇到异常，切换账号重试 (attempt={retry_count + 1}/{total_attempts}): {error_text}")
-                logger.warning(f"[重试调度._chat_with_retry] 异常堆栈:\n{traceback.format_exc()}")
-            continue
-        finally:
-            if account_client is not None:
-                if not attempt_logged and provider_name:
-                    route_info.setdefault("provider", provider_name)
-                    route_info.setdefault("account", username)
-                    route_info.setdefault("requested_model", model)
-                    route_info.setdefault("routed_model", route_info.get("routed_model") or model)
-                    route_info.setdefault("retry", retry_count)
-                    route_info["status"] = "cancelled"
-                    route_info["error"] = "request cancelled before upstream completed"
-                    if route_info:
-                        last_route_info = dict(route_info)
-                    cancel_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None
-                    await _finalize_channel_attempt_log(
-                        parent_log_id=attempt_parent_log_id,
-                        request_id=request_id,
-                        route_info=route_info,
-                        model=model,
-                        messages=messages,
-                        stream=stream,
-                        api_key=api_key,
-                        api_key_name=api_key_name,
-                        request_headers=request_headers,
-                        client_request_path=client_request_path,
-                        client_request_body=client_request_body,
-                        attempt_start=attempt_start,
-                        success=False,
-                        status="cancelled",
-                        response_body=cancel_usage_body or {"error": route_info["error"]},
-                        error=route_info["error"],
-                        usage=_usage(cancel_usage_body, {"messages": messages}, estimate=False) if cancel_usage_body else None,
+            if decision.action == retry_policy.FailureAction.STREAM_ERROR_AND_STOP:
+                raise _stream_error_from_exception(e, last_route_info)
+            if decision.action == retry_policy.FailureAction.RETURN_CLIENT_ERROR:
+                yield {"_last_route_info": last_route_info}
+                raise _attach_last_route(e, last_route_info)
+            if decision.action == retry_policy.FailureAction.RETRY:
+                if isinstance(e, IncompleteStreamError):
+                    yield {"_last_route_info": last_route_info}
+                elif not isinstance(e, (HTTPException, EmptyNonStreamResponseError)):
+                    logger.warning(
+                        f"[重试调度._chat_with_retry] 账号 {username} 请求异常，切换候选重试 "
+                        f"(attempt={retry_count + 1}/{total_attempts}): {e}"
                     )
-                await account_client.release()
+                continue
+            break
+        except asyncio.CancelledError as e:
+            if provider_name and not attempt_logged:
+                last_route_info = await _finalize_failed_attempt(
+                    error=e, route_info=route_info, provider_name=provider_name, username=username,
+                    model=model, retry_count=retry_count, request_id=request_id, messages=messages,
+                    stream=stream, api_key=api_key, api_key_name=api_key_name,
+                    request_headers=request_headers, client_request_path=client_request_path,
+                    client_request_body=client_request_body, attempt_start=attempt_start,
+                    attempt_stream_summary=attempt_stream_summary, status="cancelled",
+                )
+                attempt_logged = True
+            raise
+        finally:
+            if candidate_reservation is not None:
+                if not candidate_reservation.committed:
+                    await candidate_reservation.rollback()
+                else:
+                    await candidate_reservation.release()
+                candidate_reservation = None
                 account_client = None
                 client = None
 
     yield {"_last_route_info": last_route_info}
-    # 重试耗尽：上游错误保留为限流包装；无可用账号返回服务不可用
+    # 所有不可重试客户端错误已在 attempt 内原样抛出；走到这里的都是资源/上游暂时失败，
+    # 对客户端统一 429，但用 kind 保留内部分类（真实 upstream_status 仍在 attempt 日志）。
     if last_error is not None:
         if isinstance(last_error, (EmptyNonStreamResponseError, IncompleteStreamError)):
-            detail = _retryable_client_error_detail(last_error.code, max_retries)
-            raise HTTPException(status_code=429, detail=detail)
-        if isinstance(last_error, HTTPException):
-            if _is_non_retryable_upstream_error(last_error):
-                raise _attach_last_route(last_error, last_route_info)
+            kind = getattr(last_error, "code", None) or "incomplete_response"
+            upstream_status = None
+        elif isinstance(last_error, HTTPException):
             last_provider = _last_route_field(last_route_info, "provider")
             rate_codes = set(await config.Config.get_rate_limit_status_codes(last_provider)) | {429}
-            is_rate_limit = last_error.status_code in rate_codes
-            kind = "rate_limit" if is_rate_limit else "upstream_exception"
-            detail = _retryable_client_error_detail(kind, max_retries, last_error.status_code)
-            raise HTTPException(status_code=429, detail=detail)
-        detail = _retryable_client_error_detail("retry_exhausted", max_retries)
-        raise HTTPException(status_code=429, detail=detail)
-    raise HTTPException(status_code=429, detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"})
+            kind = "rate_limit" if last_error.status_code in rate_codes else "upstream_exception"
+            upstream_status = last_error.status_code
+        else:
+            kind = "retry_exhausted"
+            upstream_status = None
+        raise HTTPException(
+            status_code=429,
+            detail=_retryable_client_error_detail(kind, max_retries, upstream_status),
+        )
+    raise HTTPException(
+        status_code=429,
+        detail={"message": "所有账号均不可用", "retries": max_retries, "kind": "no_available_account"},
+    )
 
 
 async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
-    """主→备用组级联调度：当主模型组触达 NoAvailableAccountError（组内所有渠道账号都不可用）时，
-    自动切换到该模型组配置的 ``backup_group`` 继续处理。备份链可级联（备份组也可以再配备份组）。
+    """Run one exhausted group at a time, resolving each backup from a fresh snapshot.
 
-    单组内的账号级 429 重试由 ``_chat_with_retry_for_model`` 负责；本函数仅做组级别的回退编排，
-    对调用方保持与原 ``_chat_with_retry`` 完全相同的 async-generator 接口。
+    兼容委托：组回退事实源在 _run_group_fallback_pipeline，本函数仅为保留旧调用方/测试签名。
     """
-    primary_gen = _chat_with_retry_for_model(model, messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method=chat_method, **kwargs)
-    fallback_from = model
-    last_exc: NoAvailableAccountError | None = None
-    try:
-        async for chunk in primary_gen:
-            yield chunk
-        return
-    except NoAvailableAccountError as exc:
-        last_exc = exc
-    finally:
-        try:
-            await primary_gen.aclose()
-        except Exception:
-            pass
-
-    # 主组组级耗尽：尝试备份链
-    chain = await config.Config.list_model_group_backup_chain(model)
-    backups = chain[1:] if chain else []  # chain[0] 即主组本身
-    for backup_model in backups:
-        logger.info(f"[备份组回退] 主组 '{fallback_from}' 全部不可用，切换到备份组 '{backup_model}'")
-        backup_gen = _chat_with_retry_for_model(backup_model, messages, stream, api_key=api_key, api_key_name=api_key_name, chat_method=chat_method, **kwargs)
-        try:
-            async for chunk in backup_gen:
-                yield chunk
-            return  # 备份组成功完成
-        except NoAvailableAccountError as exc:
-            last_exc = exc
-            fallback_from = backup_model
-            continue  # 当前备份组也耗尽，尝试下一个
-        finally:
-            try:
-                await backup_gen.aclose()
-            except Exception:
-                pass
-
-    # 链全部耗尽，抛最后一次的不可用错误（上层会按 NoAvailableAccountError 处理）
-    if last_exc is not None:
-        raise last_exc
-    raise HTTPException(status_code=429, detail={"message": "所有模型组（含备份组）均不可用"})
+    async for chunk in _run_group_fallback_pipeline(
+        model, messages, stream,
+        api_key=api_key, api_key_name=api_key_name, chat_method=chat_method,
+        base_kwargs=kwargs,
+    ):
+        yield chunk
 
 
 @app.post("/v1/responses")
@@ -3097,19 +3265,10 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     model = dispatch["model"]
     stream = dispatch["stream"]
     start_time = dispatch["start_time"]
-    parent_log_id = dispatch["parent_log_id"]
     responses_stream = dispatch["generator"]
     try:
         await _acquire_api_key_limit(request, api_key)
-    except HTTPException as e:
-        # 父日志已建：标记限流失败，避免遗留 "requesting" 孤儿记录
-        if parent_log_id:
-            await _update_request_log(parent_log_id, {
-                "success": False,
-                "status": "error",
-                "error": str(e.detail),
-                "duration_ms": _duration_ms(start_time),
-            })
+    except HTTPException:
         raise
 
     if stream:
@@ -3117,23 +3276,9 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         try:
             first_chunk = await _prime_stream_before_response(responses_stream)
         except NoAvailableAccountError:
-            if parent_log_id:
-                await _update_request_log(parent_log_id, {
-                    "success": False,
-                    "status": "no_account",
-                    "error": "NoAvailableAccountError",
-                    "duration_ms": _duration_ms(start_time),
-                })
             await _release_api_key_limit(request)
             raise
-        except Exception as e:
-            if parent_log_id:
-                await _update_request_log(parent_log_id, {
-                    "success": False,
-                    "status": "error",
-                    "error": str(e),
-                    "duration_ms": _duration_ms(start_time),
-                })
+        except Exception:
             await _release_api_key_limit(request)
             raise
         primed_stream = _prepend_stream_chunk(first_chunk, responses_stream)
@@ -3177,54 +3322,15 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
                     usage_holder = response_log_body
                 usage_for_stats = _usage(usage_holder, body)
                 if status == "ok":
-                    await _record_api_key_usage(api_key, usage_for_stats)
-                    if api_key:
-                        update_token_stats(
-                            api_key,
-                            usage_for_stats.get("prompt_tokens", 0),
-                            usage_for_stats.get("completion_tokens", 0),
-                            usage_for_stats.get("cached_tokens", 0),
-                            usage_for_stats.get("cache_creation_tokens", 0),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
-                        routed_model = _last_route_field(last_route_info, "routed_model", model)
-                        await ModelClientPool.record_token_usage(
-                            routed_model,
-                            _last_route_field(last_route_info, "provider"),
-                            _last_route_field(last_route_info, "account"),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
-                        _add_recent_log(
-                            api_key,
-                            model,
-                            "/v1/responses",
-                            "ok",
-                            usage_for_stats.get("prompt_tokens", 0),
-                            usage_for_stats.get("completion_tokens", 0),
-                            usage_for_stats.get("cached_tokens", 0),
-                            usage_for_stats.get("cache_creation_tokens", 0),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
+                    await _finalize_request_success_stats(
+                        api_key=api_key,
+                        requested_model=model,
+                        endpoint="/v1/responses",
+                        usage=usage_for_stats,
+                        last_route_info=last_route_info,
+                    )
                 elif api_key:
                     _add_recent_log(api_key, model, "/v1/responses", status, duration_ms=_duration_ms(start_time), error=error)
-                if parent_log_id:
-                    await _update_request_log(parent_log_id, {
-                        "success": status == "ok",
-                        "status": "ok" if status == "ok" else status,
-                        "actual_model": _last_route_field(last_route_info, "routed_model", model),
-                        "upstream_returned_model": _last_route_field(last_route_info, "upstream_returned_model", ""),
-                        "duration_ms": _duration_ms(start_time),
-                        "first_token_ms": _last_route_field(last_route_info, "ttft_ms"),
-                        "response_body": {"stream": True, "response_id": captured_response_id},
-                        "response_headers": _last_route_field(last_route_info, "response_headers"),
-                        "upstream_status": _last_route_field(last_route_info, "upstream_status"),
-                        "router_request_body": _last_route_field(last_route_info, "router_request_body"),
-                        "router_request_headers": _last_route_field(last_route_info, "router_request_headers"),
-                        "router_request_path": _last_route_field(last_route_info, "router_request_path"),
-                        "router_response_body": _last_route_field(last_route_info, "router_response_body"),
-                        "error": error,
-                        **usage_for_stats,
-                    })
                 await _release_api_key_limit(request)
 
         return StreamingResponse(responses_stream_with_logging(), media_type="text/event-stream", headers=response_headers)
@@ -3232,23 +3338,9 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
     try:
         result = await _collect_non_stream_result(responses_stream)
     except NoAvailableAccountError:
-        if parent_log_id:
-            await _update_request_log(parent_log_id, {
-                "success": False,
-                "status": "no_account",
-                "error": "NoAvailableAccountError",
-                "duration_ms": _duration_ms(start_time),
-            })
         await _release_api_key_limit(request)
         raise
-    except Exception as e:
-        if parent_log_id:
-            await _update_request_log(parent_log_id, {
-                "success": False,
-                "status": "error",
-                "error": str(e),
-                "duration_ms": _duration_ms(start_time),
-            })
+    except Exception:
         await _release_api_key_limit(request)
         raise
 
@@ -3263,50 +3355,13 @@ async def responses_api(request: Request, authorization: Optional[str] = Header(
         usage_holder = responses_result
 
     usage_for_stats = _usage(usage_holder, body)
-    await _record_api_key_usage(api_key, usage_for_stats)
-    if api_key:
-        update_token_stats(
-            api_key,
-            usage_for_stats.get("prompt_tokens", 0),
-            usage_for_stats.get("completion_tokens", 0),
-            usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0),
-        )
-        routed_model = _last_route_field(last_route_info, "routed_model", model)
-        await ModelClientPool.record_token_usage(
-            routed_model,
-            _last_route_field(last_route_info, "provider"),
-            _last_route_field(last_route_info, "account"),
-            usage_for_stats.get("total_tokens", 0),
-        )
-        _add_recent_log(
-            api_key,
-            model,
-            "/v1/responses",
-            "ok",
-            usage_for_stats.get("prompt_tokens", 0),
-            usage_for_stats.get("completion_tokens", 0),
-            usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0),
-            usage_for_stats.get("total_tokens", 0),
-        )
-    if parent_log_id:
-        await _update_request_log(parent_log_id, {
-            "success": True,
-            "status": "ok",
-            "actual_model": _last_route_field(last_route_info, "routed_model", model),
-            "upstream_returned_model": _last_route_field(last_route_info, "upstream_returned_model", ""),
-            "duration_ms": _duration_ms(start_time),
-            "first_token_ms": _last_route_field(last_route_info, "ttft_ms"),
-            "response_body": usage_holder,
-            "response_headers": _last_route_field(last_route_info, "response_headers"),
-            "upstream_status": _last_route_field(last_route_info, "upstream_status"),
-            "router_request_body": _last_route_field(last_route_info, "router_request_body"),
-            "router_request_headers": _last_route_field(last_route_info, "router_request_headers"),
-            "router_request_path": _last_route_field(last_route_info, "router_request_path"),
-            "router_response_body": _last_route_field(last_route_info, "router_response_body"),
-            **usage_for_stats,
-        })
+    await _finalize_request_success_stats(
+        api_key=api_key,
+        requested_model=model,
+        endpoint="/v1/responses",
+        usage=usage_for_stats,
+        last_route_info=last_route_info,
+    )
 
     await _release_api_key_limit(request)
     return JSONResponse(responses_result)
@@ -3447,34 +3502,13 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     usage_holder = anthropic_log_body
                 usage_for_stats = _usage(usage_holder, body)
                 if status == "ok":
-                    await _record_api_key_usage(api_key, usage_for_stats)
-                    if api_key:
-                        update_token_stats(
-                            api_key,
-                            usage_for_stats.get("prompt_tokens", 0),
-                            usage_for_stats.get("completion_tokens", 0),
-                            usage_for_stats.get("cached_tokens", 0),
-                            usage_for_stats.get("cache_creation_tokens", 0),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
-                        routed_model = _last_route_field(last_route_info, "routed_model", model)
-                        await ModelClientPool.record_token_usage(
-                            routed_model,
-                            _last_route_field(last_route_info, "provider"),
-                            _last_route_field(last_route_info, "account"),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
-                        _add_recent_log(
-                            api_key,
-                            model,
-                            "/v1/messages",
-                            "ok",
-                            usage_for_stats.get("prompt_tokens", 0),
-                            usage_for_stats.get("completion_tokens", 0),
-                            usage_for_stats.get("cached_tokens", 0),
-                            usage_for_stats.get("cache_creation_tokens", 0),
-                            usage_for_stats.get("total_tokens", 0),
-                        )
+                    await _finalize_request_success_stats(
+                        api_key=api_key,
+                        requested_model=model,
+                        endpoint="/v1/messages",
+                        usage=usage_for_stats,
+                        last_route_info=last_route_info,
+                    )
                 elif api_key:
                     _add_recent_log(api_key, model, "/v1/messages", status, duration_ms=_duration_ms(start_time), error=error)
                 await _release_api_key_limit(request)
@@ -3506,29 +3540,13 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         anthropic_result = openai_to_anthropic_response(result, model)
         usage_holder = anthropic_result
     usage_for_stats = _usage(usage_holder, body)
-    await _record_api_key_usage(api_key, usage_for_stats)
-    if api_key:
-        update_token_stats(
-            api_key,
-            usage_for_stats.get("prompt_tokens", 0),
-            usage_for_stats.get("completion_tokens", 0),
-            usage_for_stats.get("cached_tokens", 0),
-            usage_for_stats.get("cache_creation_tokens", 0),
-            usage_for_stats.get("total_tokens", 0)
-        )
-        routed_model = _last_route_field(last_route_info, "routed_model", model)
-        await ModelClientPool.record_token_usage(
-            routed_model,
-            _last_route_field(last_route_info, "provider"),
-            _last_route_field(last_route_info, "account"),
-            usage_for_stats.get("total_tokens", 0)
-        )
-        _add_recent_log(api_key, model, "/v1/messages", "ok",
-                        usage_for_stats.get("prompt_tokens", 0),
-                        usage_for_stats.get("completion_tokens", 0),
-                        usage_for_stats.get("cached_tokens", 0),
-                        usage_for_stats.get("cache_creation_tokens", 0),
-                        usage_for_stats.get("total_tokens", 0))
+    await _finalize_request_success_stats(
+        api_key=api_key,
+        requested_model=model,
+        endpoint="/v1/messages",
+        usage=usage_for_stats,
+        last_route_info=last_route_info,
+    )
     await _release_api_key_limit(request)
     return JSONResponse(anthropic_result)
 
@@ -3701,23 +3719,15 @@ async def _media_generation_with_retry(
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
-    first_attempt_log_id = None
-    first_attempt_log_task = None
     media_kwargs = _media_generation_kwargs(body, kind)
     session_id = _extract_client_session_context(request_headers).get("session_id")
 
     for retry_count in range(total_attempts):
+        catalog_snapshot = model_catalog.current_snapshot()
         provider_name = None
         username = None
         account_client = None
         route_info = {}
-        if first_attempt_log_id is None and first_attempt_log_task is not None:
-            try:
-                first_attempt_log_id = await first_attempt_log_task
-            except Exception as e:
-                logger.warning(f"等待首个媒体请求日志写入失败: {e}")
-            first_attempt_log_task = None
-        attempt_parent_log_id = first_attempt_log_id
         attempt_start = time.time()
         try:
             client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
@@ -3732,6 +3742,7 @@ async def _media_generation_with_retry(
                 provider_blacklist=provider_blacklist,
                 account_whitelist=account_whitelist,
                 is_test=is_test,
+                snapshot=catalog_snapshot,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3739,8 +3750,11 @@ async def _media_generation_with_retry(
             route_info.setdefault("account", username)
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
+            route_info.setdefault("catalog_generation", catalog_snapshot.generation)
             route_info["client_type"] = client_type
             route_info["retry"] = retry_count
+            route_info["attempt_no"] = retry_count + 1
+            route_info["attempt_key"] = uuid.uuid4().hex
             public_model_id = route_info.get("routed_model") or model
             upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
             route_info["public_model_id"] = public_model_id
@@ -3774,7 +3788,6 @@ async def _media_generation_with_retry(
             attempt_kwargs["client_type"] = client_type
 
             pending_log = _build_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -3792,9 +3805,12 @@ async def _media_generation_with_retry(
                 client_request_path=client_request_path,
                 client_request_body=body,
             )
-            route_info["log_id_task"] = _schedule_log_request(pending_log)
-            if first_attempt_log_id is None and first_attempt_log_task is None:
-                first_attempt_log_task = route_info["log_id_task"]
+            request_log_writer.enqueue_started(
+                request_id=request_id,
+                attempt_key=pending_log["attempt_key"],
+                attempt_no=pending_log["attempt_no"],
+                payload=pending_log,
+            )
 
             result = await getattr(client, method_name)(upstream_model_id, prompt, **attempt_kwargs)
             if not isinstance(result, dict):
@@ -3803,7 +3819,6 @@ async def _media_generation_with_retry(
             if not is_test:  # 测试不改健康度
                 ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -3837,8 +3852,7 @@ async def _media_generation_with_retry(
                     ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
                     ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
+                        request_id=request_id,
                     route_info=route_info,
                     model=model,
                     messages=[],
@@ -3879,8 +3893,7 @@ async def _media_generation_with_retry(
                     ModelClientPool.record_channel_failure(provider_name, username, error_text)
                     ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
+                        request_id=request_id,
                     route_info=route_info,
                     model=model,
                     messages=[],
@@ -3947,23 +3960,15 @@ async def _tts_generation_with_retry(
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
-    first_attempt_log_id = None
-    first_attempt_log_task = None
     tts_kwargs = _tts_generation_kwargs(body)
     session_id = _extract_client_session_context(request_headers).get("session_id")
 
     for retry_count in range(total_attempts):
+        catalog_snapshot = model_catalog.current_snapshot()
         provider_name = None
         username = None
         account_client = None
         route_info = {}
-        if first_attempt_log_id is None and first_attempt_log_task is not None:
-            try:
-                first_attempt_log_id = await first_attempt_log_task
-            except Exception as e:
-                logger.warning(f"等待首个 TTS 请求日志写入失败: {e}")
-            first_attempt_log_task = None
-        attempt_parent_log_id = first_attempt_log_id
         attempt_start = time.time()
         try:
             client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
@@ -3978,6 +3983,7 @@ async def _tts_generation_with_retry(
                 provider_blacklist=provider_blacklist,
                 account_whitelist=account_whitelist,
                 is_test=is_test,
+                snapshot=catalog_snapshot,
             )
             username = getattr(client, "username", None)
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
@@ -3985,8 +3991,11 @@ async def _tts_generation_with_retry(
             route_info.setdefault("account", username)
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
+            route_info.setdefault("catalog_generation", catalog_snapshot.generation)
             route_info["client_type"] = client_type
             route_info["retry"] = retry_count
+            route_info["attempt_no"] = retry_count + 1
+            route_info["attempt_key"] = uuid.uuid4().hex
             public_model_id = route_info.get("routed_model") or model
             upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
             route_info["public_model_id"] = public_model_id
@@ -4020,7 +4029,6 @@ async def _tts_generation_with_retry(
             attempt_kwargs["client_type"] = client_type
 
             pending_log = _build_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -4038,9 +4046,12 @@ async def _tts_generation_with_retry(
                 client_request_path=client_request_path,
                 client_request_body=body,
             )
-            route_info["log_id_task"] = _schedule_log_request(pending_log)
-            if first_attempt_log_id is None and first_attempt_log_task is None:
-                first_attempt_log_task = route_info["log_id_task"]
+            request_log_writer.enqueue_started(
+                request_id=request_id,
+                attempt_key=pending_log["attempt_key"],
+                attempt_no=pending_log["attempt_no"],
+                payload=pending_log,
+            )
 
             result = await client.generate_speech(upstream_model_id, text, **attempt_kwargs)
             if not isinstance(result, (dict, bytes, bytearray)):
@@ -4049,7 +4060,6 @@ async def _tts_generation_with_retry(
             if not is_test:  # 测试不改健康度
                 ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
             await _finalize_channel_attempt_log(
-                parent_log_id=attempt_parent_log_id,
                 request_id=request_id,
                 route_info=route_info,
                 model=model,
@@ -4083,8 +4093,7 @@ async def _tts_generation_with_retry(
                     ModelClientPool.record_channel_failure(provider_name, username, str(e.detail))
                     ModelClientPool.record_account_failure(provider_name, username, str(e.detail), session_id=session_id)
                 await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
+                        request_id=request_id,
                     route_info=route_info,
                     model=model,
                     messages=[],
@@ -4125,8 +4134,7 @@ async def _tts_generation_with_retry(
                     ModelClientPool.record_channel_failure(provider_name, username, error_text)
                     ModelClientPool.record_account_failure(provider_name, username, error_text, session_id=session_id)
                 await _finalize_channel_attempt_log(
-                    parent_log_id=attempt_parent_log_id,
-                    request_id=request_id,
+                        request_id=request_id,
                     route_info=route_info,
                     model=model,
                     messages=[],

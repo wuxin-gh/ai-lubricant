@@ -55,9 +55,6 @@ export interface McpEnvVar {
 export interface McpClientConfigUser {
   user_id: number;
   name: string;
-  token: string;
-  sse_url: string;
-  configs: Record<string, unknown>;
 }
 
 export interface McpClientConfig {
@@ -68,7 +65,6 @@ export interface McpClientConfig {
   ws_session_url?: string;
   token_template?: string;
   auth_enabled?: boolean;
-  authorized_tokens?: string[];
   users?: McpClientConfigUser[];
   runtime_status?: string | null;
   enabled?: boolean;
@@ -93,9 +89,144 @@ export interface McpServiceUsers {
   auth_enabled: boolean;
 }
 
+export interface McpMarketSettingsService {
+  id: number;
+  name: string;
+  display_name: string;
+  enabled: boolean;
+  auth_enabled: boolean;
+}
+
+export interface McpMarketSettingsUser extends McpUser {
+  service_ids: number[];
+}
+
+export interface McpMarketSettings {
+  users: McpMarketSettingsUser[];
+  services: McpMarketSettingsService[];
+}
+
+export interface McpRuntimeSettings {
+  port: number;
+  display_host: string;
+  connection_base?: string;
+  restart_required?: boolean;
+}
+
+export type McpSchemaValue = string | number | boolean | null;
+export type McpResourceCapability = "list" | "read" | "create" | "update" | "delete" | "replace" | "filter" | "relate" | "runtime-apply" | string;
+
+export interface McpObjectSchema {
+  type: "object";
+  properties: Record<string, McpResourceField>;
+  required?: string[];
+}
+
+export interface McpRendererUi {
+  renderer?: string;
+  scrollY?: number;
+  resources?: Record<string, string>;
+}
+
+export interface McpResourceDefinition {
+  title: string;
+  cardinality: "singleton" | "collection";
+  binding: string;
+  capabilities: McpResourceCapability[];
+  schema: McpObjectSchema;
+  relation?: { parentResource: string; parentId?: string; foreignKey?: string; display?: string };
+  ui?: McpRendererUi & { idField?: string; displayField?: string; columns?: string[]; order?: string[] };
+}
+
+export interface McpResourceField {
+  type: "string" | "integer" | "number" | "boolean";
+  title?: string;
+  description?: string;
+  format?: string;
+  default?: McpSchemaValue;
+  enum?: McpSchemaValue[];
+  minimum?: number;
+  maximum?: number;
+  readOnly?: boolean;
+  writeOnly?: boolean;
+  "x-secret"?: boolean;
+  "x-reference"?: string;
+}
+
+export interface McpViewDefinition {
+  title: string;
+  binding: string;
+  capabilities?: McpResourceCapability[];
+  refresh?: { manual?: boolean; interval_seconds?: number };
+  ui?: McpRendererUi & { columns?: string[]; idField?: string };
+}
+
+export interface McpActionDefinition {
+  title: string;
+  binding?: string;
+  resource?: string;
+  operation?: string;
+  inputSchema?: McpObjectSchema;
+  ui?: McpRendererUi;
+}
+
+export interface McpReferenceOption {
+  value: string | number;
+  label: string;
+  disabled?: boolean;
+}
+
+export type McpReferenceOptions = Record<string, McpReferenceOption[]>;
+
+export interface McpSecretState {
+  state: "set" | "unset";
+}
+
+export interface McpResourceRecord extends Record<string, unknown> {
+  revision?: number;
+  _secrets?: Record<string, McpSecretState>;
+}
+
+export interface McpConfigurationContract {
+  schema: 2;
+  service_id: number;
+  service_name: string;
+  runtime_status?: string | null;
+  revision?: number;
+  reference_options?: McpReferenceOptions;
+  resources: Record<string, McpResourceDefinition>;
+  views: Record<string, McpViewDefinition>;
+  actions: Record<string, McpActionDefinition>;
+  panels: Record<string, McpManifestPanel>;
+}
+
+export interface McpApplyResult {
+  ok?: boolean;
+  status?: string;
+  state?: "applied" | "pending" | "failed" | string;
+  error?: string;
+  message?: string;
+}
+
+export interface McpResponseMeta {
+  revision?: number;
+  capabilities?: McpResourceCapability[];
+  count?: number;
+  token_once?: boolean;
+  apply?: McpApplyResult | null;
+}
+
+export interface McpResourceResponse<T = McpResourceRecord | McpResourceRecord[]> {
+  data: T;
+  meta: McpResponseMeta;
+}
+
 export interface McpRuntimeActionResult {
   ok: boolean;
   status?: string;
+  state?: string;
+  port?: number;
+  display_host?: string;
   tools?: number;
   error?: string;
 }
@@ -162,9 +293,9 @@ export async function testMcpService(id: number): Promise<{ ok: boolean; message
   return data;
 }
 
-export async function getMcpServiceTools(id: number): Promise<McpTool[]> {
-  const { data } = await request.get(`/mcp/services/${id}/tools`);
-  return data;
+export async function getMcpServiceTools(id: number, refresh = false): Promise<McpTool[]> {
+  const { data } = await request.get(`/mcp/services/${id}/tools`, { params: refresh ? { refresh: true } : undefined });
+  return Array.isArray(data) ? data : [];
 }
 
 // ==================== Agent 侧可配置参数 schema ====================
@@ -225,9 +356,108 @@ export async function getMcpClientConfig(id: number): Promise<McpClientConfig> {
 
 // ==================== MCP 用户体系 + 服务鉴权 ====================
 
+export async function getMcpServiceConfiguration(serviceId: number): Promise<McpConfigurationContract> {
+  const { data } = await request.get(`/mcp/services/${serviceId}/configuration`);
+  return data;
+}
+
+export interface McpResourceMutationOptions {
+  parentId?: number;
+  expectedRevision?: number;
+}
+
+function mutationParams(options?: McpResourceMutationOptions): Record<string, number> | undefined {
+  const params: Record<string, number> = {};
+  if (options?.parentId != null) params.parent_id = options.parentId;
+  if (options?.expectedRevision != null) params.expected_revision = options.expectedRevision;
+  return Object.keys(params).length ? params : undefined;
+}
+
+export async function listMcpResource(serviceId: number, resourceKey: string, parentId?: number): Promise<McpResourceResponse> {
+  const { data } = await request.get(`/mcp/services/${serviceId}/resources/${resourceKey}`, { params: parentId == null ? undefined : { parent_id: parentId } });
+  return data;
+}
+
+export async function replaceMcpResource(serviceId: number, resourceKey: string, items: Record<string, unknown>[], expectedRevision?: number): Promise<McpResourceResponse> {
+  const { data } = await request.put(`/mcp/services/${serviceId}/resources/${resourceKey}`, { value: { items }, expected_revision: expectedRevision });
+  return data;
+}
+
+export async function createMcpResource(serviceId: number, resourceKey: string, value: Record<string, unknown>, parentId?: number): Promise<McpResourceResponse> {
+  const { data } = await request.post(`/mcp/services/${serviceId}/resources/${resourceKey}`, { value }, { params: parentId == null ? undefined : { parent_id: parentId } });
+  return data;
+}
+
+export async function updateMcpResource(serviceId: number, resourceKey: string, itemId: string | number, value: Record<string, unknown>, options?: McpResourceMutationOptions): Promise<McpResourceResponse> {
+  const { data } = await request.patch(
+    `/mcp/services/${serviceId}/resources/${resourceKey}/${encodeURIComponent(String(itemId))}`,
+    { value, expected_revision: options?.expectedRevision },
+    { params: mutationParams(options) },
+  );
+  return data;
+}
+
+export async function deleteMcpResource(serviceId: number, resourceKey: string, itemId: string | number, options?: McpResourceMutationOptions): Promise<McpResourceResponse<{ ok: boolean }>> {
+  const { data } = await request.delete(`/mcp/services/${serviceId}/resources/${resourceKey}/${encodeURIComponent(String(itemId))}`, { params: mutationParams(options) });
+  return data;
+}
+
+export async function rotateMcpResourceToken(serviceId: number, resourceKey: string, itemId: string | number, expectedRevision?: number): Promise<McpResourceResponse> {
+  const { data } = await request.post(
+    `/mcp/services/${serviceId}/resources/${resourceKey}/${encodeURIComponent(String(itemId))}/rotate-token`,
+    { expected_revision: expectedRevision },
+    { headers: { "Cache-Control": "no-store, no-cache, must-revalidate", Pragma: "no-cache" } },
+  );
+  return data;
+}
+
+export async function revokeMcpResourceToken(serviceId: number, resourceKey: string, itemId: string | number, expectedRevision?: number): Promise<McpResourceResponse> {
+  const { data } = await request.post(`/mcp/services/${serviceId}/resources/${resourceKey}/${encodeURIComponent(String(itemId))}/revoke`, { expected_revision: expectedRevision });
+  return data;
+}
+
+export async function queryMcpView(serviceId: number, viewKey: string, params?: Record<string, unknown>): Promise<McpResourceResponse<unknown>> {
+  const { data } = await request.get(`/mcp/services/${serviceId}/views/${viewKey}`, { params });
+  return data;
+}
+
+export async function executeMcpAction(serviceId: number, actionKey: string, value: Record<string, unknown>): Promise<McpResourceResponse<unknown>> {
+  const { data } = await request.post(
+    `/mcp/services/${serviceId}/actions/${actionKey}`,
+    { value },
+    { headers: { "Cache-Control": "no-store, no-cache, must-revalidate", Pragma: "no-cache" } },
+  );
+  return data;
+}
+
 export async function listMcpUsers(): Promise<McpUser[]> {
   const { data } = await request.get("/mcp/users");
   return Array.isArray(data) ? data : [];
+}
+
+export async function getMcpRuntimeSettings(): Promise<McpRuntimeSettings> {
+  const { data } = await request.get("/mcp/runtime-settings");
+  return data;
+}
+
+export async function updateMcpRuntimeSettings(payload: Pick<McpRuntimeSettings, "port" | "display_host">): Promise<McpRuntimeSettings> {
+  const { data } = await request.put("/mcp/runtime-settings", payload);
+  return data;
+}
+
+export async function restartMcpRuntime(): Promise<McpRuntimeActionResult> {
+  const { data } = await request.post("/mcp/runtime/restart");
+  return data;
+}
+
+export async function getMcpMarketSettings(): Promise<McpMarketSettings> {
+  const { data } = await request.get("/mcp/market-settings");
+  return data;
+}
+
+export async function setMcpUserServices(userId: number, serviceIds: number[]): Promise<{ user_id: number; service_ids: number[] }> {
+  const { data } = await request.put(`/mcp/market-settings/users/${userId}/services`, { service_ids: serviceIds });
+  return data;
 }
 
 export async function createMcpUser(payload: {
@@ -312,11 +542,16 @@ export interface McpManifestPanelStorage {
 }
 
 export interface McpManifestPanel {
-  kind: "users" | "clients" | "config" | "tools" | "env" | "info";
+  kind: "config" | "tools" | "env" | "info" | "resource" | "view" | "action";
   read_only: boolean;
+  resources?: string[];
+  view?: string;
+  action?: string;
+  relations?: string[];
   storage?: McpManifestPanelStorage;
   reload_after_save?: boolean;
   copyable?: boolean;
+  ui?: { renderer?: string; scrollY?: number };
   refresh?: { manual?: boolean; interval_seconds?: number };
 }
 
@@ -353,34 +588,6 @@ export interface McpServiceManifestEntry {
   manifest: McpServiceManifest;
 }
 
-export interface McpServiceClients {
-  service_name: string;
-  contexts: McpClientContext[];
-  note?: string;
-}
-
-export interface McpClientSession {
-  id: string;
-  url: string;
-  title: string;
-  type: string;
-  connected_at?: number;
-  connect_at: number;
-  disconnect_at?: number | null;
-  active: boolean;
-}
-
-export interface McpClientContext {
-  token: string;
-  user_name?: string | null;
-  default_session_id?: string | null;
-  latest_session_id?: string | null;
-  created_at: number;
-  last_active: number;
-  sessions: McpClientSession[];
-  active_count: number;
-}
-
 export interface McpServiceAssets {
   service_name: string;
   assets: McpManifestAsset[];
@@ -402,11 +609,6 @@ export function getMcpServiceAssetDownloadUrl(serviceName: string, assetId: stri
 
 export async function reloadMcpService(id: number): Promise<McpRuntimeActionResult> {
   const { data } = await request.post(`/mcp/services/${id}/reload`);
-  return data;
-}
-
-export async function getMcpServiceClients(serviceName: string): Promise<McpServiceClients> {
-  const { data } = await request.get(`/mcp/runtime/services/${serviceName}/clients`);
   return data;
 }
 
@@ -432,32 +634,5 @@ export async function saveMcpServiceSop(
   files: McpSopFile[],
 ): Promise<{ service_name: string; updated: { name: string; bytes: number }[] }> {
   const { data } = await request.put(`/mcp/services/${serviceName}/sop`, { files });
-  return data;
-}
-
-// ==================== CDP 会话分配：把浏览器会话分配给用户控制 ====================
-
-export interface McpSessionGrant {
-  session_id: string;
-  user_id: number | null;
-}
-
-export interface McpServiceSessionGrants {
-  service_id: number;
-  service_name: string;
-  grants: McpSessionGrant[];
-  clients: McpServiceClients;
-}
-
-export async function getSessionGrants(serviceId: number): Promise<McpServiceSessionGrants> {
-  const { data } = await request.get(`/mcp/services/${serviceId}/session-grants`);
-  return data;
-}
-
-export async function setSessionGrants(
-  serviceId: number,
-  grants: McpSessionGrant[],
-): Promise<{ service_id: number; service_name: string; grants: McpSessionGrant[] }> {
-  const { data } = await request.put(`/mcp/services/${serviceId}/session-grants`, { grants });
   return data;
 }

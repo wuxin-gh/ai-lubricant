@@ -1,35 +1,9 @@
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse
+"""Legacy standalone HTTP middleware intentionally disabled.
 
-from .server import current_token, get_driver
+CDP extension authentication is handled exclusively by
+``mcp_runtime.sse_gateway.ext_session`` using protocol 2 client tokens.
+"""
 
 
-class TokenAuthMiddleware(BaseHTTPMiddleware):
-    """Extract Bearer token from Authorization header and set it in ContextVar."""
-
-    async def dispatch(self, request, call_next):
-        # Skip health check / non-MCP paths
-        path = request.url.path
-        if path in ("/health", "/favicon.ico"):
-            return await call_next(request)
-
-        auth = request.headers.get("authorization", "")
-        if auth.startswith("Bearer "):
-            token = auth[7:].strip()
-        else:
-            token = request.query_params.get("token", "")
-
-        # Validate token if whitelist is configured
-        if token:
-            d = get_driver()
-            if d.multi_user and d.token_manager.allowed_tokens and not d.token_manager.validate(token):
-                return JSONResponse({"error": "Invalid token"}, status_code=403)
-
-        # Set token in ContextVar for downstream tool functions
-        # Empty token maps to "__default__" context (backward compat)
-        tok = current_token.set(token)
-        try:
-            response = await call_next(request)
-        finally:
-            current_token.reset(tok)
-        return response
+def reject_legacy_http_middleware(*_args, **_kwargs):
+    raise RuntimeError("legacy CDP HTTP middleware is removed; use MCP runtime auth protocol 2")

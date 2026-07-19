@@ -3,40 +3,49 @@ try { importScripts('config.js'); } catch (_) {}
 
 const DEFAULT_BRIDGE_CONFIG = {
   bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:8003/mcp/cdp-bridge/session',
-  bridgeToken: typeof DEFAULT_BRIDGE_TOKEN !== 'undefined' ? DEFAULT_BRIDGE_TOKEN : '__default__',
+  clientToken: typeof DEFAULT_CLIENT_TOKEN !== 'undefined' ? DEFAULT_CLIENT_TOKEN : '',
   bridgeEnabled: true,
 };
+const PERMANENT_AUTH_ERRORS = new Set([
+  'invalid', 'invalid_token', 'disabled', 'permission_denied', 'already_connected',
+  'protocol_required', 'revoked',
+]);
 let bridgeConfig = { ...DEFAULT_BRIDGE_CONFIG };
 let bridgeWsUrl = normalizeBridgeUrl(bridgeConfig.bridgeUrl);
 let connecting = false;
+let authenticated = false;
+let authError = null;
+let reconnectBlocked = false;
+let socketEpoch = 0;
+let reprovisionRequired = false;
+const CONNECTION_TIMEOUT_MS = 10000;
+const AUTH_RESPONSE_TIMEOUT_MS = 10000;
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object || {}, key);
+}
+
+function usableClientToken(token) {
+  return String(token || '').trim();
+}
 
 async function loadBridgeConfig() {
-  const stored = await chrome.storage.local.get({
-    ...DEFAULT_BRIDGE_CONFIG,
-    // 兼容旧版 host/port 配置：首次加载时合并成 bridgeUrl 并清理旧键。
-    bridgeHost: undefined,
-    bridgePort: undefined,
-  });
-  if (stored.bridgeUrl === undefined) {
-    const host = String(stored.bridgeHost || DEFAULT_BRIDGE_CONFIG.bridgeUrl.replace(/^wss?:\/\//, '').replace(/\/+$/, '').split(':')[0] || '');
-    const port = Number(stored.bridgePort);
-    stored.bridgeUrl = (host && Number.isInteger(port) && port > 0)
-      ? `ws://${host}:${port}`
-      : DEFAULT_BRIDGE_CONFIG.bridgeUrl;
-    delete stored.bridgeHost;
-    delete stored.bridgePort;
-    await chrome.storage.local.set({ bridgeUrl: stored.bridgeUrl, bridgeToken: stored.bridgeToken, bridgeEnabled: stored.bridgeEnabled });
-    await chrome.storage.local.remove(['bridgeHost', 'bridgePort']);
+  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_BRIDGE_CONFIG), 'bridgeToken']);
+  const hadLegacyToken = hasOwn(stored, 'bridgeToken');
+  const hasClientToken = Boolean(usableClientToken(stored.clientToken));
+  if (hadLegacyToken) {
+    // A legacy bridge token is an MCP-user credential, not a CDP client token.
+    // Never promote it across the identity boundary; force explicit reprovisioning.
+    await chrome.storage.local.remove('bridgeToken');
+    reprovisionRequired = !hasClientToken;
+  } else if (hasClientToken) {
+    reprovisionRequired = false;
   }
   bridgeConfig = {
     bridgeUrl: normalizeBridgeUrl(stored.bridgeUrl),
-    bridgeToken: stored.bridgeToken || DEFAULT_BRIDGE_CONFIG.bridgeToken,
+    clientToken: usableClientToken(stored.clientToken),
     bridgeEnabled: stored.bridgeEnabled !== false,
   };
-  if (!bridgeConfig.bridgeToken) {
-    bridgeConfig.bridgeToken = DEFAULT_BRIDGE_CONFIG.bridgeToken;
-    await chrome.storage.local.set({ bridgeToken: bridgeConfig.bridgeToken });
-  }
   bridgeWsUrl = bridgeConfig.bridgeUrl;
   return bridgeConfig;
 }
@@ -50,6 +59,25 @@ function normalizeBridgeUrl(url) {
 
 function isLocalBridge(url) {
   return /^(ws|wss):\/\/(127\.0\.0\.1|localhost)([:\/]|$)/i.test(String(url || ''));
+}
+
+function getBridgeStatus() {
+  const socketOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+  const connected = socketOpen && authenticated;
+  let state = 'disconnected';
+  if (!bridgeConfig.bridgeEnabled) state = 'disabled';
+  else if (!bridgeConfig.bridgeUrl || !bridgeConfig.clientToken) state = 'unconfigured';
+  else if (connected) state = 'connected';
+  else if (authError) state = 'auth_error';
+  else if (connecting || socketOpen || (ws && ws.readyState === WebSocket.CONNECTING)) state = 'authenticating';
+  return {
+    connected,
+    authenticated,
+    enabled: bridgeConfig.bridgeEnabled,
+    state,
+    error: authError ? { ...authError } : null,
+    reprovisionRequired,
+  };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -71,22 +99,28 @@ chrome.runtime.onInstalled.addListener(() => {
 async function handleExtMessage(msg, sender) {
   // 插件页面交互事件
   if (msg.cmd === 'bridge_config_get') return { ok: true, data: await loadBridgeConfig() };
+  if (msg.cmd === 'bridge_status_get') return { ok: true, data: getBridgeStatus() };
   if (msg.cmd === 'bridge_config_set') {
-    const nextConfig = { ...(msg.config || {}) };
-    if (!nextConfig.bridgeToken) nextConfig.bridgeToken = DEFAULT_BRIDGE_CONFIG.bridgeToken;
-    if (nextConfig.bridgeEnabled === undefined) nextConfig.bridgeEnabled = true;
+    const input = msg.config || {};
+    const nextConfig = {
+      bridgeUrl: normalizeBridgeUrl(input.bridgeUrl),
+      clientToken: usableClientToken(input.clientToken),
+      bridgeEnabled: input.bridgeEnabled !== false,
+    };
     await chrome.storage.local.set(nextConfig);
+    await chrome.storage.local.remove('bridgeToken');
+    reprovisionRequired = !nextConfig.clientToken;
     await loadBridgeConfig();
-    // 关闭开关：断开并停止重连；开启开关或地址变更：重连。
-    if (!bridgeConfig.bridgeEnabled) {
-      if (ws) ws.close();
-      ws = null;
-      chrome.alarms.clear('tmwd-ws-probe');
-    } else {
-      if (ws) ws.close();
-      ws = null;
-      connectWS();
-    }
+    authError = null;
+    reconnectBlocked = false;
+    authenticated = false;
+    const oldSocket = ws;
+    ws = null;
+    socketEpoch++;
+    if (oldSocket) oldSocket.close();
+    chrome.alarms.clear('tmwd-ws-probe');
+    chrome.alarms.clear('tmwd-ws-keepalive');
+    if (bridgeConfig.bridgeEnabled && bridgeConfig.clientToken) connectWS();
     return { ok: true, data: bridgeConfig };
   }
 
@@ -156,8 +190,8 @@ async function handleExtMessage(msg, sender) {
 const _chatReqs = new Map(); // reqId -> tabId
 
 function sendChatFrame(msg, sender) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return { ok: false, error: 'bridge websocket not connected' };
+  if (!ws || ws.readyState !== WebSocket.OPEN || !authenticated) {
+    return { ok: false, error: 'bridge websocket is not authenticated' };
   }
   const reqId = String(msg.reqId || ('chat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
   const tabId = msg.tabId != null ? msg.tabId : (sender.tab && sender.tab.id);
@@ -165,7 +199,6 @@ function sendChatFrame(msg, sender) {
     type: msg.cmd,
     reqId,
     tabId,
-    token: bridgeConfig.bridgeToken,
     url: msg.url || (sender.tab && sender.tab.url) || '',
     title: msg.title || (sender.tab && sender.tab.title) || '',
   };
@@ -578,7 +611,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       // 开关已关：停止保活，连接应已断开。
       return;
     }
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN && authenticated) {
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
       scheduleKeepalive();
     } else {
@@ -589,7 +622,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
   if (alarm.name === 'tmwd-ws-probe') {
     const config = await loadBridgeConfig();
-    if (!config.bridgeEnabled) return; // 开关已关：不探测、不重连。
+    if (!config.bridgeEnabled || !config.clientToken || reconnectBlocked) return;
     if (ws && ws.readyState <= 1) return; // Already connected/connecting
     if (await isServerAlive()) {
       console.log('[TMWD-WS] Server detected, connecting...');
@@ -600,12 +633,22 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-async function handleWsExec(data) {
+function sendSocketFrame(socket, frame) {
+  if (socket !== ws || !authenticated || socket.readyState !== WebSocket.OPEN) return false;
+  try {
+    socket.send(JSON.stringify(frame));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function handleWsExec(data, socket) {
   const tabId = data.tabId;
   console.log('[TMWD-WS] Exec request', data.id, 'on tab', tabId);
-  ws.send(JSON.stringify({ type: 'ack', id: data.id }));
+  if (!sendSocketFrame(socket, { type: 'ack', id: data.id })) return;
   if (!tabId) {
-    ws.send(JSON.stringify({ type: 'error', id: data.id, error: 'No tabId provided' }));
+    sendSocketFrame(socket, { type: 'error', id: data.id, error: 'No tabId provided' });
     return;
   }
   // Use onCreated listener to reliably capture new tabs (avoids race condition with query-diff)
@@ -660,96 +703,154 @@ async function handleWsExec(data) {
       try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
     }
     if (res?.ok) {
-      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));
+      sendSocketFrame(socket, { type: 'result', id: data.id, result: res.data, newTabs });
     } else {
       console.log(res);
-      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs }));
+      sendSocketFrame(socket, { type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs });
     }
   } catch (e) {
-    ws.send(JSON.stringify({ type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } }));
+    sendSocketFrame(socket, { type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } });
   } finally {
     chrome.tabs.onCreated.removeListener(onCreated);
   }
 }
 
+async function sendReadyFrames(socket) {
+  const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
+  if (socket !== ws || !authenticated || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
+    type: 'tabs_update',
+    tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title })),
+  }));
+  console.log('[TMWD-WS] Authenticated; sent tabs_update with', tabs.length, 'tabs');
+  scheduleKeepalive();
+}
+
 async function connectWS() {
-  if (connecting || (ws && ws.readyState <= 1)) return; // CONNECTING or OPEN
+  if (connecting || (ws && ws.readyState <= 1)) return;
   await loadBridgeConfig();
-  if (!bridgeConfig.bridgeEnabled) {
-    // 开关关闭：不连接也不探测。
+  if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) {
     connecting = false;
     return;
   }
   connecting = true;
-  ws = null;
+  authenticated = false;
+  authError = null;
+  const epoch = ++socketEpoch;
   console.log('[TMWD-WS] Connecting to', bridgeWsUrl);
+  let socket;
   try {
-    ws = new WebSocket(bridgeWsUrl);
+    socket = new WebSocket(bridgeWsUrl);
+    ws = socket;
   } catch (e) {
     console.error('[TMWD-WS] Constructor error:', e);
-    ws = null;
-    connecting = false;
-    scheduleProbe();
+    if (epoch === socketEpoch) {
+      ws = null;
+      connecting = false;
+      scheduleProbe();
+    }
     return;
   }
-  ws.onopen = async () => {
-    connecting = false;
-    console.log('[TMWD-WS] Connected!');
-    scheduleKeepalive(); // Keep SW alive while connected
-    const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
-    const msg = {
-      type: 'ext_ready',
-      tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-    };
-    if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
-    ws.send(JSON.stringify(msg));
-    console.log('[TMWD-WS] Sent ext_ready with', tabs.length, 'tabs');
+  const isCurrent = () => ws === socket && socketEpoch === epoch;
+  let connectionTimer = setTimeout(() => {
+    if (!isCurrent() || socket.readyState !== WebSocket.CONNECTING) return;
+    authError = { code: 'connection_timeout', message: 'bridge websocket did not open within 10 seconds' };
+    reconnectBlocked = false;
+    console.error('[TMWD-WS] Connection timed out');
+    socket.close();
+  }, CONNECTION_TIMEOUT_MS);
+  let authTimer = null;
+  const clearConnectionTimer = () => {
+    if (connectionTimer !== null) {
+      clearTimeout(connectionTimer);
+      connectionTimer = null;
+    }
   };
-  ws.onmessage = async (event) => {
+  const clearAuthTimer = () => {
+    if (authTimer !== null) {
+      clearTimeout(authTimer);
+      authTimer = null;
+    }
+  };
+  socket.onopen = () => {
+    clearConnectionTimer();
+    if (!isCurrent()) { socket.close(); return; }
+    connecting = false;
+    console.log('[TMWD-WS] Socket open; authenticating');
+    socket.send(JSON.stringify({ type: 'auth', protocol: 2, token: bridgeConfig.clientToken }));
+    authTimer = setTimeout(() => {
+      if (!isCurrent() || authenticated) return;
+      authError = { code: 'auth_timeout', message: 'server did not return auth_ok or auth_error within 10 seconds' };
+      reconnectBlocked = false;
+      console.error('[TMWD-WS] Authentication timed out');
+      socket.close();
+    }, AUTH_RESPONSE_TIMEOUT_MS);
+  };
+  socket.onmessage = async (event) => {
+    if (!isCurrent()) return;
     try {
       const data = JSON.parse(event.data);
-      // 网页侧对话回帧：转发给发起该对话的标签页。
+      if (data && data.type === 'auth_ok' && data.protocol === 2) {
+        clearAuthTimer();
+        authenticated = true;
+        authError = null;
+        reconnectBlocked = false;
+        await sendReadyFrames(socket);
+        return;
+      }
+      if (data && data.type === 'auth_error') {
+        clearAuthTimer();
+        authenticated = false;
+        authError = { code: String(data.code || 'invalid'), message: String(data.message || 'authentication failed') };
+        reconnectBlocked = PERMANENT_AUTH_ERRORS.has(authError.code);
+        console.error('[TMWD-WS] Authentication failed:', authError.code, authError.message);
+        socket.close();
+        return;
+      }
+      if (!authenticated) {
+        console.warn('[TMWD-WS] Ignoring frame before auth_ok');
+        return;
+      }
       if (data && typeof data.type === 'string' && data.type.startsWith('chat_')) {
         forwardChatFrameToTab(data);
         return;
       }
       if (data.id && data.code) {
         let code = data.code;
-        // If code is a JSON string representing an object, parse it
         if (typeof code === 'string') {
           try { const p = JSON.parse(code); if (p && typeof p === 'object') code = p; } catch (_) {}
         }
         if (typeof code === 'object' && code !== null && code.cmd) {
-          // Custom protocol message → route to handleExtMessage
           if (code.tabId === undefined && data.tabId !== undefined) code.tabId = data.tabId;
           const res = await handleExtMessage(code, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          if (isCurrent() && authenticated) socket.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
         } else if (typeof code === 'string') {
-          // Plain JS code
-          await handleWsExec(data);
+          await handleWsExec(data, socket);
         } else if (typeof code === 'object' && code !== null) {
-          // Object without cmd → legacy extension message
           const msg = code.tabId === undefined && data.tabId !== undefined ? { ...code, tabId: data.tabId } : code;
           const res = await handleExtMessage(msg, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          if (isCurrent() && authenticated) socket.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
         }
       }
     } catch (e) {
       console.error('[TMWD-WS] message parse error', e);
     }
   };
-  ws.onclose = async () => {
+  socket.onclose = async () => {
+    clearConnectionTimer();
+    clearAuthTimer();
+    if (!isCurrent()) return;
     console.log('[TMWD-WS] Disconnected');
     connecting = false;
+    authenticated = false;
     ws = null;
-    // 开关关闭后不再自动重连。
+    chrome.alarms.clear('tmwd-ws-keepalive');
     await loadBridgeConfig();
-    if (!bridgeConfig.bridgeEnabled) return;
+    if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) return;
     scheduleProbe();
   };
-  ws.onerror = (e) => {
-    console.error('[TMWD-WS] Error:', e);
-    // onclose will fire after this, which triggers reconnect
+  socket.onerror = (e) => {
+    if (isCurrent()) console.error('[TMWD-WS] Error:', e);
   };
 }
 
@@ -760,14 +861,14 @@ chrome.runtime.onInstalled.addListener(() => connectWS());
 
 // Sync tab list on changes
 async function sendTabsUpdate() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return;
   const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url) && !/streamlit/i.test(t.title));
-  const msg = {
+  if (socket !== ws || !authenticated || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
     type: 'tabs_update',
-    tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-  };
-  if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
-  ws.send(JSON.stringify(msg));
+    tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title })),
+  }));
 }
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'complete') {

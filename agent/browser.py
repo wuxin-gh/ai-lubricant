@@ -28,16 +28,9 @@ class BrowserAdapter:
             raise BrowserUnavailableError(
                 "Browser automation is disabled by config (browser_enabled=False)."
             )
-
-        try:
-            from mcp_builtin.cdp_bridge.server import configure_driver
-        except Exception as exc:
-            raise BrowserUnavailableError(
-                "Browser automation is unavailable: built-in cdp-bridge failed to import."
-            ) from exc
-
-        self._client = configure_driver()
-        return None
+        raise BrowserUnavailableError(
+            "Direct CDP bridge startup is removed; use the authenticated MCP runtime cdp-bridge service."
+        )
 
     def navigate(self, url: str) -> dict[str, Any]:
         _ = url

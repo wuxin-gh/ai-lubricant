@@ -1,14 +1,18 @@
 {
-  "schema": 1,
+  "schema": 2,
   "name": "cdp-bridge",
   "display_name": "浏览器桥接",
-  "description": "通过 Chrome 扩展把本地浏览器接入 MCP，支持按 MCP 用户 token 隔离会话池。",
+  "description": "通过 Chrome 扩展把本地浏览器接入 MCP，按用户与客户端隔离浏览器页面。",
   "icon": "🌐",
   "category": "browser",
   "builtin_rules": {
     "default_installed": true,
     "removable": false,
-    "editable_fields": ["display_name", "description", "enabled"]
+    "editable_fields": [
+      "display_name",
+      "description",
+      "enabled"
+    ]
   },
   "assets": [
     {
@@ -26,78 +30,215 @@
     "sections": [
       {
         "heading": "1. 下载扩展",
-        "body": "点击 [cdp-bridge-extension.zip](asset:chrome-extension) 下载扩展（也可在「附件」tab 下载）。解压后在 Chrome 扩展管理页加载：打开 [chrome://extensions](chrome://extensions)，开启右上角「开发者模式」，点「加载已解压的扩展程序」选择解压目录。加载成功后浏览器右上角会出现 CDP Bridge 图标。"
+        "body": "点击 [cdp-bridge-extension.zip](asset:chrome-extension) 下载扩展，解压后在 Chrome 扩展管理页加载。"
       },
       {
         "heading": "2. 创建用户并授权",
-        "body": "进入「用户管理」面板：先在「访问控制」卡片确认已开启访问控制；在「新建 MCP 用户」里创建一个用户（如 alice），创建后完整 token 会自动复制到剪贴板，请妥善保存——这是连接本服务的唯一凭证。然后回到「访问控制」勾选刚创建的用户，点「保存并热重载」完成授权。只有被授权且启用的用户 token 才能连接。"
+        "body": "先在右上角「MCP 设置」把浏览器桥接服务授权给目标 MCP 用户，再到「驱动配置」创建 CDP 客户端：选择该用户并填写客户端别名。创建或轮换后会一次性显示完整 CDP token；列表只保留提示，无法找回明文。"
       },
       {
-        "heading": "3. 连接浏览器扩展（创建会话池）",
-        "body": "桥接 WebSocket 已内置在 MCP 服务里，默认地址为 ws://127.0.0.1:8003/mcp/cdp-bridge/session（在「连接配置」面板可复制实际地址；若服务对外域名/端口不同请以那里为准）。点浏览器右上角 CDP Bridge 扩展图标打开 popup：在「Bridge 地址」填该 ws 地址、在「MCP 用户 Token」填第 2 步保存的 token，保存。连接成功后 popup 显示「已连接」，这个浏览器就归属到该 token 名下的会话池——之后打开的每个标签页都是一个可被 MCP 工具操作的会话。"
+        "heading": "3. 连接浏览器",
+        "body": "在「连接配置」复制桥接 WebSocket 地址，在扩展 popup 中只填写该地址和创建时取得的独立 CDP 客户端 token。客户端 ID 由服务端根据 token 对应配置的 instance_key 确定，无需也不能在扩展中填写。旧版 bridgeToken 不会迁移为客户端 token；扩展会删除旧值并提示重新创建或轮换。CDP token 不是 MCP 用户 token；扩展按 auth protocol 2 认证。"
       },
       {
-        "heading": "4. MCP 客户端连接方式",
-        "body": "进入「连接配置」面板，复制带 ?token= 参数的 SSE URL（或直接复制某个已授权用户的即用配置片段）。把同一个 token（第 2 步那个）填进 MCP 客户端：Claude Desktop / Cursor 在 mcpServers 里配置 {\"url\": \"<复制的SSE URL>\", \"transport\": \"sse\"}；其它 MCP 客户端按 SSE 方式连接到该 URL。关键：扩展和 MCP 客户端必须用同一个 token，Agent 才能看到并操作该浏览器里的标签页。"
-      },
-      {
-        "heading": "5. 会话控制权（可选）",
-        "body": "进入「客户端列表」面板可看到各用户会话池里的活跃标签页。若想让某个用户控制另一个用户浏览器里的标签页（跨会话池借用），勾选对应会话并「保存分配」，被授权用户用自己的 token 即可驱动该会话。"
-      },
-      {
-        "heading": "6. 自动生效",
-        "body": "保存用户、访问控制或会话分配后系统会自动热重载 MCP 配置，无需重启服务。扩展断开重连或 token 重置后会重新建立会话池。"
+        "heading": "4. 会话控制权",
+        "body": "「客户端列表」按客户端与网页两级折叠展示 Runtime 实时状态。会话控制权不再由管理员跨用户分配；页面只归创建该 CDP 客户端时选择的 MCP 用户所有。"
       }
     ]
   },
+  "config": {
+    "resources": {
+      "driver_settings": {
+        "title": "驱动配置",
+        "cardinality": "singleton",
+        "binding": "shared",
+        "capabilities": [
+          "read",
+          "update",
+          "runtime-apply"
+        ],
+        "schema": {
+          "type": "object",
+          "properties": {
+            "external_ws": {
+              "type": "boolean",
+              "title": "Runtime 托管 WebSocket",
+              "readOnly": true
+            }
+          }
+        },
+        "ui": {
+          "order": [
+            "external_ws"
+          ]
+        },
+        "storage": {
+          "configType": "cdp_driver",
+          "handler": "object",
+          "defaults": {
+            "external_ws": true
+          }
+        }
+      },
+      "clients": {
+        "title": "CDP 客户端",
+        "cardinality": "collection",
+        "binding": "shared",
+        "capabilities": [
+          "list",
+          "read",
+          "create",
+          "update",
+          "delete",
+          "runtime-apply"
+        ],
+        "schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "title": "客户端名称"
+            },
+            "user_id": {
+              "type": "integer",
+              "title": "所属 MCP 用户",
+              "x-reference": "mcp_users"
+            },
+            "enabled": {
+              "type": "boolean",
+              "title": "启用",
+              "default": true
+            },
+            "token_hint": {
+              "type": "string",
+              "title": "Token 提示",
+              "readOnly": true
+            },
+            "client_id": {
+              "type": "string",
+              "title": "客户端 ID",
+              "readOnly": true
+            }
+          },
+          "required": [
+            "name",
+            "user_id"
+          ]
+        },
+        "ui": {
+          "renderer": "cdp_clients",
+          "idField": "id",
+          "displayField": "name",
+          "columns": [
+            "name",
+            "enabled",
+            "token_hint",
+            "client_id"
+          ]
+        },
+        "storage": {
+          "configType": "cdp_client",
+          "handler": "cdp-client"
+        }
+      }
+    },
+    "views": {
+      "sessions": {
+        "title": "实时浏览器会话",
+        "binding": "cdp.sessions",
+        "capabilities": [
+          "read",
+          "list",
+          "refresh"
+        ],
+        "refresh": {
+          "manual": true,
+          "interval_seconds": 5
+        },
+        "ui": {
+          "renderer": "cdp_sessions"
+        }
+      }
+    },
+    "actions": {
+      "rotate_client_token": {
+        "title": "轮换客户端 Token",
+        "resource": "clients",
+        "operation": "rotate-token",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "integer", "title": "客户端 ID" },
+            "expected_revision": { "type": "integer", "title": "配置版本" }
+          },
+          "required": ["id", "expected_revision"]
+        }
+      },
+      "revoke_client": {
+        "title": "撤销客户端",
+        "resource": "clients",
+        "operation": "revoke",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "integer", "title": "客户端 ID" },
+            "expected_revision": { "type": "integer", "title": "配置版本" }
+          },
+          "required": ["id", "expected_revision"]
+        }
+      }
+    }
+  },
   "home_actions": [
-    { "id": "users", "label": "用户管理", "icon": "👤", "panel": "users" },
-    { "id": "tools", "label": "工具列表", "icon": "🛠", "panel": "tools" },
-    { "id": "clients", "label": "客户端列表", "icon": "🖥", "panel": "clients" },
-    { "id": "config", "label": "连接配置", "icon": "🔗", "panel": "config" }
+    {
+      "id": "settings",
+      "label": "驱动配置",
+      "icon": "⚙",
+      "panel": "settings"
+    },
+    {
+      "id": "tools",
+      "label": "工具列表",
+      "icon": "🛠",
+      "panel": "tools"
+    },
+    {
+      "id": "clients",
+      "label": "客户端列表",
+      "icon": "🖥",
+      "panel": "clients"
+    },
+    {
+      "id": "config",
+      "label": "连接配置",
+      "icon": "🔗",
+      "panel": "config"
+    }
   ],
   "panels": {
-    "users": {
-      "kind": "users",
-      "read_only": false,
-      "storage": {
-        "type": "api",
-        "list": "/mcp/users",
-        "create": "/mcp/users",
-        "update": "/mcp/users/{id}",
-        "delete": "/mcp/users/{id}",
-        "rotate_token": "/mcp/users/{id}/rotate-token",
-        "get_users": "/mcp/services/{service_id}/users",
-        "save_users": "/mcp/services/{service_id}/users",
-        "save_auth": "/mcp/services/{service_id}/auth"
-      },
-      "reload_after_save": true
+    "settings": {
+      "kind": "resource",
+      "resources": [
+        "driver_settings",
+        "clients"
+      ],
+      "read_only": false
     },
     "tools": {
       "kind": "tools",
       "read_only": true
     },
     "clients": {
-      "kind": "clients",
+      "kind": "view",
+      "view": "sessions",
       "read_only": false,
-      "storage": {
-        "type": "api",
-        "get": "/mcp/runtime/services/cdp-bridge/clients",
-        "get_grants": "/mcp/services/{service_id}/session-grants",
-        "save_grants": "/mcp/services/{service_id}/session-grants"
-      },
-      "refresh": {
-        "manual": true,
-        "interval_seconds": 5
+      "ui": {
+        "renderer": "cdp_sessions"
       }
     },
     "config": {
       "kind": "config",
       "read_only": true,
-      "storage": {
-        "type": "api",
-        "get": "/mcp/runtime/services/{service_id}/client-config"
-      },
       "copyable": true
     }
   }

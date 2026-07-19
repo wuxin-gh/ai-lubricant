@@ -4,6 +4,7 @@ import json
 from db import PostgresClient
 from providers import xiaomi
 from providers.xiaomi import XiaomiProvider
+import rate_limiter
 from rate_limiter import ModelClientPool
 
 
@@ -33,6 +34,34 @@ class _FakeSession:
 
     def get(self, *args, **kwargs):
         return _FakeResponse(self._payload)
+
+
+def test_xiaomi_clear_conversations_stops_when_auth_fails(monkeypatch):
+    provider = XiaomiProvider("u", "p", cookies='xiaomichatbot_ph="ph"')
+    post_calls = []
+
+    async def init_auth(is_check=False):
+        return False
+
+    class _NoPostSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, *args, **kwargs):
+            post_calls.append((args, kwargs))
+            raise AssertionError("认证失败后不应请求对话列表")
+
+    monkeypatch.setattr(provider, "init_auth", init_auth)
+    monkeypatch.setattr(xiaomi, "make_insecure_connector", lambda: None)
+    monkeypatch.setattr(xiaomi.aiohttp, "ClientSession", lambda connector=None: _NoPostSession())
+
+    deleted = asyncio.run(provider.clear_conversations())
+
+    assert deleted == 0
+    assert post_calls == []
 
 
 def test_xiaomi_fetch_upstream_model_list_only_returns_web_models(monkeypatch):
@@ -146,12 +175,23 @@ def test_refresh_models_adds_public_web_mapping(monkeypatch):
         return None
 
     monkeypatch.setattr(ModelClientPool, "rebuild_model_response_cache", classmethod(rebuild_model_response_cache))
+    debug_messages = []
+    monkeypatch.setattr(rate_limiter.logger, "debug", lambda message: debug_messages.append(message))
 
     asyncio.run(ModelClientPool.refresh_models())
 
     assert upserts == [("xiaomi", "mimo-v2-pro", "mimo-v2-pro-web")]
     assert deletes == []
+    assert len(debug_messages) == 1
+    assert "新增 1 个" in debug_messages[0]
     routes = ModelClientPool.get_model_routes("mimo-v2-pro-web")
     assert routes[0]["provider"] == "xiaomi"
     assert routes[0]["upstream_model_id"] == "mimo-v2-pro"
     assert ModelClientPool.resolve_upstream_id("xiaomi", "mimo-v2-pro-web") == "mimo-v2-pro"
+
+    debug_messages.clear()
+    asyncio.run(ModelClientPool.refresh_models())
+
+    assert upserts == [("xiaomi", "mimo-v2-pro", "mimo-v2-pro-web")]
+    assert deletes == []
+    assert debug_messages == []

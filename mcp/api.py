@@ -7,13 +7,16 @@ import os
 import zipfile
 from pathlib import Path
 from typing import Any
-
 import aiohttp
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, HTTPException, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import mcp_plugin_store
+from mcp.configuration import (
+    ConfigurationConflict, ConfigurationError, ResourceContext, configuration_contract,
+    get_resource_adapter, validate_resource_value,
+)
 from agent.mcp_client import MCPManager, MCPServerConfig
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
@@ -24,13 +27,13 @@ router = APIRouter(prefix="/mcp", tags=["mcp"])
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILTIN_MANIFEST_DIRS = {
     "cdp-bridge": _REPO_ROOT / "mcp_builtin" / "cdp_bridge",
+    "mail": _REPO_ROOT / "mcp_builtin" / "mail",
 }
 
 
 _DEFAULT_MANIFEST_ACTIONS = [
     {"id": "info", "label": "基础信息", "panel": "info"},
     {"id": "env", "label": "环境变量", "panel": "env"},
-    {"id": "users", "label": "用户管理", "panel": "users"},
     {"id": "config", "label": "连接配置", "panel": "config"},
     {"id": "tools", "label": "工具列表", "panel": "tools"},
 ]
@@ -57,22 +60,6 @@ def _default_manifest(service: dict) -> dict:
         "panels": {
             "info": {"kind": "info", "read_only": False},
             "env": {"kind": "env", "read_only": False},
-            "users": {
-                "kind": "users",
-                "read_only": False,
-                "storage": {
-                    "type": "api",
-                    "list": "/mcp/users",
-                    "create": "/mcp/users",
-                    "update": "/mcp/users/{id}",
-                    "delete": "/mcp/users/{id}",
-                    "rotate_token": "/mcp/users/{id}/rotate-token",
-                    "get_users": "/mcp/services/{service_id}/users",
-                    "save_users": "/mcp/services/{service_id}/users",
-                    "save_auth": "/mcp/services/{service_id}/auth",
-                },
-                "reload_after_save": True,
-            },
             "config": {
                 "kind": "config",
                 "read_only": True,
@@ -195,8 +182,17 @@ class UpdateMCPServiceUsersRequest(BaseModel):
     user_ids: list[int] = []
 
 
+class UpdateMCPUserServicesRequest(BaseModel):
+    service_ids: list[int] = []
+
+
 class UpdateMCPServiceAuthRequest(BaseModel):
     auth_enabled: bool = True
+
+
+class MCPRuntimeSettingsRequest(BaseModel):
+    port: int = Field(8003, ge=1, le=65535)
+    display_host: str = Field("127.0.0.1", min_length=1, max_length=255)
 
 
 class McpSopFile(BaseModel):
@@ -208,13 +204,6 @@ class McpSopRequest(BaseModel):
     files: list[McpSopFile] = []
 
 
-class McpSessionGrantItem(BaseModel):
-    session_id: str
-    user_id: int | None = None
-
-
-class McpSessionGrantsRequest(BaseModel):
-    grants: list[McpSessionGrantItem] = []
 
 
 # ── CRUD endpoints ──
@@ -385,6 +374,305 @@ async def update_service_sop(service_name: str, payload: McpSopRequest, authoriz
     return {"service_name": service_name, "updated": updated}
 
 
+class ResourceMutationRequest(BaseModel):
+    value: dict[str, Any]
+    expected_revision: int | None = None
+
+
+async def _configuration_context(service_id: int, resource_key: str | None = None):
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    manifest = _manifest_for_service(service)
+    if int(manifest.get("schema") or 1) < 2:
+        raise HTTPException(409, "该服务尚未声明 schema v2 配置契约")
+    if resource_key is None:
+        return service, manifest
+    try:
+        definition, adapter = get_resource_adapter(manifest, resource_key)
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return ResourceContext(service, definition), adapter
+
+
+async def _apply_resource_change(service_id: int, definition: dict, authorization: str | None) -> dict | None:
+    if "runtime-apply" not in (definition.get("capabilities") or []):
+        return None
+    try:
+        result = await _reload_service(service_id, authorization)
+    except HTTPException as exc:
+        return {"ok": False, "state": "failed", "error": str(exc.detail)}
+    if result.get("ok"):
+        return {**result, "state": "applied"}
+    return {**result, "state": "pending"}
+
+
+def _resource_capabilities(ctx: ResourceContext, adapter: Any) -> set[str]:
+    """Capabilities are allowed only when both manifest and adapter declare them."""
+    return set(ctx.definition.get("capabilities") or []) & set(adapter.capabilities)
+
+
+def _require_resource_capability(ctx: ResourceContext, adapter: Any, capability: str) -> None:
+    if capability not in _resource_capabilities(ctx, adapter):
+        raise HTTPException(405, f"该资源不支持{capability}")
+
+
+@router.get("/services/{service_id}/configuration")
+async def get_service_configuration(service_id: int, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
+    service, manifest = await _configuration_context(service_id)
+    try:
+        contract = configuration_contract(manifest)
+    except ConfigurationError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    contract["service_id"] = service_id
+    contract["runtime_status"] = service.get("runtime_status")
+    authorized = set(await mcp_plugin_store.list_service_users(service_id))
+    users = await mcp_plugin_store.list_mcp_users(mask_token=True)
+    contract["reference_options"] = {
+        "mcp_users": [
+            {"value": user["id"], "label": user["name"]}
+            for user in users if user.get("enabled") and user["id"] in authorized
+        ]
+    }
+    return contract
+
+
+@router.get("/services/{service_id}/resources/{resource_key}")
+async def list_configuration_resource(
+    service_id: int, resource_key: str, parent_id: int | None = None,
+    authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    try:
+        capabilities = sorted(_resource_capabilities(ctx, adapter))
+        if ctx.definition.get("cardinality") == "singleton":
+            _require_resource_capability(ctx, adapter, "read")
+            return {"data": await adapter.get(ctx), "meta": {"capabilities": capabilities}}
+        _require_resource_capability(ctx, adapter, "list")
+        data = await adapter.list(ctx, {"parent_id": parent_id})
+        return {"data": data, "meta": {"capabilities": capabilities, "count": len(data)}}
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/services/{service_id}/resources/{resource_key}")
+async def replace_configuration_resource(
+    service_id: int, resource_key: str, payload: ResourceMutationRequest,
+    authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    replace = getattr(adapter, "replace", None)
+    _require_resource_capability(ctx, adapter, "replace")
+    if not callable(replace):
+        raise HTTPException(405, "该资源不支持全量替换")
+    values = payload.value.get("items")
+    if not isinstance(values, list):
+        raise HTTPException(400, "items 必须是数组")
+    if payload.expected_revision is None:
+        raise HTTPException(400, "全量替换必须提供 expected_revision")
+    try:
+        for value in values:
+            validate_resource_value(ctx.definition, value, partial=False)
+        data = await replace(ctx, values)
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    return {"data": data, "meta": {"apply": apply}}
+
+
+@router.post("/services/{service_id}/resources/{resource_key}")
+async def create_configuration_resource(
+    service_id: int, resource_key: str, payload: ResourceMutationRequest,
+    parent_id: int | None = None, authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    _require_resource_capability(ctx, adapter, "create")
+    value = dict(payload.value)
+    if parent_id is not None:
+        value["parent_id"] = parent_id
+    try:
+        validate_resource_value(ctx.definition, value, partial=False)
+        data = await adapter.create(ctx, value)
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    meta = {"apply": apply}
+    if ctx.definition.get("storage", {}).get("configType") == "cdp_client":
+        meta["token_once"] = True
+    return {"data": data, "meta": meta}
+
+
+@router.patch("/services/{service_id}/resources/{resource_key}/{item_id}")
+async def update_configuration_resource(
+    service_id: int, resource_key: str, item_id: str, payload: ResourceMutationRequest,
+    parent_id: int | None = None, authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    _require_resource_capability(ctx, adapter, "update")
+    patch = dict(payload.value)
+    if parent_id is not None:
+        patch["parent_id"] = parent_id
+    normalized_id: Any = int(item_id) if item_id.isdigit() else item_id
+    try:
+        validate_resource_value(ctx.definition, patch, partial=True)
+        patch["expected_revision"] = payload.expected_revision
+        data = await adapter.update(ctx, normalized_id, patch)
+    except ConfigurationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if data is None:
+        raise HTTPException(404, "资源记录不存在")
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    return {"data": data, "meta": {"apply": apply}}
+
+
+@router.delete("/services/{service_id}/resources/{resource_key}/{item_id}")
+async def delete_configuration_resource(
+    service_id: int, resource_key: str, item_id: str, parent_id: int | None = None,
+    expected_revision: int | None = None, authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    _require_resource_capability(ctx, adapter, "delete")
+    normalized_id: Any = int(item_id) if item_id.isdigit() else item_id
+    try:
+        delete_with_query = getattr(adapter, "delete_with_query", None)
+        deleted = await delete_with_query(ctx, normalized_id, {"parent_id": parent_id}, expected_revision) if callable(delete_with_query) else await adapter.delete(ctx, normalized_id, expected_revision)
+    except ConfigurationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "资源记录不存在")
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    return {"data": {"ok": True}, "meta": {"apply": apply}}
+
+
+class ResourceActionRequest(BaseModel):
+    expected_revision: int | None = None
+
+
+@router.post("/services/{service_id}/resources/{resource_key}/{item_id}/rotate-token")
+async def rotate_configuration_resource_token(
+    service_id: int, resource_key: str, item_id: str, response: Response,
+    payload: ResourceActionRequest = ResourceActionRequest(), authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    rotate = getattr(adapter, "rotate_token", None)
+    if not callable(rotate):
+        raise HTTPException(405, "该资源不支持 token 轮换")
+    normalized_id: Any = int(item_id) if item_id.isdigit() else item_id
+    try:
+        data = await rotate(ctx, normalized_id, payload.expected_revision)
+    except ConfigurationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if data is None:
+        raise HTTPException(404, "资源记录不存在")
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    return {"data": data, "meta": {"apply": apply, "token_once": True}}
+
+
+@router.post("/services/{service_id}/resources/{resource_key}/{item_id}/revoke")
+async def revoke_configuration_resource_token(
+    service_id: int, resource_key: str, item_id: str, payload: ResourceActionRequest = ResourceActionRequest(),
+    authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    ctx, adapter = await _configuration_context(service_id, resource_key)
+    revoke = getattr(adapter, "revoke_token", None)
+    if not callable(revoke):
+        raise HTTPException(405, "该资源不支持 token 撤销")
+    normalized_id: Any = int(item_id) if item_id.isdigit() else item_id
+    try:
+        data = await revoke(ctx, normalized_id, payload.expected_revision)
+    except ConfigurationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if data is None:
+        raise HTTPException(404, "资源记录不存在")
+    apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+    return {"data": data, "meta": {"apply": apply}}
+
+
+@router.post("/services/{service_id}/actions/{action_key}")
+async def execute_configuration_action(
+    service_id: int, action_key: str, payload: ResourceMutationRequest, response: Response,
+    authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    service, manifest = await _configuration_context(service_id)
+    action = ((manifest.get("config") or {}).get("actions") or {}).get(action_key)
+    if not isinstance(action, dict):
+        raise HTTPException(404, f"未知配置动作: {action_key}")
+    action_schema = action.get("inputSchema") or {"type": "object", "properties": {}}
+    try:
+        validate_resource_value({"schema": action_schema}, payload.value, partial=False)
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if action.get("resource") and action.get("operation") in {"rotate-token", "revoke"}:
+        resource_key = str(action["resource"])
+        ctx, adapter = await _configuration_context(service_id, resource_key)
+        item_id = payload.value.get("id", payload.value.get("client_id"))
+        if item_id in (None, ""):
+            raise HTTPException(400, "id 或 client_id 为必填项")
+        method_name = "rotate_token" if action["operation"] == "rotate-token" else "revoke_token"
+        method = getattr(adapter, method_name, None)
+        if not callable(method):
+            raise HTTPException(405, "该资源不支持此动作")
+        normalized_id: Any = int(item_id) if str(item_id).isdigit() else str(item_id)
+        try:
+            data = await method(ctx, normalized_id, payload.value.get("expected_revision"))
+        except ConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if data is None:
+            raise HTTPException(404, "资源记录不存在")
+        apply = await _apply_resource_change(service_id, ctx.definition, authorization)
+        return {"data": data, "meta": {"apply": apply, "token_once": action["operation"] == "rotate-token"}}
+    binding = str(action.get("binding") or "")
+    if not binding:
+        raise HTTPException(500, f"配置动作 binding 无效: {action_key}")
+    return await _runtime_proxy(
+        "POST", f"/mcp/admin/services/{service_id}/actions/{action_key}", authorization,
+        json_body=payload.value,
+    )
+
+
+@router.get("/services/{service_id}/views/{view_key}")
+async def query_configuration_view(
+    service_id: int, view_key: str, request: Request, authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    _service, manifest = await _configuration_context(service_id)
+    view = ((manifest.get("config") or {}).get("views") or {}).get(view_key)
+    if not isinstance(view, dict) or not str(view.get("binding") or ""):
+        raise HTTPException(404, f"未知配置视图: {view_key}")
+    arguments = dict(request.query_params)
+    schema = view.get("querySchema") or {"type": "object", "properties": {}}
+    if schema.get("properties"):
+        try:
+            arguments = validate_resource_value({"schema": schema}, arguments, partial=False)
+        except ConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    return await _runtime_proxy(
+        "GET", f"/mcp/admin/services/{service_id}/views/{view_key}", authorization,
+        query=arguments,
+    )
+
+
 @router.get("/services/{service_id}")
 async def get_service(service_id: int) -> dict:
     from db import PostgresClient
@@ -398,7 +686,8 @@ async def get_service(service_id: int) -> dict:
 
 
 @router.get("/services/{service_id}/env-vars")
-async def list_service_env_vars(service_id: int) -> list[dict]:
+async def list_service_env_vars(service_id: int, authorization: str | None = Header(None)) -> list[dict]:
+    await _require_admin(authorization)
     if not await mcp_plugin_store.get_service(service_id):
         raise HTTPException(404, f"MCP service {service_id} not found")
     return await mcp_plugin_store.list_service_env_vars(service_id, mask_secret=True)
@@ -418,13 +707,92 @@ async def update_service_env_vars(service_id: int, request: UpdateMCPEnvVarsRequ
 
 
 @router.delete("/services/{service_id}/env-vars/{key}")
-async def delete_service_env_var(service_id: int, key: str) -> dict:
+async def delete_service_env_var(service_id: int, key: str, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
     if not await mcp_plugin_store.get_service(service_id):
         raise HTTPException(404, f"MCP service {service_id} not found")
     deleted = await mcp_plugin_store.delete_service_env_var(service_id, key)
     if not deleted:
         raise HTTPException(404, f"MCP env var '{key}' not found")
     return {"ok": True}
+
+
+@router.get("/runtime-settings")
+async def get_runtime_settings(authorization: str | None = Header(None)) -> dict:
+    """读取 MCP Runtime 端口与连接配置显示地址。"""
+    await _require_admin(authorization)
+    settings = _runtime_settings()
+    settings["connection_base"] = _runtime_public_base()
+    return settings
+
+
+@router.put("/runtime-settings")
+async def update_runtime_settings(payload: MCPRuntimeSettingsRequest, authorization: str | None = Header(None)) -> dict:
+    """保存 MCP Runtime 设置；端口在下次重启整个 Runtime 后生效。"""
+    await _require_admin(authorization)
+    display_host = payload.display_host.strip().rstrip("/")
+    if not display_host:
+        raise HTTPException(400, "连接显示 IP 不能为空")
+    if "://" in display_host or "/" in display_host or ":" in display_host or any(ch.isspace() for ch in display_host):
+        raise HTTPException(400, "连接显示 IP 只填写 IP 或域名，不要包含协议、端口或路径")
+    import config
+    main_config = await config.CONFIG_STORE.read_main_async()
+    updated = dict(main_config)
+    updated["mcp_runtime"] = {"port": payload.port, "display_host": display_host}
+    await config.CONFIG_STORE.write_main_async(updated)
+    return {
+        "port": payload.port,
+        "display_host": display_host,
+        "connection_base": _runtime_public_base(),
+        "restart_required": True,
+    }
+
+
+@router.post("/runtime/restart")
+async def restart_runtime(authorization: str | None = Header(None)) -> dict:
+    """通过主服务 supervisor 重启整个 MCP Runtime（默认 127.0.0.1:8003）。"""
+    await _require_admin(authorization)
+    from mcp_runtime.supervisor import restart
+    result = await restart()
+    if not result.get("ok"):
+        raise HTTPException(503, result.get("error") or "MCP Runtime 重启失败")
+    settings = _runtime_settings()
+    return {**result, "port": settings["port"], "display_host": settings["display_host"]}
+
+
+@router.get("/market-settings")
+async def get_market_settings(authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
+    users = await mcp_plugin_store.list_mcp_users(mask_token=True)
+    services = await mcp_plugin_store.list_services()
+    service_rows = []
+    for service in services:
+        auth = await mcp_plugin_store.get_service_auth(service["id"])
+        service_rows.append({
+            "id": service["id"], "name": service["name"],
+            "display_name": service.get("display_name") or service["name"],
+            "enabled": bool(service.get("enabled")), "auth_enabled": auth["auth_enabled"],
+        })
+    for user in users:
+        user["service_ids"] = await mcp_plugin_store.list_services_for_mcp_user(user["id"])
+    return {"users": users, "services": service_rows}
+
+
+@router.put("/market-settings/users/{user_id}/services")
+async def set_market_user_services(
+    user_id: int,
+    payload: UpdateMCPUserServicesRequest,
+    authorization: str | None = Header(None),
+) -> dict:
+    await _require_admin(authorization)
+    if not await mcp_plugin_store.get_mcp_user(user_id):
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    try:
+        before, after = await mcp_plugin_store.set_services_for_mcp_user(user_id, payload.service_ids)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    await _reload_services(set(before) | set(after), authorization)
+    return {"user_id": user_id, "service_ids": after}
 
 
 # ── MCP 用户体系：全局共享，服务间用授权区分 ──
@@ -451,7 +819,8 @@ async def create_user(payload: MCPUserRequest, authorization: str | None = Heade
 @router.patch("/users/{user_id}")
 async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization: str | None = Header(None)) -> dict:
     await _require_admin(authorization)
-    return await mcp_plugin_store.update_mcp_user(
+    assigned_services = await mcp_plugin_store.list_services_for_mcp_user(user_id)
+    result = await mcp_plugin_store.update_mcp_user(
         user_id,
         name=payload.name,
         token=payload.token,
@@ -459,13 +828,20 @@ async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization
         enabled=payload.enabled,
         chat_enabled=payload.chat_enabled,
     )
+    if not result:
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    if payload.enabled is not None or payload.token:
+        await _reload_services(set(assigned_services), authorization)
+    return result
 
 
 @router.delete("/users/{user_id}")
 async def delete_user(user_id: int, authorization: str | None = Header(None)) -> dict:
     await _require_admin(authorization)
+    assigned_services = await mcp_plugin_store.list_services_for_mcp_user(user_id)
     if not await mcp_plugin_store.delete_mcp_user(user_id):
         raise HTTPException(404, f"MCP user {user_id} not found")
+    await _reload_services(set(assigned_services), authorization)
     return {"ok": True}
 
 
@@ -473,9 +849,11 @@ async def delete_user(user_id: int, authorization: str | None = Header(None)) ->
 async def rotate_user_token(user_id: int, authorization: str | None = Header(None)) -> dict:
     """重新生成 token；返回完整新 token。"""
     await _require_admin(authorization)
+    assigned_services = await mcp_plugin_store.list_services_for_mcp_user(user_id)
     result = await mcp_plugin_store.rotate_mcp_user_token(user_id)
     if not result:
         raise HTTPException(404, f"MCP user {user_id} not found")
+    await _reload_services(set(assigned_services), authorization)
     return result
 
 
@@ -510,8 +888,11 @@ async def set_service_users(service_id: int, payload: UpdateMCPServiceUsersReque
 async def set_service_auth(service_id: int, payload: UpdateMCPServiceAuthRequest, authorization: str | None = Header(None)) -> dict:
     """开关访问控制。保存后自动重新加载服务配置（无需重启）。"""
     await _require_admin(authorization)
-    if not await mcp_plugin_store.get_service(service_id):
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
         raise HTTPException(404, f"MCP service {service_id} not found")
+    if service.get("name") == "cdp-bridge" and not payload.auth_enabled:
+        raise HTTPException(409, "CDP Bridge 必须开启 MCP 用户身份鉴权")
     result = await mcp_plugin_store.set_service_auth_enabled(service_id, payload.auth_enabled)
     if not result:
         raise HTTPException(404, f"MCP service {service_id} not found")
@@ -519,43 +900,9 @@ async def set_service_auth(service_id: int, payload: UpdateMCPServiceAuthRequest
     return {"service_id": service_id, "auth_enabled": result["auth_enabled"]}
 
 
-@router.get("/services/{service_id}/session-grants")
-async def list_service_session_grants(service_id: int, authorization: str | None = Header(None)) -> dict:
-    """返回 CDP 浏览器会话分配快照。"""
-    await _require_admin(authorization)
-    service = await mcp_plugin_store.get_service(service_id)
-    if not service:
-        raise HTTPException(404, f"MCP service {service_id} not found")
-    grants = await mcp_plugin_store.list_session_grants(service_id)
-    clients: dict[str, Any] = {"service_name": service.get("name"), "contexts": []}
-    if service.get("name") == "cdp-bridge":
-        try:
-            clients = await _runtime_proxy("GET", f"/mcp/admin/services/{service['name']}/clients", authorization)
-        except HTTPException as e:
-            if e.status_code != 503:
-                raise
-            clients = {"service_name": service.get("name"), "contexts": [], "note": str(e.detail)}
-    return {"service_id": service_id, "service_name": service.get("name"), "grants": grants, "clients": clients}
-
-
-@router.put("/services/{service_id}/session-grants")
-async def set_service_session_grants(service_id: int, payload: McpSessionGrantsRequest, authorization: str | None = Header(None)) -> dict:
-    """全量替换 CDP 浏览器会话分配，保存后热重载 runtime 配置。"""
-    await _require_admin(authorization)
-    service = await mcp_plugin_store.get_service(service_id)
-    if not service:
-        raise HTTPException(404, f"MCP service {service_id} not found")
-    grants = await mcp_plugin_store.set_session_grants(
-        service_id,
-        [item.model_dump() for item in payload.grants],
-        granted_by=(authorization or "")[:16],
-    )
-    await _reload_service(service_id, authorization)
-    return {"service_id": service_id, "service_name": service.get("name"), "grants": grants}
-
-
 @router.post("/services")
-async def create_service(request: CreateMCPServiceRequest) -> dict:
+async def create_service(request: CreateMCPServiceRequest, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -595,7 +942,8 @@ async def create_service(request: CreateMCPServiceRequest) -> dict:
 
 
 @router.patch("/services/{service_id}")
-async def update_service(service_id: int, request: UpdateMCPServiceRequest) -> dict:
+async def update_service(service_id: int, request: UpdateMCPServiceRequest, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -652,11 +1000,15 @@ async def update_service(service_id: int, request: UpdateMCPServiceRequest) -> d
         row = await conn.fetchrow(f"UPDATE mcp_services SET {set_clause} WHERE id=$1 RETURNING *", *params)
     if not row:
         raise HTTPException(404, f"MCP service {service_id} not found")
-    return _service_row_to_dict(row)
+    updated_service = _service_row_to_dict(row)
+    if request.enabled is not None:
+        await _reload_service(service_id, authorization)
+    return updated_service
 
 
 @router.delete("/services/{service_id}")
-async def delete_service(service_id: int) -> dict:
+async def delete_service(service_id: int, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -674,7 +1026,8 @@ async def delete_service(service_id: int) -> dict:
 
 
 @router.post("/services/{service_id}/toggle")
-async def toggle_service(service_id: int) -> dict:
+async def toggle_service(service_id: int, authorization: str | None = Header(None)) -> dict:
+    await _require_admin(authorization)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -686,12 +1039,14 @@ async def toggle_service(service_id: int) -> dict:
         )
     if not row:
         raise HTTPException(404, f"MCP service {service_id} not found")
-    return {"id": row["id"], "enabled": row["enabled"]}
+    apply = await _reload_service(service_id, authorization)
+    return {"id": row["id"], "enabled": row["enabled"], "apply": {**apply, "state": "applied" if apply.get("ok") else "pending"}}
 
 
 @router.post("/services/{service_id}/test")
-async def test_service_connection(service_id: int) -> dict:
+async def test_service_connection(service_id: int, authorization: str | None = Header(None)) -> dict:
     """Test that an MCP service config is usable."""
+    await _require_admin(authorization)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -719,19 +1074,14 @@ async def test_service_connection(service_id: int) -> dict:
 
 
 @router.get("/services/{service_id}/tools")
-async def list_service_tools(service_id: int) -> list[dict]:
-    """返回 MCP 服务的工具列表。
-
-    优先用 DB tools_cache（激活/热重载时写入，已解码）；缓存为空再按服务名走
-    runtime SSE tools/list（builtin/custom 通用，不构造 stdio config）。
-    """
+async def list_service_tools(service_id: int, refresh: bool = False) -> list[dict]:
+    """Return cached tools, or force a runtime rediscovery with ``refresh=true``."""
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
         raise HTTPException(404, f"MCP service {service_id} not found")
 
-    # 1) 命中缓存直接返回（service_row_to_dict 已把 JSONB 解成 list/dict）
     cached = service.get("tools_cache")
-    if cached:
+    if cached and not refresh:
         out = []
         for t in cached:
             if not isinstance(t, dict):
@@ -745,39 +1095,34 @@ async def list_service_tools(service_id: int) -> list[dict]:
         if out:
             return out
 
-    # 2) 回退：runtime SSE tools/list（服务需已在 runtime 加载）
     config = MCPServerConfig.from_dict({
-        "name": service["name"],
-        "transport": service.get("transport"),
-        "command": service.get("command"),
-        "args": service.get("args") or [],
-        "env": service.get("env_template") or {},
-        "url": service.get("url"),
+        "name": service["name"], "transport": service.get("transport"),
+        "command": service.get("command"), "args": service.get("args") or [],
+        "env": service.get("env_template") or {}, "url": service.get("url"),
         "builtin": service.get("builtin"),
     })
     mgr = MCPManager()
-    tools = await mgr.discover_tools(config)
-    await mgr.close()
+    try:
+        tools = await mgr.discover_tools(config)
+    except Exception as exc:
+        if refresh:
+            raise HTTPException(503, f"无法从 MCP Runtime 刷新工具: {exc}") from exc
+        raise
+    finally:
+        await mgr.close()
 
-    # 回写缓存
+    normalized = [
+        {"name": t.name, "description": t.description, "input_schema": t.input_schema, "service_name": t.service_name}
+        for t in tools
+    ]
     from db import PostgresClient
-    if PostgresClient.pool and tools:
+    if PostgresClient.pool:
         async with PostgresClient.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE mcp_services SET tools_cache=$1::jsonb, tools_cached_at=now() WHERE id=$2",
-                json.dumps([t.__dict__ for t in tools], ensure_ascii=False),
-                service_id,
+                json.dumps(normalized, ensure_ascii=False), service_id,
             )
-
-    return [
-        {
-            "name": t.name,
-            "description": t.description,
-            "input_schema": t.input_schema,
-            "service_name": t.service_name,
-        }
-        for t in tools
-    ]
+    return normalized
 
 
 def _service_row_to_dict(row) -> dict:
@@ -879,28 +1224,40 @@ async def _require_admin(authorization: str | None) -> None:
     await _ra(authorization)
 
 
+def _runtime_settings() -> dict:
+    """从主配置读取 MCP Runtime 设置；保持环境变量和默认值兼容。"""
+    default_port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
+    default_host = "127.0.0.1"
+    try:
+        import config
+        main_config = config.CONFIG_STORE.read_main()
+        saved = main_config.get("mcp_runtime") or {}
+    except Exception:
+        saved = {}
+    port = int(saved.get("port") or default_port)
+    display_host = str(saved.get("display_host") or default_host).strip() or default_host
+    return {"port": port, "display_host": display_host}
+
+
 def _runtime_base() -> str:
-    host = os.environ.get("MCP_RUNTIME_HOST", "127.0.0.1")
-    port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
-    return f"http://{host}:{port}"
+    settings = _runtime_settings()
+    return f"http://127.0.0.1:{settings['port']}"
 
 
 def _runtime_public_base() -> str:
-    """Base URL shown to third-party MCP clients.
-
-    MCP_RUNTIME_PUBLIC_URL can be set when clients connect from outside the
-    server host; otherwise we expose the local runtime URL.
-    """
-    return os.environ.get("MCP_RUNTIME_PUBLIC_URL", _runtime_base()).rstrip("/")
+    """返回第三方客户端连接配置中显示的地址。"""
+    settings = _runtime_settings()
+    host = settings["display_host"]
+    return f"http://{host}:{settings['port']}"
 
 
-async def _runtime_proxy(method: str, path: str, authorization: str | None, *, json_body: Any = None) -> Any:
-    """转发请求到 MCP Runtime，透传 admin token 与错误状态码。"""
+async def _runtime_proxy(method: str, path: str, authorization: str | None, *, json_body: Any = None, query: dict[str, Any] | None = None) -> Any:
+    """转发请求到 MCP Runtime，透传 admin token、query 与错误状态码。"""
     url = f"{_runtime_base()}{path}"
     headers = {"Authorization": authorization or ""}
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, headers=headers, json=json_body, timeout=aiohttp.ClientTimeout(total=120)) as resp:
+            async with session.request(method, url, headers=headers, json=json_body, params=query, timeout=aiohttp.ClientTimeout(total=120)) as resp:
                 text = await resp.text()
                 try:
                     data = json.loads(text) if text else None
@@ -1008,13 +1365,6 @@ async def reload_service(service_id: int, authorization: str | None = Header(Non
     return await runtime_reload_service(service_id, authorization)
 
 
-@router.get("/runtime/services/{service_name}/clients")
-async def runtime_service_clients(service_name: str, authorization: str | None = Header(None)):
-    """返回服务当前活跃客户端/会话快照。"""
-    await _require_admin(authorization)
-    return await _runtime_proxy("GET", f"/mcp/admin/services/{service_name}/clients", authorization)
-
-
 @router.get("/runtime/services/{service_id}/client-config")
 async def runtime_client_config(service_id: int, authorization: str | None = Header(None)):
     """返回第三方客户端连接本 MCP 服务的 SSE 配置片段。"""
@@ -1052,24 +1402,17 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
             },
         }
 
-    # 鉴权开启时，SSE URL 需要带 token（EventSource 无法设 header，统一走 query）。
-    # 顶层 configs 用 <TOKEN> 占位模板，方便管理员复制后自行替换；
-    # users 数组给出每个已授权用户的真实 token 及即用配置，按需整份复制。
+    # 鉴权开启时只返回占位模板。管理 API 不得把完整 MCP token 拼入
+    # URL/config，也不返回授权 token 集合；users 仅保留非敏感身份元数据。
     token_template = f"{sse_url}?token=<TOKEN>" if auth["auth_enabled"] else sse_url
     user_configs: list[dict] = []
     if auth["auth_enabled"]:
-        all_users = await mcp_plugin_store.list_mcp_users(mask_token=False)
-        for u in all_users:
-            if u["token"] not in auth["allowed_tokens"]:
-                continue
-            user_sse = f"{sse_url}?token={u['token']}"
-            user_configs.append({
-                "user_id": u["id"],
-                "name": u["name"],
-                "token": u["token"],
-                "sse_url": user_sse,
-                "configs": _configs_for(user_sse),
-            })
+        all_users = await mcp_plugin_store.list_mcp_users(mask_token=True)
+        user_configs = [
+            {"user_id": u["id"], "name": u["name"]}
+            for u in all_users
+            if u.get("enabled") and u.get("id") in auth.get("allowed_user_ids", set())
+        ]
 
     return {
         "service_id": service_id,
@@ -1079,7 +1422,6 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
         "ws_session_url": ws_session_url,
         "token_template": token_template,
         "auth_enabled": auth["auth_enabled"],
-        "authorized_tokens": sorted(auth["allowed_tokens"]),
         "users": user_configs,
         "runtime_status": service.get("runtime_status"),
         "enabled": service.get("enabled"),

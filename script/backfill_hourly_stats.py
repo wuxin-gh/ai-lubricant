@@ -81,7 +81,7 @@ async def _main():
                 """
                 SELECT date_trunc('hour', MIN(created_at))
                 FROM request_logs
-                WHERE parent_log_id IS NULL
+                WHERE total_tokens > 0
                 """
             )
         if min_hour is None:

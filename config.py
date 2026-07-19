@@ -1,17 +1,17 @@
 """配置管理模块"""
 import os
 import secrets
+from collections.abc import Mapping
 from contextvars import ContextVar
-from pathlib import Path
-from typing import Optional
-from config_store import FileConfigStore, PostgresConfigStore, RedisConfigStore
+from typing import Any, Optional
+from bootstrap_config import CONFIG_FILE, get_redis_config
+from config_store import PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
+from model_catalog import current_snapshot
 
 
-CONFIG_FILE = Path(__file__).parent / "config.json"
-CONFIG_STORE = RedisConfigStore(PostgresConfigStore(FileConfigStore(CONFIG_FILE)))
+CONFIG_STORE = RedisConfigStore(PostgresConfigStore())
 _api_key_request_config: ContextVar[dict | None] = ContextVar("api_key_request_config", default=None)
-_model_group_index_request_cache: ContextVar[dict | None] = ContextVar("model_group_index_request_cache", default=None)
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
@@ -39,6 +39,25 @@ DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
         "invalid value",
     ],
 }
+
+
+def _catalog_field(snapshot: Any, *names: str) -> Mapping:
+    for name in names:
+        value = getattr(snapshot, name, None)
+        if isinstance(value, Mapping):
+            return value
+    return {}
+
+
+def _mutable_catalog_value(value: Any) -> Any:
+    """Return legacy-compatible mutable containers from a frozen snapshot."""
+    if isinstance(value, Mapping):
+        return {key: _mutable_catalog_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mutable_catalog_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return {_mutable_catalog_value(item) for item in value}
+    return value
 
 
 class Config:
@@ -107,7 +126,7 @@ class Config:
 
     @classmethod
     async def refresh_model_routing_cache(cls) -> None:
-        """模型路由/分组现在直接读 DB；保留刷新入口供 admin/db 写路径调用。"""
+        """兼容旧 DB 写路径；运行目录由 admin 写后统一原子重载。"""
         return None
 
     @classmethod
@@ -129,7 +148,8 @@ class Config:
 
     @classmethod
     def clear_model_group_request_cache(cls) -> None:
-        _model_group_index_request_cache.set(None)
+        """Compatibility no-op: catalog snapshots need no request cache."""
+        return None
 
     @classmethod
     async def get_api_key_config(cls, api_key: str, include_disabled: bool = False) -> Optional[dict]:
@@ -177,96 +197,114 @@ class Config:
 
     # ==================== Model Routing ====================
     @classmethod
-    async def get_model_groups(cls) -> dict:
-        return await PostgresClient.list_model_groups()
+    async def get_model_groups(cls, *, snapshot: Any = None) -> dict:
+        snapshot = snapshot or current_snapshot()
+        return _mutable_catalog_value(_catalog_field(snapshot, "groups"))
 
     @classmethod
-    async def get_enabled_model_groups(cls) -> dict:
+    async def get_enabled_model_groups(cls, *, snapshot: Any = None) -> dict:
+        snapshot = snapshot or current_snapshot()
+        enabled = _catalog_field(snapshot, "enabled_groups")
+        if enabled:
+            return _mutable_catalog_value(enabled)
         return {
-            name: group for name, group in (await cls.get_model_groups()).items()
-            if isinstance(group, dict) and group.get("enabled", True) and isinstance(group.get("models"), list) and group.get("models")
+            name: group
+            for name, group in (await cls.get_model_groups(snapshot=snapshot)).items()
+            if isinstance(group, dict)
+            and group.get("enabled", True)
+            and isinstance(group.get("models"), list)
+            and group.get("models")
         }
 
     @classmethod
-    async def get_model_group_index(cls) -> dict:
-        """名字（组主名 + 别名）→ 组配置 的扁平索引。
+    async def get_model_group_index(cls, *, snapshot: Any = None) -> dict:
+        """名字（组主名 + 别名）→ 组配置 的扁平索引。"""
+        snapshot = snapshot or current_snapshot()
+        index = _catalog_field(snapshot, "group_index")
+        if index:
+            return _mutable_catalog_value(index)
 
-        组按创建时间升序遍历（list_model_groups 已 ORDER BY created_at ASC），
-        重名时先创建者胜；组主名与别名同等对待，同一命名空间。
-        允许组名/别名与真实模型名重名——命中组时组优先（调用方先查这里）。
-        """
-        cached = _model_group_index_request_cache.get()
-        if cached is not None:
-            return cached
-        index: dict = {}
-        for group in (await cls.get_enabled_model_groups()).values():
+        built: dict = {}
+        for group in (await cls.get_enabled_model_groups(snapshot=snapshot)).values():
             name = group.get("name")
-            if isinstance(name, str) and name and name not in index:
-                index[name] = group
+            if isinstance(name, str) and name and name not in built:
+                built[name] = group
             for alias in group.get("aliases", []) or []:
-                if isinstance(alias, str) and alias and alias not in index:
-                    index[alias] = group
-        _model_group_index_request_cache.set(index)
-        return index
+                if isinstance(alias, str) and alias and alias not in built:
+                    built[alias] = group
+        return built
 
     @classmethod
-    async def resolve_model_group(cls, model: str) -> dict | None:
+    async def resolve_model_group(cls, model: str, *, snapshot: Any = None) -> dict | None:
         """按组主名或别名解析出自定义模型；未命中返回 None。"""
         if not model:
             return None
-        return (await cls.get_model_group_index()).get(model)
+        catalog = snapshot or current_snapshot()
+        group = _catalog_field(catalog, "group_index").get(model)
+        if group is None:
+            if snapshot is None:
+                group = (await cls.get_model_group_index()).get(model)
+            else:
+                group = (await cls.get_model_group_index(snapshot=snapshot)).get(model)
+        return _mutable_catalog_value(group) if group is not None else None
 
     @classmethod
-    async def is_model_group(cls, model: str) -> bool:
-        return (await cls.resolve_model_group(model)) is not None
+    async def _resolve_model_group_compatible(
+        cls, model: str, snapshot: Any
+    ) -> dict | None:
+        """Pass snapshots through while tolerating legacy monkeypatched callables."""
+        try:
+            return await cls.resolve_model_group(model, snapshot=snapshot)
+        except TypeError as exc:
+            message = str(exc)
+            if "unexpected keyword argument" not in message or "snapshot" not in message:
+                raise
+            return await cls.resolve_model_group(model)
 
     @classmethod
-    async def get_model_group_models(cls, model: str) -> list[str]:
-        """返回组内成员（真实模型名）。
+    async def is_model_group(cls, model: str, *, snapshot: Any = None) -> bool:
+        return (await cls._resolve_model_group_compatible(model, snapshot)) is not None
 
-        不再以「不是组名」为过滤条件——允许成员名与别的组名/别名重名，
-        成员始终指向真实模型；是否真的可用由下游按 _model_routes/元数据二次过滤。
-        """
-        group = await cls.resolve_model_group(model) or {}
+    @classmethod
+    async def get_model_group_models(cls, model: str, *, snapshot: Any = None) -> list[str]:
+        """返回组内成员（真实模型名）。"""
+        group = await cls._resolve_model_group_compatible(model, snapshot) or {}
         return [m for m in group.get("models", []) if isinstance(m, str) and m]
 
     @classmethod
-    async def get_model_group_remark(cls, model: str) -> str:
-        group = await cls.resolve_model_group(model) or {}
+    async def get_model_group_remark(cls, model: str, *, snapshot: Any = None) -> str:
+        group = await cls._resolve_model_group_compatible(model, snapshot) or {}
         return str(group.get("remark") or group.get("display_name") or "").strip()
 
     @classmethod
-    async def get_model_group_response_model(cls, model: str) -> str:
-        """返回自定义模型配置的「返回模型名」。
-
-        空串表示按客户端请求名（组主名或别名原样）返回；非空表示用该值覆盖响应 model 字段。
-        仅自定义模型（model group）有此配置；直连真实模型返回空串。
-        """
-        group = await cls.resolve_model_group(model) or {}
+    async def get_model_group_response_model(cls, model: str, *, snapshot: Any = None) -> str:
+        group = await cls._resolve_model_group_compatible(model, snapshot) or {}
         return str(group.get("response_model") or "").strip()
 
     @classmethod
-    async def get_model_group_backup(cls, model: str) -> str:
+    async def get_model_group_backup(cls, model: str, *, snapshot: Any = None) -> str:
         """返回主组配置的备份组名（已启用且非自身）。不存在时返回空串。"""
-        group = await cls.resolve_model_group(model)
+        snapshot = snapshot or current_snapshot()
+        group = await cls._resolve_model_group_compatible(model, snapshot)
         if not group:
             return ""
         primary = group.get("name")
         backup = str(group.get("backup_group") or "").strip()
         if not backup or backup == primary:
             return ""
-        if not await cls.resolve_model_group(backup):
+        if not await cls._resolve_model_group_compatible(backup, snapshot):
             return ""
         return backup
 
     @classmethod
-    async def list_model_group_backup_chain(cls, model: str) -> list[str]:
-        """按主组 → 备份组 → 备份组的备份组… 展开成有序链。环由 visited 集合检测。"""
+    async def list_model_group_backup_chain(cls, model: str, *, snapshot: Any = None) -> list[str]:
+        """按主组 → 备份组 → 备份组的备份组… 展开成有序链。"""
+        snapshot = snapshot or current_snapshot()
         chain: list[str] = []
         seen: set[str] = set()
         current = model
         while current:
-            group = await cls.resolve_model_group(current)
+            group = await cls._resolve_model_group_compatible(current, snapshot)
             if not group:
                 break
             primary = group.get("name")
@@ -281,16 +319,27 @@ class Config:
         return chain
 
     @classmethod
-    async def get_model_group_provider_filter(cls, model: str) -> tuple[set[str], set[str]]:
+    async def get_model_group_provider_filter(
+        cls, model: str, *, snapshot: Any = None
+    ) -> tuple[set[str], set[str]]:
         """返回 (whitelist, blacklist) 集合；空集合表示该方向不限制。"""
-        group = await cls.resolve_model_group(model) or {}
+        group = await cls._resolve_model_group_compatible(model, snapshot) or {}
         whitelist = {p for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p}
         blacklist = {p for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p}
         return whitelist, blacklist
 
     @classmethod
-    async def model_group_allows_provider(cls, model: str, provider: str) -> bool:
-        whitelist, blacklist = await cls.get_model_group_provider_filter(model)
+    async def model_group_allows_provider(
+        cls, model: str, provider: str, *, snapshot: Any = None
+    ) -> bool:
+        try:
+            whitelist, blacklist = await cls.get_model_group_provider_filter(
+                model, snapshot=snapshot
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument 'snapshot'" not in str(exc):
+                raise
+            whitelist, blacklist = await cls.get_model_group_provider_filter(model)
         if whitelist and provider not in whitelist:
             return False
         if blacklist and provider in blacklist:
@@ -420,13 +469,18 @@ class Config:
 
     # ==================== Providers ====================
     @classmethod
+    def get_providers_snapshot(cls) -> dict:
+        """返回已灌入的渠道配置内存快照；热路径专用，未就绪时返回空字典。"""
+        return getattr(CONFIG_STORE.store, "_providers_cache", None) or {}
+
+    @classmethod
     async def get_providers(cls) -> dict:
         """返回渠道配置内存快照（启动灌 + 写路径/pubsub 维护），不查库。
 
         内存快照未就绪时（如极早期启动）才回退查库并灌入。强制刷库走
         reload_from_db()（对账循环用）。
         """
-        cache = getattr(CONFIG_STORE, "_providers_cache", None)
+        cache = getattr(CONFIG_STORE.store, "_providers_cache", None)
         if cache is not None:
             return cache
         return await CONFIG_STORE.list_providers_async()
@@ -584,15 +638,7 @@ class Config:
 
     @classmethod
     def get_redis_config(cls) -> dict:
-        config = cls._load().get("redis", {})
-        return {
-            "prefix_key": config.get("prefix_key", "marsview"),
-            "host": config.get("host") or os.getenv("REDIS_HOST", "10.31.2.56"),
-            "port": config.get("port") if config.get("port") is not None else int(os.getenv("REDIS_PORT", 6479)),
-            "db": config.get("db") if config.get("db") is not None else int(os.getenv("REDIS_DB", 8)),
-            "decode_responses": config.get("decode_responses", True),
-            "max_connections": config.get("max_connections", 500),
-        }
+        return get_redis_config()
 
     # ==================== Data Retention ====================
     @classmethod
@@ -676,6 +722,5 @@ class Config:
 
 # 兼容旧代码
 is_debug = Config.is_debug()
-redis = Config.get_redis_config()
 tool_url = os.getenv("TOOL_URL", "http://10.31.2.56:14828")
 notice_url = os.getenv("TOOL_URL", "http://10.31.2.56:14827")

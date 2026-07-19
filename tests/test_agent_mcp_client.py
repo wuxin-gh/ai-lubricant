@@ -366,8 +366,8 @@ async def test_collect_service_tokens_uses_bound_mcp_user_for_cdp_bridge(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_collect_service_tokens_falls_back_when_agent_not_bound(monkeypatch, tmp_path):
-    """未绑定 MCP 用户的旧 agent 继续保持任取授权 token 的兼容逻辑。"""
+async def test_collect_service_tokens_never_falls_back_for_unbound_cdp(monkeypatch, tmp_path):
+    """未绑定 MCP 用户时 cdp-bridge 禁止任取授权 token，避免跨用户串台。"""
     from agent.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "get_service_auth", lambda sid: _coro({
@@ -383,7 +383,7 @@ async def test_collect_service_tokens_falls_back_when_agent_not_bound(monkeypatc
         _svc("cdp-bridge", builtin=True, auth_enabled=True, svc_id=1),
     ])
 
-    assert tokens["cdp-bridge"] == "mcpu_allowed"
+    assert "cdp-bridge" not in tokens
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────

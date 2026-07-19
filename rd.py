@@ -98,7 +98,8 @@ class JdbcClient(object):
 
     @classmethod
     async def ping(cls):
-        cls.redis = redis = RedisJdbc(**config.redis)
+        redis_config = config.Config.get_redis_config()
+        cls.redis = redis = RedisJdbc(**redis_config)
         await cls.redis.connection_pool.__aenter__()
         await redis.ping()
         logger.debug(f"redis连接成功")

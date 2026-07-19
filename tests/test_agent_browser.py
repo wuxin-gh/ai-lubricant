@@ -1,6 +1,5 @@
 import os
 import sys
-import types
 
 import pytest
 
@@ -19,22 +18,11 @@ def test_connect_when_browser_disabled_raises_without_import() -> None:
         adapter.connect()
 
 
-def test_connect_uses_vendored_cdp_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict] = []
-
-    def fake_configure_driver(**kwargs):
-        calls.append(kwargs)
-        return {"driver": "ok"}
-
-    fake_server = types.ModuleType("mcp_builtin.cdp_bridge.server")
-    fake_server.configure_driver = fake_configure_driver
-    monkeypatch.setitem(sys.modules, "mcp_builtin.cdp_bridge.server", fake_server)
-
+def test_connect_rejects_removed_direct_bridge() -> None:
     adapter = BrowserAdapter(AgentConfig(browser_enabled=True, cdp_bridge_token="token"))
-    adapter.connect()
 
-    assert calls == [{}]
-    assert adapter._client == {"driver": "ok"}
+    with pytest.raises(BrowserUnavailableError, match="Direct CDP bridge startup is removed"):
+        adapter.connect()
 
 
 @pytest.mark.parametrize(

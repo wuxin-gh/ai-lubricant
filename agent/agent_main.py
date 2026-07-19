@@ -302,9 +302,16 @@ class GenericAgent:
             svc_id = svc.get("id")
             if not name or svc_id is None:
                 continue
-            # 绑定用户的 cdp-bridge 直接用该用户 token，跳过任取逻辑。
-            if name == "cdp-bridge" and bound_cdp_token:
-                tokens[name] = bound_cdp_token
+            # cdp-bridge 必须绑定 MCP 用户，并且只允许使用该用户 token。
+            # 未绑定/用户禁用/token 缺失时绝不能从服务 allowed_tokens 任取，避免跨用户串台。
+            if name == "cdp-bridge":
+                if bound_cdp_token:
+                    tokens[name] = bound_cdp_token
+                else:
+                    logger.warning(
+                        "[mcp] cdp-bridge requires an enabled bound mcp_user_id with token; "
+                        "service token fallback is disabled"
+                    )
                 continue
             try:
                 auth = await mcp_plugin_store.get_service_auth(int(svc_id))

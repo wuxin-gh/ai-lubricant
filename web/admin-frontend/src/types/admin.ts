@@ -68,14 +68,6 @@ export interface MainConfig {
     keep_full_entries_per_provider?: number;
     cleanup_hour?: number;
   };
-  postgres?: {
-    host?: string;
-    port?: number;
-    user?: string;
-    password?: string;
-    database?: string;
-  };
-  redis?: Record<string, unknown>;
   proxies?: Array<{
     id?: string;
     name: string;
@@ -121,6 +113,17 @@ export interface BuiltinProviderInfo {
   doc_url?: string;
 }
 
+export interface ProviderLite {
+  id: string;
+  name: string;
+  enabled: boolean;
+  remark: string;
+  custom_channel: boolean;
+  builtin_type: string;
+  protocol: string | null;
+  models: string[];
+}
+
 export interface ProviderSummary extends Record<string, unknown> {
   id: string;
   name: string;
@@ -134,6 +137,9 @@ export interface ProviderSummary extends Record<string, unknown> {
   account_count: number;
   enabled_account_count: number;
   auth_account_count: number;
+  auth_failed_account_count: number;
+  checking_account_count: number;
+  supports_token_auto_refresh: boolean;
   requesting_account_count: number;
   cooldown_account_count: number;
   disabled_account_count: number;
@@ -190,6 +196,11 @@ export interface ProviderBaseConfig {
   billing_mode?: "token" | "request" | string;
   balance?: Record<string, unknown>;
   models: string[];
+}
+
+export interface ProviderModelLite {
+  upstream_model_id: string;
+  model_id: string;
 }
 
 export interface ProviderModelEntry extends Record<string, unknown> {
@@ -450,6 +461,19 @@ export interface ProviderAccountStatusResponse {
   accounts: ProviderAccountStatus[];
 }
 
+export interface ProviderAccountLite {
+  username: string;
+  switch: boolean;
+  cooldown: boolean;
+}
+
+export interface ProviderAccountCopy {
+  username: string;
+  password?: string;
+  api_key?: string;
+  key?: string;
+}
+
 export interface ProviderAccount extends ProviderAccountPayload {
   username: string;
   switch: boolean;
@@ -531,7 +555,8 @@ export interface ApiKeyUsageItem extends ApiKey {
 export interface RequestLog {
   id: number;
   request_id: string;
-  parent_log_id: number | null;
+  attempt_key: string;
+  attempt_no: number;
   time: number;
   api_key_name: string;
   provider_name: string;
@@ -556,6 +581,26 @@ export interface RequestLog {
   cache_creation_tokens: number | null;
   has_error: boolean;
   error_preview: string;
+  // 队列压力分级降级时，writer 会剥离大字段并置此标记，前端需提示"正文已省略"
+  payload_truncated?: boolean;
+  payload_truncation_reason?: string;
+  route_duration_ms?: number;
+  candidate_collect_ms?: number;
+  strategy_select_ms?: number;
+  account_reserve_ms?: number;
+  routing_redis_degraded?: boolean;
+  redis_timeout_stage?: string;
+  routing_detail?: {
+    model_group_check_ms?: number;
+    strategy_config_ms?: number;
+    candidate_group_members_ms?: number;
+    candidate_metadata_ms?: number;
+    provider_filter_ms?: number;
+    candidate_tpm_check_ms?: number;
+    candidate_operation_check_ms?: number;
+    candidate_volume_factor_ms?: number;
+    candidate_scan_ms?: number;
+  };
 }
 
 export interface RequestLogDetail extends RequestLog {
@@ -590,6 +635,8 @@ export interface RequestLogSecurityEvent {
 export interface RequestLogAttempt {
   id: number;
   request_id: string;
+  attempt_key: string;
+  attempt_no: number;
   time: number;
   provider_name: string;
   account_username: string;
@@ -619,6 +666,28 @@ export interface RequestLogAttempt {
   response_body: Record<string, unknown>;
   router_request_headers: Record<string, unknown>;
   response_headers: Record<string, unknown>;
+  // 该 attempt 是否来自归档表（无 body）；以及是否因队列压力被剥离正文
+  source?: "live" | "archive";
+  archived?: boolean;
+  payload_truncated?: boolean;
+  payload_truncation_reason?: string;
+  route_duration_ms?: number;
+  candidate_collect_ms?: number;
+  strategy_select_ms?: number;
+  account_reserve_ms?: number;
+  routing_redis_degraded?: boolean;
+  redis_timeout_stage?: string;
+  routing_detail?: {
+    model_group_check_ms?: number;
+    strategy_config_ms?: number;
+    candidate_group_members_ms?: number;
+    candidate_metadata_ms?: number;
+    provider_filter_ms?: number;
+    candidate_tpm_check_ms?: number;
+    candidate_operation_check_ms?: number;
+    candidate_volume_factor_ms?: number;
+    candidate_scan_ms?: number;
+  };
 }
 
 export interface PaginatedRequestLogs {

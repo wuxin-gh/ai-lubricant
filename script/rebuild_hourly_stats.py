@@ -26,10 +26,10 @@ async def main():
 
     async with pool.acquire() as conn:
         min_hour = await conn.fetchval(
-            "SELECT date_trunc('hour', min(created_at)) FROM request_logs WHERE parent_log_id IS NULL"
+            "SELECT date_trunc('hour', min(created_at)) FROM request_logs WHERE total_tokens > 0"
         )
         max_hour = await conn.fetchval(
-            "SELECT date_trunc('hour', max(created_at)) + interval '1 hour' FROM request_logs WHERE parent_log_id IS NULL"
+            "SELECT date_trunc('hour', max(created_at)) + interval '1 hour' FROM request_logs WHERE total_tokens > 0"
         )
 
     if not min_hour or not max_hour:

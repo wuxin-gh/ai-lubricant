@@ -7,6 +7,8 @@ import type {
   HeaderTemplate,
   OkResponse,
   ProviderAccount,
+  ProviderAccountCopy,
+  ProviderAccountLite,
   ProviderAccountPayload,
   ProviderAccountStatusResponse,
   ProviderAccountAuthStartResponse,
@@ -18,6 +20,8 @@ import type {
   ProviderLimitPolicy,
   ProviderLimitPolicyResponse,
   ProviderModelEntry,
+  ProviderModelLite,
+  ProviderLite,
   ProviderModelsResponse,
   ProviderModelsSaveResponse,
   ProviderSummary,
@@ -31,8 +35,13 @@ import type {
  * 获取所有渠道列表
  * GET /admin/providers
  */
-export async function getProviders(): Promise<ProviderSummary[]> {
-  const response = await request.get<ProviderSummary[]>("/admin/providers");
+export async function getProviders(): Promise<ProviderSummary[]>;
+export async function getProviders(options: { lite: true }): Promise<ProviderLite[]>;
+export async function getProviders(options?: { lite?: boolean }): Promise<ProviderSummary[] | ProviderLite[]> {
+  const response = await request.get<ProviderSummary[] | ProviderLite[]>(
+    "/admin/providers",
+    { params: options?.lite ? { lite: true } : undefined },
+  );
   return response.data;
 }
 
@@ -55,9 +64,22 @@ export async function getProviderDetail(
  */
 export async function getProviderAccounts(
   id: string,
-): Promise<ProviderAccount[]> {
-  const response = await request.get<ProviderAccount[]>(
+): Promise<ProviderAccount[]>;
+export async function getProviderAccounts(
+  id: string,
+  options: { view: "lite" },
+): Promise<ProviderAccountLite[]>;
+export async function getProviderAccounts(
+  id: string,
+  options: { view: "copy" },
+): Promise<ProviderAccountCopy[]>;
+export async function getProviderAccounts(
+  id: string,
+  options?: { view?: "lite" | "copy" },
+): Promise<ProviderAccount[] | ProviderAccountLite[] | ProviderAccountCopy[]> {
+  const response = await request.get<ProviderAccount[] | ProviderAccountLite[] | ProviderAccountCopy[]>(
     `/admin/providers/${encodeURIComponent(id)}/accounts`,
+    { params: options },
   );
   return response.data;
 }
@@ -81,9 +103,18 @@ export async function getProviderAccountStatus(
  */
 export async function getProviderModels(
   id: string,
-): Promise<ProviderModelEntry[]> {
+): Promise<ProviderModelEntry[]>;
+export async function getProviderModels(
+  id: string,
+  options: { lite: true },
+): Promise<ProviderModelLite[]>;
+export async function getProviderModels(
+  id: string,
+  options?: { lite?: boolean },
+): Promise<ProviderModelEntry[] | ProviderModelLite[]> {
   const response = await request.get<ProviderModelsResponse>(
     `/admin/providers/${encodeURIComponent(id)}/models`,
+    { params: options?.lite ? { lite: true } : undefined },
   );
   return response.data.models;
 }

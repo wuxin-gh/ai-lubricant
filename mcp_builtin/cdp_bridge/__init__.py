@@ -2,15 +2,14 @@
 
 The original package is a FastMCP stdio/streamable-http server. In this project
 it is loaded in-process by ``mcp_runtime`` (see
-``mcp_runtime/builtin_plugins/cdp_bridge_plugin.py``), so the standalone server
-entry points are disabled here. The browser bridge (WebSocket + HTTP + DOM
-helpers) is unchanged.
+``mcp_runtime/builtin_plugins/cdp_bridge_plugin.py``); all standalone HTTP and
+WebSocket entry points are disabled.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-from .server import configure_driver, current_token
+from .server import current_token
 
 
 def main() -> None:
@@ -26,4 +25,4 @@ def extension_path() -> Path:
     return Path(__file__).resolve().parent / "tmwd_cdp_bridge"
 
 
-__all__ = ["configure_driver", "current_token", "extension_path", "main"]
+__all__ = ["current_token", "extension_path", "main"]

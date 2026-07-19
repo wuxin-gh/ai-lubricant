@@ -34,7 +34,7 @@ import {
   type UpdateModelMetadataBody,
 } from '../../api/modelMetadata'
 import { deleteProvider, getProviders } from '../../api/providers'
-import type { ProviderSummary } from '../../types/admin'
+import type { ProviderLite } from '../../types/admin'
 import {
   AdminPage,
   SectionCard,
@@ -408,7 +408,7 @@ export function ModelMetadata() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [data, setData] = useState<ModelMetadataResponse | null>(null)
-  const [providerSummaries, setProviderSummaries] = useState<ProviderSummary[]>([])
+  const [providerSummaries, setProviderSummaries] = useState<ProviderLite[]>([])
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState<StatusFilter>('configured')
   const [selectedProviders, setSelectedProviders] = useState<string[]>([])
@@ -418,7 +418,7 @@ export function ModelMetadata() {
   const [pageSize, setPageSize] = useState(24)
   const [page, setPage] = useState(1)
   const [modal, setModal] = useState<ModalState>(null)
-  const [editingProvider, setEditingProvider] = useState<ProviderSummary | null>(null)
+  const [editingProvider, setEditingProvider] = useState<ProviderLite | null>(null)
   const [form, setForm] = useState<MetadataFormState>(() => createFormState(null))
   const [formError, setFormError] = useState<string | null>(null)
   const [openRouterCatalog, setOpenRouterCatalog] = useState<CatalogItem[] | null>(null)
@@ -443,7 +443,7 @@ export function ModelMetadata() {
     try {
       const [metadata, providersData] = await Promise.all([
         getModelMetadata(),
-        getProviders().catch(() => [] as ProviderSummary[]),
+        getProviders({ lite: true }).catch(() => [] as ProviderLite[]),
       ])
       setData(metadata)
       setProviderSummaries(providersData)

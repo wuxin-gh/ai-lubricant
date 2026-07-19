@@ -57,7 +57,15 @@ _STATUS_CONTROL_C_EXIT = 3221225786
 
 
 def _runtime_port() -> int:
-    return int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
+    """读取 MCP 设置中的运行端口；未配置时兼容环境变量并默认 8003。"""
+    default = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
+    try:
+        import config
+        main_config = config.CONFIG_STORE.read_main()
+        value = int((main_config.get("mcp_runtime") or {}).get("port") or default)
+        return value if 1 <= value <= 65535 else default
+    except Exception:
+        return default
 
 
 def _is_ctrl_c_exit(rc: int) -> bool:
@@ -284,6 +292,37 @@ class RuntimeSupervisor:
         await self._terminate(self._proc)
         self._proc = None
 
+    async def restart_now(self) -> dict:
+        """管理端主动触发重启（非 watchdog 自动重启）。
+
+        终止当前进程并立即拉起新进程，不经过 crash-loop 计数（管理员操作视为安全）。
+        返回重启结果：{"ok": True/False, "state": "...", "error": "..."}。
+        """
+        if self.state in (RuntimeState.STOPPED, RuntimeState.GAVE_UP):
+            return {"ok": False, "state": self.state.value, "error": "supervisor 未运行或已放弃"}
+        logger.info("[mcp-supervisor] manual restart requested by admin")
+        self.state = RuntimeState.RESTARTING
+        await self._terminate(self._proc)
+        try:
+            await self._spawn_into_starting()
+            deadline = self._clock() + self._startup_timeout
+            while self._clock() < deadline:
+                if self._proc is None or self._proc.returncode is not None:
+                    self.state = RuntimeState.GAVE_UP
+                    return {"ok": False, "state": self.state.value, "error": "新 MCP Runtime 进程启动后立即退出"}
+                if await self._health():
+                    self.state = RuntimeState.RUNNING
+                    self._consecutive_failures = 0
+                    return {"ok": True, "state": self.state.value, "pid": getattr(self._proc, "pid", None)}
+                await self._sleep(min(0.5, self._health_interval))
+            self.state = RuntimeState.GAVE_UP
+            return {"ok": False, "state": self.state.value, "error": "新 MCP Runtime 未在启动超时内通过健康检查"}
+        except Exception as e:
+            logger.error(f"[mcp-supervisor] manual restart spawn failed: {e}")
+            self.state = RuntimeState.GAVE_UP
+            self._stop = True
+            return {"ok": False, "state": self.state.value, "error": str(e)}
+
 
 # ── 模块级单例与兼容 API（main.py lifespan 依赖）─────────────────────────
 _supervisor: Optional[RuntimeSupervisor] = None
@@ -311,6 +350,13 @@ async def start_mcp_runtime_supervisor() -> None:
 
 async def stop_mcp_runtime_supervisor() -> None:
     await stop()
+
+
+async def restart() -> dict:
+    """由主服务管理 API 主动重启整个 MCP Runtime 子进程。"""
+    if _supervisor is None or _task is None or _task.done():
+        return {"ok": False, "state": "stopped", "error": "MCP Runtime supervisor 未运行"}
+    return await _supervisor.restart_now()
 
 
 async def stop() -> None:

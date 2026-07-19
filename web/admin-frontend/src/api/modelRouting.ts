@@ -20,7 +20,7 @@ export async function getModelRouting(): Promise<ModelRoutingResponse> {
  * 最小化的结构，用于展示 provider-model 映射。
  */
 export async function getModelRoutingFromProviders(): Promise<ModelRoutingResponse> {
-  const providers = await getProviders();
+  const providers = await getProviders({ lite: true });
 
   const routeProviders = providers.map((provider) => ({
     name: provider.name,

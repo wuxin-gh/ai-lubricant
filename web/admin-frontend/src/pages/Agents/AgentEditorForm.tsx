@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react'
 import { Alert, Button, Checkbox, Collapse, Form, Input, InputNumber, Select, Space, Switch, Tabs, Tag, Typography } from 'antd'
 import type { AgentInstance, CreateAgentPayload, UpdateAgentPayload } from '../../api/agent'
 import { getApiKeys } from '../../api/apiKeys'
@@ -348,7 +348,7 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
         {field.description ? null : <Typography.Text type="secondary" style={{ fontSize: 12 }}>({field.key})</Typography.Text>}
       </Space>
     )
-    let control: JSX.Element
+    let control: ReactElement
     if (Array.isArray(field.enum) && field.enum.length > 0) {
       control = (
         <Select

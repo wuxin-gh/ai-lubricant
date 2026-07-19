@@ -63,8 +63,8 @@ def test_archive_table_ddl_excludes_big_fields():
     ddl = source[start:end]
     for field in BIG_FIELDS:
         assert field not in ddl, f"归档表不应包含大字段 {field}"
-    # 元数据关键列在
-    for col in ("id BIGINT PRIMARY KEY", "parent_log_id", "provider_name", "archived_at"):
+    # 元数据关键列在（attempt_key/attempt_no 取代旧 parent_log_id）
+    for col in ("id BIGINT PRIMARY KEY", "attempt_key TEXT NOT NULL", "attempt_no INTEGER NOT NULL", "provider_name", "archived_at"):
         assert col in ddl, f"归档表缺少列 {col}"
 
 

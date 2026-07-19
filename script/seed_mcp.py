@@ -6,19 +6,10 @@ import sys
 
 
 async def main():
-    try:
-        import config
-        file_cfg = config.Config._load().get("postgres", {})
-    except Exception:
-        file_cfg = {}
-
-    db_config = {
-        "host": os.getenv("POSTGRES_HOST", file_cfg.get("host", "10.31.2.56")),
-        "port": int(os.getenv("POSTGRES_PORT", file_cfg.get("port", 15432))),
-        "user": os.getenv("POSTGRES_USER", file_cfg.get("user", "docmost")),
-        "password": os.getenv("POSTGRES_PASSWORD", file_cfg.get("password", "123456")),
-        "database": os.getenv("POSTGRES_DATABASE", os.getenv("POSTGRES_DB", file_cfg.get("database", "model-api"))),
-    }
+    # 连接配置只来自 config.json / 环境变量（bootstrap），绝不读数据库主配置——
+    # 否则就是"要连数据库才知道怎么连数据库"的循环依赖。
+    from bootstrap_config import get_postgres_config
+    db_config = get_postgres_config()
     print(f"[mcp-seed] connecting: host={db_config['host']} port={db_config['port']} user={db_config['user']} db={db_config['database']}")
 
     try:
@@ -43,31 +34,30 @@ async def main():
         else:
             print("[mcp-seed] table is currently EMPTY")
 
-        # 系统内置 cdp-bridge（vendored in-tree，由 mcp_runtime 直接加载）
-        await conn.execute(
-            """
-            INSERT INTO mcp_services(
-                name, display_name, description, category, transport, command,
-                builtin, template, source, version, author, install_command, docs_url, kind
+        # 系统内置服务（vendored in-tree，由 mcp_runtime 直接加载）
+        builtins = [
+            ('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', '0.1.19', 'Unagi-cq', 'https://github.com/unagi-cq/cdp-bridge'),
+            ('mail', '邮件读取', 'Read configured upstream mailboxes by their primary address or configured forwarding alias.', 'media', '1.0.0', 'model-api', ''),
+        ]
+        for name, display_name, description, category, version, author, docs_url in builtins:
+            await conn.execute(
+                """
+                INSERT INTO mcp_services(
+                    name, display_name, description, category, transport, command,
+                    builtin, template, source, version, author, install_command, docs_url, kind
+                ) VALUES($1, $2, $3, $4, 'sse', '', true, false, 'system', $5, $6, '', $7, 'builtin')
+                ON CONFLICT(name) DO UPDATE SET
+                    builtin = TRUE,
+                    template = FALSE,
+                    source = 'system',
+                    kind = 'builtin',
+                    command = '',
+                    install_command = '',
+                    updated_at = now()
+                """,
+                name, display_name, description, category, version, author, docs_url,
             )
-            VALUES(
-                'cdp-bridge', 'CDP Bridge',
-                'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.',
-                'browser', 'sse', '',
-                true, false, 'system', '0.1.19', 'Unagi-cq',
-                '', 'https://github.com/unagi-cq/cdp-bridge', 'builtin'
-            )
-            ON CONFLICT(name) DO UPDATE SET
-                builtin = TRUE,
-                template = FALSE,
-                source = 'system',
-                kind = 'builtin',
-                command = '',
-                install_command = '',
-                updated_at = now()
-            """
-        )
-        print("[mcp-seed] upserted cdp-bridge (builtin vendored, source=system)")
+        print("[mcp-seed] upserted built-in cdp-bridge and mail services")
 
         # 市场目录模板
         catalog = [

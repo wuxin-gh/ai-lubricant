@@ -4,7 +4,7 @@
 - 自定义服务默认 manifest：home_actions 用 users 取代 access，含 tools 面板，无 access。
 - CDP 内置 manifest：panels 为 {users, tools, clients, config}，无 access、无 agent_config，
   clients 面板带 save_grants 存储。
-- runtime_client_config：鉴权开启时返回 token_template(<TOKEN>) 与逐用户即用配置。
+- runtime_client_config：鉴权开启时只返回 token_template(<TOKEN>) 与非敏感授权用户元数据。
 - UpdateMCPServiceAuthRequest 默认 auth_enabled=True。
 """
 import os
@@ -22,33 +22,59 @@ import mcp.api as mcp_api
 
 
 CDP = "cdp-bridge"
+MAIL = "mail"
 
 
-def test_default_manifest_uses_users_and_tools_no_access():
+def test_default_manifest_uses_config_and_tools_without_service_users():
     m = mcp_api._default_manifest({"name": "custom-x", "display_name": "Custom X"})
     action_ids = [a["id"] for a in m["home_actions"]]
-    assert action_ids == ["info", "env", "users", "config", "tools"]
-    assert "access" not in m["panels"]
-    assert m["panels"]["users"]["kind"] == "users"
+    assert action_ids == ["info", "env", "config", "tools"]
+    assert "users" not in m["panels"]
     assert m["panels"]["tools"]["kind"] == "tools"
-    # users 面板要能自描述鉴权存储
-    storage = m["panels"]["users"]["storage"]
-    assert storage["save_auth"] == "/mcp/services/{service_id}/auth"
-    assert storage["save_users"] == "/mcp/services/{service_id}/users"
+    assert m["panels"]["config"]["storage"]["get"] == "/mcp/runtime/services/{service_id}/client-config"
 
 
-def test_cdp_manifest_panels_and_grants():
+def test_cdp_manifest_uses_uniform_resources_and_runtime_view():
     m = mcp_api._load_builtin_manifest(CDP)
     assert m and "_error" not in m
-    assert set(m["panels"].keys()) == {"users", "tools", "clients", "config"}
-    assert "access" not in m["panels"]
-    assert "agent_config" not in m
-    action_panels = {a["panel"] for a in m["home_actions"]}
-    assert action_panels == {"users", "tools", "clients", "config"}
-    # clients 面板承载会话分配
-    clients_storage = m["panels"]["clients"]["storage"]
-    assert clients_storage["save_grants"] == "/mcp/services/{service_id}/session-grants"
-    assert m["panels"]["clients"]["read_only"] is False
+    assert m["schema"] == 2
+    assert set(m["panels"].keys()) == {"settings", "tools", "clients", "config"}
+    assert m["panels"]["settings"]["kind"] == "resource"
+    assert m["panels"]["clients"]["kind"] == "view"
+    resources = m["config"]["resources"]
+    assert resources["driver_settings"]["cardinality"] == "singleton"
+    assert "legacy_ws_port" not in resources["driver_settings"]["schema"]["properties"]
+    assert "multi_user" not in resources["driver_settings"]["schema"]["properties"]
+    assert resources["driver_settings"]["binding"] == "shared"
+    assert resources["driver_settings"]["storage"]["configType"] == "cdp_driver"
+    assert resources["clients"]["binding"] == "shared"
+    assert resources["clients"]["ui"]["renderer"] == "cdp_clients"
+    assert resources["clients"]["schema"]["properties"]["client_id"]["readOnly"] is True
+    assert resources["clients"]["storage"]["configType"] == "cdp_client"
+    assert resources["clients"]["storage"]["handler"] == "cdp-client"
+    assert "session_grants" not in resources
+    assert m["config"]["actions"]["rotate_client_token"]["operation"] == "rotate-token"
+    assert m["config"]["actions"]["revoke_client"]["operation"] == "revoke"
+    assert m["config"]["views"]["sessions"]["binding"] == "cdp.sessions"
+
+
+def test_mail_manifest_uses_uniform_resources_and_query_action():
+    m = mcp_api._load_builtin_manifest(MAIL)
+    assert m and "_error" not in m
+    assert m["schema"] == 2
+    assert m["panels"]["configuration"]["kind"] == "resource"
+    assert m["panels"]["messages"]["kind"] == "action"
+    resources = m["config"]["resources"]
+    assert resources["upstream_accounts"]["binding"] == "shared"
+    assert resources["upstream_accounts"]["storage"]["handler"] == "mail-account"
+    assert resources["upstream_accounts"]["storage"]["configType"] == "mail_account"
+    assert resources["address_mappings"]["binding"] == "shared"
+    assert resources["address_mappings"]["relation"]["parentResource"] == "upstream_accounts"
+    assert m["config"]["actions"]["query_messages"]["binding"] == "mail.query_messages"
+    assert m["config"]["actions"]["query_messages"]["inputSchema"]["properties"]["offset"]["default"] == 0
+    assert m["config"]["actions"]["query_messages"]["ui"]["resources"] == {
+        "accounts": "upstream_accounts", "addresses": "address_mappings",
+    }
 
 
 def test_auth_request_defaults_enabled():
@@ -68,13 +94,14 @@ def client(monkeypatch):
         return {"id": service_id, "name": CDP, "runtime_status": "loaded", "enabled": True}
 
     async def _fake_get_service_auth(service_id):
-        return {"auth_enabled": True, "allowed_tokens": {"mcpu_alice", "mcpu_bob"}}
+        return {"auth_enabled": True, "allowed_tokens": {"secret-a", "secret-b"}, "allowed_user_ids": {1, 2}}
 
     async def _fake_list_users(mask_token=True):
+        assert mask_token is True
         return [
-            {"id": 1, "name": "alice", "token": "mcpu_alice", "enabled": True},
-            {"id": 2, "name": "bob", "token": "mcpu_bob", "enabled": True},
-            {"id": 3, "name": "carol", "token": "mcpu_carol", "enabled": True},
+            {"id": 1, "name": "alice", "token": "********", "enabled": True},
+            {"id": 2, "name": "bob", "token": "********", "enabled": True},
+            {"id": 3, "name": "carol", "token": "********", "enabled": True},
         ]
 
     monkeypatch.setattr(mcp_api.mcp_plugin_store, "get_service", _fake_get_service)
@@ -97,12 +124,15 @@ def test_client_config_tokenized(client):
     # 顶层配置片段用模板占位
     cd_url = body["configs"]["claude_desktop"]["mcpServers"]["cdp-bridge"]["url"]
     assert cd_url.endswith("?token=<TOKEN>")
-    # users 只含已授权用户（carol 未授权应被排除）
-    names = {u["name"] for u in body["users"]}
-    assert names == {"alice", "bob"}
-    alice = next(u for u in body["users"] if u["name"] == "alice")
-    assert alice["sse_url"].endswith("?token=mcpu_alice")
-    assert alice["configs"]["claude_desktop"]["mcpServers"]["cdp-bridge"]["url"].endswith("?token=mcpu_alice")
+    # users 只含已授权用户（carol 未授权应被排除），且没有凭据或即用 URL。
+    assert body["users"] == [
+        {"user_id": 1, "name": "alice"},
+        {"user_id": 2, "name": "bob"},
+    ]
+    assert "authorized_tokens" not in body
+    serialized = str(body)
+    assert "secret-a" not in serialized
+    assert "secret-b" not in serialized
     # cdp-bridge 返回内置 WebSocket 接入地址（http→ws）
     assert body["ws_session_url"] == "ws://host:8003/mcp/cdp-bridge/session"
 

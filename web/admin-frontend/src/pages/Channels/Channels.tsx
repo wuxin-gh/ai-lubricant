@@ -17,7 +17,6 @@ import {
   getBuiltinProviders,
   getProviderAccounts,
   getProviderAccountSchema,
-  getProviderAccountStatus,
   getProviderDetail,
   getProviderLimitPolicy,
   getProviderModels,
@@ -54,12 +53,14 @@ import type {
   DetectModelResult,
   HeaderTemplate,
   ProviderAccount,
+  ModelCooldown,
+  ProviderAccountLite,
   ProviderAccountPayload,
-  ProviderAccountStatus,
   ProviderAccountSchema,
   ProviderBaseConfig,
   ProviderLimitFreezeRule,
   ProviderLimitPolicy,
+  ProviderLite,
   ProviderModelEntry,
   ProviderSummary,
   ProviderUpstreamModelItem,
@@ -68,11 +69,11 @@ import {
   AdminPage,
   SectionCard,
 } from '../shared/AdminPage'
-import { UsageChart } from '../shared/UsageCharts'
+import { UsageChart, type MetricType } from '../shared/UsageCharts'
 import {
   type ChartType,
-  type Grain,
   type RangeFilters,
+  autoGrain,
   datetimeToUnix,
   toDateTimeLocal,
 } from '../shared/chartUtils'
@@ -168,7 +169,7 @@ function formatProviderType(provider: ProviderSummary): string {
   return parts.join(' / ')
 }
 
-type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'error' | 'disabled'
+type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'expired' | 'error' | 'disabled' | 'checking'
 type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'cloudflare' | 'gemini' | 'other'
 type ProviderSortKey = 'updated' | 'id' | 'name' | 'accounts' | 'models'
 
@@ -184,8 +185,16 @@ type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'acco
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
   if (!provider.enabled) return 'disabled'
   if ((provider.requesting_account_count || 0) > 0) return 'requesting'
-  if ((provider.enabled_account_count || 0) > 0 && (provider.auth_account_count || 0) === 0)
-    return 'error'
+  // 认证口径与账号明细一致：auth_account_count 用真实体检结果（auth_ok=True），
+  // 不再用 is_init()（凭据存在≠认证有效，token/cookie 过期时仍误报正常）。
+  // 启用账号全部未通过认证时：可自动刷新的渠道显示"已过期"（等待定时任务自愈），
+  // 只能人工更新凭据的渠道显示"异常"；尚未体检的显示"待检查"。
+  if ((provider.enabled_account_count || 0) > 0 && (provider.auth_account_count || 0) === 0) {
+    if ((provider.auth_failed_account_count || 0) > 0) {
+      return provider.supports_token_auto_refresh ? 'expired' : 'error'
+    }
+    return 'checking'
+  }
   if ((provider.cooldown_account_count || 0) > 0) return 'cooldown'
   return 'ok'
 }
@@ -195,7 +204,9 @@ function getStatusLabel(status: ProviderStatus): string {
     ok: '正常',
     requesting: '正在请求',
     cooldown: '冻结',
-    error: '异常',
+    expired: '已过期',
+    error: '需重新登录',
+    checking: '待检查',
     disabled: '禁用',
   }
   return map[status]
@@ -206,7 +217,9 @@ function getStatusColor(status: ProviderStatus): string {
     ok: 'var(--green)',
     requesting: 'var(--yellow)',
     cooldown: 'var(--yellow)',
+    expired: 'var(--yellow)',
     error: 'var(--red)',
+    checking: 'var(--text2)',
     disabled: 'var(--text2)',
   }
   return map[status]
@@ -313,42 +326,28 @@ function getAccountBadge(a: ProviderAccount): AccountBadge {
   if (a.cooldown) return { label: '已冻结', color: 'var(--yellow)' }
   if (a.switch === false) return { label: '已禁用', color: 'var(--text2)' }
   if (a.auth === true) return { label: '已认证', color: 'var(--green)' }
-  if (a.auth === false) return { label: '未认证', color: 'var(--red)' }
+  if (a.auth === false) {
+    if (a.auth_error?.includes('等待自动刷新')) return { label: '已过期', color: 'var(--yellow)' }
+    if (a.auth_error?.includes('需人工')) return { label: '需重新登录', color: 'var(--red)' }
+    return { label: '未认证', color: 'var(--red)' }
+  }
   return { label: '待检查', color: 'var(--text2)' }
 }
 
-function modelCooldownSummary(status: ProviderAccountStatus): string {
-  const models = status.model_cooldowns.map((item) => safeString(item.model)).filter(Boolean)
-  if (models.length === 0) return ''
-  const visible = models.slice(0, 3).join('、')
-  return models.length > 3 ? `模型冻结：${visible} 等 ${models.length} 个` : `模型冻结：${visible}`
+function modelCooldownSummary(models: ModelCooldown[]): string {
+  const ids = (models || []).map((item) => safeString(item.model)).filter(Boolean)
+  if (ids.length === 0) return ''
+  const visible = ids.slice(0, 3).join('、')
+  return ids.length > 3 ? `模型冻结：${visible} 等 ${ids.length} 个` : `模型冻结：${visible}`
 }
 
-function mergeAccountStatuses(accounts: ProviderAccount[], statuses: ProviderAccountStatus[]): ProviderAccount[] {
-  const statusMap = new Map(statuses.map((status) => [status.username, status]))
+// accounts(full) 已内联 cooldown 字段；纯模型级冻结时后端不回填 cooldown_reason，
+// 这里用模型级摘要兜底展示，保持与旧 accounts/status 合并逻辑一致的行为。
+function withCooldownReason(accounts: ProviderAccount[]): ProviderAccount[] {
   return accounts.map((account) => {
-    const status = statusMap.get(account.username)
-    if (!status) {
-      return {
-        ...account,
-        cooldown: false,
-        cooldown_reason: '',
-        cooldown_remaining: 0,
-        cooldown_until: 0,
-        cooldown_scope: 'none',
-        model_cooldowns: [],
-      }
-    }
-    const modelReason = modelCooldownSummary(status)
-    return {
-      ...account,
-      cooldown: true,
-      cooldown_reason: status.cooldown_reason || modelReason,
-      cooldown_remaining: status.cooldown_remaining,
-      cooldown_until: status.cooldown_until,
-      cooldown_scope: status.cooldown_scope,
-      model_cooldowns: status.model_cooldowns,
-    }
+    if (account.cooldown_reason) return account
+    const modelReason = modelCooldownSummary(account.model_cooldowns)
+    return modelReason ? { ...account, cooldown_reason: modelReason } : account
   })
 }
 
@@ -1094,13 +1093,14 @@ function AccountsTab({
     setLoading(true)
     setError(null)
     try {
-      const [data, proxyList, schema, statusResp] = await Promise.all([
+      // accounts(full) 已内联返回每个账号的 cooldown/model_cooldowns 字段，
+      // 无需再并发调用 accounts/status（后者会重复触发一次渠道级冻结索引读取）。
+      const [data, proxyList, schema] = await Promise.all([
         getProviderAccounts(provider.id),
         getProxies().catch(() => [] as ProxyEntry[]),
         getProviderAccountSchema(provider.id).catch(() => null),
-        getProviderAccountStatus(provider.id).catch(() => null),
       ])
-      setAccounts(mergeAccountStatuses(data, statusResp?.accounts ?? []))
+      setAccounts(withCooldownReason(data))
       setProxies(proxyList)
       setAccountSchema(schema)
     } catch (err) {
@@ -1683,7 +1683,7 @@ function AccountsTab({
                 disabled={saving}
                 style={btnGhost}
               >
-                检查账号
+                {saving ? '检查中...' : '检查账号'}
               </button>
               <button
                 onClick={async () => {
@@ -1928,9 +1928,9 @@ type AccountTestType = 'chat' | 'stream' | 'tool' | 'thinking' | 'multi' | 'imag
 // none = 通用测试；其余按对应客户端的真实 headers/协议形态构造。
 type AccountTestClientType = 'none' | 'claude-code' | 'codex-cli' | 'codex-openai' | 'opencode'
 
-function AccountTestTab({ provider, active }: { provider: ProviderSummary | null; active: boolean }) {
+function AccountTestTab({ provider, active }: { provider: ProviderLite | null; active: boolean }) {
   const providerId = provider?.id ?? ''
-  const [accounts, setAccounts] = useState<ProviderAccount[]>([])
+  const [accounts, setAccounts] = useState<ProviderAccountLite[]>([])
   const [rawConfig, setRawConfig] = useState<Record<string, unknown> | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [username, setUsername] = useState('')
@@ -1975,7 +1975,7 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
     setRows([])
     setSelectedModels(new Set())
     Promise.all([
-      getProviderAccounts(providerId),
+      getProviderAccounts(providerId, { view: 'lite' }),
       getProviderRawConfig(providerId).catch(() => null),
     ])
       .then(([data, cfg]) => {
@@ -1987,7 +1987,7 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
         if (cancelled) return
         setLoadError(err instanceof Error ? err.message : '加载账号失败')
       })
-    getProviderModels(providerId)
+    getProviderModels(providerId, { lite: true })
       .then((models) => {
         if (cancelled) return
         // 测试发送/展示都用系统模型名（model_id）：统一入口按系统名查路由再由
@@ -2248,24 +2248,26 @@ function AccountTestTab({ provider, active }: { provider: ProviderSummary | null
   )
 }
 
-const STATS_METRICS: Array<{ metric: 'token' | 'calls' | 'modelToken' | 'successFail' | 'duration'; title: string }> = [
-  { metric: 'token', title: 'Token 消耗' },
+const STATS_METRICS: Array<{ metric: MetricType; title: string }> = [
+  { metric: 'tokenTrend', title: '使用趋势' },
   { metric: 'calls', title: '请求次数' },
-  { metric: 'modelToken', title: '模型消耗' },
-  { metric: 'successFail', title: '成功 / 失败' },
-  { metric: 'duration', title: '响应耗时' },
+  { metric: 'failureRate', title: '失败率' },
+  { metric: 'duration', title: '响应时间' },
 ]
 
-const STATS_RANGE_OPTIONS: Array<{ key: string; label: string; hours: number; grain: Grain }> = [
-  { key: '24h', label: '近 24 小时', hours: 24, grain: 'hour' },
-  { key: '7d', label: '近 7 天', hours: 24 * 7, grain: 'day' },
-  { key: '30d', label: '近 30 天', hours: 24 * 30, grain: 'week' },
+const STATS_RANGE_OPTIONS: Array<{ key: string; label: string; hours: number }> = [
+  { key: '24h', label: '近 24 小时', hours: 24 },
+  { key: '7d', label: '近 7 天', hours: 24 * 7 },
+  { key: '30d', label: '近 30 天', hours: 24 * 30 },
 ]
 
-function buildStatsRange(hours: number, grain: Grain): RangeFilters {
+function buildStatsRange(hours: number): RangeFilters {
   const end = new Date()
   const start = new Date(end.getTime() - hours * 60 * 60 * 1000)
-  return { start: toDateTimeLocal(start), end: toDateTimeLocal(end), grain }
+  const startValue = toDateTimeLocal(start)
+  const endValue = toDateTimeLocal(end)
+  // 与数据看板一致：时间粒度由区间跨度自动决定，而非按范围硬编码。
+  return { start: startValue, end: endValue, grain: autoGrain(startValue, endValue) }
 }
 
 function ProviderStatsTab({ providerName, active }: { providerName: string; active: boolean }) {
@@ -2277,7 +2279,7 @@ function ProviderStatsTab({ providerName, active }: { providerName: string; acti
 
   const filters = useMemo(() => {
     const opt = STATS_RANGE_OPTIONS.find((o) => o.key === rangeKey) ?? STATS_RANGE_OPTIONS[0]
-    return buildStatsRange(opt.hours, opt.grain)
+    return buildStatsRange(opt.hours)
   }, [rangeKey])
 
   const fetchStats = useCallback(async () => {
@@ -2329,12 +2331,12 @@ function ProviderStatsTab({ providerName, active }: { providerName: string; acti
       ) : loading && !stats ? (
         <div style={{ color: 'var(--text2)', padding: '24px 0', fontSize: '14px' }}>正在加载...</div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '16px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '16px' }}>
           {STATS_METRICS.map((m) => (
             <UsageChart
               key={m.metric}
               metric={m.metric}
-              scope="provider"
+              scope="summary"
               series={series}
               filters={filters}
               chartType={chartType}
@@ -2360,7 +2362,7 @@ export function UnifiedProviderModal({
   onDelete,
 }: {
   open: boolean
-  provider?: ProviderSummary | null
+  provider?: ProviderLite | null
   providerId?: string
   mode?: 'edit' | 'create'
   initialTab?: ProviderTab
@@ -3268,16 +3270,20 @@ export function UnifiedProviderModal({
                 <SectionBlock title="速率限制">
                   <div style={grid2Style}>
                     <div>
-                      <label style={labelStyle}>每账号 RPM</label>
+                      <label style={labelStyle}>每账号 RPM（次/分钟，0=不限）</label>
                       <input type="number" value={String(limitPolicy.account_rpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_rpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>每账号 TPM</label>
+                      <label style={labelStyle}>每账号 TPM（tokens/分钟，0=不限）</label>
                       <input type="number" value={String(limitPolicy.account_tpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_tpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>每账号并发</label>
+                      <label style={labelStyle}>每账号并发（个，0=不限）</label>
                       <input type="number" value={String(limitPolicy.account_concurrent)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_concurrent: safeNumber(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>每模型 TPM（tokens/分钟，0=不限）</label>
+                      <input type="number" value={String(limitPolicy.model_tpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, model_tpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
                       <label style={labelStyle}>每账号优先级</label>
@@ -3422,7 +3428,7 @@ export function UnifiedProviderModal({
 
             {/* 账号管理 */}
             {activeTab === 'accounts' && (
-              <AccountsTab provider={provider ?? null} active={open && activeTab === 'accounts'} />
+              <AccountsTab provider={provider as ProviderSummary | null} active={open && activeTab === 'accounts'} />
             )}
 
             {/* 数据统计 */}
@@ -4797,7 +4803,7 @@ export function Channels() {
   const [error, setError] = useState<string | null>(null)
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
   const [search, setSearch] = useState(providerParam)
-  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'frozen' | 'authenticated' | 'unauthenticated'>('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'frozen' | 'authenticated' | 'unauthenticated' | 'expired'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | 'custom' | 'builtin'>('all')
   const [viewFilter, setViewFilter] = useState<ProviderViewFilter>('all')
   const [sortBy, setSortBy] = useState<ProviderSortKey>('updated')
@@ -4943,7 +4949,7 @@ export function Channels() {
       const id = provider.id
       setActionLoading((prev) => ({ ...prev, [id]: true }))
       try {
-        const [detail, accounts] = await Promise.all([getProviderDetail(id), getProviderAccounts(id).catch(() => [] as ProviderAccount[])])
+        const [detail, accounts] = await Promise.all([getProviderDetail(id), getProviderAccounts(id, { view: 'copy' }).catch(() => [])])
         setQuickAddPreset({
           remark: `${detail.remark || '未命名渠道'} (副本)`,
           protocol: detail.protocol,
@@ -4992,6 +4998,12 @@ export function Channels() {
     if (filter === 'frozen') return (p.cooldown_account_count ?? 0) > 0
     if (filter === 'authenticated') return (p.auth_account_count ?? 0) > 0
     if (filter === 'unauthenticated') return (p.enabled_account_count ?? 0) > 0 && (p.auth_account_count ?? 0) === 0
+    // 已过期：启用账号全部未通过认证，且存在明确失败的账号（不含仅"待检查"）
+    if (filter === 'expired') {
+      return (p.enabled_account_count ?? 0) > 0
+        && (p.auth_account_count ?? 0) === 0
+        && (p.auth_failed_account_count ?? 0) > 0
+    }
     return true
   }
 
@@ -5252,6 +5264,7 @@ export function Channels() {
               <option value="frozen">冻结</option>
               <option value="authenticated">已认证</option>
               <option value="unauthenticated">未认证</option>
+              <option value="expired">已过期</option>
             </select>
             <select
               value={typeFilter}

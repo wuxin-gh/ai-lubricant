@@ -10,18 +10,37 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
   const d=document.createElement('div');
   d.id='ljq-ind';
   d.setAttribute('role','button');
-  d.setAttribute('aria-label','CDP Bridge connected');
-  d.title='CDP Bridge 已连接';
-  d.innerHTML='<span class="ljq-ind-dot"></span><span class="ljq-ind-text">CDP Bridge</span>';
+  d.setAttribute('aria-label','CDP Bridge 正在检查连接状态');
+  d.title='CDP Bridge 正在检查连接状态';
+  d.dataset.state='authenticating';
+  d.innerHTML='<span class="ljq-ind-dot"></span><span class="ljq-ind-text">CDP Bridge</span><span class="ljq-ind-status">正在连接</span>';
   const style=document.createElement('style');
   style.textContent=`
     #ljq-ind{position:fixed;right:14px;bottom:14px;display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 11px;border:1px solid rgba(18,24,38,.10);border-radius:999px;background:rgba(255,255,255,.92);color:#182033;font:500 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:0;box-shadow:0 6px 18px rgba(18,24,38,.12);z-index:2147483647;cursor:grab;user-select:none;opacity:.82;backdrop-filter:saturate(140%) blur(10px);-webkit-backdrop-filter:saturate(140%) blur(10px);transition:opacity .16s ease, transform .16s ease, box-shadow .16s ease, border-color .16s ease;}
     #ljq-ind:hover{opacity:1;transform:translateY(-1px);border-color:rgba(23,122,92,.22);box-shadow:0 10px 24px rgba(18,24,38,.16);}
     #ljq-ind:active{transform:translateY(0);box-shadow:0 4px 12px rgba(18,24,38,.14);}
-    #ljq-ind .ljq-ind-dot{width:7px;height:7px;border-radius:50%;background:#18a058;box-shadow:0 0 0 3px rgba(24,160,88,.14);flex:0 0 auto;}
+    #ljq-ind .ljq-ind-dot{width:7px;height:7px;border-radius:50%;background:#9aa3af;box-shadow:0 0 0 3px rgba(154,163,175,.14);flex:0 0 auto;}
+    #ljq-ind[data-state="connected"] .ljq-ind-dot{background:#18a058;box-shadow:0 0 0 3px rgba(24,160,88,.14);}
+    #ljq-ind[data-state="authenticating"] .ljq-ind-dot{background:#d99a18;box-shadow:0 0 0 3px rgba(217,154,24,.14);}
+    #ljq-ind[data-state="disconnected"] .ljq-ind-dot,#ljq-ind[data-state="disabled"] .ljq-ind-dot,#ljq-ind[data-state="auth_error"] .ljq-ind-dot{background:#d14b4b;box-shadow:0 0 0 3px rgba(209,75,75,.12);}
+    #ljq-ind[data-state="unconfigured"] .ljq-ind-dot{background:#9aa3af;box-shadow:0 0 0 3px rgba(154,163,175,.14);}
     #ljq-ind .ljq-ind-text{white-space:nowrap;}
+    #ljq-ind .ljq-ind-status{margin-left:1px;padding-left:7px;border-left:1px solid rgba(18,24,38,.12);color:#697386;font-size:11px;white-space:nowrap;}
+    #ljq-ind[data-state="connected"] .ljq-ind-status{color:#178454;}
+    #ljq-ind[data-state="authenticating"] .ljq-ind-status{color:#a66f08;}
+    #ljq-ind[data-state="disconnected"] .ljq-ind-status,#ljq-ind[data-state="disabled"] .ljq-ind-status,#ljq-ind[data-state="auth_error"] .ljq-ind-status{color:#b33f3f;}
   `;
-  function showBridgeNotice(message){
+  function setBridgeStatus(status){
+    const state=status&&status.state||'disconnected';
+    const labels={connected:'已监控',authenticating:'正在认证',auth_error:'认证失败',unconfigured:'未配置',disabled:'已关闭',disconnected:'未连接'};
+    const label=labels[state]||labels.disconnected;
+    d.dataset.state=state;
+    d.title='CDP Bridge '+label;
+    d.setAttribute('aria-label','CDP Bridge '+label);
+    const statusEl=d.querySelector('.ljq-ind-status');
+    if(statusEl)statusEl.textContent=label;
+  }
+  function showBridgeNotice(message,title){
     if(!document.getElementById('tmwd-bridge-notice-style')){
       const s=document.createElement('style');
       s.id='tmwd-bridge-notice-style';
@@ -37,7 +56,8 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
     document.querySelectorAll('.tmwd-bridge-notice').forEach(n=>n.remove());
     const n=document.createElement('div');
     n.className='tmwd-bridge-notice';
-    n.innerHTML='<div class="tmwd-bridge-notice-icon">i</div><div><div class="tmwd-bridge-notice-title">CDP Bridge 已连接</div><p class="tmwd-bridge-notice-message"></p></div>';
+    n.innerHTML='<div class="tmwd-bridge-notice-icon">i</div><div><div class="tmwd-bridge-notice-title"></div><p class="tmwd-bridge-notice-message"></p></div>';
+    n.querySelector('.tmwd-bridge-notice-title').textContent=title||'CDP Bridge';
     n.querySelector('.tmwd-bridge-notice-message').textContent=message;
     (document.body||document.documentElement).appendChild(n);
     requestAnimationFrame(()=>n.classList.add('is-visible'));
@@ -74,7 +94,8 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
   document.addEventListener('touchmove',e=>{const t=e.touches[0];_move(t.clientX,t.clientY);},{passive:false});
   document.addEventListener('mouseup',_end);
   document.addEventListener('touchend',_end);
-  d.addEventListener('click',()=>{if(d._preventClick){d._preventClick=false;return;}showBridgeNotice('会话活跃\nURL: '+location.href);});
+  d._setBridgeStatus=setBridgeStatus;
+  d._showBridgeNotice=showBridgeNotice;
   (document.head||document.documentElement).appendChild(style);
   (document.body||document.documentElement).appendChild(d);
 })();
@@ -173,6 +194,37 @@ async function handle(el) {
 
   const PANEL_ID = 'tmwd-chat-panel';
   const reqListeners = new Map(); // reqId -> callback(event)
+  let statusQueryPending = false;
+
+  function updateBridgeIndicator(status) {
+    const ind = document.getElementById('ljq-ind');
+    if (ind && typeof ind._setBridgeStatus === 'function') ind._setBridgeStatus(status);
+  }
+
+  function showBridgeUnavailable(status) {
+    const ind = document.getElementById('ljq-ind');
+    if (!ind || typeof ind._showBridgeNotice !== 'function') return;
+    const errorLabels={invalid:'客户端 Token 无效',invalid_token:'客户端 Token 无效或已撤销',disabled:'客户端已停用',permission_denied:'没有连接权限',already_connected:'客户端已在其他浏览器连接',protocol_required:'服务端要求认证协议 2',revoked:'客户端授权已撤销'};
+    let message;
+    if(status&&status.state==='disabled') message='Bridge 已关闭，请先在扩展设置中启用';
+    else if(status&&status.state==='unconfigured') message='尚未配置客户端 Token，请在扩展设置中粘贴管理端生成的 Token';
+    else if(status&&status.state==='auth_error') message=errorLabels[status.error&&status.error.code]||(status.error&&status.error.message)||'客户端认证失败';
+    else if(status&&status.state==='authenticating') message='Bridge 已连接，正在等待客户端认证完成';
+    else message='尚未连接服务器，请检查 CDP Bridge 服务与客户端 Token';
+    ind._showBridgeNotice(message, 'CDP Bridge 未连接');
+  }
+
+  function getBridgeStatus() {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ cmd: 'bridge_status_get' }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok || !resp.data) {
+          resolve({ connected: false, authenticated: false, enabled: true, state: 'disconnected', error: null });
+          return;
+        }
+        resolve(resp.data);
+      });
+    });
+  }
 
   // 接收 background 转发的对话回帧。
   chrome.runtime.onMessage.addListener((msg) => {
@@ -382,15 +434,29 @@ async function handle(el) {
     }, onEvent);
   }
 
-  // 改写徽标点击：打开对话面板而非弹 notice（保留拖拽行为）。
-  // 通过监听 document 上的徽标 click——content.js 徽标在顶层框架创建于本脚本前段。
-  document.addEventListener('click', (e) => {
+  // 徽标点击前从 background 查询实时 WS 状态；未连接时不创建聊天面板。
+  document.addEventListener('click', async (e) => {
     const ind = e.target && e.target.closest && e.target.closest('#ljq-ind');
     if (!ind) return;
     if (ind._preventClick) { ind._preventClick = false; return; } // 拖拽后不触发
     e.preventDefault(); e.stopPropagation();
-    togglePanel();
+    if (statusQueryPending) return;
+    statusQueryPending = true;
+    try {
+      const status = await getBridgeStatus();
+      updateBridgeIndicator(status);
+      if (!status.connected) {
+        if (state.open) togglePanel(false);
+        showBridgeUnavailable(status);
+        return;
+      }
+      togglePanel();
+    } finally {
+      statusQueryPending = false;
+    }
   }, true);
+
+  getBridgeStatus().then(updateBridgeIndicator);
 
   // 暴露给其它脚本/调试用。
   window.__tmwdChatPanel = { toggle: togglePanel };

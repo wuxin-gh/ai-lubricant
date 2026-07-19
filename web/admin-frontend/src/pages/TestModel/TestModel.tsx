@@ -23,9 +23,8 @@ import {
   VideoCameraOutlined,
 } from '@ant-design/icons'
 import { AdminPage } from '../shared/AdminPage'
-import { getProviders } from '../../api/providers'
 import { getApiKeys } from '../../api/apiKeys'
-import { getModelMetadata } from '../../api/modelMetadata'
+import { getRuntimeModels } from '../../api/models'
 import { getToken } from '../../api/client'
 import type { ApiKey } from '../../types/admin'
 import {
@@ -301,10 +300,8 @@ interface ChatSettingsModalProps {
   loadError: string | null
   mode: TestMode
   setMode: (value: TestMode) => void
-  modelSearch: string
-  setModelSearch: (value: string) => void
-  filteredModels: string[]
-  modelOptions: Array<{ label: string; value: string }>
+  compatibleModels: string[]
+  modelOptions: Array<{ label: string; value: string; disabled?: boolean }>
   listLoading: boolean
   model: string
   setModel: (value: string) => void
@@ -338,8 +335,8 @@ interface ChatSettingsModalProps {
 
 function ChatSettingsModal(props: ChatSettingsModalProps) {
   const {
-    open, onClose, loadError, mode, setMode, modelSearch, setModelSearch,
-    filteredModels, modelOptions, listLoading, model, setModel,
+    open, onClose, loadError, mode, setMode,
+    compatibleModels, modelOptions, listLoading, model, setModel,
     apiKey, apiKeyOptions, setApiKey,
     temperature, setTemperature, maxTokens, setMaxTokens, stream, setStream, systemPrompt, setSystemPrompt,
     imageSize, setImageSize, imageN, setImageN,
@@ -372,32 +369,24 @@ function ChatSettingsModal(props: ChatSettingsModalProps) {
         />
 
         <div className="tm-field">
-          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型搜索</Typography.Text>
-          <Input
-            value={modelSearch}
-            onChange={(e) => setModelSearch(e.target.value)}
-            placeholder="输入模型名过滤..."
+          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型</Typography.Text>
+          <Select
+            mode="tags"
+            maxCount={1}
             allowClear
+            value={model ? [model] : []}
+            options={modelOptions}
+            loading={listLoading}
+            disabled={listLoading}
+            placeholder={listLoading ? '加载中...' : '选择或输入模型名称'}
+            onChange={(values: string[]) => setModel(values[0] || '')}
+            style={{ width: '100%' }}
           />
           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
             {listLoading
               ? '加载中…'
-              : `${MODE_OPTIONS.find((o) => o.value === mode)?.label}模式可用 ${filteredModels.length} 个模型`}
+              : `${MODE_OPTIONS.find((o) => o.value === mode)?.label}模式可用 ${compatibleModels.length} 个模型`}
           </Typography.Text>
-        </div>
-
-        <div className="tm-field">
-          <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 700 }}>模型</Typography.Text>
-          <Select
-            showSearch
-            value={model || undefined}
-            options={modelOptions}
-            loading={listLoading}
-            disabled={listLoading || filteredModels.length === 0}
-            placeholder={listLoading ? '加载中...' : filteredModels.length === 0 ? '暂无可用模型' : '选择模型'}
-            onChange={(v: string) => setModel(v)}
-            style={{ width: '100%' }}
-          />
         </div>
 
         <div className="tm-field">
@@ -501,7 +490,7 @@ function ChatSettingsModal(props: ChatSettingsModalProps) {
 export function TestModel() {
   // 数据
   const [allModels, setAllModels] = useState<string[]>([])
-  const [modelMetadata, setModelMetadata] = useState<Map<string, string[]>>(new Map())
+  const [modelModalities, setModelModalities] = useState<Map<string, string[]>>(new Map())
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
   const [listLoading, setListLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -510,7 +499,6 @@ export function TestModel() {
   const [mode, setMode] = useState<TestMode>('chat')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
-  const [modelSearch, setModelSearch] = useState('')
   const [temperature, setTemperature] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState(4096)
   const [stream, setStream] = useState(true)
@@ -539,6 +527,8 @@ export function TestModel() {
   const messagesRef = useRef<ChatMessage[]>([])
   const settingsSaveTimerRef = useRef<number | null>(null)
   const settingsRef = useRef<ChatSettings>({ ...DEFAULT_SETTINGS })
+  const defaultApiKeyRef = useRef('')
+  const apiKeyTouchedRef = useRef(false)
 
   const setLiveMessages = (updater: ChatMessage[] | ((cur: ChatMessage[]) => ChatMessage[])) => {
     const next = typeof updater === 'function'
@@ -588,26 +578,26 @@ export function TestModel() {
     persistSettings(next)
   }
 
-  // 按 modality 过滤模型
-  const filteredModels = useMemo(() => {
+  // 按 /v1/models 返回的 output_modalities 过滤模型
+  const compatibleModels = useMemo(() => {
     const requiredModality = MODALITY_MAP[mode]
-    let models = allModels
-    if (modelMetadata.size > 0) {
-      models = allModels.filter((m) => {
-        const modalities = modelMetadata.get(m)
-        if (!modalities) return mode === 'chat'
-        return modalities.includes(requiredModality)
-      })
-    }
-    const query = modelSearch.trim().toLowerCase()
-    if (query) models = models.filter((item) => item.toLowerCase().includes(query))
-    return models
-  }, [allModels, modelMetadata, mode, modelSearch])
+    return allModels.filter((item) => {
+      const modalities = modelModalities.get(item)
+      if (!modalities) return mode === 'chat'
+      return modalities.includes(requiredModality)
+    })
+  }, [allModels, modelModalities, mode])
 
-  const modelOptions = useMemo(
-    () => filteredModels.map((m) => ({ label: m, value: m })),
-    [filteredModels],
-  )
+  const modelOptions = useMemo(() => {
+    const options: Array<{ label: string; value: string; disabled?: boolean }> = compatibleModels.map((item) => ({
+      label: item,
+      value: item,
+    }))
+    if (model && !compatibleModels.includes(model)) {
+      options.unshift({ label: `${model}（已保存，当前不可用）`, value: model, disabled: true })
+    }
+    return options
+  }, [compatibleModels, model])
 
   const apiKeyOptions = useMemo(
     () => [
@@ -645,31 +635,38 @@ export function TestModel() {
     }
   }
 
-  // 加载模型、元数据、API Keys
+  // 使用 OpenAI 兼容模型列表及管理端 API Keys
   useEffect(() => {
     let cancelled = false
     setListLoading(true)
 
-    Promise.all([getProviders(), getApiKeys(), getModelMetadata()])
-      .then(([providers, keyConfig, metadata]) => {
+    Promise.all([getRuntimeModels(), getApiKeys()])
+      .then(([runtimeCatalog, keyConfig]) => {
         if (cancelled) return
-        const allModelNames = providers.flatMap((p) => p.models ?? [])
-        const uniqueModels = Array.from(new Set(allModelNames)).sort((a, b) => a.localeCompare(b))
+        const runtimeModels = Array.isArray(runtimeCatalog.data) ? runtimeCatalog.data : []
+        const uniqueModels = Array.from(new Set(
+          runtimeModels
+            .map((entry) => entry.id)
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+        )).sort((a, b) => a.localeCompare(b))
         setAllModels(uniqueModels)
 
-        const metaMap = new Map<string, string[]>()
-        for (const entry of metadata.models ?? []) {
-          const id = entry.model_id || entry.id || entry.name
-          if (id && entry.output_modalities) {
-            metaMap.set(String(id), entry.output_modalities)
+        const modalityMap = new Map<string, string[]>()
+        for (const entry of runtimeModels) {
+          if (entry.id && Array.isArray(entry.output_modalities)) {
+            modalityMap.set(entry.id, entry.output_modalities)
           }
         }
-        setModelMetadata(metaMap)
+        setModelModalities(modalityMap)
 
-        const resolvedKeys: ApiKey[] = Array.isArray(keyConfig)
-          ? keyConfig
-          : (keyConfig as { keys?: ApiKey[] })?.keys ?? []
+        const resolvedKeys = keyConfig.keys ?? []
+        const defaultApiKey = resolvedKeys.find((item) => !item.disabled)?.key ?? ''
         setApiKeys(resolvedKeys)
+        defaultApiKeyRef.current = defaultApiKey
+        if (!settingsRef.current.apiKey && !apiKeyTouchedRef.current && defaultApiKey) {
+          settingsRef.current = { ...settingsRef.current, apiKey: defaultApiKey }
+          setApiKey(defaultApiKey)
+        }
         setModel((current) => current || uniqueModels[0] || '')
         setLoadError(null)
       })
@@ -694,12 +691,6 @@ export function TestModel() {
   }, [mode, model, apiKey, temperature, maxTokens, stream, systemPrompt, imageSize, imageN, videoSize, videoSeconds, ttsVoice, ttsFormat, ttsSpeed])
 
   useEffect(() => {
-    if (filteredModels.length > 0 && !filteredModels.includes(model)) {
-      setModel(filteredModels[0])
-    }
-  }, [filteredModels, model])
-
-  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages])
 
@@ -716,12 +707,13 @@ export function TestModel() {
 
   const restoreSettings = (settings?: ChatSettings | null) => {
     if (!settings) return
+    apiKeyTouchedRef.current = false
     applySettings({
       ...DEFAULT_SETTINGS,
       ...settings,
       mode: settings.mode || 'chat',
       model: settings.model || '',
-      apiKey: settings.apiKey || '',
+      apiKey: settings.apiKey || defaultApiKeyRef.current || '',
       temperature: Number(settings.temperature ?? 0.7),
       maxTokens: Number(settings.maxTokens ?? 4096),
       stream: Boolean(settings.stream ?? true),
@@ -1246,16 +1238,17 @@ export function TestModel() {
         loadError={loadError}
         mode={mode}
         setMode={(v) => updateSettings({ mode: v })}
-        modelSearch={modelSearch}
-        setModelSearch={setModelSearch}
-        filteredModels={filteredModels}
+        compatibleModels={compatibleModels}
         modelOptions={modelOptions}
         listLoading={listLoading}
         model={model}
         setModel={(v) => updateSettings({ model: v })}
         apiKey={apiKey}
         apiKeyOptions={apiKeyOptions}
-        setApiKey={(v) => updateSettings({ apiKey: v })}
+        setApiKey={(v) => {
+          apiKeyTouchedRef.current = true
+          updateSettings({ apiKey: v })
+        }}
         temperature={temperature}
         setTemperature={(v) => updateSettings({ temperature: v })}
         maxTokens={maxTokens}

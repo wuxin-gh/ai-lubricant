@@ -4,6 +4,7 @@ OpenAI API 测试脚本
 """
 import asyncio
 import json
+import time
 import traceback
 
 from openai import OpenAI
@@ -15,8 +16,8 @@ API_KEY = "sk-ant-m03-7y9X2wPq5zL1n8k4J6vR0tB9"  # 本地代理不需要真实ke
 # API_KEY = "sk-JvKvSGOnvSiREb9YPoPEZ3vspblpDB8QXuS0HcQq8F5gJUfB"  # 本地代理不需要真实key
 # BASE_URL = "https://yyds.215.im/v1"
 # BASE_URL = 'https://newapi.grep.dpdns.org/v1'
-MODEL = "gpt-5.5"  # 根据实际可用模型调整
-# MODEL = "mimo-v2-pro"  # 根据实际可用模型调整
+MODEL = "agnes-1.5-flash"  # 根据实际可用模型调整
+MODEL = "opus"  # 根据实际可用模型调整
 # MODEL = "test"  # 根据实际可用模型调整
 # MODEL = "glm-5"  # 根据实际可用模型调整
 # MODEL = "qwen3.6-max-preview"  # 根据实际可用模型调整
@@ -83,6 +84,7 @@ def test_basic_completion():
     )
 
     print(f"Response: {response.choices[0].message.content}")
+    print(response)
 
 
 def test_stream_completion():
@@ -828,6 +830,7 @@ def main():
 
     while True:
         choice = input("\n请选择测试 (输入数字/all/q): ").strip().lower()
+        start_time = time.time()
 
         if choice == 'q':
             print("退出测试")
@@ -851,6 +854,7 @@ def main():
                     print("无效选择")
             except ValueError:
                 print("无效输入")
+        print(f"\n测试耗时: {time.time() - start_time:.2f} 秒")
 
 
 if __name__ == "__main__":

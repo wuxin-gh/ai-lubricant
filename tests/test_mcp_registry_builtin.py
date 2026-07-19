@@ -37,7 +37,7 @@ class _FakeAdapter:
         self.applied.append({
             "auth_enabled": ctx.auth_enabled,
             "allowed_tokens": set(ctx.allowed_tokens),
-            "session_grants": {k: set(v) for k, v in ctx.session_grants.items()},
+            "resources": dict(ctx.resources),
         })
 
 
@@ -67,8 +67,8 @@ def test_update_builtin_config_in_place_same_instance(fake_registry):
         updated = await reg.update_builtin_config(
             "fake-builtin",
             auth_enabled=True,
-            allowed_tokens={"mcpu_alice"},
-            session_grants={"mcpu_alice": {"sess-1"}},
+            allowed_tokens={"token-a"},
+            resources={"clients": [{"instance_key": "client-1", "user_id": 1}]},
         )
         return before, before_tool, updated
 
@@ -78,11 +78,11 @@ def test_update_builtin_config_in_place_same_instance(fake_registry):
     assert updated.tools[0] is before_tool
     # ctx 鉴权快照原地生效
     assert updated.ctx.auth_enabled is True
-    assert updated.ctx.allowed_tokens == {"mcpu_alice"}
-    assert updated.ctx.session_grants == {"mcpu_alice": {"sess-1"}}
+    assert updated.ctx.allowed_tokens == {"token-a"}
+    assert updated.ctx.resources == {"clients": [{"instance_key": "client-1", "user_id": 1}]}
     # adapter.apply_config 收到最新配置
     assert adapter.applied and adapter.applied[-1]["auth_enabled"] is True
-    assert adapter.applied[-1]["allowed_tokens"] == {"mcpu_alice"}
+    assert adapter.applied[-1]["allowed_tokens"] == {"token-a"}
 
 
 def test_update_builtin_config_falls_back_to_register(fake_registry):

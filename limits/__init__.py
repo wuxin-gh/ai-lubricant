@@ -2,12 +2,13 @@
 
 from .manager import LimitManager
 from .provider_state import ProviderLimitState
-from .rules import LimitBlock, LimitDecision, LimitLease, LimitRule, LimitSubject, UpstreamQuotaSnapshot, WindowSpec
+from .rules import LimitBlock, LimitDecision, LimitLease, LimitReservation, LimitRule, LimitSubject, UpstreamQuotaSnapshot, WindowSpec
 
 __all__ = [
     "LimitDecision",
     "LimitBlock",
     "LimitLease",
+    "LimitReservation",
     "LimitManager",
     "LimitRule",
     "LimitSubject",

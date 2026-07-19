@@ -10,7 +10,10 @@ from typing import Any
 
 from loguru import logger
 
-from .plugin_loader import PluginContext, ToolDef, load_plugin_source, PluginLoadError, PluginRegistrar
+from .plugin_loader import (
+    ActionDef, PluginContext, ToolDef, ViewDef, load_plugin_source,
+    PluginLoadError, PluginRegistrar,
+)
 
 # Built-in plugin adapters keyed by service name. Each adapter exposes a
 # ``register(reg)`` function compatible with PluginRegistrar and is imported
@@ -19,18 +22,23 @@ from .plugin_loader import PluginContext, ToolDef, load_plugin_source, PluginLoa
 # enable/start/stop gating (that lifecycle belongs to stdio/custom plugins).
 # The adapter module's top level only depends on plugin_loader; heavy/optional
 # deps are imported lazily inside register(), so importing it here is safe.
-from mcp_runtime.builtin_plugins import cdp_bridge_plugin
+from mcp_runtime.builtin_plugins import cdp_bridge_plugin, mail_plugin
 
-_BUILTIN_ADAPTERS: dict[str, Any] = {"cdp-bridge": cdp_bridge_plugin}
+_BUILTIN_ADAPTERS: dict[str, Any] = {
+    "cdp-bridge": cdp_bridge_plugin,
+    "mail": mail_plugin,
+}
 
 
 class LoadedPlugin:
     """一个已加载的 custom 插件：工具表 + 命名空间（持有函数引用防 GC）。"""
-    __slots__ = ("name", "tools", "namespace", "ctx")
+    __slots__ = ("name", "tools", "actions", "views", "namespace", "ctx")
 
-    def __init__(self, name: str, tools: list[ToolDef], namespace: dict, ctx: PluginContext):
+    def __init__(self, name: str, tools: list[ToolDef], namespace: dict, ctx: PluginContext, *, actions: list[ActionDef] | None = None, views: list[ViewDef] | None = None):
         self.name = name
         self.tools = tools
+        self.actions = actions or []
+        self.views = views or []
         self.namespace = namespace
         self.ctx = ctx
 
@@ -70,21 +78,23 @@ class MCPRegistry:
             except Exception as e:  # 订阅者异常不能影响注册流程
                 logger.warning(f"[mcp-registry] subscriber error: {e}")
 
-    async def activate_custom(self, name: str, code: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> LoadedPlugin:
+    async def activate_custom(self, name: str, code: str, env: dict | None = None, *, resources: dict[str, Any] | None = None, auth_enabled: bool = False, allowed_tokens: set[str] | None = None) -> LoadedPlugin:
         """加载 custom 插件源码并原子替换旧版本。失败抛 PluginLoadError，旧版本保留。"""
         async with self._lock:
-            registrar = load_plugin_source(code, name, env=env)  # 失败在此抛出, 旧版未动
+            registrar = load_plugin_source(code, name, env=env)
             ctx = PluginContext(
                 plugin_name=name,
                 env=env or {},
+                resources=resources or {},
                 auth_enabled=auth_enabled,
                 allowed_tokens=set(allowed_tokens or set()),
-                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
             )
             # 用 registrar 收集到的 ToolDef 构造 LoadedPlugin；namespace 保留以防 GC
             new_plugin = LoadedPlugin(
                 name=name,
                 tools=list(registrar.tools),
+                actions=list(registrar.actions),
+                views=list(registrar.views),
                 namespace={},
                 ctx=ctx,
             )
@@ -93,12 +103,12 @@ class MCPRegistry:
             logger.info(f"[mcp-registry] activated custom plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
 
-    async def activate_builtin(self, name: str, env: dict | None = None, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None, session_grants: dict[str, set[str]] | None = None) -> LoadedPlugin:
+    async def activate_builtin(self, name: str, env: dict | None = None, *, resources: dict[str, Any] | None = None, enabled: bool = True, auth_enabled: bool = False, allowed_tokens: set[str] | None = None) -> LoadedPlugin:
         """加载内置插件（vendored in-tree）。失败抛 PluginLoadError，旧版本保留。
 
         与 activate_custom 不同：不走 exec，直接 import adapter 的 register(reg)。
-        env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register，adapter 据此
-        配置 driver（如 cdp-bridge 的 multi_user / allowed_tokens）。
+        env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register；CDP
+        客户端身份仅由 runtime materialized client hashes 配置。
 
         内置服务由 register_builtins() 在 boot 时注册一次；配置变更走
         update_builtin_config()（原地下发，不重建）。本方法仅作首次注册的实现体。
@@ -110,26 +120,29 @@ class MCPRegistry:
             registrar = PluginRegistrar(
                 name,
                 env=env or {},
+                resources=resources or {},
                 auth_enabled=auth_enabled,
                 allowed_tokens=set(allowed_tokens or set()),
-                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
             )
             try:
                 adapter.register(registrar)
             except Exception as e:
                 raise PluginLoadError(f"builtin '{name}' register() failed: {type(e).__name__}: {e}") from e
-            if not registrar.tools:
-                raise PluginLoadError(f"builtin '{name}' did not register any tool")
+            if not registrar.tools and not registrar.actions and not registrar.views:
+                raise PluginLoadError(f"builtin '{name}' did not register any capability")
             ctx = PluginContext(
                 plugin_name=name,
                 env=env or {},
+                resources=resources or {},
+                enabled=enabled,
                 auth_enabled=auth_enabled,
                 allowed_tokens=set(allowed_tokens or set()),
-                session_grants={k: set(v) for k, v in (session_grants or {}).items()},
             )
             new_plugin = LoadedPlugin(
                 name=name,
                 tools=list(registrar.tools),
+                actions=list(registrar.actions),
+                views=list(registrar.views),
                 namespace={"__adapter__": adapter},
                 ctx=ctx,
             )
@@ -138,26 +151,32 @@ class MCPRegistry:
             logger.info(f"[mcp-registry] activated builtin plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
 
-    async def register_builtins(self, config_by_name: dict[str, dict] | None = None) -> dict[str, LoadedPlugin]:
+    async def register_builtins(
+        self, config_by_name: dict[str, dict] | None = None, *, configured_only: bool = False,
+    ) -> dict[str, LoadedPlugin]:
         """在 runtime 启动时把所有内置服务注册进注册表（一体、常驻）。
 
         内置是 runtime 的组成部分，天生就在——不看 DB enabled，不走启停。这里对每个
         内置 adapter 调一次 activate_builtin 建立常驻 LoadedPlugin。config_by_name 可
-        为每个服务传入首次配置（env / auth / grants）；缺省用空配置注册。
+        为每个服务传入首次 env/auth/resources 配置；缺省用空配置注册。
 
         单个内置注册失败只记日志、不阻断其它内置与整个 runtime 启动。
         """
         config_by_name = config_by_name or {}
         out: dict[str, LoadedPlugin] = {}
         for name in _BUILTIN_ADAPTERS:
+            if configured_only and name not in config_by_name:
+                logger.error(f"[mcp-registry] skip builtin '{name}': no persisted configuration snapshot")
+                continue
             cfg = config_by_name.get(name) or {}
             try:
                 out[name] = await self.activate_builtin(
                     name,
                     env=cfg.get("env"),
+                    resources=cfg.get("resources"),
+                    enabled=bool(cfg.get("enabled", True)),
                     auth_enabled=bool(cfg.get("auth_enabled", False)),
                     allowed_tokens=cfg.get("allowed_tokens"),
-                    session_grants=cfg.get("session_grants"),
                 )
             except Exception as e:
                 logger.error(f"[mcp-registry] register builtin '{name}' failed: {e}")
@@ -166,34 +185,33 @@ class MCPRegistry:
     async def update_builtin_config(
         self, name: str, *,
         env: dict | None = None,
+        resources: dict[str, Any] | None = None,
+        enabled: bool = True,
         auth_enabled: bool = False,
         allowed_tokens: set[str] | None = None,
-        session_grants: dict[str, set[str]] | None = None,
     ) -> LoadedPlugin:
-        """给常驻的内置服务下发新配置（鉴权 / 授权 token / 会话分配）。
+        """给常驻的内置服务下发新配置（鉴权 token 与统一 resources）。
 
-        原地更新 PluginContext（SSE gateway 每请求读它做鉴权），并让 adapter 把新配置
-        推给活着的 driver（如 cdp-bridge 的 multi_user / allowed_tokens / grants 热更新）。
-        不重建工具、不替换 LoadedPlugin —— 现有连接/会话池不受影响。
+        原地更新 PluginContext（SSE gateway 每请求读它做鉴权），并让 adapter 把
+        materialized 配置推给活着的 driver。不重建工具、不替换 LoadedPlugin，
 
         若该内置尚未注册（异常路径），退化为首次注册。
         """
         plugin = self._plugins.get(name)
         if plugin is None:
             return await self.activate_builtin(
-                name, env=env, auth_enabled=auth_enabled,
-                allowed_tokens=allowed_tokens, session_grants=session_grants,
+                name, env=env, resources=resources, enabled=enabled,
+                auth_enabled=auth_enabled, allowed_tokens=allowed_tokens,
             )
         adapter = _BUILTIN_ADAPTERS.get(name)
         if adapter is None:
             raise PluginLoadError(f"no built-in adapter registered for service '{name}'")
         async with self._lock:
-            # 原地更新鉴权快照
-            if env is not None:
-                plugin.ctx.env = dict(env)
+            if resources is not None:
+                plugin.ctx.resources = dict(resources)
+            plugin.ctx.enabled = enabled
             plugin.ctx.auth_enabled = auth_enabled
             plugin.ctx.allowed_tokens = set(allowed_tokens or set())
-            plugin.ctx.session_grants = {k: set(v) for k, v in (session_grants or {}).items()}
             # 让 adapter 把新配置推给活着的 driver（configure_driver 走热更新分支）
             apply_cfg = getattr(adapter, "apply_config", None)
             if callable(apply_cfg):
@@ -216,11 +234,34 @@ class MCPRegistry:
         plugin = self._plugins.get(plugin_name)
         if not plugin:
             raise KeyError(f"plugin not loaded: {plugin_name}")
+        if not plugin.ctx.enabled:
+            raise ValueError(f"plugin disabled: {plugin_name}")
         tool = plugin.find(tool_name)
         if not tool:
             raise KeyError(f"unknown tool: {plugin_name}/{tool_name}")
         return await tool.handler(arguments or {}, plugin.ctx)
 
+    async def call_action(self, plugin_name: str, action_name: str, arguments: dict) -> Any:
+        plugin = self._plugins.get(plugin_name)
+        if not plugin:
+            raise KeyError(f"plugin not loaded: {plugin_name}")
+        if not plugin.ctx.enabled:
+            raise ValueError(f"plugin disabled: {plugin_name}")
+        action = next((item for item in plugin.actions if item.name == action_name), None)
+        if not action:
+            raise KeyError(f"unknown action: {plugin_name}/{action_name}")
+        return await action.handler(arguments or {}, plugin.ctx)
+
+    async def query_view(self, plugin_name: str, view_name: str, arguments: dict | None = None) -> Any:
+        plugin = self._plugins.get(plugin_name)
+        if not plugin:
+            raise KeyError(f"plugin not loaded: {plugin_name}")
+        if not plugin.ctx.enabled:
+            raise ValueError(f"plugin disabled: {plugin_name}")
+        view = next((item for item in plugin.views if item.name == view_name), None)
+        if not view:
+            raise KeyError(f"unknown view: {plugin_name}/{view_name}")
+        return await view.handler(arguments or {}, plugin.ctx)
     def all_tool_schemas(self) -> list[dict]:
         """聚合所有已加载插件的工具 schema（MCP tools/list 返回）。"""
         schemas: list[dict] = []

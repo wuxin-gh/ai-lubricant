@@ -15,7 +15,7 @@ async def main():
                 coalesce(sum(cached_tokens),0) AS cached,
                 coalesce(sum(cache_creation_tokens),0) AS cache_create
             FROM request_logs
-            WHERE parent_log_id IS NULL
+            WHERE total_tokens > 0
               AND created_at >= (now() AT TIME ZONE 'Asia/Shanghai')::date AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'UTC'
         """)
         hd = await conn.fetchrow("""
@@ -37,7 +37,7 @@ async def main():
               AND hour < date_trunc('hour', now())
             GROUP BY hour ORDER BY hour
         """)
-    print('=== request_logs today (北京当天, parent_log_id IS NULL) ===')
+    print('=== request_logs today (北京当天, total_tokens > 0) ===')
     print(f"  requests   = {rl['requests']}")
     print(f"  total      = {rl['total']}")
     print(f"  prompt     = {rl['prompt']}")
