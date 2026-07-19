@@ -1286,7 +1286,17 @@ async def _handle_attempt_failure(
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
                 if isinstance(error, HTTPException):
-                    if retryable_status:
+                    # 所有上游 HTTP 异常先走渠道 freeze_policy（状态码/响应头/错误码/模型都是匹配
+                    # 上下文，如 403 当天不可用）。命中规则即冻结；未命中且可重试时才走
+                    # handle_response_error 的全局 cooldown 兜底；未命中且不可重试（普通参数错）不冻结。
+                    if not pool.apply_freeze_policy(
+                        username,
+                        status_code=error.status_code,
+                        headers=route_info.get("response_headers"),
+                        model_id=route_info.get("routed_model") or model,
+                        reason=error_text,
+                        error_code=getattr(error, "code", None),
+                    ) and retryable_status:
                         pool.handle_response_error(username, error.status_code, error_text)
                 else:
                     pool.mark_account_exception(

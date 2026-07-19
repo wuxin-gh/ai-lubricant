@@ -1,0 +1,685 @@
+INFO:     Started server process [40116]
+INFO:     Waiting for application startup.
+[32m2026-07-16 00:59:10.782[0m | [34m[1mDEBUG   [0m | [36mmain[0m:[36mlifespan[0m:[36m125[0m - [34m[1mStarting lifespan[0m
+[32m2026-07-16 00:59:10.783[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m47[0m - [34m[1mimport asyncpg[0m
+[32m2026-07-16 00:59:10.817[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m49[0m - [34m[1masyncpg import success[0m
+[32m2026-07-16 00:59:11.509[0m | [1mINFO    [0m | [36mdb[0m:[36mbackfill_hourly_dashboard_stats[0m:[36m2785[0m - [1m[dashboard-stats] ¿ªÊ¼»ØÌî hourly_dashboard_stats: 2026-05-12 15:00:00+00:00 -> 2026-07-15 17:00:00+00:00[0m
+[32m2026-07-16 00:59:12.927[0m | [1mINFO    [0m | [36mdb[0m:[36mbackfill_hourly_dashboard_stats[0m:[36m2793[0m - [1m[dashboard-stats] hourly_dashboard_stats »ØÌîÍê³É[0m
+[32m2026-07-16 00:59:12.994[0m | [1mINFO    [0m | [36mdb[0m:[36mmigrate_limit_policies_from_provider_configs[0m:[36m1368[0m - [1mÒÑÇ¨ÒÆ 1 ¸ö provider ÏŞÖÆ²ßÂÔ[0m
+[32m2026-07-16 00:59:13.007[0m | [1mINFO    [0m | [36mdb[0m:[36minit[0m:[36m65[0m - [1mpostgres Á¬½Ó³É¹¦[0m
+[32m2026-07-16 00:59:13.007[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m31[0m - [34m[1m[shared_init] postgres db init success[0m
+[32m2026-07-16 00:59:13.032[0m | [34m[1mDEBUG   [0m | [36mrd[0m:[36mping[0m:[36m105[0m - [34m[1mredisÁ¬½Ó³É¹¦[0m
+[32m2026-07-16 00:59:13.032[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m35[0m - [34m[1m[shared_init] redis db init success[0m
+[32m2026-07-16 00:59:13.032[0m | [1mINFO    [0m | [36mrequest_log_writer[0m:[36mstart[0m:[36m123[0m - [1m[request-log-writer] started max_events=5000 level1=3500 level2=4250 flush=100/50ms[0m
+[32m2026-07-16 00:59:13.050[0m | [1mINFO    [0m | [36mruntime_handlers[0m:[36mregister_all[0m:[36m194[0m - [1m[runtime_handlers] ÒÑ×¢²áÈ«²¿Í¬²½ handler Óë¶ÔÕË»Øµ÷[0m
+[32m2026-07-16 00:59:13.050[0m | [1mINFO    [0m | [36mruntime_sync[0m:[36mstart[0m:[36m178[0m - [1m[runtime_sync] ÒÑÆô¶¯¶©ÔÄÓë¶ÔÕËÈÎÎñ[0m
+[32m2026-07-16 00:59:13.052[0m | [1mINFO    [0m | [36mruntime_sync[0m:[36m_subscribe_loop[0m:[36m134[0m - [1m[runtime_sync] ÒÑ¶©ÔÄÍ¬²½ÆµµÀ marsview:model-api:runtime-sync[0m
+[32m2026-07-16 00:59:13.401[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(100xlabs) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:13.563[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(52mx) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:13.563[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(52mx) ÕËºÅ: ccb1600@163.com[0m
+[32m2026-07-16 00:59:13.723[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(999554) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:13.882[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Abrdns) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:14.079[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(AokiCore) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx3@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx1@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx2@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx4@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx5@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx6@comic.xin[0m
+[32m2026-07-16 00:59:14.252[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Cerebras) ÕËºÅ: wx[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 18668172265[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 18667139803[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 19270518662[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:14.434[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(LongCat) ÕËºÅ: 13736654246[0m
+[32m2026-07-16 00:59:14.606[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Mistral) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:14.606[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Mistral) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:14.606[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(Mistral) ÕËºÅ: wx1@comic.xin[0m
+[32m2026-07-16 00:59:14.806[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(OpenCode) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:14.806[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(OpenCode) ÕËºÅ: wuxin1903@gmail.com[0m
+[32m2026-07-16 00:59:14.807[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(OpenCode) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:14.807[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(OpenCode) ÕËºÅ: 2792806930@qq.com[0m
+[32m2026-07-16 00:59:14.807[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(OpenCode) ÕËºÅ: test[0m
+[32m2026-07-16 00:59:14.986[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(RouterTeam) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:15.151[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(SuperToken) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:15.328[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(agentrouter) ÕËºÅ: github_105581[0m
+[32m2026-07-16 00:59:15.328[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(agentrouter) ÕËºÅ: github_153342[0m
+[32m2026-07-16 00:59:15.328[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(agentrouter) ÕËºÅ: linuxdo_153359[0m
+[32m2026-07-16 00:59:15.512[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(agnes) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:15.513[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(agnes) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:15.674[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:15.832[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai-gitee) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:15.832[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai-gitee) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:15.832[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai-gitee) ÕËºÅ: 18668172265[0m
+[32m2026-07-16 00:59:15.832[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai-gitee) ÕËºÅ: 19270518662[0m
+[32m2026-07-16 00:59:15.832[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ai-gitee) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:15.991[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aiaiai) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:16.150[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aiapi1) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:16.315[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aifmusic) ÕËºÅ: ÁìÈ¡ 30 ÌìÌåÑéÌ×²Í[0m
+[32m2026-07-16 00:59:16.611[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aihubmix) ÕËºÅ: xiongrun0912@gmail.com[0m
+[32m2026-07-16 00:59:16.611[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aihubmix) ÕËºÅ: wuxin1903@gmail.com[0m
+[32m2026-07-16 00:59:16.611[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aihubmix) ÕËºÅ: jia404812@gmail.com[0m
+[32m2026-07-16 00:59:16.611[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aihubmix) ÕËºÅ: github-xr18668178362@163.com[0m
+[32m2026-07-16 00:59:16.611[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aihubmix) ÕËºÅ: github-2792806930@qq.com[0m
+[32m2026-07-16 00:59:16.780[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(aiproxy) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:17.118[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(anyrouter) ÕËºÅ: linuxdo_170389[0m
+[32m2026-07-16 00:59:17.281[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api) ÕËºÅ: linux_do[0m
+[32m2026-07-16 00:59:17.456[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-2) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:17.456[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-2) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:17.630[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-3) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:17.792[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-4) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:17.955[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-5) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:18.117[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-6) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:18.276[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-cline-bot) ÕËºÅ: xr18668178362@163.com[0m
+[32m2026-07-16 00:59:18.437[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(api-sambanova-ai) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:18.614[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(apifree) ÕËºÅ: github-2792806930@qq.com[0m
+[32m2026-07-16 00:59:18.615[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(apifree) ÕËºÅ: google-wuxin1903@gmail.com[0m
+[32m2026-07-16 00:59:18.781[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ark) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:18.951[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ark-agent-plan) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:19.120[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(baige) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:19.291[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(bailu) ÕËºÅ: xr18668178362@163.com[0m
+[32m2026-07-16 00:59:19.467[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(bjqdtd) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:19.643[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(bmapi) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:19.643[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(bmapi) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:19.817[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(c-choose-lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:19.980[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(cai-niao-lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:20.304[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(cccc-token) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:20.304[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(cccc-token) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:20.304[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(cccc-token) ÕËºÅ: 3667161134@qq.com[0m
+[32m2026-07-16 00:59:20.485[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:20.658[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-10) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:20.658[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-10) ÕËºÅ: jia404812@gmail.com[0m
+[32m2026-07-16 00:59:20.658[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-10) ÕËºÅ: xiongrun0912@gmail.com[0m
+[32m2026-07-16 00:59:20.658[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-10) ÕËºÅ: wuxin1903@gmail.com[0m
+[32m2026-07-16 00:59:20.834[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-11) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:20.993[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-12) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:20.993[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-12) ÕËºÅ: github-jiayun[0m
+[32m2026-07-16 00:59:21.158[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-13) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:21.325[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-14) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:21.325[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-14) ÕËºÅ: wx1[0m
+[32m2026-07-16 00:59:21.491[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-2) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:21.492[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-2) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:21.492[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-2) ÕËºÅ: wx1@comic.xin[0m
+[32m2026-07-16 00:59:21.492[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-2) ÕËºÅ: wx2@comic.xin[0m
+[32m2026-07-16 00:59:21.683[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-3) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:21.865[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-4) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:22.025[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-5) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:22.187[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-6) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:22.346[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-7) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:22.520[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-8) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:22.522[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-8) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:22.702[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ch-9) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:22.884[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chat) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:22.884[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chat) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:23.062[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chat01-ai) ÕËºÅ: linux-wuxin_66[0m
+[32m2026-07-16 00:59:23.232[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chh--200) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:23.399[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chunzhen) ÕËºÅ: github1[0m
+[32m2026-07-16 00:59:23.563[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(chybenzun-top) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:23.750[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(codebuddy-tencent) ÕËºÅ: ÎŞĞÄ\u3164[0m
+[32m2026-07-16 00:59:23.750[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(codebuddy-tencent) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:24.102[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(dgb) ÕËºÅ: 11[0m
+[32m2026-07-16 00:59:24.447[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(docode) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 18668172265[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 19270518662[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:24.632[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(eaichat) ÕËºÅ: 13736654246[0m
+[32m2026-07-16 00:59:24.801[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(edgeone-ai) ÕËºÅ: deepseek-v4-1[0m
+[32m2026-07-16 00:59:24.961[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(fafafa-code) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:24.961[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(fafafa-code) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:24.961[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(fafafa-code) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:25.134[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(future-hub) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:25.134[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(future-hub) ÕËºÅ: github-wuxin-gh[0m
+[32m2026-07-16 00:59:25.291[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(gemai) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:25.292[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(gemai) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:25.292[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(gemai) ÕËºÅ: xiongrun@qq.com[0m
+[32m2026-07-16 00:59:25.292[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(gemai) ÕËºÅ: 3667161134@qq.com[0m
+[32m2026-07-16 00:59:25.461[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(gemini) ÕËºÅ: wuxin1903@gmail.com[0m
+[32m2026-07-16 00:59:25.635[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(generalcompute) ÕËºÅ: 810344058@qq.com-µÈËûÍÆ³öºÃÓÃµÄÄ£ĞÍ[0m
+[32m2026-07-16 00:59:25.636[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(generalcompute) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:25.802[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(github-copilot) ÕËºÅ: wuxin-gh[0m
+[32m2026-07-16 00:59:26.083[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(grox) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:26.083[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(grox) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:26.271[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(guyscode) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:26.272[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(guyscode) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:26.461[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(h-lao) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:26.461[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(h-lao) ÕËºÅ: ¸´ÖÆ1[0m
+[32m2026-07-16 00:59:26.643[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(hello-ai-pro) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:26.815[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(huan) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:27.003[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(huggingface) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:27.003[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(huggingface) ÕËºÅ: xr@comic.xin[0m
+[32m2026-07-16 00:59:27.190[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(hyper) ÕËºÅ: google-wuxin@comic.xin-100µ¶[0m
+[32m2026-07-16 00:59:27.190[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(hyper) ÕËºÅ: github-wuxin-gh-100µ¶[0m
+[32m2026-07-16 00:59:27.190[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(hyper) ÕËºÅ: google-wuxin1903@gmail.com-100µ¶[0m
+[32m2026-07-16 00:59:27.190[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(hyper) ÕËºÅ: github-2792806930@qq.com-100µ¶[0m
+[32m2026-07-16 00:59:27.369[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(iMeagicAPI) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:27.539[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(iamhc) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:27.718[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(infiniteai) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:27.885[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: wx@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: xiongrun@qq.com[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: wuxin_19@yeah.net[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: ljyqqcom_0505@qq.com[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: 3667161134@qq.com[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: ljy@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: lzz@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: lq@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: dyq@comic.xin[0m
+[32m2026-07-16 00:59:27.886[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiekou) ÕËºÅ: lyf@comic.xin[0m
+[32m2026-07-16 00:59:28.066[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(jiuuij) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:28.247[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(joyagent) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:28.420[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(juziai) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:28.593[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(kimi-ai) ÕËºÅ: 123[0m
+[32m2026-07-16 00:59:28.779[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(llm7) ÕËºÅ: google-wx@comic.xin[0m
+[32m2026-07-16 00:59:28.958[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:29.171[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(lyclaude) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:29.560[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(magic666) ÕËºÅ: 8910344058@qq.com[0m
+[32m2026-07-16 00:59:29.855[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(mimo-lite) ÕËºÅ: 123[0m
+[32m2026-07-16 00:59:30.100[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(minimax) ÕËºÅ: 3[0m
+[32m2026-07-16 00:59:30.100[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(minimax) ÕËºÅ: 6[0m
+[32m2026-07-16 00:59:30.100[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(minimax) ÕËºÅ: 8[0m
+[32m2026-07-16 00:59:30.100[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(minimax) ÕËºÅ: 1[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 19270518662[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 18667139803[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 13736654246[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 18668172265[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:30.284[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(modelscope1) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:30.482[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(mumu) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:30.648[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(muyuan) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:30.813[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(mxou) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:31.013[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(n89--lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:31.193[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(newcroess) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:31.368[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nexo) ÕËºÅ: nodeloc[0m
+[32m2026-07-16 00:59:31.369[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nexo) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:31.566[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nianhua-fufei) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:31.566[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nianhua-fufei) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:31.769[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nikoapi) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:31.953[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nuoapi) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wuxin@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx1@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx2@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx3@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx4@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx5@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx6@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx7@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx8@comic.xin[0m
+[32m2026-07-16 00:59:32.144[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx9@comic.xin[0m
+[32m2026-07-16 00:59:32.145[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx10@comic.xin[0m
+[32m2026-07-16 00:59:32.145[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx11@comic.xin[0m
+[32m2026-07-16 00:59:32.145[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx12@comic.xin[0m
+[32m2026-07-16 00:59:32.145[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(nvidia) ÕËºÅ: wx13@comic.xin[0m
+[32m2026-07-16 00:59:32.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(odai) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:32.560[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(ollama-lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:32.772[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(open) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:33.102[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(opencode_go) ÕËºÅ: Èı»ÊÈº[0m
+[32m2026-07-16 00:59:33.275[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(openrouter-lmspeed) ÕËºÅ: LMSpeed[0m
+[32m2026-07-16 00:59:33.275[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(openrouter-lmspeed) ÕËºÅ: 22[0m
+[32m2026-07-16 00:59:33.447[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(pie-xia-user) ÕËºÅ: wuxin-gh[0m
+[32m2026-07-16 00:59:33.448[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(pie-xia-user) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:33.448[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(pie-xia-user) ÕËºÅ: github-NewRedLips[0m
+[32m2026-07-16 00:59:33.616[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(poixe) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:33.616[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(poixe) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:33.616[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(poixe) ÕËºÅ: 11[0m
+[32m2026-07-16 00:59:33.616[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(poixe) ÕËºÅ: 22[0m
+[32m2026-07-16 00:59:33.806[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(qianfan-coding) ÕËºÅ: 11[0m
+[32m2026-07-16 00:59:33.806[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(qianfan-coding) ÕËºÅ: 12[0m
+[32m2026-07-16 00:59:33.983[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(redwake) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:34.155[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sanhuang) ÕËºÅ: ÎŞĞÄ[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 18668172265[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 19270518662[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:34.340[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sensenova) ÕËºÅ: 13736654246[0m
+[32m2026-07-16 00:59:34.531[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sh00t-host-lmspeed) ÕËºÅ: lms[0m
+[32m2026-07-16 00:59:34.702[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(siebdb-duehebt-lmspeed) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:34.877[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(siliconflow) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:35.039[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sstoken) ÕËºÅ: 759574229@qq.com[0m
+[32m2026-07-16 00:59:35.039[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sstoken) ÕËºÅ: 810344058@qq.com[0m
+[32m2026-07-16 00:59:35.039[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(sstoken) ÕËºÅ: 3667161134@qq.com[0m
+[32m2026-07-16 00:59:35.205[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(stepfun) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:35.205[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(stepfun) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:35.554[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(superapi) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:35.719[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(tabbit) ÕËºÅ: user_a1b1bc1c1139[0m
+[32m2026-07-16 00:59:35.945[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(user) ÕËºÅ: wuxin-gh[0m
+[32m2026-07-16 00:59:35.945[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(user) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:35.945[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(user) ÕËºÅ: github-NewRedLips[0m
+[32m2026-07-16 00:59:36.125[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(v-api) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:36.299[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(vsllm) ÕËºÅ: github[0m
+[32m2026-07-16 00:59:36.299[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(vsllm) ÕËºÅ: github-¸´ÖÆ[0m
+[32m2026-07-16 00:59:36.473[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(x666) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:36.474[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(x666) ÕËºÅ: xrn[0m
+[32m2026-07-16 00:59:36.661[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaoen-ai) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:36.661[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaoen-ai) ÕËºÅ: xr11[0m
+[32m2026-07-16 00:59:36.661[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaoen-ai) ÕËºÅ: ljy88[0m
+[32m2026-07-16 00:59:36.661[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaoen-ai) ÕËºÅ: ljyqqcom_0505[0m
+[32m2026-07-16 00:59:36.661[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaoen-ai) ÕËºÅ: xiongrun[0m
+[32m2026-07-16 00:59:36.825[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaomi) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:36.825[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaomi) ÕËºÅ: 19273417155[0m
+[32m2026-07-16 00:59:36.825[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaomi) ÕËºÅ: 19266898851[0m
+[32m2026-07-16 00:59:37.000[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaomi-transfer) ÕËºÅ: 11[0m
+[32m2026-07-16 00:59:37.344[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xiaomimimo) ÕËºÅ: 18668178362[0m
+[32m2026-07-16 00:59:37.521[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(xinghuo) ÕËºÅ: wuxin[0m
+[32m2026-07-16 00:59:37.689[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(yeelo) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:37.863[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(yx) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:38.041[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(yyds) ÕËºÅ: wuxin_66[0m
+[32m2026-07-16 00:59:38.207[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(zenmux---lmspeed) ÕËºÅ: 123[0m
+[32m2026-07-16 00:59:38.464[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(zenmux-api) ÕËºÅ: key-1[0m
+[32m2026-07-16 00:59:38.464[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36madd_accounts[0m:[36m705[0m - [1mÌí¼Ó(zenmux-api) ÕËºÅ: ccb1600@163.com[0m
+[32m2026-07-16 00:59:38.465[0m | [1mINFO    [0m | [36mmain[0m:[36mlifespan[0m:[36m226[0m - [1m·şÎñÆô¶¯Íê³É[0m
+[32m2026-07-16 00:59:38.465[0m | [1mINFO    [0m | [36mrelay_admin[0m:[36mloop[0m:[36m666[0m - [1mÖĞ×ªÕ¾¶¨Ê±ÈÎÎñÆô¶¯[0m
+[32m2026-07-16 00:59:38.466[0m | [1mINFO    [0m | [36magent.runner[0m:[36mstart[0m:[36m25[0m - [1m¶¨Ê±ÈÎÎñµ÷¶ÈÆ÷Î´ÆôÓÃ (scheduler_enabled=False)[0m
+[32m2026-07-16 00:59:38.482[0m | [1mINFO    [0m | [36madmin[0m:[36m_auth_scanner_loop[0m:[36m278[0m - [1m[auth-scanner] loop started[0m
+[32m2026-07-16 00:59:38.482[0m | [1mINFO    [0m | [36madmin[0m:[36m_atomcode_daily_refresh_loop[0m:[36m402[0m - [1m[atomcode-daily] ¶¨Ê±Ë¢ĞÂÈÎÎñÆô¶¯[0m
+[32m2026-07-16 00:59:38.482[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m190[0m - [1m[mcp-supervisor] loop started[0m
+INFO:     Application startup complete.
+[32m2026-07-16 00:59:38.511[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_default_spawn[0m:[36m103[0m - [1m[mcp-supervisor] spawned mcp_runtime pid=21872 port=8003[0m
+INFO:     Uvicorn running on http://127.0.0.1:18001 (Press CTRL+C to quit)
+[32m2026-07-16 00:59:38.725[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mqwen ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.754[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1meaichat ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.754[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mjiekou ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.754[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mputer ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.754[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mgemini ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mkimi-ai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1medgeone-ai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mmimocode-free ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mcopilot ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mcodex ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1matomcode ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mqoder ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mcodebuddy ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1m999554 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1maiapi1 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.755[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1maliyun-plan ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mark-agent-plan ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mbjqdtd ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mcapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mch-10 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mch-2 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mch-6 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mchat01-ai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mcoding-plan ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mditina ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.756[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mfafafa-code ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.757[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1mh-lao ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.758[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mhyper ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.758[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1minfiniteai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.758[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mjuziai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmimo-lite ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mopenai-codex ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mopencode_go ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1msanhuang ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1msuper-nb ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m923[0m - [1mxiaomi_token_plan ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.759[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m928[0m - [1myyds ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ³õÊ¼»¯[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1m100xlabs ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mAbrdns ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mAokiCore ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mRouterTeam ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mSuperToken ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1maiaiai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1maifmusic ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1maiproxy ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1manyrouter ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-3 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-4 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-5 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-6 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-cline-bot ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.760[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-sambanova-ai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mark ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mbaige ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mbailu ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mc-choose-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mcai-niao-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-11 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-13 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-3 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-4 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-5 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-7 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-9 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mchh--200 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mchunzhen ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mchybenzun-top ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mdgb ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mdocode ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mguyscode ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mhello-ai-pro ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mhuan ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1miMeagicAPI ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1miamhc ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mjiuuij ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mjoyagent ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mllm7 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mlmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mlyclaude ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmagic666 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmumu ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmuyuan ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmxou ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mn89--lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.761[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnewcroess ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnikoapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnuoapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1modai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mollama-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mopen ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mredwake ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msh00t-host-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msiebdb-duehebt-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msiliconflow ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msuperapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mv-api ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mvsllm ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mxiaomi-transfer ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mxiaomimimo ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mxinghuo ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1myeelo ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1myx ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mzenmux---lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1m52mx ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1magnes ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapi-2 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mapifree ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mbmapi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mcccc-token ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-12 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-14 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mch-8 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.762[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mchat ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.763[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mcodebuddy-tencent ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.763[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mfuture-hub ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.763[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mgeneralcompute ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.763[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mgrox ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.763[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mhuggingface ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnexo ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnianhua-fufei ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mopenrouter-lmspeed ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mqianfan-coding ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mstepfun ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mx666 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mzenmux-api ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mMistral ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1magentrouter ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mpie-xia-user ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msstoken ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.764[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1muser ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mgemai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mminimax ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mpoixe ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mOpenCode ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mai-gitee ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1maihubmix ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mxiaoen-ai ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mLongCat ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mmodelscope1 ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.765[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1msensenova ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.794[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mCerebras ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.795[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mnvidia ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:38.886[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mcheck_auth[0m:[36m92[0m - [33m[1m[Xiaomi.clear] 18668178362 check auth failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DMRFZ0jo2jNKoEml5cYzpwfiXJ0s%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fuser%252Fmi%252Fget&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 00:59:39.014[0m | [34m[1mDEBUG   [0m | [36mnotice[0m:[36msend_request[0m:[36m23[0m - [34m[1m{"status": "queued", "channel": "wechat"}[0m
+[32m2026-07-16 00:59:39.030[0m | [31m[1mERROR   [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m953[0m - [31m[1mtabbit ÕËºÅ user_a1b1bc1c1139 ³õÊ¼»¯Ê§°Ü: Traceback (most recent call last):
+  File "D:\code\model-api\rate_limiter.py", line 937, in init_all
+    await asyncio.wait_for(c.provider.init_auth(True), timeout=30)
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\asyncio\tasks.py", line 510, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "D:\code\model-api\providers\tabbit.py", line 72, in init_auth
+    return await self._login()
+           ^^^^^^^^^^^^^^^^^^^
+  File "D:\code\model-api\providers\tabbit.py", line 164, in _login
+    raise HTTPException(status_code=resp.status, detail=f"Tabbit µÇÂ¼Ê§°Ü: {await resp.text()}")
+fastapi.exceptions.HTTPException: 400: Tabbit µÇÂ¼Ê§°Ü: {"error":"invalid_grant","error_description":"parse refresh token error: token has invalid claims: token is expired"}
+[0m
+[32m2026-07-16 00:59:39.504[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mtabbit ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:39.588[0m | [1mINFO    [0m | [36mproviders.copilot[0m:[36m_exchange_copilot_token[0m:[36m364[0m - [1m[copilot] copilot token acquired, expires_at=1784136579[0m
+[32m2026-07-16 00:59:39.588[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mgithub-copilot ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:39.588[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1759[0m - [1meaichat Ã»ÓĞ¿ÉÓÃÕËºÅ£¬Ìø¹ıÄ£ĞÍË¢ĞÂ[0m
+[32m2026-07-16 00:59:39.624[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Started server process [21872][0m
+[32m2026-07-16 00:59:39.624[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application startup.[0m
+[32m2026-07-16 00:59:39.786[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mLongCat Í¬²½£ºÉÏÓÎ 1 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 1 ¸ö[0m
+[32m2026-07-16 00:59:40.038[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.037[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m47[0m - [34m[1mimport asyncpg[0m[0m
+[32m2026-07-16 00:59:40.068[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.067[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m49[0m - [34m[1masyncpg import success[0m[0m
+[32m2026-07-16 00:59:40.449[0m | [33m[1mWARNING [0m | [36mproviders.custom[0m:[36m_fetch_models_from_api[0m:[36m503[0m - [33m[1m[Custom] fetch models failed: provider=api-cline-bot username=xr18668178362@163.com GET https://api.cline.bot/api/v1/models ¡ú HTTP 404[0m
+[32m2026-07-16 00:59:40.451[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mapi-cline-bot Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 00:59:40.715[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.714[0m | [1mINFO    [0m | [36mdb[0m:[36minit[0m:[36m56[0m - [1mpostgres \ufffd\ufffd\ufffd\u04f3\u0279\ufffd (lightweight: \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd/\ufffdœZ\ufffd\ufffd/\u01e8\ufffd\ufffd)[0m[0m
+[32m2026-07-16 00:59:40.715[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.715[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m31[0m - [34m[1m[shared_init] postgres db init success[0m[0m
+[32m2026-07-16 00:59:40.749[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.748[0m | [34m[1mDEBUG   [0m | [36mrd[0m:[36mping[0m:[36m105[0m - [34m[1mredis\ufffd\ufffd\ufffd\u04f3\u0279\ufffd[0m[0m
+[32m2026-07-16 00:59:40.749[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:40.748[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m35[0m - [34m[1m[shared_init] redis db init success[0m[0m
+[32m2026-07-16 00:59:41.503[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:41.502[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'cdp-bridge' tools=['browser_get_tabs', 'browser_scan', 'browser_execute_js', 'browser_switch_tab', 'browser_focus_tab', 'browser_batch', 'browser_wait', 'browser_navigate', 'browser_screenshot', 'browser_network_start', 'browser_network_get', 'browser_network_stop'][0m[0m
+[32m2026-07-16 00:59:41.503[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:41.502[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'mail' tools=['mail_list'][0m[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:41.513[0m | [1mINFO    [0m | [36mmcp_runtime.startup[0m:[36mrestore_active_plugins[0m:[36m97[0m - [1m[mcp-runtime] restored: builtins=2 custom=0[0m[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:41.513[0m | [1mINFO    [0m | [36mmcp_runtime.main[0m:[36mlifespan[0m:[36m31[0m - [1m[mcp-runtime] shared services initialized (db / redis / config_store)[0m[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application startup complete.[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] ERROR:    [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8003): \u0368\ufffd\ufffd\xff\ufffd\ufffd\ufffd\u05fd\ufffd\ufffd\u05b5\ufffd\u05b7(§¿\ufffd\ufffd/\ufffd\ufffd\ufffd\ufffd\ufffd\u05b7/\ufffd\u02ff\ufffd)\u05bb\ufffd\ufffd\ufffd\ufffd\u02b9\ufffd\ufffd\u04bb\ufffd¦±\ufffd[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application shutdown.[0m
+[32m2026-07-16 00:59:41.514[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application shutdown complete.[0m
+[32m2026-07-16 00:59:46.590[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mcheck_auth[0m:[36m92[0m - [33m[1m[Xiaomi.clear] 19266898851 check auth failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DMRFZ0jo2jNKoEml5cYzpwfiXJ0s%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fuser%252Fmi%252Fget&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 00:59:48.528[0m | [33m[1mWARNING [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m209[0m - [33m[1m[mcp-supervisor] runtime exited rc=1, restarting[0m
+[32m2026-07-16 00:59:48.573[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_default_spawn[0m:[36m103[0m - [1m[mcp-supervisor] spawned mcp_runtime pid=31768 port=8003[0m
+[32m2026-07-16 00:59:49.230[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minit_all[0m:[36m957[0m - [1mxiaomi ÕËºÅ³Ø³õÊ¼»¯Íê³É[0m
+[32m2026-07-16 00:59:49.600[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Started server process [31768][0m
+[32m2026-07-16 00:59:49.600[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application startup.[0m
+[32m2026-07-16 00:59:49.976[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:49.976[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m47[0m - [34m[1mimport asyncpg[0m[0m
+[32m2026-07-16 00:59:50.004[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:50.004[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m49[0m - [34m[1masyncpg import success[0m[0m
+[32m2026-07-16 00:59:50.688[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:50.687[0m | [1mINFO    [0m | [36mdb[0m:[36minit[0m:[36m56[0m - [1mpostgres \ufffd\ufffd\ufffd\u04f3\u0279\ufffd (lightweight: \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd/\ufffdœZ\ufffd\ufffd/\u01e8\ufffd\ufffd)[0m[0m
+[32m2026-07-16 00:59:50.688[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:50.688[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m31[0m - [34m[1m[shared_init] postgres db init success[0m[0m
+[32m2026-07-16 00:59:50.719[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:50.718[0m | [34m[1mDEBUG   [0m | [36mrd[0m:[36mping[0m:[36m105[0m - [34m[1mredis\ufffd\ufffd\ufffd\u04f3\u0279\ufffd[0m[0m
+[32m2026-07-16 00:59:50.719[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:50.718[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m35[0m - [34m[1m[shared_init] redis db init success[0m[0m
+[32m2026-07-16 00:59:51.318[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:51.317[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'cdp-bridge' tools=['browser_get_tabs', 'browser_scan', 'browser_execute_js', 'browser_switch_tab', 'browser_focus_tab', 'browser_batch', 'browser_wait', 'browser_navigate', 'browser_screenshot', 'browser_network_start', 'browser_network_get', 'browser_network_stop'][0m[0m
+[32m2026-07-16 00:59:51.318[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:51.317[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'mail' tools=['mail_list'][0m[0m
+[32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.startup[0m:[36mrestore_active_plugins[0m:[36m97[0m - [1m[mcp-runtime] restored: builtins=2 custom=0[0m[0m
+[32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.main[0m:[36mlifespan[0m:[36m31[0m - [1m[mcp-runtime] shared services initialized (db / redis / config_store)[0m[0m
+[32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application startup complete.[0m
+[32m2026-07-16 00:59:51.328[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] ERROR:    [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8003): \u0368\ufffd\ufffd\xff\ufffd\ufffd\ufffd\u05fd\ufffd\ufffd\u05b5\ufffd\u05b7(§¿\ufffd\ufffd/\ufffd\ufffd\ufffd\ufffd\ufffd\u05b7/\ufffd\u02ff\ufffd)\u05bb\ufffd\ufffd\ufffd\ufffd\u02b9\ufffd\ufffd\u04bb\ufffd¦±\ufffd[0m
+[32m2026-07-16 00:59:51.329[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application shutdown.[0m
+[32m2026-07-16 00:59:51.329[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application shutdown complete.[0m
+[32m2026-07-16 00:59:58.575[0m | [33m[1mWARNING [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m209[0m - [33m[1m[mcp-supervisor] runtime exited rc=1, restarting[0m
+[32m2026-07-16 00:59:58.589[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_default_spawn[0m:[36m103[0m - [1m[mcp-supervisor] spawned mcp_runtime pid=60748 port=8003[0m
+[32m2026-07-16 00:59:59.604[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Started server process [60748][0m
+[32m2026-07-16 00:59:59.604[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application startup.[0m
+[32m2026-07-16 01:00:00.050[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.049[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m47[0m - [34m[1mimport asyncpg[0m[0m
+[32m2026-07-16 01:00:00.083[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.083[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m49[0m - [34m[1masyncpg import success[0m[0m
+[32m2026-07-16 01:00:00.851[0m | [33m[1mWARNING [0m | [36mproviders.custom[0m:[36m_fetch_models_from_api[0m:[36m503[0m - [33m[1m[Custom] fetch models failed: provider=baige username=wuxin_66 GET https://api.sccens.net/v1/models ¡ú HTTP 522[0m
+[32m2026-07-16 01:00:00.857[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mbaige Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:00:00.928[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.928[0m | [1mINFO    [0m | [36mdb[0m:[36minit[0m:[36m56[0m - [1mpostgres \ufffd\ufffd\ufffd\u04f3\u0279\ufffd (lightweight: \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd/\ufffdœZ\ufffd\ufffd/\u01e8\ufffd\ufffd)[0m[0m
+[32m2026-07-16 01:00:00.928[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.928[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m31[0m - [34m[1m[shared_init] postgres db init success[0m[0m
+[32m2026-07-16 01:00:00.958[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.957[0m | [34m[1mDEBUG   [0m | [36mrd[0m:[36mping[0m:[36m105[0m - [34m[1mredis\ufffd\ufffd\ufffd\u04f3\u0279\ufffd[0m[0m
+[32m2026-07-16 01:00:00.958[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:00.958[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m35[0m - [34m[1m[shared_init] redis db init success[0m[0m
+[32m2026-07-16 01:00:01.543[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:01.543[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'cdp-bridge' tools=['browser_get_tabs', 'browser_scan', 'browser_execute_js', 'browser_switch_tab', 'browser_focus_tab', 'browser_batch', 'browser_wait', 'browser_navigate', 'browser_screenshot', 'browser_network_start', 'browser_network_get', 'browser_network_stop'][0m[0m
+[32m2026-07-16 01:00:01.544[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:01.543[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'mail' tools=['mail_list'][0m[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:01.551[0m | [1mINFO    [0m | [36mmcp_runtime.startup[0m:[36mrestore_active_plugins[0m:[36m97[0m - [1m[mcp-runtime] restored: builtins=2 custom=0[0m[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:01.551[0m | [1mINFO    [0m | [36mmcp_runtime.main[0m:[36mlifespan[0m:[36m31[0m - [1m[mcp-runtime] shared services initialized (db / redis / config_store)[0m[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application startup complete.[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] ERROR:    [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8003): \u0368\ufffd\ufffd\xff\ufffd\ufffd\ufffd\u05fd\ufffd\ufffd\u05b5\ufffd\u05b7(§¿\ufffd\ufffd/\ufffd\ufffd\ufffd\ufffd\ufffd\u05b7/\ufffd\u02ff\ufffd)\u05bb\ufffd\ufffd\ufffd\ufffd\u02b9\ufffd\ufffd\u04bb\ufffd¦±\ufffd[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application shutdown.[0m
+[32m2026-07-16 01:00:01.552[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application shutdown complete.[0m
+[32m2026-07-16 01:00:01.603[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mcccc-token Í¬²½£ºÉÏÓÎ 7 ¸ö£¬ĞÂÔö 7 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:00:02.636[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mch-7 Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:00:03.541[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mch-9 Í¬²½£ºÉÏÓÎ 13 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 13 ¸ö[0m
+[32m2026-07-16 01:00:04.170[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mdocode Í¬²½£ºÉÏÓÎ 4 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 4 ¸ö[0m
+[32m2026-07-16 01:00:04.354[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mjoyagent Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:00:04.552[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mminimax Í¬²½£ºÉÏÓÎ 8 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 8 ¸ö[0m
+[32m2026-07-16 01:00:06.587[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mmuyuan Í¬²½£ºÉÏÓÎ 7 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 7 ¸ö[0m
+[32m2026-07-16 01:00:07.202[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mnexo Í¬²½£ºÉÏÓÎ 32 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 32 ¸ö[0m
+[32m2026-07-16 01:00:08.613[0m | [33m[1mWARNING [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m209[0m - [33m[1m[mcp-supervisor] runtime exited rc=1, restarting[0m
+[32m2026-07-16 01:00:08.627[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_default_spawn[0m:[36m103[0m - [1m[mcp-supervisor] spawned mcp_runtime pid=56968 port=8003[0m
+[32m2026-07-16 01:00:09.585[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Started server process [56968][0m
+[32m2026-07-16 01:00:09.585[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application startup.[0m
+[32m2026-07-16 01:00:09.925[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mredwake Í¬²½£ºÉÏÓÎ 4 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 4 ¸ö[0m
+[32m2026-07-16 01:00:10.027[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1msensenova Í¬²½£ºÉÏÓÎ 4 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 4 ¸ö[0m
+[32m2026-07-16 01:00:10.065[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.059[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m47[0m - [34m[1mimport asyncpg[0m[0m
+[32m2026-07-16 01:00:10.099[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.099[0m | [34m[1mDEBUG   [0m | [36mdb[0m:[36minit[0m:[36m49[0m - [34m[1masyncpg import success[0m[0m
+[32m2026-07-16 01:00:10.744[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.744[0m | [1mINFO    [0m | [36mdb[0m:[36minit[0m:[36m56[0m - [1mpostgres \ufffd\ufffd\ufffd\u04f3\u0279\ufffd (lightweight: \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd/\ufffdœZ\ufffd\ufffd/\u01e8\ufffd\ufffd)[0m[0m
+[32m2026-07-16 01:00:10.744[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.744[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m31[0m - [34m[1m[shared_init] postgres db init success[0m[0m
+[32m2026-07-16 01:00:10.772[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.772[0m | [34m[1mDEBUG   [0m | [36mrd[0m:[36mping[0m:[36m105[0m - [34m[1mredis\ufffd\ufffd\ufffd\u04f3\u0279\ufffd[0m[0m
+[32m2026-07-16 01:00:10.773[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:10.772[0m | [34m[1mDEBUG   [0m | [36mshared_init[0m:[36minit_shared_services[0m:[36m35[0m - [34m[1m[shared_init] redis db init success[0m[0m
+[32m2026-07-16 01:00:11.209[0m | [33m[1mWARNING [0m | [36mproviders.custom[0m:[36m_fetch_models_from_api[0m:[36m503[0m - [33m[1m[Custom] fetch models failed: provider=yyds username=wuxin_66 GET https://yyds.215.im/v1/models ¡ú HTTP 403[0m
+[32m2026-07-16 01:00:11.210[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1myyds Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:00:11.231[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36minitialize[0m:[36m1158[0m - [1mÄ£ĞÍ³õÊ¼»¯Íê³É£¬¼ÓÔØ 163 ¸öÄ£ĞÍ[0m
+[32m2026-07-16 01:00:11.339[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:11.339[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'cdp-bridge' tools=['browser_get_tabs', 'browser_scan', 'browser_execute_js', 'browser_switch_tab', 'browser_focus_tab', 'browser_batch', 'browser_wait', 'browser_navigate', 'browser_screenshot', 'browser_network_start', 'browser_network_get', 'browser_network_stop'][0m[0m
+[32m2026-07-16 01:00:11.340[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:11.339[0m | [1mINFO    [0m | [36mmcp_runtime.registry[0m:[36mactivate_builtin[0m:[36m141[0m - [1m[mcp-registry] activated builtin plugin 'mail' tools=['mail_list'][0m[0m
+[32m2026-07-16 01:00:11.349[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:11.348[0m | [1mINFO    [0m | [36mmcp_runtime.startup[0m:[36mrestore_active_plugins[0m:[36m97[0m - [1m[mcp-runtime] restored: builtins=2 custom=0[0m[0m
+[32m2026-07-16 01:00:11.349[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] [32m2026-07-16 01:00:11.348[0m | [1mINFO    [0m | [36mmcp_runtime.main[0m:[36mlifespan[0m:[36m31[0m - [1m[mcp-runtime] shared services initialized (db / redis / config_store)[0m[0m
+[32m2026-07-16 01:00:11.349[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application startup complete.[0m
+[32m2026-07-16 01:00:11.350[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] ERROR:    [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8003): \u0368\ufffd\ufffd\xff\ufffd\ufffd\ufffd\u05fd\ufffd\ufffd\u05b5\ufffd\u05b7(§¿\ufffd\ufffd/\ufffd\ufffd\ufffd\ufffd\ufffd\u05b7/\ufffd\u02ff\ufffd)\u05bb\ufffd\ufffd\ufffd\ufffd\u02b9\ufffd\ufffd\u04bb\ufffd¦±\ufffd[0m
+[32m2026-07-16 01:00:11.350[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Waiting for application shutdown.[0m
+[32m2026-07-16 01:00:11.350[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36m_pump_stdout[0m:[36m85[0m - [1m[mcp-runtime] INFO:     Application shutdown complete.[0m
+[32m2026-07-16 01:00:13.151[0m | [1mINFO    [0m | [36madmin[0m:[36m_hot_update_proxy_pool[0m:[36m991[0m - [1m[admin] ´úÀí³Ø±ä¸üÒÑÍ¬²½ 250 ¸öÔËĞĞÖĞÕËºÅ: xiaomi:18668178362, xiaomi:19273417155, xiaomi:19266898851, eaichat:18668178362, eaichat:18668172265, eaichat:19273417155, eaichat:19270518662, eaichat:19266898851, eaichat:13736654246, jiekou:wuxin@comic.xin, jiekou:wx@comic.xin, jiekou:810344058@qq.com, jiekou:759574229@qq.com, jiekou:xiongrun@qq.com, jiekou:wuxin_19@yeah.net, jiekou:ljyqqcom_0505@qq.com, jiekou:3667161134@qq.com, jiekou:ljy@comic.xin, jiekou:lzz@comic.xin, jiekou:lq@comic.xin, jiekou:dyq@comic.xin, jiekou:lyf@comic.xin, tabbit:user_a1b1bc1c1139, kimi-ai:123, edgeone-ai:deepseek-v4-1, 100xlabs:810344058@qq.com, 52mx:key-1, 52mx:ccb1600@163.com, 999554:wuxin, Abrdns:wuxin_66, AokiCore:wuxin_66, Cerebras:wx, LongCat:18668178362, LongCat:19273417155, LongCat:18668172265, LongCat:18667139803, LongCat:19270518662, LongCat:19266898851, LongCat:13736654246, OpenCode:18668178362, OpenCode:wuxin1903@gmail.com, OpenCode:wuxin@comic.xin, OpenCode:2792806930@qq.com, OpenCode:test, RouterTeam:810344058@qq.com, SuperToken:wuxin_66, agentrouter:github_105581, agentrouter:github_153342, agentrouter:linuxdo_153359, agnes:wuxin@comic.xin, agnes:wx@comic.xin, ai:wuxin_66, ai-gitee:18668178362, ai-gitee:19273417155, ai-gitee:18668172265, ai-gitee:19270518662, ai-gitee:19266898851, aiaiai:810344058@qq.com, aiapi1:wuxin, aifmusic:ÁìÈ¡ 30 ÌìÌåÑéÌ×²Í, aihubmix:xiongrun0912@gmail.com, aihubmix:wuxin1903@gmail.com, aihubmix:jia404812@gmail.com, aihubmix:github-xr18668178362@163.com, aihubmix:github-2792806930@qq.com, aiproxy:wuxin, anyrouter:linuxdo_170389, api:linux_do, api-2:810344058@qq.com, api-2:759574229@qq.com, api-3:wuxin_66, api-4:810344058@qq.com, api-5:wuxin_66, api-6:wuxin_66, api-cline-bot:xr18668178362@163.com, api-sambanova-ai:wx@comic.xin, apifree:github-2792806930@qq.com, apifree:google-wuxin1903@gmail.com, ark:18668178362, ark-agent-plan:18668178362, baige:wuxin_66, bailu:xr18668178362@163.com, bjqdtd:wuxin_66, bmapi:810344058@qq.com, bmapi:759574229@qq.com, c-choose-lmspeed:key-1, cai-niao-lmspeed:key-1, cccc-token:810344058@qq.com, cccc-token:759574229@qq.com, cccc-token:3667161134@qq.com, ch:key-1, ch-10:wuxin_66, ch-10:jia404812@gmail.com, ch-10:xiongrun0912@gmail.com, ch-10:wuxin1903@gmail.com, ch-11:wuxin_66, ch-12:wuxin_66, ch-12:github-jiayun, ch-13:wuxin_66, ch-14:wuxin, ch-14:wx1, ch-2:wuxin@comic.xin, ch-2:wx@comic.xin, ch-2:wx1@comic.xin, ch-2:wx2@comic.xin, ch-3:key-1, ch-4:key-1, ch-5:wuxin_66, ch-6:810344058@qq.com, ch-7:wuxin_66, ch-8:wuxin_66, ch-8:810344058@qq.com, ch-9:wuxin_66, chat:18668178362, chat:19273417155, chat01-ai:linux-wuxin_66, chh--200:810344058@qq.com, chunzhen:github1, chybenzun-top:wuxin_66, codebuddy-tencent:ÎŞĞÄ\u3164, codebuddy-tencent:19273417155, dgb:11, docode:key-1, fafafa-code:wuxin@comic.xin, fafafa-code:wx@comic.xin, fafafa-code:810344058@qq.com, future-hub:wuxin_66, future-hub:github-wuxin-gh, gemai:810344058@qq.com, gemai:759574229@qq.com, gemai:xiongrun@qq.com, gemai:3667161134@qq.com, generalcompute:810344058@qq.com-µÈËûÍÆ³öºÃÓÃµÄÄ£ĞÍ, generalcompute:759574229@qq.com, github-copilot:wuxin-gh, grox:810344058@qq.com, grox:759574229@qq.com, guyscode:810344058@qq.com, guyscode:759574229@qq.com, h-lao:key-1, h-lao:¸´ÖÆ1, hello-ai-pro:wuxin_66, huan:wuxin_66, huggingface:wuxin@comic.xin, huggingface:xr@comic.xin, hyper:google-wuxin@comic.xin-100µ¶, hyper:github-wuxin-gh-100µ¶, hyper:google-wuxin1903@gmail.com-100µ¶, hyper:github-2792806930@qq.com-100µ¶, iMeagicAPI:wuxin_66, iamhc:wuxin, infiniteai:wuxin_66, jiuuij:key-1, joyagent:18668178362, juziai:wuxin, llm7:google-wx@comic.xin, lmspeed:key-1, lyclaude:wuxin_66, magic666:8910344058@qq.com, mimo-lite:123, minimax:3, minimax:6, minimax:8, minimax:1, modelscope1:19270518662, modelscope1:18667139803, modelscope1:13736654246, modelscope1:19266898851, modelscope1:18668172265, modelscope1:19273417155, modelscope1:18668178362, mumu:wuxin_66, muyuan:wuxin_66, mxou:810344058@qq.com, n89--lmspeed:key-1, newcroess:wuxin_66, nexo:nodeloc, nexo:wuxin_66, nianhua-fufei:810344058@qq.com, nianhua-fufei:759574229@qq.com, nikoapi:key-1, nuoapi:wuxin, nvidia:wuxin@comic.xin, nvidia:wx1@comic.xin, nvidia:wx2@comic.xin, nvidia:wx3@comic.xin, nvidia:wx4@comic.xin, nvidia:wx5@comic.xin, nvidia:wx6@comic.xin, nvidia:wx7@comic.xin, nvidia:wx8@comic.xin, nvidia:wx9@comic.xin, nvidia:wx10@comic.xin, nvidia:wx11@comic.xin, nvidia:wx12@comic.xin, nvidia:wx13@comic.xin, odai:810344058@qq.com, ollama-lmspeed:key-1, open:key-1, opencode_go:Èı»ÊÈº, openrouter-lmspeed:LMSpeed, openrouter-lmspeed:22, pie-xia-user:wuxin-gh, pie-xia-user:wuxin_66, pie-xia-user:github-NewRedLips, poixe:810344058@qq.com, poixe:759574229@qq.com, poixe:11, poixe:22, qianfan-coding:11, qianfan-coding:12, redwake:key-1, sanhuang:ÎŞĞÄ, sensenova:19273417155, sensenova:18668178362, sensenova:18668172265, sensenova:19270518662, sensenova:19266898851, sensenova:13736654246, sh00t-host-lmspeed:lms, siebdb-duehebt-lmspeed:key-1, siliconflow:18668178362, sstoken:759574229@qq.com, sstoken:810344058@qq.com, sstoken:3667161134@qq.com, stepfun:18668178362, stepfun:19273417155, superapi:wuxin, user:wuxin-gh, user:wuxin_66, user:github-NewRedLips, v-api:wuxin_66, vsllm:github, vsllm:github-¸´ÖÆ, x666:wuxin_66, x666:xrn, xiaoen-ai:wuxin, xiaoen-ai:xr11, xiaoen-ai:ljy88, xiaoen-ai:ljyqqcom_0505, xiaoen-ai:xiongrun, xiaomi-transfer:11, xiaomimimo:18668178362, xinghuo:wuxin, yeelo:key-1, yx:wuxin_66, yyds:wuxin_66, zenmux---lmspeed:123, zenmux-api:key-1, zenmux-api:ccb1600@163.com[0m
+[32m2026-07-16 01:00:18.615[0m | [33m[1mWARNING [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m209[0m - [33m[1m[mcp-supervisor] runtime exited rc=1, restarting[0m
+[32m2026-07-16 01:00:18.615[0m | [31m[1mERROR   [0m | [36mmcp_runtime.supervisor[0m:[36m_restart[0m:[36m262[0m - [31m[1m[mcp-supervisor] crash-loop: 3 restarts in 60s ¡ª giving up. Manual intervention required.[0m
+[32m2026-07-16 01:00:18.615[0m | [1mINFO    [0m | [36mmcp_runtime.supervisor[0m:[36mrun[0m:[36m220[0m - [1m[mcp-supervisor] loop ended (state=gave_up)[0m
+[32m2026-07-16 01:00:23.339[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mrefresh_models_loop[0m:[36m1203[0m - [1mÄ£ĞÍÁĞ±í¶¨Ê±Ë¢ĞÂÆô¶¯£¬¼ä¸ô 30 ·ÖÖÓ[0m
+[32m2026-07-16 01:00:23.339[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mdelete_message_loop[0m:[36m1217[0m - [1mÄ£ĞÍÁĞ±í¶¨Ê±Ë¢ĞÂÆô¶¯£¬¼ä¸ô 30 ·ÖÖÓ[0m
+[32m2026-07-16 01:00:23.339[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mclean_response_loop[0m:[36m1263[0m - [1mÏìÓ¦Êı¾İ¶¨Ê±ÇåÀíÆô¶¯£¬Ã¿ÈÕ°´ÅäÖÃÕûµãÖ´ĞĞ£¨Ä¬ÈÏ 2:00£©[0m
+[32m2026-07-16 01:00:23.339[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36m_hourly_stats_loop[0m:[36m1309[0m - [1mĞ¡Ê±Í³¼Æ¾ÛºÏ¶¨Ê±ÈÎÎñÆô¶¯£¬Ã¿Ğ¡Ê±Ö´ĞĞÒ»´Î[0m
+[32m2026-07-16 01:00:23.430[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mcheck_auth[0m:[36m92[0m - [33m[1m[Xiaomi.clear] 18668178362 check auth failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DMRFZ0jo2jNKoEml5cYzpwfiXJ0s%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fuser%252Fmi%252Fget&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 01:00:23.552[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mclear_conversations[0m:[36m123[0m - [33m[1m[Xiaomi.clear] 18668178362 get list failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DGAraJ3Kqp9NV%252FOf9wnZ%252Fq2HYGgw%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fchat%252Fconversation%252Flist%253Fxiaomichatbot_ph%253DK7qQ8If4dC5Jm2NlqHalZA%25253D%25253D&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 01:00:27.076[0m | [1mINFO    [0m | [36mproviders.xiaomi[0m:[36mclear_conversations[0m:[36m128[0m - [1m[Xiaomi.clear] 19273417155 no conversations[0m
+[32m2026-07-16 01:00:31.801[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mcheck_auth[0m:[36m92[0m - [33m[1m[Xiaomi.clear] 19266898851 check auth failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DMRFZ0jo2jNKoEml5cYzpwfiXJ0s%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fuser%252Fmi%252Fget&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 01:00:31.928[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mclear_conversations[0m:[36m123[0m - [33m[1m[Xiaomi.clear] 19266898851 get list failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DGAraJ3Kqp9NV%252FOf9wnZ%252Fq2HYGgw%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fchat%252Fconversation%252Flist%253Fxiaomichatbot_ph%253DK7qQ8If4dC5Jm2NlqHalZA%25253D%25253D&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 01:01:23.531[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mxiaomi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:23.617[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1meaichat ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:23.705[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mjiekou ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:23.877[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mgemini ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:23.957[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mtabbit health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:24.037[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mkimi-ai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:24.115[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1medgeone-ai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:24.755[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1m100xlabs health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:24.851[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1m52mx health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:01:25.014[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mAbrdns health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.169[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mOpenCode health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.258[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mRouterTeam health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.353[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mSuperToken health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.450[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1magentrouter health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.544[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1magnes health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:37.639[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.208[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maiaiai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.307[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maiapi1 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.388[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maifmusic health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.483[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maihubmix health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.566[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maiproxy health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.660[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1maliyun-plan health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.757[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1manyrouter health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.859[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:56.953[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-2 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.047[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-3 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.141[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-4 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.233[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-5 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.317[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-6 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.409[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-cline-bot health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:02:57.494[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mapi-sambanova-ai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:06.417[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mark health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:06.570[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mark-agent-plan ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:29.278[0m | [34m[1mDEBUG   [0m | [36mnotice[0m:[36msend_request[0m:[36m23[0m - [34m[1m{"status": "queued", "channel": "wechat"}[0m
+[32m2026-07-16 01:03:34.219[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mbmapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.309[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mc-choose-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.391[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mcai-niao-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.485[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mcapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.580[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mcccc-token health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.662[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.746[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mch-10 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.833[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-11 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.912[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-12 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:34.994[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-13 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.086[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-14 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.218[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mch-2 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.343[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-3 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.460[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-4 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.581[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-5 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.679[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mch-6 ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.791[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-7 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:35.907[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-8 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.030[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mch-9 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.138[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mchat health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.248[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mchat01-ai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.350[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mchh--200 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.459[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mchunzhen health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.568[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mchybenzun-top health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.713[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mcodebuddy-tencent health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:36.837[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mcoding-plan health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:41.773[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mditina health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:41.862[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mdocode health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:41.951[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mfafafa-code ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:42.059[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mfuture-hub health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:58.607[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mgeneralcompute health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:58.713[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mgithub-copilot health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:58.827[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mgrox health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:58.967[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mguyscode health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:59.094[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1mh-lao ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:03:59.202[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mhello-ai-pro health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:11.314[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mhyper health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:11.439[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1miMeagicAPI health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:16.792[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1minfiniteai ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:16.888[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mjiuuij health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:16.978[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mjoyagent health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.066[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mjuziai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.154[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mllm7 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.240[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mlmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.327[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mlyclaude health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.417[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mmagic666 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:17.502[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mmimo-lite health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:31.886[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mmodelscope1 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:31.965[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mmumu health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.264[0m | [34m[1mDEBUG   [0m | [36mnotice[0m:[36msend_request[0m:[36m23[0m - [34m[1m{"status": "queued", "channel": "wechat"}[0m
+[32m2026-07-16 01:04:43.372[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mn89--lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.471[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mnewcroess health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.563[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mnexo health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.652[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mnianhua-fufei health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.739[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mnikoapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:04:43.841[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mnuoapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.238[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1modai health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.318[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mollama-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.403[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mopen health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.596[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mopencode_go health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.679[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mopenrouter-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:05:41.786[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mpie-xia-user health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:09.698[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mredwake health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:09.785[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1msanhuang ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.148[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msh00t-host-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.250[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msiebdb-duehebt-lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.358[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msiliconflow health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.466[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msstoken health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.582[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mstepfun health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.705[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msuper-nb health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.832[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1msuperapi health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:32.960[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1muser health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:33.097[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mv-api health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:06:36.194[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mx666 health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:04.120[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mxiaomimimo health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:08.791[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1myeelo health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:08.946[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1myx health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:09.123[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m972[0m - [1myyds ÇşµÀÒÑ½ûÓÃ£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:09.262[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mzenmux---lmspeed health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+[32m2026-07-16 01:07:09.403[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mcheck_account[0m:[36m976[0m - [34m[1mzenmux-api health_check.enabled=false£¬Ìø¹ıÕËºÅ×´Ì¬¼ì²é[0m
+INFO:     127.0.0.1:34778 - "GET /openapi.json HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54272 - "PUT /admin/config/main/postgres?host=x HTTP/1.1" 405 Method Not Allowed
+INFO:     127.0.0.1:54273 - "PUT /admin/config/main/redis HTTP/1.1" 405 Method Not Allowed
+INFO:     127.0.0.1:54274 - "GET /admin/config/main HTTP/1.1" 401 Unauthorized
+INFO:     127.0.0.1:54275 - "GET /admin/config/main/postgres HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:1870 - "PUT /admin/config/main/postgres?host=x HTTP/1.1" 405 Method Not Allowed
+INFO:     127.0.0.1:1871 - "GET /admin/config/main/postgres HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:1872 - "PUT /admin/config/main/totally-fake HTTP/1.1" 405 Method Not Allowed
+INFO:     127.0.0.1:1884 - "GET /admin/config/main/totally-fake HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:1885 - "OPTIONS /admin/config/main/postgres HTTP/1.1" 405 Method Not Allowed
+[32m2026-07-16 01:30:23.384[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mdelete_message_loop[0m:[36m1221[0m - [1mÉ¾³ıÀúÊ·ÏûÏ¢ĞÅÏ¢...[0m
+[32m2026-07-16 01:30:23.386[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mrefresh_models_loop[0m:[36m1207[0m - [1m¶¨Ê±Ë¢ĞÂÄ£ĞÍÁĞ±í...[0m
+[32m2026-07-16 01:30:23.386[0m | [1mINFO    [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1759[0m - [1meaichat Ã»ÓĞ¿ÉÓÃÕËºÅ£¬Ìø¹ıÄ£ĞÍË¢ĞÂ[0m
+[32m2026-07-16 01:30:23.585[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mLongCat Í¬²½£ºÉÏÓÎ 1 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 1 ¸ö[0m
+[32m2026-07-16 01:30:24.266[0m | [33m[1mWARNING [0m | [36mproviders.custom[0m:[36m_fetch_models_from_api[0m:[36m503[0m - [33m[1m[Custom] fetch models failed: provider=api-cline-bot username=xr18668178362@163.com GET https://api.cline.bot/api/v1/models ¡ú HTTP 404[0m
+[32m2026-07-16 01:30:24.268[0m | [34m[1mDEBUG   [0m | [36mrate_limiter[0m:[36mrefresh_models[0m:[36m1789[0m - [34m[1mapi-cline-bot Í¬²½£ºÉÏÓÎ 0 ¸ö£¬ĞÂÔö 0 ¸ö£¬¸üĞÂÓ³Éä 0 ¸ö£¬É¾³ıÊ§Ğ§ÇşµÀÄ£ĞÍ 0 ¸ö£¬±íÖĞÔ­ÓĞ 0 ¸ö[0m
+[32m2026-07-16 01:30:42.996[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mcheck_auth[0m:[36m92[0m - [33m[1m[Xiaomi.clear] 18668178362 check auth failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DMRFZ0jo2jNKoEml5cYzpwfiXJ0s%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fuser%252Fmi%252Fget&sid=xiaomichatbot&_group=DEFAULT'}[0m
+[32m2026-07-16 01:30:43.117[0m | [33m[1mWARNING [0m | [36mproviders.xiaomi[0m:[36mclear_conversations[0m:[36m123[0m - [33m[1m[Xiaomi.clear] 18668178362 get list failed: {'code': 401, 'loginUrl': 'https://account.xiaomi.com/pass/serviceLogin?callback=https%3A%2F%2Faistudio.xiaomimimo.com%2Fsts%3Fsign%3DGAraJ3Kqp9NV%252FOf9wnZ%252Fq2HYGgw%253D%26followup%3Dhttp%253A%252F%252Faistudio.xiaomimimo.com%252Fopen-apis%252Fchat%252Fconversation%252Flist%253Fxiaomichatbot_ph%253DK7qQ8If4dC5Jm2NlqHalZA%25253D%25253D&sid=xiaomichatbot&_group=DEFAULT'}[0m

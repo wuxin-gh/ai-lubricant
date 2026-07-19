@@ -1,4 +1,4 @@
-"""API Key 流量驱动错误抑制、动态错误窗口与 LRU 兜底测试。"""
+"""API Key 流量驱动错误抑制、动态错误窗口与智能选择兜底测试。"""
 import asyncio
 import sys
 import time
@@ -149,39 +149,13 @@ def test_account_error_rate_uses_shortened_window(monkeypatch):
     assert ModelClientPool._account_error_rate(client) == 0.0
 
 
-def test_lru_fallback_prefers_never_used_then_oldest_account():
-    now = time.time()
-    recent = _candidate("recent", now - 5)
-    old = _candidate("old", now - 100)
-    never = _candidate("never")
-
-    assert ModelClientPool._lru_fallback([recent, old, never]) is never
-    assert ModelClientPool._lru_fallback([recent, old]) is old
-
-
-def test_lru_fallback_can_use_circuit_cooled_account_as_second_tier():
-    cooled_old = _candidate("cooled-old", time.time() - 100)
-    cooled_new = _candidate("cooled-new", time.time() - 5)
-    cooled_old["account_client"]._failure_cooldown_until = time.time() + 30
-    cooled_new["account_client"]._failure_cooldown_until = time.time() + 30
-
-    assert ModelClientPool._lru_fallback([cooled_new, cooled_old]) is cooled_old
-
-
-def test_lru_fallback_keeps_frozen_and_low_balance_hard_excluded():
-    frozen = _candidate("frozen")
-    frozen["account_client"].is_frozen = True
-    low_balance = _candidate("low-balance")
-    low_balance["account_client"].balance = 1
-    low_balance["account_client"].balance_threshold = 10
-
-    assert ModelClientPool._lru_fallback([frozen, low_balance]) is None
-
-
 @pytest.mark.parametrize("selector_name", ["_select_intelligent", "_select_fast_intelligent"])
-def test_intelligent_selectors_use_lru_when_no_candidate_has_recent_success(monkeypatch, selector_name):
-    recent = _candidate("recent", time.time() - 5)
-    old = _candidate("old", time.time() - 100)
+def test_intelligent_selectors_return_none_when_all_score_zero(monkeypatch, selector_name):
+    # 全部候选都在失败熔断冷却 → 评分全 0 → 不再 LRU 探测，直接返回 None（交由组回退 / 429）。
+    a = _candidate("a")
+    b = _candidate("b")
+    a["account_client"]._failure_cooldown_until = time.time() + 30
+    b["account_client"]._failure_cooldown_until = time.time() + 30
 
     async def neutral_reliability(cls, candidates):
         return {}
@@ -189,6 +163,21 @@ def test_intelligent_selectors_use_lru_when_no_candidate_has_recent_success(monk
     monkeypatch.setattr(ModelClientPool, "_candidate_reliability", classmethod(neutral_reliability))
     selector = getattr(ModelClientPool, selector_name)
 
-    selected = asyncio.run(selector([recent, old], messages=None))
+    selected = asyncio.run(selector([a, b], messages=None))
+    assert selected is None
 
-    assert selected is old
+
+@pytest.mark.parametrize("selector_name", ["_select_intelligent", "_select_fast_intelligent"])
+def test_intelligent_selectors_pick_fresh_candidate_without_recent_success(monkeypatch, selector_name):
+    # 候选都没有近期成功记录，但评分 > 0（新鲜候选）→ 仍走带权选择返回一个候选，
+    # 不返回 None、不再走 LRU 兜底。单候选确定性返回。
+    fresh = _candidate("fresh")
+
+    async def neutral_reliability(cls, candidates):
+        return {}
+
+    monkeypatch.setattr(ModelClientPool, "_candidate_reliability", classmethod(neutral_reliability))
+    selector = getattr(ModelClientPool, selector_name)
+
+    selected = asyncio.run(selector([fresh], messages=None))
+    assert selected is fresh

@@ -114,6 +114,19 @@ async def test_release_uses_context_lease_id_not_completion_order(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_reservation_rechecks_configured_frozen_state_after_candidate_collection():
+    account = AccountClient(_Provider(), rpm_limit=0, concurrent_limit=0, is_frozen=False)
+    # 模拟候选收集完成后、真正 reserve 前管理员冻结账号。
+    account.is_frozen = True
+
+    result = await account.reserve_with_decision("m1", [])
+
+    assert result.allowed is False
+    assert result.decision.reason == "account_frozen"
+    assert account._in_flight == 0
+
+
+@pytest.mark.asyncio
 async def test_concurrency_redis_uncertainty_fails_closed(monkeypatch):
     async def _uncertain(cls, *args, **kwargs):
         return None

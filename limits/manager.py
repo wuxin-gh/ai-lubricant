@@ -211,6 +211,8 @@ class LimitManager:
         if not is_test:
             if account_client.disabled:
                 return LimitDecision(False, "account_disabled", details={"message": account_client.disable_reason or "account disabled"})
+            if account_client.is_frozen:
+                return LimitDecision(False, "account_frozen")
             # 渠道禁用兜底：候选收集后状态可能变化，正式发送 reserve 阶段再确认一次渠道 enabled。
             channel = getattr(account_client, "channel", None)
             if channel is not None and not getattr(channel, "enabled", True):

@@ -21,9 +21,10 @@ async def _on_channel_event(name: str | None, payload: dict) -> None:
         import config
         from rate_limiter import ModelClientPool
 
-        cfg = await config.CONFIG_STORE.read_provider_async(name)  # 刷新 _providers_cache[name]
-        if cfg is None:
-            # 渠道被删：清内存快照 + 移除运行池
+        try:
+            cfg = await config.CONFIG_STORE.read_provider_async(name)  # 刷新 _providers_cache[name]
+        except FileNotFoundError:
+            # 渠道被删：read_provider_async 对不存在的渠道抛 FileNotFoundError，借此清内存快照 + 移除运行池
             store = config.CONFIG_STORE
             if getattr(store, "_providers_cache", None) is not None:
                 store._providers_cache.pop(name, None)
@@ -55,8 +56,9 @@ async def _on_account_event(name: str | None, payload: dict) -> None:
         import admin
         from rate_limiter import ModelClientPool
 
-        cfg = await config.CONFIG_STORE.read_provider_async(provider)
-        if cfg is None:
+        try:
+            cfg = await config.CONFIG_STORE.read_provider_async(provider)
+        except FileNotFoundError:
             return
         account = next(
             (a for a in cfg.get("accounts", []) if a.get("username") == username), None

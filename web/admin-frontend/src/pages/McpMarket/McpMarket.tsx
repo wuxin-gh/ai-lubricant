@@ -1117,7 +1117,7 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
 
   useEffect(() => { loadConfigs() }, [loadConfigs])
   useEffect(() => { loadAddresses() }, [loadAddresses])
-  // 选定邮箱服务后自动拉取第一页当前邮件（无需先填地址）。
+  // 选定邮箱服务后自动拉取第一页当前邮件。
   useEffect(() => {
     if (!mailConfigId) return
     setMailAddress(''); setKeyword(''); setMessages([]); setPage(1); setLoaded(false); setViewing(null)
@@ -1153,7 +1153,7 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
               onChange={setMailAddress}
               allowClear
               placeholder="邮箱地址（留空查全部）"
-              options={addresses.map(item => ({ value: item.address, label: item.address === item.source_address ? item.address : `${item.address}（来自 ${item.source_address}）` }))}
+              options={addresses.map(item => ({ value: item.address, label: item.address === item.source_address ? item.address : `${item.address}（替换为 ${item.source_address}）` }))}
               filterOption={(input, option) => String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
             >
               <Input onPressEnter={() => queryMessages(1)} />
@@ -1173,21 +1173,20 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
             <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => setViewing(null)} />
               <Space wrap size={[4, 4]}>
-                {viewing.forwarded && <Tag color="purple">由 {viewing.forwarded_from} 转发至 {viewing.forwarded_to}</Tag>}
                 <Tag color="blue">发件人：{viewingFromLabel}</Tag>
-                <Tag>收件：{String(viewing.address || viewing.received_address || '-')}</Tag>
+                <Tag>收件：{String(viewing.requested_address || viewing.address || viewing.received_address || mailAddress || '-')}</Tag>
                 <Tag>{viewingDateLabel}</Tag>
               </Space>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <Segmented size="small" value={bodyMode} onChange={key => setBodyMode(key as 'raw' | 'html')} options={[{ label: '渲染 HTML', value: 'html' }, { label: '显示原文', value: 'raw' }]} />
             </div>
-            <div style={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto', border: '1px solid var(--border)' }}>
+            <div style={{ flex: '1 1 auto', minHeight: 0, overflow: 'hidden', border: '1px solid var(--border)' }}>
               {bodyMode === 'html'
                 ? (viewing.html_content
                     ? <iframe title="邮件 HTML 预览" sandbox="allow-popups allow-popups-to-escape-sandbox" srcDoc={withBaseTargetBlank(viewing.html_content)} style={{ width: '100%', height: '100%', border: 'none' }} />
                     : <Empty style={{ padding: 24 }} description="邮件不含 HTML 正文，可切换「显示原文」查看" />)
-                : <pre style={{ margin: 0, padding: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{viewing.raw_content || viewing.raw || viewing.content || viewing.body || '（无原文内容）'}</pre>}
+                : <pre style={{ margin: 0, height: '100%', padding: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', overflow: 'auto' }}>{viewing.raw_content || viewing.raw || viewing.content || viewing.body || '（无原文内容）'}</pre>}
             </div>
           </div>
         </Card>
@@ -1202,7 +1201,7 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
             scroll={{ x: 980, y: 420 }}
             columns={[
               { title: '发送者', width: 220, ellipsis: true, render: (_, row) => { const s = mailSender(row); const label = s.email ? (s.name && s.name !== s.email ? `${s.name} <${s.email}>` : s.email) : '-'; return <Tooltip title={label}><Text ellipsis style={{ display: 'block', maxWidth: 205 }}>{label}</Text></Tooltip> } },
-              { title: '邮箱', width: 180, ellipsis: true, render: (_, row) => { const address = String(row.address || row.received_address || '-'); return <Tooltip title={<>{address}{row.forwarded && <div>由 {row.forwarded_from} 转发至 {row.forwarded_to}</div>}</>}><Text ellipsis style={{ display: 'block', maxWidth: 165 }}>{address}</Text></Tooltip> } },
+              { title: '邮箱', width: 180, ellipsis: true, render: (_, row) => { const address = String(row.requested_address || row.address || row.received_address || mailAddress || '-'); return <Tooltip title={address}><Text ellipsis style={{ display: 'block', maxWidth: 165 }}>{address}</Text></Tooltip> } },
               { title: '主题', width: 300, ellipsis: true, render: (_, row) => { const subject = String(row.subject || row.title || '（无主题）'); return <Tooltip title={subject}><Text ellipsis style={{ display: 'block', maxWidth: 285 }}>{subject}</Text></Tooltip> } },
               { title: '发送时间', width: 180, ellipsis: true, render: (_, row) => { const label = formatMailDate(row); return <Tooltip title={label}><Text ellipsis style={{ display: 'block', maxWidth: 165 }}>{label}</Text></Tooltip> } },
               { title: '操作', width: 80, fixed: 'right', render: (_, row) => <Button size="small" onClick={() => { setViewing(row); setBodyMode('html') }}>查看</Button> },

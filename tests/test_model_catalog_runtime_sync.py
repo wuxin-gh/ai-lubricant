@@ -77,3 +77,51 @@ async def test_catalog_reconciler_reloads_catalog(monkeypatch):
     await runtime_handlers._reconcile_catalog()
 
     reload_and_dirty.assert_awaited_once_with("reconcile:catalog")
+
+
+@pytest.mark.asyncio
+async def test_channel_event_deletion_cleans_runtime_pool_and_cache(monkeypatch):
+    """删除渠道事件：read_provider_async 抛 FileNotFoundError 时必须清运行池 + 内存快照。
+
+    回归：read_provider_async 对已删渠道抛 FileNotFoundError 而非返回 None，
+    若只判 `if cfg is None` 则清理分支是死代码，删渠道后其它实例的运行池残留。
+    """
+    import config
+
+    pool = object()  # 占位运行池对象，验证会被 pop 掉
+    ModelClientPool._provider_pools["lmspeed"] = pool
+    store = config.CONFIG_STORE
+    had_cache = getattr(store, "_providers_cache", None) is not None
+    if had_cache:
+        store._providers_cache["lmspeed"] = {"base_url": "https://example.test"}
+
+    async def raise_missing(_name):
+        raise FileNotFoundError(f"provider '{_name}' 不存在")
+
+    monkeypatch.setattr(store, "read_provider_async", raise_missing)
+
+    await runtime_handlers._on_channel_event("lmspeed", {})
+
+    assert "lmspeed" not in ModelClientPool._provider_pools
+    if had_cache:
+        assert "lmspeed" not in store._providers_cache
+
+
+@pytest.mark.asyncio
+async def test_account_event_for_deleted_provider_returns_silently(monkeypatch):
+    """账号事件落到已删渠道：read_provider_async 抛 FileNotFoundError 应静默返回，
+    不应打成“处理失败”WARNING（渠道级清理由 channel 事件负责）。"""
+    import config
+
+    store = config.CONFIG_STORE
+
+    async def raise_missing(_name):
+        raise FileNotFoundError(f"provider '{_name}' 不存在")
+
+    monkeypatch.setattr(store, "read_provider_async", raise_missing)
+
+    # 不应抛出，也不应触发任何账号池操作
+    await runtime_handlers._on_account_event(
+        "lmspeed:u1", {"extra": {"provider": "lmspeed", "username": "u1"}}
+    )
+

@@ -2431,6 +2431,7 @@ export function UnifiedProviderModal({
   const isCustom = isCreate ? true : (provider?.custom_channel ?? false)
   const createBuiltinType = initialBuiltinType || ''
   const providerCategory = isCreate ? getProviderCategory(createBuiltinType) : (detail ? getProviderCategory(detail.builtin_type || '') : 0)
+  const protocolEditorEnabled = providerCategory === 0 || isProtocolEditableBuiltin(isCreate ? createBuiltinType : detail?.builtin_type)
 
   const [limitPolicyLoading, setLimitPolicyLoading] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
@@ -2652,7 +2653,7 @@ export function UnifiedProviderModal({
       setActiveTab('basic')
       return
     }
-    if (isCreate && providerCategory === 0 && !safeString(detail.base_url).trim()) {
+    if (isCreate && protocolEditorEnabled && !safeString(detail.base_url).trim()) {
       setError('渠道地址不能为空')
       setActiveTab('config')
       return
@@ -2668,7 +2669,7 @@ export function UnifiedProviderModal({
             builtin_type: createBuiltinType || undefined,
             remark: remarkText.trim(),
             enabled,
-            ...(providerCategory === 0 ? {
+            ...(protocolEditorEnabled ? {
               base_url: safeString(detail.base_url).trim(),
               chat_protocols: compactChatProtocols(),
               models_path: safeString(detail.models_path).trim() || undefined,
@@ -2895,7 +2896,7 @@ export function UnifiedProviderModal({
 
   const tabs: Array<{ key: ProviderTab; label: string }> = [
     { key: 'basic', label: '基础配置' },
-    ...(isCustom ? [{ key: 'config' as ProviderTab, label: '协议' }] : []),
+    ...((isCustom || protocolEditorEnabled) ? [{ key: 'config' as ProviderTab, label: '协议' }] : []),
     { key: 'models', label: '模型列表' },
     { key: 'limits', label: '冻结策略' },
     { key: 'accounts', label: '账号管理' },
@@ -3052,18 +3053,18 @@ export function UnifiedProviderModal({
             {/* 渠道配置 */}
             {activeTab === 'config' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                <SectionBlock title={providerCategory > 0 ? '渠道配置（协议类参数只读）' : '协议配置'}>
+                <SectionBlock title={protocolEditorEnabled ? '协议配置' : '渠道配置（协议类参数只读）'}>
                   <div style={grid2Style}>
                     <div>
                       <label style={labelStyle}>渠道地址</label>
-                      <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} disabled={providerCategory > 0} />
+                      <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} disabled={!protocolEditorEnabled} />
                     </div>
                     <div>
                       <label style={labelStyle}>超时（秒）</label>
                       <input type="number" value={String(detail.timeout ?? 600)} onChange={(e) => setDetail((prev) => prev ? { ...prev, timeout: e.target.value === '' ? 600 : Number(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                   </div>
-                  {providerCategory === 0 && (
+                  {protocolEditorEnabled && (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px' }}>
                         <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>对话协议</span>
@@ -3676,7 +3677,7 @@ const BUILTIN_TYPE_OPTIONS = [
   { value: 'qwen', label: '通义千问', category: 2 },
   { value: 'xiaomi', label: 'mimo studio', category: 2 },
   { value: 'eaichat', label: '云智助手', category: 2 },
-  { value: 'jiekou', label: 'Jiekou AI', category: 2 },
+  { value: 'jiekou', label: 'Jiekou AI', category: 1 },
   { value: 'puter', label: 'Puter AI', category: 2 },
   { value: 'gemini', label: 'Google Gemini', category: 2 },
   { value: 'tabbit', label: 'Tabbit AI', category: 2 },
@@ -3684,10 +3685,22 @@ const BUILTIN_TYPE_OPTIONS = [
   { value: 'qoder', label: 'Qoder AI', category: 2 },
 ]
 
+// 继承 CustomProvider 且走标准自定义渠道口径的内置渠道：在前端可完整编辑协议配置
+// （base_url / 路径 / 对话协议行等），与自定义渠道一致。模型列表路径对 jiekou 仅作展示，
+// 实际拉取仍由后端写死的固定接口完成（前端值不生效）。
+const PROTOCOL_EDITABLE_BUILTIN_TYPES = new Set(['jiekou'])
+
 // 判断渠道类别：0=自定义，1=CustomProvider继承，2=BaseProvider继承
 function getProviderCategory(builtinType: string): number {
   if (!builtinType) return 0
   return BUILTIN_TYPE_OPTIONS.find((o) => o.value === builtinType)?.category ?? 0
+}
+
+// 该内置渠道是否在前端暴露完整协议配置编辑（与自定义渠道一致）。
+// category 0（自定义）恒为 true；内置渠道仅 PROTOCOL_EDITABLE_BUILTIN_TYPES 命中时为 true。
+function isProtocolEditableBuiltin(builtinType?: string | null): boolean {
+  if (!builtinType) return false
+  return PROTOCOL_EDITABLE_BUILTIN_TYPES.has(builtinType)
 }
 
 // 下拉菜单图标
@@ -3982,6 +3995,7 @@ function CreateCustomProviderModal({
   presetData?: { base_url?: string; accounts?: Array<{ api_key?: string; username?: string }>; remark?: string; protocol?: string | null; chat_path?: string | null; models_path?: string | null; image_path?: string | null; video_path?: string | null; timeout?: number; client_preset?: string; auto_update_models?: boolean; account_priority?: number; account_weight?: number; models?: string[] } | null
 }) {
   const category: number = getProviderCategory(initialBuiltinType)
+  const protocolEditorEnabled = category === 0 || isProtocolEditableBuiltin(initialBuiltinType)
   const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)?.label || initialBuiltinType
 
   type CreateAccount = { username: string; api_key: string; account_id: string; proxy: string; priority: number; weight: number }
@@ -4085,9 +4099,9 @@ function CreateCustomProviderModal({
     padding: '5px 12px',
   })
 
-  const createChatProtocolsError = category === 0 && chatProtocols.length === 0
+  const createChatProtocolsError = protocolEditorEnabled && chatProtocols.length === 0
     ? '至少需要添加一条对话协议'
-    : (category === 0 && !chatProtocols.some((p) => p.enabled !== false) ? '至少需要启用一条对话协议' : '')
+    : (protocolEditorEnabled && !chatProtocols.some((p) => p.enabled !== false) ? '至少需要启用一条对话协议' : '')
   const compactCreateChatProtocols = () => chatProtocols.map((p) => ({
     id: safeString(p.id),
     enabled: p.enabled !== false,
@@ -4144,8 +4158,8 @@ function CreateCustomProviderModal({
       setError('渠道名称不能为空')
       return
     }
-    // 自定义渠道需要 base_url
-    if (category === 0 && !form.base_url.trim()) {
+    // 自定义渠道 / 可编辑协议的内置渠道需要 base_url
+    if (protocolEditorEnabled && !form.base_url.trim()) {
       setError('渠道地址不能为空')
       return
     }
@@ -4160,7 +4174,7 @@ function CreateCustomProviderModal({
       await createCustomProvider({
         builtin_type: initialBuiltinType || undefined,
         remark: form.remark.trim(),
-        ...(category === 0 ? {
+        ...(protocolEditorEnabled ? {
           base_url: form.base_url.trim(),
           chat_protocols: compactCreateChatProtocols(),
           models_path: form.models_path.trim() || undefined,
@@ -4284,11 +4298,11 @@ function CreateCustomProviderModal({
           </div>
         )}
 
-        {/* 渠道配置 — 自定义渠道显示完整字段，内置渠道只显示可修改字段 */}
+        {/* 渠道配置 — 自定义渠道 / 可编辑协议内置渠道显示完整字段，其余内置渠道只显示可修改字段 */}
         {activeTab === 'config' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <SectionBlock title={category > 0 ? '渠道配置（协议类参数只读）' : '协议配置'}>
-              {category === 0 ? (
+            <SectionBlock title={protocolEditorEnabled ? '协议配置' : '渠道配置（协议类参数只读）'}>
+              {protocolEditorEnabled ? (
                 <>
                   <div style={grid2Style}>
                     <div>
@@ -4439,7 +4453,7 @@ function CreateCustomProviderModal({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <button onClick={() => setEditingModel({ row: buildModelRow(), index: -1, isNew: true })} style={btnPrimary}>新增模型</button>
-                <button onClick={() => void handleFetchModels()} disabled={loadingPreview || (category === 0 && !form.base_url.trim())} style={btnGhost}>
+                <button onClick={() => void handleFetchModels()} disabled={loadingPreview || (protocolEditorEnabled && !form.base_url.trim())} style={btnGhost}>
                   {loadingPreview ? '拉取中...' : '拉取上游模型'}
                 </button>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', marginLeft: 'auto' }}>

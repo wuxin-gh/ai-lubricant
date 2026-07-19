@@ -1363,7 +1363,7 @@ def test_upstream_server_errors_are_retryable():
         assert not main._is_non_retryable_upstream_error(error)
 
 
-def test_request_4xx_does_not_cool_account_but_rate_limit_and_server_errors_do(monkeypatch):
+def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_server_errors_do(monkeypatch):
     class Client:
         username = "acct"
 
@@ -1394,6 +1394,15 @@ def test_request_4xx_does_not_cool_account_but_rate_limit_and_server_errors_do(m
         def __init__(self):
             self.cooldown_until = 0
             self.calls = []
+            self.policy_calls = []
+            self.freeze_status_codes = set()
+
+        def apply_freeze_policy(self, username, status_code=None, headers=None, model_id=None, reason=None, exception=False, error_code=None):
+            self.policy_calls.append((username, status_code, reason, model_id))
+            if status_code in self.freeze_status_codes:
+                self.cooldown_until = 1
+                return "freeze"
+            return ""
 
         def handle_response_error(self, username, status_code, detail):
             self.calls.append((username, status_code, detail))
@@ -1418,6 +1427,7 @@ def test_request_4xx_does_not_cool_account_but_rate_limit_and_server_errors_do(m
     monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
     monkeypatch.setattr(main, "_finalize_channel_attempt_log", finalize)
     monkeypatch.setattr(main, "_is_non_retryable_upstream_error", lambda error: False)
+    monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_group))
     monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: 0)
@@ -1447,6 +1457,14 @@ def test_request_4xx_does_not_cool_account_but_rate_limit_and_server_errors_do(m
     assert pool.calls == []
     assert pool.cooldown_until == 0
     assert account_failures == []
+    assert [call[1] for call in pool.policy_calls] == [400]
+
+    # 显式 freeze_policy 命中的 403 虽然不可重试，也必须冻结（这正是“403 当天不可用”要的）。
+    pool.freeze_status_codes = {403}
+    asyncio.run(invoke(403))
+    assert pool.calls == []
+    assert pool.cooldown_until == 1
+    assert [call[1] for call in pool.policy_calls] == [400, 403]
 
     # A new Anthropic request can immediately select and use the same primary account.
     current_status = None

@@ -770,9 +770,11 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "type": "builtin",
             "remark": "Jiekou AI",
             "protocol": "openai",
-            "base_url": "https://jiekou.ai",
-            "chat_path": "/api/free-trial/chat",
-            "models_path": "https://api-server.highwayapi.ai/v1/free-trial/models",
+            # 域名等参数与自定义渠道一致，由前端配置驱动；
+            # 模型列表接口固定写死在 JiekouProvider 里，不取 models_path。
+            "base_url": "https://api-server.highwayapi.ai",
+            "chat_path": "",
+            "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
             "timeout": 600,

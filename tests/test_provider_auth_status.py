@@ -29,10 +29,10 @@ def _make_client(provider: BaseProvider, auth_ok, disabled=False) -> AccountClie
 
 def test_summary_auth_counts_use_real_auth_ok_not_is_init(monkeypatch):
     """auth_account_count 应统计 auth_ok is True，而非 is_init()。
-    jiekou token 仍存在（is_init=True）但 auth_ok=False（已过期）时，
+    jiekou API Key 仍存在（is_init=True）但 auth_ok=False（已过期）时，
     徽章不能再误报为"正常"。"""
-    # jiekou 账号：token 存在 → is_init()=True，但体检失败 auth_ok=False
-    jiekou = JiekouProvider(username="u1", password="", token="dead-token")
+    # jiekou 账号：API Key + base_url 存在 → is_init()=True，但体检失败 auth_ok=False
+    jiekou = JiekouProvider(username="u1", password="dead-token", base_url="https://api-server.highwayapi.ai")
     assert jiekou.is_init() is True  # 凭据存在
     client = _make_client(jiekou, auth_ok=False)
 
@@ -43,7 +43,7 @@ def test_summary_auth_counts_use_real_auth_ok_not_is_init(monkeypatch):
 
     summary = admin._provider_summary_response(
         "jiekou",
-        {"enabled": True, "accounts": [{"username": "u1", "token": "dead-token"}]},
+        {"enabled": True, "base_url": "https://api-server.highwayapi.ai", "accounts": [{"username": "u1", "password": "dead-token"}]},
     )
 
     assert summary["auth_account_count"] == 0          # 真实认证通过数
@@ -70,7 +70,7 @@ def test_summary_exposes_auto_refresh_flag_for_qwen(monkeypatch):
 
 def test_summary_checking_state_when_auth_ok_none(monkeypatch):
     """刚启动尚未体检（auth_ok=None）：不算过期，计入 checking。"""
-    jiekou = JiekouProvider(username="u", password="", token="t")
+    jiekou = JiekouProvider(username="u", password="t", base_url="https://api-server.highwayapi.ai")
     client = _make_client(jiekou, auth_ok=None)
     pool = ProviderPool("jiekou", JiekouProvider)
     pool.clients = [client]
@@ -85,7 +85,7 @@ def test_summary_checking_state_when_auth_ok_none(monkeypatch):
 
 def test_summary_does_not_count_disabled_accounts(monkeypatch):
     """switch off 的禁用账号不污染徽章认证计数。"""
-    jiekou = JiekouProvider(username="u", password="", token="t")
+    jiekou = JiekouProvider(username="u", password="t", base_url="https://api-server.highwayapi.ai")
     ok_client = _make_client(jiekou, auth_ok=True)
     disabled_client = _make_client(jiekou, auth_ok=False, disabled=True)
     pool = ProviderPool("jiekou", JiekouProvider)

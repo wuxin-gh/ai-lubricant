@@ -2889,49 +2889,6 @@ class ModelClientPool:
         return max(cls.VOLUME_ERROR_FLOOR, 1.0 - volume_factor * combined)
 
     @classmethod
-    def _lru_fallback(cls, candidates: list[dict]) -> dict | None:
-        """评分全 0（多为近期无成功）时的 LRU 兜底：选"最近一段时间没用过"的账号，而非直接放弃。
-
-        两级口径（与用户确认）：
-        1) 第一级：排除硬不可用（冻结 / 余额不足），其余按 LRU（_recent_picks 最近命中时间戳最旧、
-           或为空视为最久未用）取一个。
-        2) 第二级：若第一级为空（候选要么硬不可用，要么都在熔断冷却），则连熔断冷却也放开，
-           在非冻结/非余额不足的候选里同样按 LRU 取一个，避免直接 429。
-        3) 全部冻结/余额不足才返回 None。不重算分，纯按"最近没用过"挑；选中后仍走 _try_reserve。"""
-        if not candidates:
-            return None
-
-        def _is_hard_unavailable(c: dict) -> bool:
-            ac = c.get("account_client")
-            if ac is None:
-                return False
-            if ac.is_frozen:
-                return True
-            if ac.balance is not None and ac.balance_threshold > 0 and ac.balance < ac.balance_threshold:
-                return True
-            return False
-
-        def _is_in_circuit_cooldown(c: dict) -> bool:
-            ac = c.get("account_client")
-            return bool(ac is not None and ac._failure_cooldown_until > time.time())
-
-        def _lru_key(c: dict) -> float:
-            ac = c.get("account_client")
-            picks = getattr(ac, "_recent_picks", None) if ac is not None else None
-            # 没被选过（空列表）视为最久未用 → 排最前；否则取最后一次被选时间戳。
-            return float(picks[-1]) if picks else 0.0
-
-        # 第一级：非硬不可用（不含冷却账号）
-        first = [c for c in candidates if not _is_hard_unavailable(c) and not _is_in_circuit_cooldown(c)]
-        if first:
-            return min(first, key=_lru_key)
-        # 第二级：非硬不可用但允许冷却（连熔断也放开兜底）
-        second = [c for c in candidates if not _is_hard_unavailable(c)]
-        if second:
-            return min(second, key=_lru_key)
-        return None
-
-    @classmethod
     def _candidate_weight(cls, provider_name: str, account_client: AccountClient, model_id: str) -> dict:
         channel_score = cls.get_channel_score(provider_name)
         priority_factor = 1 / (1 + max(0, account_client.priority))
@@ -3756,12 +3713,11 @@ class ModelClientPool:
             score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
             billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        # 评分全 0（全部冻结 / 熔断冷却 / 余额不足）时不再做"恢复性探测"：选路无时间成本，
+        # LRU 探测没有意义，反而会反复重试已知在报错的渠道。直接返回 None，交由组回退 / 429。
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
-        # 候选近期全部没有成功记录时，不再按其它维度硬顶或直接放弃；改选最近最少使用的账号做恢复性探测。
-        if not any(c["account_client"]._recent_success for c in candidates):
-            return cls._lru_fallback(candidates)
         if not valid:
-            return cls._lru_fallback(candidates)
+            return None
         return cls._provider_first_weighted_pick(valid)
 
     @classmethod
@@ -3776,12 +3732,11 @@ class ModelClientPool:
             score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
             billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
             c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        # 评分全 0（全部冻结 / 熔断冷却 / 余额不足）时不再做"恢复性探测"：选路无时间成本，
+        # LRU 探测没有意义，反而会反复重试已知在报错的渠道。直接返回 None，交由组回退 / 429。
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
-        # 候选近期全部没有成功记录时，不再按其它维度硬顶或直接放弃；改选最近最少使用的账号做恢复性探测。
-        if not any(c["account_client"]._recent_success for c in candidates):
-            return cls._lru_fallback(candidates)
         if not valid:
-            return cls._lru_fallback(candidates)
+            return None
         return cls._provider_first_weighted_pick(valid)
 
     @classmethod
@@ -3808,15 +3763,8 @@ class ModelClientPool:
                 cls._provider_pick_history.append((now, provider_name))
                 cls._clean_provider_pick_history(now)
                 return (account_client.provider, provider_name, account_client), result.decision
-            # 单候选预占拒绝不再逐条 WARNING：拒绝原因已在 [模型组不可用] 汇总行按 reason 计数聚合，
-            # redis_uncertain 这类正常降级会刷屏。需要逐候选细节时开 DEBUG。
-            logger.debug(
-                "[路由预占拒绝] "
-                f"provider={candidate.get('provider_name')}, "
-                f"account={getattr(account_client, 'username', None)}, "
-                f"model={candidate.get('routed_model')}, reason={result.decision.reason}, "
-                f"retry_after={result.decision.retry_after}, details={result.decision.details}"
-            )
+            # 预占拒绝不再逐条打日志：拒绝原因已在 [模型组不可用] 汇总行按 reason 计数聚合，
+            # 逐候选细节会刷屏且对排查无增益。需要时看汇总行的 reason 分布即可。
             return None, result.decision
         finally:
             _record_routing_stage("account_reserve_ms", reserve_started)
