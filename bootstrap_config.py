@@ -1,13 +1,22 @@
-"""只读启动依赖配置：环境变量优先，其次 config.json。"""
+"""只读启动依赖配置：环境变量优先，其次 env.ini。
+
+读取优先级：环境变量优先，其次 env.ini 对应 [section] 字段。
+env.ini 取代旧的 config.json。业务配置（渠道/模型/api_keys 等）仍存 PostgreSQL/Redis，
+不在此文件；此处只放连接依赖与可选兼容层开关。
+"""
 from __future__ import annotations
 
-import json
+import configparser
 import os
 from pathlib import Path
 from typing import Any
 
 
-CONFIG_FILE = Path(__file__).parent / "config.json"
+# 启动配置文件。名称保留为 CONFIG_FILE 以兼容既有 import（config.py），现指向 env.ini。
+CONFIG_FILE = Path(__file__).parent / "env.ini"
+
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
 
 
 class ConfigurationError(RuntimeError):
@@ -18,27 +27,26 @@ def _error(message: str) -> ConfigurationError:
     return ConfigurationError(f"启动配置无效: {message}")
 
 
-def load_bootstrap_config() -> dict[str, Any]:
+def load_bootstrap_config() -> dict[str, dict[str, str]]:
+    """解析 env.ini 为 {section: {key: value}}。文件不存在时返回空（全部依赖环境变量）。"""
+    if not CONFIG_FILE.exists():
+        return {}
+    parser = configparser.ConfigParser()
     try:
-        with CONFIG_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        # 所有必填值都由环境变量提供时，不要求存在启动文件。
-        return {}
-    except json.JSONDecodeError as exc:
-        raise _error(f"{CONFIG_FILE.name} 不是有效 JSON") from exc
-    if not isinstance(data, dict):
-        raise _error(f"{CONFIG_FILE.name} 顶层必须是对象")
-    return data
+        # 保留 key 大小写；INI 默认会 lower-case，配置里统一用小写 key，无影响。
+        parser.read(CONFIG_FILE, encoding="utf-8")
+    except configparser.Error as exc:
+        raise _error(f"{CONFIG_FILE.name} 不是有效 INI") from exc
+    return {section: dict(parser.items(section)) for section in parser.sections()}
 
 
-def _section(name: str) -> dict[str, Any]:
-    value = load_bootstrap_config().get(name)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise _error(f"{CONFIG_FILE.name}.{name} 必须是对象")
-    return value
+def _section(name: str) -> dict[str, str]:
+    return load_bootstrap_config().get(name, {})
+
+
+def get_ini_section(name: str) -> dict[str, str]:
+    """公开的 section 读取入口，供可选兼容层（monkeycode/clickhouse）复用。"""
+    return _section(name)
 
 
 def _required_text(section: dict[str, Any], name: str, env_names: tuple[str, ...], label: str) -> str:
@@ -68,13 +76,13 @@ def _required_int(
 ) -> int:
     raw = os.getenv(env_name)
     source = env_name
-    if raw is None or not raw.strip():
+    if raw is None or not str(raw).strip():
         raw = section.get(name)
         source = f"{CONFIG_FILE.name}.{label}"
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         raise _error(f"缺少 {label}；请设置 {env_name} 或 {CONFIG_FILE.name} 对应字段")
     try:
-        value = int(raw)
+        value = int(str(raw).strip())
     except (TypeError, ValueError) as exc:
         raise _error(f"{source} 必须是整数") from exc
     if value < minimum or (maximum is not None and value > maximum):
@@ -105,11 +113,11 @@ def get_postgres_pool_limits() -> dict[str, int]:
     def optional_int(env_name: str, field: str, default: int) -> int:
         raw = os.getenv(env_name)
         source = env_name
-        if raw is None or not raw.strip():
+        if raw is None or not str(raw).strip():
             raw = section.get(field, default)
             source = f"{CONFIG_FILE.name}.postgres.{field}"
         try:
-            value = int(raw)
+            value = int(str(raw).strip())
         except (TypeError, ValueError) as exc:
             raise _error(f"{source} 必须是整数") from exc
         if value < 1:
@@ -124,12 +132,18 @@ def get_postgres_pool_limits() -> dict[str, int]:
 
 
 def _required_bool(section: dict[str, Any], name: str, label: str) -> bool:
+    """从 INI 字符串解析 bool（env.ini 值均为字符串）。缺失或无法解析则报错。"""
     if name not in section:
         raise _error(f"缺少 {label}；请设置 {CONFIG_FILE.name} 对应字段")
-    value = section.get(name)
-    if not isinstance(value, bool):
-        raise _error(f"{CONFIG_FILE.name}.{label} 必须是 boolean")
-    return value
+    raw = section.get(name)
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    raise _error(f"{CONFIG_FILE.name}.{label} 必须是 boolean（true/false）")
 
 
 def get_redis_config() -> dict[str, Any]:

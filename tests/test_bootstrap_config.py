@@ -19,7 +19,18 @@ from db import PostgresClient
 
 
 def _write_bootstrap(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data), encoding="utf-8")
+    """Serialize a {section: {key: value}} dict to INI (env.ini format)."""
+    import configparser
+
+    parser = configparser.ConfigParser()
+    for section, values in data.items():
+        parser[section] = {
+            key: ("true" if val is True else "false" if val is False else str(val))
+            for key, val in values.items()
+            if val is not None
+        }
+    with path.open("w", encoding="utf-8") as f:
+        parser.write(f)
 
 
 def test_postgres_environment_overrides_bootstrap_file(monkeypatch, tmp_path):

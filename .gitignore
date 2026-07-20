@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 config.json
+env.ini
 .superpowers/
 .worktrees/
 .omo/

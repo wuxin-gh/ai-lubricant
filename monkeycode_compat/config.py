@@ -1,4 +1,11 @@
-"""Environment-driven configuration for the optional MonkeyCode compatibility layer."""
+"""Environment-driven configuration for the optional MonkeyCode compatibility layer.
+
+Resolution order for every setting: environment variable first, then the matching
+key in ``env.ini`` (``[monkeycode]`` / ``[clickhouse]`` sections), then a built-in
+default. This mirrors the main ``bootstrap_config`` contract so there is one
+config mechanism across the whole service (env-first, ini fallback) — no more
+config.json.
+"""
 from __future__ import annotations
 
 import os
@@ -7,11 +14,45 @@ from dataclasses import dataclass
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
+def _ini(section: str) -> dict[str, str]:
+    """Read an env.ini section, tolerating any bootstrap import/parse failure."""
+    try:
+        from bootstrap_config import get_ini_section
+
+        return get_ini_section(section)
+    except Exception:
+        return {}
+
+
+def _resolve(env_name: str, ini_section: dict[str, str], ini_key: str, default: str) -> str:
+    """Env var first, then env.ini section key, then default."""
+    raw = os.getenv(env_name)
+    if raw is not None and raw.strip():
+        return raw.strip()
+    value = ini_section.get(ini_key)
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    return default
+
+
+def _resolve_bool(env_name: str, ini_section: dict[str, str], ini_key: str, default: bool = False) -> bool:
+    raw = os.getenv(env_name)
+    if raw is not None:
+        return raw.strip().lower() in _TRUE_VALUES
+    value = ini_section.get(ini_key)
+    if value is not None and str(value).strip():
+        return str(value).strip().lower() in _TRUE_VALUES
+    return default
+
+
+def _resolve_int(env_name: str, ini_section: dict[str, str], ini_key: str, default: int) -> int:
+    raw = _resolve(env_name, ini_section, ini_key, "")
+    if not raw:
         return default
-    return raw.strip().lower() in _TRUE_VALUES
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass(frozen=True)
@@ -40,29 +81,33 @@ class MonkeyCodeCompatSettings:
 
 
 def load_settings() -> MonkeyCodeCompatSettings:
+    mc = _ini("monkeycode")
+    ch = _ini("clickhouse")
     return MonkeyCodeCompatSettings(
-        enabled=_env_bool("MONKEYCODE_COMPAT_ENABLED"),
-        database_url=os.getenv("MONKEYCODE_DATABASE_URL", "").strip(),
-        user_adapter_enabled=_env_bool("MONKEYCODE_USER_ADAPTER_ENABLED"),
-        system_user_id=os.getenv(
-            "MONKEYCODE_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001"
-        ).strip(),
-        system_user_name=os.getenv("MONKEYCODE_SYSTEM_USER_NAME", "system").strip(),
-        system_user_email=os.getenv(
-            "MONKEYCODE_SYSTEM_USER_EMAIL", "system@model-api.local"
-        ).strip(),
-        clickhouse_enabled=_env_bool("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED"),
-        clickhouse_capture_enabled=_env_bool("CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED"),
-        clickhouse_addr=os.getenv("CLICKHOUSE_ADDR", "").strip(),
-        clickhouse_database=os.getenv("CLICKHOUSE_DATABASE", "model_api_logs").strip(),
-        clickhouse_username=os.getenv("CLICKHOUSE_USERNAME", "").strip(),
-        clickhouse_password=os.getenv("CLICKHOUSE_PASSWORD", "").strip(),
-        clickhouse_ttl_days=int(os.getenv("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", "30")),
-        clickhouse_max_payload_bytes=int(os.getenv("CLICKHOUSE_MAX_PAYLOAD_BYTES", "262144")),
-        agent_compose_enabled=_env_bool("AGENT_COMPOSE_ENABLED"),
-        agent_compose_base_url=os.getenv("AGENT_COMPOSE_BASE_URL", "").strip(),
-        agent_compose_token=os.getenv("AGENT_COMPOSE_TOKEN", "").strip(),
-        agent_compose_timeout=int(os.getenv("AGENT_COMPOSE_TIMEOUT", "30")),
+        enabled=_resolve_bool("MONKEYCODE_COMPAT_ENABLED", mc, "compat_enabled"),
+        database_url=_resolve("MONKEYCODE_DATABASE_URL", mc, "database_url", ""),
+        user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED", mc, "user_adapter_enabled"),
+        system_user_id=_resolve(
+            "MONKEYCODE_SYSTEM_USER_ID", mc, "system_user_id", "00000000-0000-0000-0000-000000000001"
+        ),
+        system_user_name=_resolve("MONKEYCODE_SYSTEM_USER_NAME", mc, "system_user_name", "system"),
+        system_user_email=_resolve(
+            "MONKEYCODE_SYSTEM_USER_EMAIL", mc, "system_user_email", "system@model-api.local"
+        ),
+        clickhouse_enabled=_resolve_bool("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED", ch, "request_payload_enabled"),
+        clickhouse_capture_enabled=_resolve_bool(
+            "CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED", ch, "request_payload_capture_enabled"
+        ),
+        clickhouse_addr=_resolve("CLICKHOUSE_ADDR", ch, "addr", ""),
+        clickhouse_database=_resolve("CLICKHOUSE_DATABASE", ch, "database", "model_api_logs"),
+        clickhouse_username=_resolve("CLICKHOUSE_USERNAME", ch, "username", ""),
+        clickhouse_password=_resolve("CLICKHOUSE_PASSWORD", ch, "password", ""),
+        clickhouse_ttl_days=_resolve_int("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", ch, "request_payload_ttl_days", 30),
+        clickhouse_max_payload_bytes=_resolve_int("CLICKHOUSE_MAX_PAYLOAD_BYTES", ch, "max_payload_bytes", 262144),
+        agent_compose_enabled=_resolve_bool("AGENT_COMPOSE_ENABLED", mc, "agent_compose_enabled"),
+        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", mc, "agent_compose_base_url", ""),
+        agent_compose_token=_resolve("AGENT_COMPOSE_TOKEN", mc, "agent_compose_token", ""),
+        agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", mc, "agent_compose_timeout", 30),
     )
 
 
