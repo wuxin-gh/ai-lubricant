@@ -18,6 +18,9 @@ MODEL_MODULES = [
     "monkeycode_compat.models_project",
     "monkeycode_compat.models_git",
     "monkeycode_compat.models_host",
+    "monkeycode_compat.models_mcp",
+    "monkeycode_compat.models_skill",
+    "monkeycode_compat.models_notify",
 ]
 APP_LABEL = "monkeycode_compat"
 
