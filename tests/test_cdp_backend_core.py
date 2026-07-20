@@ -31,21 +31,23 @@ class FakeWebSocket:
 
 
 def client_row(token="secret", *, row_id=7, user_id=3, enabled=True):
-    return {"id": row_id, "instance_key": str(row_id), "name": "Chrome", "user_id": user_id,
+    # user_ids 是「可操作用户」列表（方向翻转后）；driver 只用 token_hash + instance_key。
+    return {"id": row_id, "instance_key": str(row_id), "name": "Chrome", "user_ids": [user_id],
             "enabled": enabled, "token_hash": hashlib.sha256(token.encode()).hexdigest(), "token_hint": "sec...ret"}
 
 
-def test_driver_authenticates_hash_and_builds_user_clients_pages():
+def test_driver_authenticates_hash_and_builds_client_pages():
     driver = TMWebDriver(clients=[client_row()], external_ws=True)
     client = FakeClient()
     config = driver.authenticate_client("secret", "7")
-    assert config and config["user_id"] == 3
+    assert config and config["client_id"] == "7"
     driver.bind_client(client, config)
     driver.ingest_message(json.dumps({"type": "tabs_update", "tabs": [{"id": 12, "url": "https://example.test", "title": "x"}]}), client)
-    ctx = driver.get_context(3)
+    # 会话池按 client_id 隔离：context key = client_id。
+    ctx = driver.get_context("7")
     assert set(ctx.clients) == {"7"}
     assert set(ctx.clients["7"].pages) == {"7:12"}
-    assert driver.get_all_sessions(3)[0]["id"] == "7:12"
+    assert driver.get_all_sessions("7")[0]["id"] == "7:12"
 
 
 def test_authenticated_ext_ready_is_accepted_as_compatibility_alias():
@@ -54,7 +56,7 @@ def test_authenticated_ext_ready_is_accepted_as_compatibility_alias():
     driver.ingest_message(json.dumps({"type": "ext_ready", "client_id": "evil", "tabs": [
         {"id": 12, "url": "https://example.test"},
     ]}), client)
-    assert set(driver.get_context(3).sessions) == {"7:12"}
+    assert set(driver.get_context("7").sessions) == {"7:12"}
 
 
 def test_composite_session_resolution_routes_commands_to_owning_client():
@@ -69,12 +71,11 @@ def test_composite_session_resolution_routes_commands_to_owning_client():
         ]}), client)
         clients[client_id] = client
 
-    page, raw_tab_id = driver.raw_tab_id("8:12", token=3)
+    # 会话池按 client_id 隔离，token= 语义现在是 client_id。
+    page, raw_tab_id = driver.raw_tab_id("8:12", token="8")
     assert page.id == "8:12"
     assert page.ws_client is clients["8"]
     assert raw_tab_id == 12
-    with pytest.raises(ValueError, match="ambiguous"):
-        driver.resolve_session("12", token=3)
 
 
 def test_all_tab_targeted_tools_use_canonical_resolver(monkeypatch):
@@ -112,18 +113,17 @@ def test_reload_revocation_disconnects_live_client():
     client = FakeClient(); driver.bind_client(client, driver.authenticate_client("secret"))
     driver.apply_clients([])
     assert client.closed == [(4403, "authorization revoked")]
-    assert "7" not in driver.get_context(3).clients
+    assert "7" not in driver.get_context("7").clients
 
 
-def test_reload_rotation_disconnects_live_client_and_invalid_rows_are_ignored():
+def test_reload_rotation_disconnects_live_client():
     driver = TMWebDriver(clients=[client_row()], external_ws=True)
     client = FakeClient(); driver.bind_client(client, driver.authenticate_client("secret"))
     rotated = client_row("new-secret")
-    invalid = {**client_row("other", row_id=8), "user_id": "not-an-integer"}
-    driver.apply_clients([rotated, invalid])
+    driver.apply_clients([rotated])
     assert client.closed == [(4403, "authorization revoked")]
     assert driver.authenticate_client("secret") is None
-    assert driver.authenticate_client("new-secret")["user_id"] == 3
+    assert driver.authenticate_client("new-secret")["client_id"] == "7"
 
 
 def test_auth_protocol_2_and_legacy_first_frame_rejection():
@@ -149,8 +149,9 @@ def test_cdp_client_create_returns_plaintext_once_and_persists_hash(monkeypatch)
     monkeypatch.setattr(mcp_plugin_store, "generate_runtime_token", lambda: "cdp_once")
     monkeypatch.setattr(mcp_plugin_store, "create_runtime_config", create)
     monkeypatch.setattr(mcp_plugin_store, "get_mcp_user", lambda user_id: _coro({"id": user_id, "enabled": True}))
-    monkeypatch.setattr(mcp_plugin_store, "list_service_users", lambda service_id: _coro([4]))
-    result = asyncio.run(adapter.create(ctx, {"name": "Chrome", "user_id": 4, "enabled": True}))
+    monkeypatch.setattr(mcp_plugin_store, "list_agent_ids", lambda agent_ids: _coro(list(agent_ids)))
+    monkeypatch.setattr(mcp_plugin_store, "recompute_service_users_from_instances", lambda service_id: _coro([4]))
+    result = asyncio.run(adapter.create(ctx, {"name": "Chrome", "user_ids": [4], "agent_ids": [], "enabled": True}))
     assert result["token"] == "cdp_once"
     assert "token_hash" not in result
     assert result["client_id"] == "9"
@@ -159,28 +160,26 @@ def test_cdp_client_create_returns_plaintext_once_and_persists_hash(monkeypatch)
     assert saved["value"].get("token") is None
 
 
-def test_plugin_normalizes_user_id_to_integer_and_filters_invalid_rows():
+def test_plugin_driver_config_keeps_enabled_clients_with_token_hash():
     cfg = cdp_bridge_plugin._driver_config({"clients": [
         client_row(user_id="4"),
-        client_row("other", row_id=8, user_id="bad"),
+        {**client_row("other", row_id=8), "enabled": False},
     ]}, True, set())
     assert len(cfg["clients"]) == 1
-    assert cfg["clients"][0]["user_id"] == 4
-    assert isinstance(cfg["clients"][0]["user_id"], int)
+    assert cfg["clients"][0]["instance_key"] == "7"
 
 
-def test_tool_wrapper_passes_integer_user_id_to_driver(monkeypatch):
+def test_tool_wrapper_routes_token_to_client_id(monkeypatch):
     async def tool():
-        return json.dumps({"ok": True, "user_id": cdp_server.current_token.get()})
+        return json.dumps({"ok": True, "client_id": cdp_server.current_token.get()})
 
-    context = PluginContext("cdp-bridge", resources={"_mcp_user_ids_by_token": {"mcp-token": "4"}})
+    context = PluginContext("cdp-bridge", resources={"_cdp_client_ids_by_token": {"mcp-token": "7"}})
     request_token = current_request_token.set("mcp-token")
     try:
         result = asyncio.run(cdp_bridge_plugin._wrap(tool)({}, context))
     finally:
         current_request_token.reset(request_token)
-    assert result == {"ok": True, "user_id": 4}
-    assert isinstance(result["user_id"], int)
+    assert result == {"ok": True, "client_id": "7"}
 
 
 def test_extension_contract_authenticates_before_tabs_and_removes_legacy_token():
@@ -220,16 +219,12 @@ def test_chat_identity_comes_only_from_authenticated_adapter():
     }
 
 
-def test_chat_frame_does_not_require_or_trust_frame_token(monkeypatch):
-    import mcp_runtime.sse_gateway as gateway
-
+def test_chat_frame_lists_agents_by_connected_client(monkeypatch):
     async def scenario():
         ws, adapter = FakeWebSocket(), FakeClient()
         adapter._user_id, adapter._client_id, adapter._client_alias = 3, "7", "Chrome"
-        monkeypatch.setattr(gateway, "_resolve_chat_user", lambda uid: _coro({
-            "id": uid, "enabled": True, "chat_enabled": True,
-        }))
-        monkeypatch.setattr(mcp_plugin_store, "list_agents_for_mcp_user", lambda uid: _coro([{"id": 5}]))
+        # 网页对话可选 agent 现按连接的 CDP 客户端 agent_ids 决定，不再按 mcp_user 反推。
+        monkeypatch.setattr(mcp_plugin_store, "list_agents_for_cdp_client", lambda cid: _coro([{"id": 5}]))
         await _handle_chat_frame(json.dumps({
             "type": "chat_list_agents", "reqId": "r1", "token": "untrusted",
         }), ws, adapter)

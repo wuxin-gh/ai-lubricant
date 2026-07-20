@@ -496,6 +496,9 @@ def _admin_extract_usage_payload(data: dict) -> dict | None:
     message = data.get("message")
     if isinstance(message, dict) and isinstance(message.get("usage"), dict):
         return message["usage"]
+    for choice in data.get("choices") or []:
+        if isinstance(choice, dict) and isinstance(choice.get("usage"), dict):
+            return choice["usage"]
     return None
 
 
@@ -770,10 +773,12 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "type": "builtin",
             "remark": "Jiekou AI",
             "protocol": "openai",
-            # 域名等参数与自定义渠道一致，由前端配置驱动；
-            # 模型列表接口固定写死在 JiekouProvider 里，不取 models_path。
-            "base_url": "https://api-server.highwayapi.ai",
-            "chat_path": "",
+            # 聊天与模型列表走 Jiekou 两个不同上游域名：
+            #   聊天：api.highwayapi.ai/openai，API Key 走 Authorization: Bearer（与自定义渠道一致）；
+            #   模型列表：api-server.highwayapi.ai/v1/free-trial/models，固定写死在 JiekouProvider，不取配置里的 models_path。
+            # 历史上误把聊天也指到 api-server 域名，上游会拒绝并返回 401 FAILED_TO_AUTH —— 这里必须用 api.highwayapi.ai/openai。
+            "base_url": "https://api.highwayapi.ai/openai",
+            "chat_path": "/v1/chat/completions",
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
@@ -1498,6 +1503,11 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
         if new_pw and new_pw != getattr(provider, "password", ""):
             provider.password = new_pw
             creds_changed = True
+            # CustomProvider 系渠道（如自定义/jiekou）api_key 来自 api_key/key/password
+            # 兜底，且缓存在 _api_key。前端只回传 password 时若不同步 _api_key，
+            # 运行时仍用旧凭据 → 改了 DB 内存却没变。这里按基类同样优先级重算。
+            if isinstance(provider, CustomProvider) and not (runtime_acc.get("api_key") or runtime_acc.get("key")):
+                provider.api_key = new_pw
     for key in _ACCOUNT_CREDENTIAL_KEYS:
         if key not in runtime_acc or not hasattr(provider, key):
             continue

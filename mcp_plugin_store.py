@@ -720,10 +720,7 @@ async def update_mcp_user(
     async with PostgresClient.pool.acquire() as conn:
         async with conn.transaction():
             if enabled is False:
-                await conn.execute(
-                    "DELETE FROM mcp_runtime_configs WHERE config_type='cdp_client' AND data->>'user_id'=$1",
-                    str(user_id),
-                )
+                await _strip_user_from_instances(conn, user_id)
             row = await conn.fetchrow(
                 f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
                 "RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at",
@@ -771,7 +768,11 @@ async def get_mcp_user_by_token(token: str) -> dict | None:
 
 
 async def list_agents_for_mcp_user(user_id: int) -> list[dict]:
-    """该 MCP 用户绑定且 enabled 的 agent 概要（网页面板的可选 agent 列表）。"""
+    """该 MCP 用户绑定且 enabled 的 agent 概要（历史：按 agents.mcp_user_id 反推）。
+
+    已弃用于网页对话面板路径——面板可选 agent 现按连接的 CDP 客户端 agent_ids
+    决定（见 list_agents_by_ids）。保留以兼容其它调用方。
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -785,6 +786,143 @@ async def list_agents_for_mcp_user(user_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+async def list_agents_by_ids(agent_ids: list[int]) -> list[dict]:
+    """按 id 集合返回 enabled agent 概要（网页对话面板可选 agent 列表）。
+
+    保持传入顺序无关、只返回存在且启用的；空输入返回空。
+    """
+    from db import PostgresClient
+
+    ids = list(dict.fromkeys(int(a) for a in (agent_ids or [])))
+    if not ids or not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, name, display_name, description FROM agents "
+            "WHERE id=ANY($1::int[]) AND enabled=TRUE ORDER BY id",
+            ids,
+        )
+    return [dict(r) for r in rows]
+
+
+async def list_agent_ids(agent_ids: list[int]) -> list[int]:
+    """返回 agent_ids 里存在且 enabled 的 id 子集（供配置层校验）。"""
+    return [row["id"] for row in await list_agents_by_ids(agent_ids)]
+
+
+async def list_all_agents_brief() -> list[dict]:
+    """全部 enabled agent 概要，供配置契约 reference_options.agents 使用。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, name, display_name, description FROM agents "
+            "WHERE enabled=TRUE ORDER BY id",
+        )
+    return [dict(r) for r in rows]
+
+
+async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
+    """按 client_id（cdp_client 的 instance_key，回退主键 id）取其可操作 agent_ids。
+
+    返回 None 表示该 client 不存在或已停用；返回列表（可能为空）表示存在。
+    空列表 ⇒ 该客户端不允许操作任何 agent（网页对话面板不列出任何 agent）。
+    """
+    from db import PostgresClient
+
+    cid = (client_id or "").strip()
+    if not cid or not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT data FROM mcp_runtime_configs "
+            "WHERE config_type='cdp_client' AND (instance_key=$1 OR id::text=$1) "
+            "LIMIT 1",
+            cid,
+        )
+    if not row:
+        return None
+    data = _json_value(row.get("data"), {})
+    if not data.get("enabled", True):
+        return []
+    return _coerce_id_list(data.get("agent_ids"))
+
+
+async def list_agents_for_cdp_client(client_id: str) -> list[dict]:
+    """网页对话面板可选 agent：该 CDP 客户端 agent_ids 对应且 enabled 的 agent 概要。"""
+    agent_ids = await get_cdp_client_agent_ids(client_id)
+    if not agent_ids:
+        return []
+    return await list_agents_by_ids(agent_ids)
+
+
+async def recompute_service_users_from_instances(service_id: int) -> list[int]:
+    """按服务下所有配置实例的 user_ids 并集，回写服务级 mcp_service_users。
+
+    方向翻转后，cdp_client / mail_account 每个实例携带「可操作用户」列表；
+    该并集即为该服务连接鉴权（get_service_auth.allowed_tokens）的授权用户集。
+    对没有实例携带 user_ids 的服务（如通用服务），本函数不应被调用——它们的
+    授权仍由「服务管理弹层」直接 set_service_users 维护。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    union: list[int] = []
+    for config_type in ("cdp_client", "mail_account"):
+        for row in await list_runtime_configs(service_id, config_type):
+            for uid in _coerce_id_list(row.get("user_ids"), fallback=row.get("user_id")):
+                if uid not in union:
+                    union.append(uid)
+    return await set_service_users(service_id, union)
+
+
+def _coerce_id_list(raw: Any, *, fallback: Any = None) -> list[int]:
+    """规整 JSONB 里的 id 列表为去重 int 列表；兼容旧单值 fallback。"""
+    items = raw if isinstance(raw, list) else None
+    if items is None and fallback not in (None, ""):
+        items = [fallback]
+    out: list[int] = []
+    for item in items or []:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value not in out:
+            out.append(value)
+    return out
+
+
+_STRIP_USER_FROM_INSTANCES_SQL = """
+UPDATE mcp_runtime_configs
+SET data = jsonb_set(
+        data,
+        '{user_ids}',
+        COALESCE((
+            SELECT jsonb_agg(elem)
+            FROM jsonb_array_elements(data->'user_ids') elem
+            WHERE elem <> to_jsonb($1::int)
+        ), '[]'::jsonb)
+    ),
+    updated_at = now()
+WHERE config_type IN ('cdp_client', 'mail_account')
+  AND jsonb_typeof(data->'user_ids') = 'array'
+  AND data->'user_ids' @> to_jsonb($1::int)
+"""
+
+
+async def _strip_user_from_instances(conn, user_id: int) -> None:
+    """从所有 cdp_client / mail_account 的 user_ids 数组里移除该用户 id。
+
+    方向翻转后「可操作用户」存在实例的 user_ids 里；用户删除/停用时需同步清理，
+    否则会残留失效 id（虽然运行时映射与 get_service_auth 都会按 enabled 过滤，
+    但保持数据整洁避免误导）。
+    """
+    await conn.execute(_STRIP_USER_FROM_INSTANCES_SQL, int(user_id))
+
+
 async def delete_mcp_user(user_id: int) -> bool:
     from db import PostgresClient
 
@@ -792,10 +930,7 @@ async def delete_mcp_user(user_id: int) -> bool:
         return False
     async with PostgresClient.pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute(
-                "DELETE FROM mcp_runtime_configs WHERE config_type='cdp_client' AND data->>'user_id'=$1",
-                str(user_id),
-            )
+            await _strip_user_from_instances(conn, user_id)
             result = await conn.execute("DELETE FROM mcp_users WHERE id=$1", user_id)
     return result.endswith("0") is False
 
@@ -862,7 +997,12 @@ async def set_services_for_mcp_user(user_id: int, service_ids: list[int]) -> tup
 
 
 async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
-    """全量替换某服务的授权用户（事务内 DELETE + INSERT）。"""
+    """全量替换某服务的授权用户（事务内 DELETE + INSERT）。
+
+    只写授权关系本身。cdp_client/mail_account 实例的清理由用户删除/停用路径负责，
+    不在此处联动删除实例（服务级用户集现在由实例 user_ids 反推，见
+    recompute_service_users_from_instances）。只插入仍存在的用户，避免 FK 冲突。
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -870,15 +1010,12 @@ async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
     unique_ids = list(dict.fromkeys(int(u) for u in user_ids))
     async with PostgresClient.pool.acquire() as conn:
         async with conn.transaction():
-            before_rows = await conn.fetch(
-                "SELECT user_id FROM mcp_service_users WHERE service_id=$1", service_id,
-            )
-            removed = {row["user_id"] for row in before_rows} - set(unique_ids)
-            if removed:
-                await conn.execute(
-                    "DELETE FROM mcp_runtime_configs WHERE service_id=$1 AND config_type='cdp_client' AND (data->>'user_id')::int=ANY($2::int[])",
-                    service_id, list(removed),
+            if unique_ids:
+                existing_rows = await conn.fetch(
+                    "SELECT id FROM mcp_users WHERE id=ANY($1::int[])", unique_ids,
                 )
+                existing = {row["id"] for row in existing_rows}
+                unique_ids = [uid for uid in unique_ids if uid in existing]
             await conn.execute("DELETE FROM mcp_service_users WHERE service_id=$1", service_id)
             for uid in unique_ids:
                 await conn.execute(

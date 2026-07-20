@@ -62,9 +62,36 @@ async def build_builtin_snapshot(service: dict) -> BuiltinConfigSnapshot:
         if value is not None:
             resources[key] = value
     if service.get("name") == "cdp-bridge":
-        resources["_mcp_user_ids_by_token"] = {
-            user["token"]: user["id"]
+        # token → client_id 路由：每个 enabled cdp_client 的 user_ids 里，
+        # 每个 enabled+已授权用户的 token 映射到该 client 的 client_id
+        # （instance_key 优先，回退 id）。方向翻转后会话池按 client 隔离。
+        # 一个用户出现在多个客户端时，确定性取第一个（按 client id 升序，
+        # 快照层无在线态信息）。
+        allowed = auth.get("allowed_user_ids", set())
+        tokens_by_uid = {
+            user["id"]: user["token"]
             for user in await mcp_plugin_store.list_mcp_users(mask_token=False)
-            if user.get("enabled") and user.get("token") and user["id"] in auth.get("allowed_user_ids", set())
+            if user.get("enabled") and user.get("token") and user["id"] in allowed
         }
+        client_ids_by_token: dict[str, str] = {}
+        clients = await mcp_plugin_store.list_runtime_configs(service_id, "cdp_client")
+        for client in sorted(clients, key=lambda row: int(row.get("id") or 0)):
+            if not client.get("enabled", True) or not client.get("token_hash"):
+                continue
+            client_id = str(client.get("instance_key") or client.get("id") or "")
+            if not client_id:
+                continue
+            user_ids = client.get("user_ids")
+            if not isinstance(user_ids, list):
+                legacy = client.get("user_id")
+                user_ids = [legacy] if legacy not in (None, "") else []
+            for raw_uid in user_ids:
+                try:
+                    uid = int(raw_uid)
+                except (TypeError, ValueError):
+                    continue
+                token = tokens_by_uid.get(uid)
+                if token and token not in client_ids_by_token:
+                    client_ids_by_token[token] = client_id
+        resources["_cdp_client_ids_by_token"] = client_ids_by_token
     return BuiltinConfigSnapshot(service_id, service["name"], bool(service.get("enabled", True)), env, bool(auth["auth_enabled"]), set(auth["allowed_tokens"]), resources)

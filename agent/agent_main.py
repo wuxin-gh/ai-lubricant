@@ -276,15 +276,18 @@ class GenericAgent:
         取不到 token 的鉴权服务不放进映射——调用时网关会 401，届时降级为该工具报错，
         但不阻断 agent 初始化。
 
-        cdp-bridge 特例：当 agent 绑定了 mcp_user_id 时，cdp-bridge 固定用该用户
-        的 token，而非任取。这样在该用户浏览器面板里发起的对话，agent 一定操作
-        「打开面板的那个浏览器会话池」，避免和其它客户端的会话串台。
+        统一口径：agent 绑定了 mcp_user_id 时，**所有**开启鉴权的 MCP 服务都固定
+        使用该用户的 token（前提是该用户已获该服务授权，即 token 在服务
+        allowed_tokens 内）。这样 agent 的全部 MCP 请求都以同一个 MCP 用户身份发出；
+        对 cdp-bridge 而言，该 token 经 runtime 的 token→client 路由落到对应客户端的
+        浏览器会话池。未绑定用户或该用户未获授权时，不从 allowed_tokens 任取，避免
+        跨用户串台——该服务的工具调用会 401 并降级为工具报错。
         """
         import mcp_plugin_store
 
         config = self.config or await self._ensure_config()
         bound_user_id = getattr(config, "mcp_user_id", None)
-        bound_cdp_token = ""
+        bound_token = ""
         if bound_user_id is not None:
             try:
                 user = await mcp_plugin_store.get_mcp_user(int(bound_user_id), mask_token=False)
@@ -292,7 +295,7 @@ class GenericAgent:
                 logger.warning("[mcp] get bound mcp_user failed user_id=%s: %s", bound_user_id, exc)
                 user = None
             if user and user.get("enabled") and user.get("token"):
-                bound_cdp_token = user["token"]
+                bound_token = user["token"]
 
         tokens: dict[str, str] = {}
         for svc in services:
@@ -302,28 +305,21 @@ class GenericAgent:
             svc_id = svc.get("id")
             if not name or svc_id is None:
                 continue
-            # cdp-bridge 必须绑定 MCP 用户，并且只允许使用该用户 token。
-            # 未绑定/用户禁用/token 缺失时绝不能从服务 allowed_tokens 任取，避免跨用户串台。
-            if name == "cdp-bridge":
-                if bound_cdp_token:
-                    tokens[name] = bound_cdp_token
-                else:
-                    logger.warning(
-                        "[mcp] cdp-bridge requires an enabled bound mcp_user_id with token; "
-                        "service token fallback is disabled"
-                    )
-                continue
             try:
                 auth = await mcp_plugin_store.get_service_auth(int(svc_id))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[mcp] get_service_auth failed service=%s: %s", name, exc)
                 continue
             allowed = auth.get("allowed_tokens") or set()
-            token = next(iter(allowed), "")
-            if token:
-                tokens[name] = token
-            else:
-                logger.warning("[mcp] service=%s 开启鉴权但无可用 token，调用可能 401", name)
+            # 绑定用户 token 已获该服务授权 → 固定用它（保证同一 MCP 用户身份）。
+            if bound_token and bound_token in allowed:
+                tokens[name] = bound_token
+                continue
+            # 未绑定/未授权：不任取 token，避免跨用户串台。
+            logger.warning(
+                "[mcp] service=%s 开启鉴权但 agent 未绑定获授权的 MCP 用户，调用可能 401",
+                name,
+            )
         return tokens
 
     async def _tools_for_service(self, svc: dict) -> list:

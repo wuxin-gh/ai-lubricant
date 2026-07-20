@@ -82,23 +82,18 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
 def _driver_config(resources: dict | None, auth_enabled: bool, allowed_tokens) -> dict:
     """Translate materialized CDP client hashes into live driver configuration.
 
-    Runtime snapshots normally contain ``user_id`` already. Keep rows without it
-    in this translation layer for compatibility with configuration inspection;
-    authentication still rejects them until a valid integer owner is present.
+    会话池按 client_id（instance_key）隔离，认证/绑定只需 token_hash + client_id；
+    「可操作用户」(user_ids) 不再决定会话归属，仅用于 token→client 路由与服务级
+    连接鉴权，因此这里不要求 user_id。保留 user_ids 供配置检视。
     """
     resources = resources or {}
     clients = []
     for item in resources.get("clients") or []:
         if not item.get("enabled", True) or not item.get("token_hash"):
             continue
-        if item.get("user_id") is None:
-            clients.append(dict(item))
+        if not (item.get("instance_key") or item.get("id")):
             continue
-        try:
-            user_id = int(item["user_id"])
-        except (TypeError, ValueError):
-            continue
-        clients.append({**item, "user_id": user_id})
+        clients.append(dict(item))
     return {"clients": clients}
 
 
@@ -110,18 +105,20 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     forward matching kwargs and parse the JSON string into a dict so the SSE
     gateway can shape it as MCP content.
 
-    此外把 runtime 通用 current_request_token 桥接到 cdp 的 current_token，
-    使每个 MCP 用户的 token 成为浏览器会话池的隔离键。
+    此外把 runtime 通用 current_request_token 桥接到 cdp 的 current_token：
+    先由 _cdp_client_ids_by_token 把 MCP 用户 token 解析成其被授权操作的
+    CDP 客户端 client_id，再以 client_id 作为浏览器会话池的隔离键
+    （插件单点登录=一个客户端一个浏览器，会话按 client 隔离）。
     """
     from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
     from mcp_runtime.plugin_loader import current_request_token
 
     async def handler(args: dict, ctx: PluginContext) -> Any:
         token = current_request_token.get("")
-        user_id = (ctx.resources.get("_mcp_user_ids_by_token") or {}).get(token)
-        if user_id is None:
-            raise ValueError("MCP user token is not mapped to a CDP user")
-        tok = cdp_current_token.set(int(user_id))
+        client_id = (ctx.resources.get("_cdp_client_ids_by_token") or {}).get(token)
+        if client_id is None:
+            raise ValueError("MCP user token is not authorized to operate any CDP client")
+        tok = cdp_current_token.set(str(client_id))
         try:
             result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
         finally:

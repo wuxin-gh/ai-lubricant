@@ -74,7 +74,7 @@ def test_runtime_snapshot_materializes_shared_resources(monkeypatch):
     async def configs(_sid, config_type, *, include_secrets=False):
         if config_type == "mail_account": return [{"id": 7, "instance_key": "acct", "username": "a@example.com"}]
         if config_type == "mail_address": return [{"id": 8, "parent_instance_key": "acct", "address": "x@example.com"}]
-        if config_type == "cdp_client": return [{"instance_key": "client-1", "name": "Chrome", "user_id": 1, "enabled": True, "token_hash": "abc"}]
+        if config_type == "cdp_client": return [{"id": 5, "instance_key": "client-1", "name": "Chrome", "user_ids": [1], "enabled": True, "token_hash": "abc"}]
         return []
     async def by_key(_sid, config_type, key, *, include_secrets=False):
         return {"id": 9, "instance_key": key, "external_ws": True} if config_type == "cdp_driver" else None
@@ -89,11 +89,12 @@ def test_runtime_snapshot_materializes_shared_resources(monkeypatch):
     cdp = asyncio.run(build_builtin_snapshot({"id": 2, "name": "cdp-bridge", "env_template": {}}))
     assert cdp.resources["driver_settings"]["external_ws"] is True
     assert cdp.resources["clients"][0]["token_hash"] == "abc"
-    assert cdp.resources["_mcp_user_ids_by_token"] == {"tok": 1}
+    # token→client_id 路由：user_ids 含用户 1 的客户端 client-1（instance_key）。
+    assert cdp.resources["_cdp_client_ids_by_token"] == {"tok": "client-1"}
 
 
 def test_cdp_driver_uses_shared_clients_not_service_auth_tokens():
-    cfg = _driver_config({"clients": [{"enabled": True, "token_hash": "abc"}]}, True, {"tok"})
+    cfg = _driver_config({"clients": [{"instance_key": "c1", "enabled": True, "token_hash": "abc"}]}, True, {"tok"})
     assert cfg["clients"][0]["token_hash"] == "abc"
     assert set(cfg) == {"clients"}
 

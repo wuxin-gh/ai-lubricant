@@ -1,0 +1,194 @@
+"""Request payload writer for ClickHouse (best-effort, async, isolated).
+
+Reads started/finalized events from a background queue and writes them to
+ClickHouse. Failures are surfaced via metrics only; they never touch the main
+request path, reservations, retries, billing, or the PostgreSQL writer.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from loguru import logger
+
+from monkeycode_compat.config import settings
+
+_PAYLOAD_FIELDS = (
+    "request_body",
+    "request_headers",
+    "router_request_body",
+    "router_request_headers",
+    "router_response_body",
+    "response_body",
+    "response_headers",
+)
+
+_SENSITIVE_KEYS = {"authorization", "cookie", "x-api-key", "proxy-authorization", "token", "password", "secret"}
+
+
+@dataclass
+class PayloadEvent:
+    kind: str
+    request_id: str
+    attempt_key: str
+    attempt_no: int
+    payload: dict[str, Any]
+    version: int = 0
+    created_at: str = ""
+
+
+class RequestPayloadWriter:
+    """Independent background writer for ClickHouse request payloads."""
+
+    def __init__(self, *, max_events: int = 5000, flush_size: int = 100, flush_interval: float = 0.05):
+        self.max_events = max(100, max_events)
+        self.flush_size = max(1, flush_size)
+        self.flush_interval = max(0.01, flush_interval)
+        self._events: deque[PayloadEvent] = deque()
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._accepting = False
+        self._stopping = False
+        self._client = None
+        self._metrics: dict[str, int | float] = {
+            "events_enqueued": 0,
+            "events_flushed": 0,
+            "events_dropped": 0,
+            "events_failed": 0,
+            "events_retried": 0,
+            "high_water_events": 0,
+        }
+
+    def start(self) -> None:
+        if self._task and not self._task.done():
+            return
+        self._accepting = True
+        self._stopping = False
+        self._task = asyncio.create_task(self._run(), name="request-payload-writer")
+        logger.info("[request-payload-writer] started max_events={}", self.max_events)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._accepting = False
+        self._wake.set()
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning("[request-payload-writer] stop timeout")
+            finally:
+                self._task = None
+        await self._close_client()
+
+    def enqueue(self, event: PayloadEvent) -> None:
+        if not self._accepting:
+            self._metrics["events_dropped"] += 1
+            return
+        self._events.append(event)
+        self._metrics["events_enqueued"] += 1
+        self._metrics["high_water_events"] = max(int(self._metrics["high_water_events"]), len(self._events))
+        if len(self._events) > self.max_events:
+            self._drop_oldest()
+        self._wake.set()
+
+    def _drop_oldest(self) -> None:
+        if not self._events:
+            return
+        self._events.popleft()
+        self._metrics["events_dropped"] += 1
+
+    async def _run(self) -> None:
+        from integrations.clickhouse import ClickHousePayloadClient
+
+        try:
+            client = ClickHousePayloadClient(
+                addr=settings.clickhouse_addr,
+                database=settings.clickhouse_database,
+                username=settings.clickhouse_username,
+                password=settings.clickhouse_password,
+            )
+            await client.connect()
+            await client.ensure_schema(ttl_days=settings.clickhouse_ttl_days)
+            self._client = client
+        except Exception:
+            logger.exception("[request-payload-writer] failed to init ClickHouse client; events dropped")
+            while not self._stopping:
+                self._events.clear()
+                self._wake.clear()
+                await self._wake.wait()
+            return
+
+        while not self._stopping or self._events:
+            if not self._events:
+                self._wake.clear()
+                await self._wake.wait()
+                continue
+            batch = self._collect_batch()
+            if not batch:
+                await asyncio.sleep(self.flush_interval)
+                continue
+            try:
+                await self._flush_batch(batch)
+                self._metrics["events_flushed"] += len(batch)
+            except Exception:
+                logger.exception("[request-payload-writer] flush failed; batch dropped")
+                self._metrics["events_failed"] += len(batch)
+            await asyncio.sleep(self.flush_interval)
+
+    def _collect_batch(self) -> list[PayloadEvent]:
+        batch: list[PayloadEvent] = []
+        while len(batch) < self.flush_size and self._events:
+            batch.append(self._events.popleft())
+        return batch
+
+    async def _flush_batch(self, batch: list[PayloadEvent]) -> None:
+        from integrations.clickhouse import ClickHousePayloadEvent
+
+        events = []
+        for event in batch:
+            metadata = {k: v for k, v in event.payload.items() if k not in _PAYLOAD_FIELDS}
+            payload = {k: event.payload.get(k) for k in _PAYLOAD_FIELDS if k in event.payload}
+            payload = self._sanitize_payload(payload)
+            events.append(
+                ClickHousePayloadEvent(
+                    kind=event.kind,
+                    request_id=event.request_id,
+                    attempt_key=event.attempt_key,
+                    attempt_no=event.attempt_no,
+                    version=event.version,
+                    created_at=event.created_at or time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+                    metadata=metadata,
+                    payload=payload,
+                )
+            )
+        await self._client.insert_events(events)
+
+    def _sanitize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        sanitized = {}
+        for key, value in payload.items():
+            if key in _SENSITIVE_KEYS:
+                sanitized[key] = "***"
+            elif isinstance(value, dict):
+                sanitized[key] = self._sanitize_dict(value)
+            else:
+                sanitized[key] = value
+        return sanitized
+
+    def _sanitize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {k: ("***" if k.lower() in _SENSITIVE_KEYS else v) for k, v in data.items()}
+
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                logger.exception("[request-payload-writer] client close failed")
+
+
+payload_writer = RequestPayloadWriter()

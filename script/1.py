@@ -17,11 +17,11 @@ data = {
 }
 
 
-# r = requests.post('https://api.highwayapi.ai/openai/v1/chat/completions', headers={"Authorization": "Bearer sk_l__x_-p9BiI1EKa0FU7d-5eeamZgL7P0OudnaxLmedM"}, json=data, verify=False)
-# print(r.status_code)
-# for i in r.iter_lines():
-#   print(i)
+r = requests.post('https://api.highwayapi.ai/openai/v1/chat/completions', headers={"Authorization": "Bearer sk_l__x_-p9BiI1EKa0FU7d-5eeamZgL7P0OudnaxLmedM"}, json=data, verify=False)
+print(r.status_code)
+for i in r.iter_lines():
+  print(i)
 
 
-r = requests.get('https://api-server.highwayapi.ai/v1/free-trial/models', headers={"Authorization": "Bearer sk_l__x_-p9BiI1EKa0FU7d-5eeamZgL7P0OudnaxLmedM"}, json=data, verify=False)
-print(r.text)
+# r = requests.get('https://api-server.highwayapi.ai/v1/free-trial/models', headers={"Authorization": "Bearer sk_l__x_-p9BiI1EKa0FU7d-5eeamZgL7P0OudnaxLmedM"}, json=data, verify=False)
+# print(r.text)

@@ -52,6 +52,16 @@ def test_normalize_mail_uses_direct_content_without_raw():
     assert normalized["subject"] == "登录验证码"
 
 
+def test_normalize_mail_received_address_from_to_header():
+    normalized = normalize_mail({"raw": MIME_SAMPLE, "address": "login@example.com"})
+    assert normalized["received_address"] == "target@example.com"
+
+
+def test_normalize_mail_received_address_falls_back_to_upstream_address():
+    normalized = normalize_mail({"content": "验证码", "address": "login@example.com"})
+    assert normalized["received_address"] == "login@example.com"
+
+
 def test_normalize_mail_repairs_mojibake_and_derives_text_from_html():
     normalized = normalize_mail({
         "subject": "ä¸­æ–‡ä¸»é¢˜",
@@ -88,7 +98,7 @@ def test_mail_plugin_registers_dynamic_address_schema():
     assert "enum" not in schema["properties"]["address"]
 
 
-def test_mail_plugin_reports_forwarding_metadata(monkeypatch):
+def test_mail_plugin_maps_alias_to_source_and_keeps_received_address_from_to_header(monkeypatch):
     class FakeSession:
         async def __aenter__(self):
             return self
@@ -96,9 +106,15 @@ def test_mail_plugin_reports_forwarding_metadata(monkeypatch):
         async def __aexit__(self, *_args):
             return False
 
+    # 上游按映射后的源邮箱查询；normalize_mail 会从 To 头解出实际收件邮箱。
     async def fake_list_mail(self, session, **kwargs):
         assert kwargs["address"] == "source@qq.com"
-        return [{"subject": "code", "text_content": "1234", "html_content": "<b>1234</b>"}]
+        return [normalize_mail({"raw": (
+            "From: sender@example.com\n"
+            "To: box+auto=810344058=xx.xin@qq.com\n"
+            "Subject: code\n\n"
+            "1234"
+        )})]
 
     monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
     ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [{
@@ -112,9 +128,36 @@ def test_mail_plugin_reports_forwarding_metadata(monkeypatch):
     ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
 
     result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
-    assert result["forwarded"] is True
-    assert result["forwarded_from"] == "source@qq.com"
-    assert result["forwarded_to"] == "target@cc.com"
+    # received_address 来自邮件 To 头（实际收件邮箱），而非映射的源邮箱。
+    assert result["messages"][0]["received_address"] == "box+auto=810344058=xx.xin@qq.com"
+    assert result["messages"][0]["requested_address"] == "target@cc.com"
+
+
+def test_mail_plugin_received_address_falls_back_to_query_address_without_to_header(monkeypatch):
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    async def fake_list_mail(self, session, **kwargs):
+        assert kwargs["address"] == "source@qq.com"
+        return [normalize_mail({"subject": "code", "content": "1234"})]
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [{
+        "enabled": True,
+        "username": "login@example.com",
+        "password": "secret",
+        "base_url": "https://mail.example.com",
+        "secret_key": "key",
+        "addresses": [{"address": "target@cc.com", "source_address": "source@qq.com"}],
+    }]})
+    ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    # 邮件缺少 To 头时，received_address 回退到本次查询替换后的源邮箱。
     assert result["messages"][0]["received_address"] == "source@qq.com"
 
 

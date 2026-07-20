@@ -38,9 +38,9 @@ def test_cdp_manifest_uses_uniform_resources_and_runtime_view():
     m = mcp_api._load_builtin_manifest(CDP)
     assert m and "_error" not in m
     assert m["schema"] == 2
-    assert set(m["panels"].keys()) == {"settings", "tools", "clients", "config"}
-    assert m["panels"]["settings"]["kind"] == "resource"
-    assert m["panels"]["clients"]["kind"] == "view"
+    # 「驱动配置」tab 已并入「客户端列表」tab（clients panel 现为 resource 面板）。
+    assert set(m["panels"].keys()) == {"clients", "tools", "config"}
+    assert m["panels"]["clients"]["kind"] == "resource"
     resources = m["config"]["resources"]
     assert resources["driver_settings"]["cardinality"] == "singleton"
     assert "legacy_ws_port" not in resources["driver_settings"]["schema"]["properties"]
@@ -52,6 +52,11 @@ def test_cdp_manifest_uses_uniform_resources_and_runtime_view():
     assert resources["clients"]["schema"]["properties"]["client_id"]["readOnly"] is True
     assert resources["clients"]["storage"]["configType"] == "cdp_client"
     assert resources["clients"]["storage"]["handler"] == "cdp-client"
+    # 方向翻转：可操作用户（多选）+ 可操作 agent 列表。
+    assert resources["clients"]["schema"]["properties"]["user_ids"]["type"] == "array"
+    assert resources["clients"]["schema"]["properties"]["user_ids"]["x-reference"] == "mcp_users"
+    assert resources["clients"]["schema"]["properties"]["agent_ids"]["type"] == "array"
+    assert resources["clients"]["schema"]["properties"]["agent_ids"]["x-reference"] == "agents"
     assert "session_grants" not in resources
     assert m["config"]["actions"]["rotate_client_token"]["operation"] == "rotate-token"
     assert m["config"]["actions"]["revoke_client"]["operation"] == "revoke"

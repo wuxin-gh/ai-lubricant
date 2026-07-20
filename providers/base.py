@@ -44,6 +44,23 @@ def _usage_has_nonzero_completion(usage: dict | None) -> bool:
     return normalize_usage(usage)["completion_tokens"] > 0
 
 
+def _extract_usage_payload(payload: dict) -> dict | None:
+    """提取 OpenAI payload 中的 usage（顶层 / response / message / choices[].usage）。"""
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        return usage
+    for key in ("response", "message"):
+        nested = payload.get(key)
+        if isinstance(nested, dict) and isinstance(nested.get("usage"), dict):
+            return nested["usage"]
+    for choice in payload.get("choices") or []:
+        if isinstance(choice, dict) and isinstance(choice.get("usage"), dict):
+            return choice["usage"]
+    return None
+
+
 def validate_upstream_context_budget(model: str, payload: dict, model_info: dict | None = None) -> None:
     try:
         from main import validate_upstream_context_budget as _validate
@@ -151,9 +168,10 @@ def _normalize_openai_sse_usage(chunk: str) -> str:
         except (TypeError, ValueError, json.JSONDecodeError):
             lines.append(line)
             continue
-        if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+        usage = _extract_usage_payload(payload)
+        if isinstance(usage, dict):
             payload = dict(payload)
-            payload["usage"] = normalize_usage(payload["usage"])
+            payload["usage"] = normalize_usage(usage)
             newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
             lines.append(f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}{newline}")
             changed = True
@@ -626,13 +644,14 @@ class BaseProvider(ABC):
                                 stream_error = _openai_sse_error_exception(payload)
                                 if stream_error is not None:
                                     raise stream_error
-                                if isinstance(payload.get("usage"), dict):
-                                    full_usage = merge_usage(full_usage, payload["usage"])
+                                payload_usage = _extract_usage_payload(payload)
+                                if isinstance(payload_usage, dict):
+                                    full_usage = merge_usage(full_usage, payload_usage)
                                     chunk_has_usage = True
-                                    normalized_payload_usage = normalize_usage(payload["usage"])
+                                    normalized_payload_usage = normalize_usage(payload_usage)
                                     if normalized_payload_usage["prompt_tokens"] + normalized_payload_usage["completion_tokens"] + normalized_payload_usage["cached_tokens"] + normalized_payload_usage["cache_creation_tokens"] + normalized_payload_usage["reasoning_tokens"] > 0:
                                         chunk_has_nonzero_usage = True
-                                    if _usage_has_nonzero_completion(payload["usage"]):
+                                    if _usage_has_nonzero_completion(payload_usage):
                                         seen_nonzero_usage_output = True
                                     # 累计型上游首帧 usage 常为 {prompt:X, completion:0}：
                                     # “是否已向客户端发过有效 usage”必须以 completion/output 非零为准，
@@ -1217,17 +1236,13 @@ class BaseProvider(ABC):
 
     @staticmethod
     def parse_sse_usage(event_str: str) -> dict | None:
-        """从 SSE 事件中提取 usage（OpenAI 顶层 / Responses/Anthropic 嵌套 / SSE 注释行）。"""
+        """从 SSE 事件中提取 usage（OpenAI 顶层/choices 嵌套 / Responses/Anthropic 嵌套 / SSE 注释行）。"""
         try:
             _, payload = parse_sse_event(event_str)
             if isinstance(payload, dict):
-                usage = payload.get("usage")
-                if isinstance(usage, dict):
+                usage = _extract_usage_payload(payload)
+                if usage is not None:
                     return usage
-                for key in ("response", "message"):
-                    value = payload.get(key)
-                    if isinstance(value, dict) and isinstance(value.get("usage"), dict):
-                        return value["usage"]
         except (AttributeError, json.JSONDecodeError, ValueError):
             pass
         # 兜底：部分上游（如 MiniMax）把真实 token 统计放在 SSE 注释行（": {...}"）里，

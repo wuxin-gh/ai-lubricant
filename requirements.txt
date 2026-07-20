@@ -16,3 +16,13 @@ apscheduler>=3.10.0,<4
 simple-websocket-server>=0.4.4
 bottle>=0.13.4
 beautifulsoup4>=4.14.3
+
+# Optional MonkeyCode compatibility layer (Tortoise ORM + ClickHouse payload).
+# Imported lazily and disabled by feature flags; absence does not affect the
+# main service when MONKEYCODE_COMPAT_ENABLED is unset.
+tortoise-orm[asyncpg]==1.1.7
+clickhouse-connect>=0.8
+# C-side user auth password hashing. Uses the bcrypt library directly (not
+# passlib, which is incompatible with bcrypt 5.x). Byte-compatible with the
+# MonkeyCode Go bcrypt hashes ($2a$/$2b$).
+bcrypt>=4.0

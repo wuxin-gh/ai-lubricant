@@ -10,6 +10,7 @@ import re
 import time
 from email import policy
 from email.header import decode_header, make_header
+from email.utils import getaddresses
 from html import unescape
 from typing import Any
 
@@ -247,6 +248,25 @@ def _decode_header_value(value: Any) -> str:
         return str(value)
 
 
+def parse_mail_recipients(raw: str) -> list[str]:
+    """Return recipient addresses extracted from MIME To/Cc/Bcc headers."""
+    if not raw:
+        return []
+    try:
+        message = email.message_from_string(raw, policy=policy.default)
+    except Exception:
+        return []
+    values = []
+    for header in ("To", "Cc", "Bcc"):
+        values.extend(message.get_all(header, []))
+    addresses = []
+    for _name, addr in getaddresses(values):
+        addr = (addr or "").strip()
+        if addr:
+            addresses.append(addr)
+    return addresses
+
+
 def parse_mail_body(raw: str) -> tuple[str, str]:
     """Return decoded text and HTML bodies without executing either one."""
     if not raw:
@@ -302,4 +322,10 @@ def normalize_mail(item: dict[str, Any]) -> dict[str, Any]:
     result["subject"] = _repair_mojibake(_decode_header_value(subject))
     result["text_content"] = text_content
     result["html_content"] = html_content
+    # received_address: 以邮件 To 头为准，缺失时回退到上游返回的 address/source 字段。
+    recipients = parse_mail_recipients(raw_text)
+    fallback_address = str(item.get("address") or item.get("received_address") or item.get("source") or "")
+    if "@" not in fallback_address:
+        fallback_address = ""
+    result["received_address"] = (recipients[0] if recipients else "") or fallback_address
     return result

@@ -1,13 +1,14 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { ArrowLeftOutlined } from '@ant-design/icons'
-import { AutoComplete, Button, Card, Checkbox, Collapse, Descriptions, Empty, Form, Input, InputNumber, Modal, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd'
+import { AutoComplete, Button, Card, Checkbox, Collapse, Descriptions, Empty, Form, Input, InputNumber, Modal, Popover, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd'
 import { AdminPage, StatGrid, StatCard } from '../shared/AdminPage'
 import { McpServiceDialog } from './McpServiceDialog'
 import {
   listMcpServices, listMcpCatalog, deleteMcpService,
   testMcpService, getMcpServiceTools, listMcpEnvVars, saveMcpEnvVars, getMcpClientConfig,
   listMcpUsers, createMcpUser, updateMcpUser, deleteMcpUser, rotateMcpUserToken,
-  getMcpMarketSettings, setMcpUserServices,
+  getServiceUsers, setServiceUsers,
+  getMcpMarketSettings,
   listMcpServiceManifests, reloadMcpService,
   getMcpRuntimeSettings, updateMcpRuntimeSettings, restartMcpRuntime,
   getMcpServiceConfiguration, listMcpResource, createMcpResource, updateMcpResource, deleteMcpResource,
@@ -283,18 +284,14 @@ function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
     } finally { setRuntimeBusy(false) }
   }
 
-  const userServices = (userId: number) => settings?.users.find(user => user.id === userId)?.service_ids || []
   const saveUser = async (values: Record<string, unknown>) => {
     setBusy(true)
     try {
-      const serviceIds = (values.service_ids as number[] | undefined) || []
-      const payload = { name: String(values.name || '').trim(), description: String(values.description || ''), enabled: Boolean(values.enabled), chat_enabled: Boolean(values.chat_enabled) }
+      const payload = { name: String(values.name || '').trim(), description: String(values.description || ''), enabled: Boolean(values.enabled) }
       if (editing) {
         await updateMcpUser(editing.id, payload)
-        await setMcpUserServices(editing.id, serviceIds)
       } else {
         const created = await createMcpUser(payload)
-        await setMcpUserServices(created.id, serviceIds)
         if (created.token && !created.masked) await navigator.clipboard.writeText(created.token)
         message.success('MCP 用户已创建，完整 token 已复制到剪贴板')
       }
@@ -327,21 +324,18 @@ function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
       </Space>
       <Text code style={{ display: 'block', marginTop: 12 }}>{runtimeSettings.connection_base || `http://${runtimeSettings.display_host || '127.0.0.1'}:${runtimeSettings.port || 8003}`}</Text>
     </Card>
-    <Paragraph type="secondary">MCP 用户在所有服务间共享。在此创建用户、管理 token，并分配每个用户可访问的 MCP 服务。</Paragraph>
+    <Paragraph type="secondary">MCP 用户在所有服务间共享。在此创建用户、管理 token。服务授权已改由各 MCP 侧配置「可操作用户」：CDP/邮件在各自配置卡片里选，普通服务在「服务管理」弹层里选。</Paragraph>
     <Button type="primary" size="small" onClick={() => setEditing(null)} style={{ marginBottom: 12 }}>+ 创建 MCP 用户</Button>
     <Table size="small" loading={loading} rowKey="id" dataSource={settings?.users || []} pagination={false} columns={[
       { title: '用户', render: (_, user) => <><Text strong>{user.name}</Text><Text type="secondary" style={{ display: 'block', fontSize: 11 }}>{user.description || '-'}</Text></> },
       { title: '状态', width: 90, render: (_, user) => <Tag color={user.enabled ? 'green' : 'default'}>{user.enabled ? '启用' : '停用'}</Tag> },
-      { title: '可访问 MCP', render: (_, user) => <Space wrap size={[4, 4]}>{userServices(user.id).map(id => { const svc = settings?.services.find(item => item.id === id); return <Tag key={id}>{svc?.display_name || id}</Tag> }) || '-'}</Space> },
-      { title: '操作', width: 220, render: (_, user) => <Space size={4}><Button size="small" onClick={() => setEditing(user)}>编辑与授权</Button><Button size="small" onClick={() => rotateToken(user)}>重置 token</Button><Button size="small" danger onClick={() => removeUser(user)}>删除</Button></Space> },
+      { title: '操作', width: 220, render: (_, user) => <Space size={4}><Button size="small" onClick={() => setEditing(user)}>编辑</Button><Button size="small" onClick={() => rotateToken(user)}>重置 token</Button><Button size="small" danger onClick={() => removeUser(user)}>删除</Button></Space> },
     ]} />
     <Modal open={editing !== undefined} title={editing ? `编辑 ${editing.name}` : '创建 MCP 用户'} footer={null} onCancel={() => setEditing(undefined)} destroyOnClose>
-      <Form layout="vertical" initialValues={editing ? { ...editing, service_ids: userServices(editing.id) } : { enabled: true, chat_enabled: false, service_ids: [] }} onFinish={saveUser}>
+      <Form layout="vertical" initialValues={editing ? { ...editing } : { enabled: true }} onFinish={saveUser}>
         <Form.Item name="name" label="用户名称" rules={[{ required: true }]}><Input /></Form.Item>
         <Form.Item name="description" label="说明"><Input /></Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
-        <Form.Item name="chat_enabled" label="允许网页 Agent 对话" valuePropName="checked"><Switch /></Form.Item>
-        <Form.Item name="service_ids" label="可访问 MCP 服务"><Select mode="multiple" options={(settings?.services || []).map(service => ({ value: service.id, label: `${service.display_name}${service.auth_enabled ? '' : '（无需鉴权）'}` }))} /></Form.Item>
         <Button htmlType="submit" type="primary" loading={busy}>保存</Button>
       </Form>
     </Modal>
@@ -552,6 +546,54 @@ function CatalogGrid({ items, installedNames, onInstall }: {
 // 子组件：MCP 管理弹层（manifest 驱动 panel + 使用说明/附件/SOP 通用 tab）
 // =============================================================================
 
+// 服务级「可操作用户」：用于没有专属实例配置（CDP 客户端 / 邮箱账号）的通用服务。
+// 方向翻转后由服务侧勾选哪些 MCP 用户可连接；CDP/邮件通过各自实例的 user_ids 反推，不用此面板。
+function ServiceUsersPanel({ service, onChanged }: { service: McpService; onChanged: () => void }) {
+  const [users, setUsers] = useState<McpUser[]>([])
+  const [selected, setSelected] = useState<number[]>([])
+  const [authEnabled, setAuthEnabled] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [all, current] = await Promise.all([listMcpUsers(), getServiceUsers(service.id)])
+      setUsers(Array.isArray(all) ? all : [])
+      setSelected(current.user_ids || [])
+      setAuthEnabled(current.auth_enabled)
+    } catch (e: any) { message.error(e?.message || '加载可操作用户失败') }
+    finally { setLoading(false) }
+  }, [service.id])
+  useEffect(() => { load() }, [load])
+
+  const save = async () => {
+    setSaving(true)
+    try {
+      await setServiceUsers(service.id, selected)
+      message.success('可操作用户已保存，服务已热重载')
+      await load(); await onChanged()
+    } catch (e: any) { message.error(e?.message || '保存可操作用户失败') }
+    finally { setSaving(false) }
+  }
+
+  return <Card size="small" title="可操作用户" loading={loading}>
+    <Paragraph type="secondary" style={{ fontSize: 12 }}>
+      勾选允许连接本服务的 MCP 用户。{authEnabled ? '' : '当前服务未开启鉴权，任何人可连接；开启鉴权后此列表生效。'}
+    </Paragraph>
+    <Select
+      mode="multiple"
+      style={{ width: '100%' }}
+      value={selected}
+      placeholder="选择可操作用户"
+      optionFilterProp="label"
+      onChange={(v) => setSelected(v as number[])}
+      options={users.filter(u => u.enabled).map(u => ({ value: u.id, label: u.name }))}
+    />
+    <Button type="primary" size="small" loading={saving} onClick={save} style={{ marginTop: 12 }}>保存</Button>
+  </Card>
+}
+
 function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }: {
   service: McpService | null
   manifest: McpServiceManifest | undefined
@@ -568,6 +610,9 @@ function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }
   const hasHelp = !!manifest?.help
   const agentConfigFields = manifest?.agent_config?.fields ?? []
   const hasAgentConfig = agentConfigFields.length > 0
+  // CDP / 邮件的可操作用户由各自实例的 user_ids 维护；其它服务在此弹层集中配置。
+  const managesUsersPerInstance = service?.name === 'cdp-bridge' || service?.name === 'mail'
+  const hasServiceUsers = !!service && !managesUsersPerInstance
 
   useEffect(() => {
     if (!service || Number(manifest?.schema || 1) < 2) { setContract(null); return }
@@ -581,10 +626,11 @@ function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }
   // 打开新服务时，默认选中第一个面板
   useEffect(() => {
     const validPanels = buildPanelOrder(actions, { hasHelp, hasAssets, hasSop, hasAgentConfig })
+    if (hasServiceUsers) validPanels.push('__service_users')
     if (initialPanel && validPanels.includes(initialPanel)) setActivePanel(initialPanel)
     else if (validPanels.length > 0) setActivePanel(validPanels[0])
     else setActivePanel('')
-  }, [service?.id, initialPanel, actions, hasHelp, hasAssets, hasSop, hasAgentConfig])
+  }, [service?.id, initialPanel, actions, hasHelp, hasAssets, hasSop, hasAgentConfig, hasServiceUsers])
 
   if (!service) return null
 
@@ -636,6 +682,13 @@ function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }
       ),
     })
   })
+  if (hasServiceUsers) {
+    tabItems.push({
+      key: '__service_users',
+      label: '👥 可操作用户',
+      children: <ServiceUsersPanel service={service} onChanged={onChanged} />,
+    })
+  }
 
   return (
     <Modal
@@ -763,27 +816,39 @@ function isRevisionConflict(error: any) {
   return error?.response?.status === 409
 }
 
-function ResourceFields({ definition, record, referenceOptions }: {
+function ResourceFields({ definition, record, referenceOptions, columns = 1, fullWidthKeys }: {
   definition: McpResourceDefinition
   record?: Record<string, any> | null
   referenceOptions?: McpReferenceOptions
+  columns?: number
+  fullWidthKeys?: string[]
 }) {
   const order = definition.ui?.order || Object.keys(definition.schema.properties || {})
   const required = new Set(definition.schema.required || [])
-  return <>{order.map(key => {
+  const fullWidth = new Set(fullWidthKeys || [])
+  const items = order.map(key => {
     const field = definition.schema.properties[key]
     if (!field || field.readOnly) return null
     const label = field.title || key
     const secretState = field['x-secret'] ? record?._secrets?.[key]?.state : undefined
     const labelNode = secretState ? <Space size={6}>{label}<Tag color={secretState === 'set' ? 'green' : 'default'} bordered={false}>{secretState === 'set' ? '已设置' : '未设置'}</Tag></Space> : label
     const rules = required.has(key) ? [{ required: !record || !field['x-secret'] || secretState !== 'set', message: `请填写${label}` }] : undefined
-    if (field.type === 'boolean') return <Form.Item key={key} name={key} label={labelNode} valuePropName="checked"><Switch /></Form.Item>
-    if (field['x-reference']) return <Form.Item key={key} name={key} label={labelNode} rules={rules}><Select showSearch optionFilterProp="label" options={referenceOptions?.[field['x-reference']] || []} placeholder={`请选择${label}`} /></Form.Item>
-    if (Array.isArray(field.enum)) return <Form.Item key={key} name={key} label={labelNode} rules={rules}><Select options={field.enum.map(value => ({ value, label: String(value) }))} /></Form.Item>
-    if (field.type === 'integer' || field.type === 'number') return <Form.Item key={key} name={key} label={labelNode} rules={rules}><InputNumber style={{ width: '100%' }} precision={field.type === 'integer' ? 0 : undefined} min={field.minimum} max={field.maximum} /></Form.Item>
-    const input = field['x-secret'] ? <Input.Password autoComplete="new-password" placeholder={secretState === 'set' ? '已设置；留空保持不变' : undefined} /> : <Input />
-    return <Form.Item key={key} name={key} label={labelNode} rules={rules}>{input}</Form.Item>
-  })}</>
+    const span = columns > 1 && fullWidth.has(key) ? { gridColumn: '1 / -1' } : undefined
+    let item: React.ReactNode
+    if (field.type === 'boolean') item = <Form.Item key={key} name={key} label={labelNode} valuePropName="checked" style={{ marginBottom: 12 }}><Switch /></Form.Item>
+    // 数组 + x-reference：多选（可操作用户 / 可操作 agent）。
+    else if (field.type === 'array' && field['x-reference']) item = <Form.Item key={key} name={key} label={labelNode} rules={rules} style={{ marginBottom: 12 }}><Select mode="multiple" allowClear showSearch optionFilterProp="label" options={referenceOptions?.[field['x-reference']] || []} placeholder={`请选择${label}`} /></Form.Item>
+    else if (field['x-reference']) item = <Form.Item key={key} name={key} label={labelNode} rules={rules} style={{ marginBottom: 12 }}><Select showSearch optionFilterProp="label" options={referenceOptions?.[field['x-reference']] || []} placeholder={`请选择${label}`} /></Form.Item>
+    else if (Array.isArray(field.enum)) item = <Form.Item key={key} name={key} label={labelNode} rules={rules} style={{ marginBottom: 12 }}><Select options={field.enum.map(value => ({ value, label: String(value) }))} /></Form.Item>
+    else if (field.type === 'integer' || field.type === 'number') item = <Form.Item key={key} name={key} label={labelNode} rules={rules} style={{ marginBottom: 12 }}><InputNumber style={{ width: '100%' }} precision={field.type === 'integer' ? 0 : undefined} min={field.minimum} max={field.maximum} /></Form.Item>
+    else {
+      const input = field['x-secret'] ? <Input.Password autoComplete="new-password" placeholder={secretState === 'set' ? '已设置；留空保持不变' : undefined} /> : <Input />
+      item = <Form.Item key={key} name={key} label={labelNode} rules={rules} style={{ marginBottom: 12 }}>{input}</Form.Item>
+    }
+    return columns > 1 ? <div key={key} style={span}>{item}</div> : item
+  }).filter(Boolean)
+  if (columns > 1) return <div style={{ display: 'grid', gridTemplateColumns: `repeat(${columns}, 1fr)`, columnGap: 12 }}>{items}</div>
+  return <>{items}</>
 }
 
 function CdpClientsCollection({ service, resourceKey, definition, sessionsViewKey, referenceOptions, onChanged }: {
@@ -791,10 +856,14 @@ function CdpClientsCollection({ service, resourceKey, definition, sessionsViewKe
 }) {
   const [rows, setRows] = useState<Record<string, any>[]>([])
   const users = (referenceOptions?.mcp_users || []).map(user => ({ user_id: Number(user.value), name: user.label }))
-  const [sessions, setSessions] = useState<Array<{ user_id: number; clients: Array<{ client_id: string; connected: boolean; pages: unknown[] }> }>>([])
+  const agents = (referenceOptions?.agents || []).map(agent => ({ agent_id: Number(agent.value), name: agent.label }))
+  // 会话池按 client_id 隔离：live 视图按 client_id 聚合，不再依赖 user_id。
+  const [sessions, setSessions] = useState<Array<{ clients?: Array<{ client_id: string; connected: boolean; pages: unknown[] }> }>>([])
   const [loading, setLoading] = useState(false)
+  // editing: undefined=未编辑；null=新建；对象=编辑该行（内联展开在卡片下方）。
   const [editing, setEditing] = useState<Record<string, any> | null | undefined>(undefined)
   const [oneTimeToken, setOneTimeToken] = useState<{ name: string; token: string } | null>(null)
+  const [form] = Form.useForm()
   const idField = definition.ui?.idField || 'id'
 
   const load = useCallback(async () => {
@@ -812,17 +881,22 @@ function CdpClientsCollection({ service, resourceKey, definition, sessionsViewKe
   }, [service.id, resourceKey, sessionsViewKey])
   useEffect(() => { load() }, [load])
 
+  const openEdit = (row: Record<string, any> | null) => {
+    setEditing(row)
+    form.setFieldsValue(row ? { ...row } : { enabled: true, user_ids: [], agent_ids: [] })
+  }
   const showToken = (row: Record<string, any>) => {
     if (typeof row.token === 'string' && row.token) setOneTimeToken({ name: String(row.name || 'CDP 客户端'), token: row.token })
   }
   const save = async (values: Record<string, unknown>) => {
     try {
+      const isCreate = !editing || editing[idField] == null
       let result
-      if (editing?.[idField] != null) result = await updateMcpResource(service.id, resourceKey, editing[idField], values, { expectedRevision: Number(editing.revision) || undefined })
+      if (!isCreate) result = await updateMcpResource(service.id, resourceKey, (editing as Record<string, any>)[idField], values, { expectedRevision: Number((editing as Record<string, any>).revision) || undefined })
       else result = await createMcpResource(service.id, resourceKey, values)
-      if (!editing) showToken(result.data as Record<string, any>)
+      if (isCreate) showToken(result.data as Record<string, any>)
       setEditing(undefined); await load(); await onChanged()
-      notifyApply(result.meta, editing ? 'CDP 客户端已保存' : 'CDP 客户端已创建')
+      notifyApply(result.meta, isCreate ? 'CDP 客户端已创建' : 'CDP 客户端已保存')
     } catch (e: any) { if (isRevisionConflict(e)) await load(); message.error(isRevisionConflict(e) ? '配置已被其他操作修改，已刷新，请重试' : (e?.response?.data?.detail || e?.message || '保存 CDP 客户端失败')) }
   }
   const rotate = (row: Record<string, any>) => Modal.confirm({
@@ -831,32 +905,78 @@ function CdpClientsCollection({ service, resourceKey, definition, sessionsViewKe
   })
   const remove = (row: Record<string, any>) => Modal.confirm({
     title: `删除 CDP 客户端 ${row.name}？`, content: '客户端 token 会立即失效，现有连接将断开。', okType: 'danger',
-    onOk: async () => { const result = await deleteMcpResource(service.id, resourceKey, row[idField], { expectedRevision: Number(row.revision) || undefined }); await load(); await onChanged(); notifyApply(result.meta, 'CDP 客户端已删除') },
+    onOk: async () => { const result = await deleteMcpResource(service.id, resourceKey, row[idField], { expectedRevision: Number(row.revision) || undefined }); if (editing && (editing as Record<string, any>)[idField] === row[idField]) setEditing(undefined); await load(); await onChanged(); notifyApply(result.meta, 'CDP 客户端已删除') },
   })
   const revoke = (row: Record<string, any>) => Modal.confirm({
     title: `停用 ${row.name}？`, content: '客户端 token 会被撤销，现有连接将断开；如需恢复请重新轮换 token。', okType: 'danger',
     onOk: async () => { const result = await revokeMcpResourceToken(service.id, resourceKey, row[idField], Number(row.revision) || undefined); await load(); await onChanged(); notifyApply(result.meta, 'CDP 客户端已撤销') },
   })
   const userName = (id: unknown) => users.find(user => user.user_id === Number(id))?.name || `用户 #${id}`
-  const runtimeClient = (row: Record<string, any>) => sessions.find(ctx => Number(ctx.user_id) === Number(row.user_id))?.clients?.find(client => String(client.client_id) === String(row.client_id))
+  const agentName = (id: unknown) => agents.find(agent => agent.agent_id === Number(id))?.name || `Agent #${id}`
+  const userIdsOf = (row: Record<string, any>): number[] => Array.isArray(row.user_ids) ? row.user_ids.map((v: unknown) => Number(v)) : []
+  const agentIdsOf = (row: Record<string, any>): number[] => Array.isArray(row.agent_ids) ? row.agent_ids.map((v: unknown) => Number(v)) : []
+  // live 会话按 client_id join（会话池已按 client 隔离）。
+  const runtimeClient = (row: Record<string, any>) => sessions.flatMap(ctx => ctx.clients || []).find(client => String(client.client_id) === String(row.client_id))
   const formUsers = users.map(user => ({ value: user.user_id, label: user.name }))
+  const formAgents = agents.map(agent => ({ value: agent.agent_id, label: agent.name }))
 
-  return <Card size="small" title={definition.title} extra={<Button size="small" type="primary" disabled={users.length === 0} onClick={() => setEditing(null)}>+ 创建客户端</Button>}>
-    {users.length === 0 && <Paragraph type="warning">暂无已授权访问此服务的 MCP 用户。请先在右上角「MCP 设置」中授权用户。</Paragraph>}
+  // 编辑态：直接内联在详情里，不再多套一层卡片。
+  const editForm = (row: Record<string, any> | null) => (
+    <div style={{ padding: '4px 0' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <Text strong>{row ? `编辑 ${row.name}` : '创建 CDP 客户端'}</Text>
+        <Button size="small" onClick={() => setEditing(undefined)}>退出编辑</Button>
+      </div>
+      <Form form={form} layout="vertical" onFinish={save}>
+        <ResourceFields definition={definition} record={row} referenceOptions={{ mcp_users: formUsers, agents: formAgents }} />
+        <Button htmlType="submit" type="primary">保存</Button>
+      </Form>
+    </div>
+  )
+
+  // 默认详情：突出显示该客户端当前的浏览器网页（会话池按 client 隔离）。
+  const pagesView = (row: Record<string, any>) => {
+    const live = runtimeClient(row)
+    const pages = live?.pages || []
+    const rowUserIds = userIdsOf(row); const rowAgentIds = agentIdsOf(row)
+    return <Space direction="vertical" size={10} style={{ width: '100%' }}>
+      <Descriptions size="small" column={2} items={[
+        { key: 'users', label: '可操作用户', children: rowUserIds.length ? <Space wrap size={[4, 4]}>{rowUserIds.map(id => <Tag key={id}>{userName(id)}</Tag>)}</Space> : '-' },
+        { key: 'agents', label: '可操作 agent', children: rowAgentIds.length ? <Space wrap size={[4, 4]}>{rowAgentIds.map(id => <Tag key={id}>{agentName(id)}</Tag>)}</Space> : <Text type="warning">未选（不允许操作）</Text> },
+        { key: 'client', label: '客户端 ID', children: <Text code>{String(row.client_id || '-')}</Text> },
+        { key: 'token', label: 'Token 状态', children: <Text code>{String(row.token_hint || '已撤销')}</Text> },
+      ]} />
+      <div>
+        <Text type="secondary" style={{ fontSize: 12 }}>浏览器网页（{pages.length}）</Text>
+        {pages.length === 0
+          ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无网页。连接 Chrome 扩展后展示。" />
+          : <Table<Record<string, any>> size="small" style={{ marginTop: 6 }} rowKey={p => String(p.id)} pagination={false} dataSource={pages as Record<string, any>[]} columns={[
+              { title: '页面标题', dataIndex: 'title', ellipsis: true, render: (v: unknown) => String(v || '（无标题）') },
+              { title: 'URL', dataIndex: 'url', ellipsis: true, render: (v: unknown) => <Text copyable={{ text: String(v || '') }} style={{ overflowWrap: 'anywhere' }}>{String(v || '-')}</Text> },
+              { title: '状态', width: 80, render: (_: unknown, p: Record<string, any>) => <Tag color={p.active ? 'green' : 'default'}>{p.active ? '已连接' : '已断开'}</Tag> },
+            ]} />}
+      </div>
+    </Space>
+  }
+
+  return <Card size="small" title={definition.title} extra={<Button size="small" type="primary" disabled={users.length === 0} onClick={() => openEdit(null)}>+ 创建客户端</Button>}>
+    {users.length === 0 && <Paragraph type="warning">暂无可选的 MCP 用户。请先在右上角「MCP 设置」中创建用户。</Paragraph>}
+    {editing === null && editForm(null)}
     {rows.length === 0 ? <Empty description={loading ? '加载中...' : '暂无 CDP 客户端'} /> : <Collapse items={rows.map(row => {
       const live = runtimeClient(row); const pageCount = live?.pages?.length || 0; const connected = !!live?.connected
+      const isEditingRow = !!editing && (editing as Record<string, any>)[idField] === row[idField]
       return {
         key: String(row[idField]),
-        label: <Space wrap size={[6, 4]}><Text strong>{String(row.name || row[idField])}</Text><Text type="secondary">{userName(row.user_id)}</Text><Tag color={connected ? 'green' : 'default'}>{connected ? '在线' : '离线'}</Tag><Text type="secondary">网页 {pageCount}</Text><Text code type="secondary">{String(row.token_hint || 'token 未设置')}</Text></Space>,
-        children: <Space direction="vertical" style={{ width: '100%' }}><Descriptions size="small" column={2} items={[
-          { key: 'alias', label: '别名', children: String(row.name || '-') }, { key: 'user', label: '所属用户', children: userName(row.user_id) },
-          { key: 'client', label: '客户端 ID', children: <Text code>{String(row.client_id || '-')}</Text> }, { key: 'token', label: 'Token 状态', children: <Text code>{String(row.token_hint || '已撤销')}</Text> },
-        ]} /><Space><Button size="small" onClick={() => setEditing(row)}>编辑</Button><Button size="small" onClick={() => rotate(row)}>轮换 token</Button>{row.token_hint && <Button size="small" danger onClick={() => revoke(row)}>撤销 token</Button>}<Button size="small" danger onClick={() => remove(row)}>删除</Button></Space></Space>,
+        label: <Space wrap size={[6, 4]}><Text strong>{String(row.name || row[idField])}</Text><Tag color={connected ? 'green' : 'default'}>{connected ? '在线' : '离线'}</Tag><Text type="secondary">网页 {pageCount}</Text><Text code type="secondary">{String(row.token_hint || 'token 未设置')}</Text></Space>,
+        extra: <Space size={4} onClick={e => e.stopPropagation()}>
+          <Button size="small" onClick={() => openEdit(row)}>编辑</Button>
+          <Button size="small" onClick={() => rotate(row)}>更新 token</Button>
+          {row.token_hint && <Button size="small" danger onClick={() => revoke(row)}>撤销 token</Button>}
+          <Button size="small" danger onClick={() => remove(row)}>删除</Button>
+        </Space>,
+        children: isEditingRow ? editForm(row) : pagesView(row),
       }
     })} />}
-    <Modal open={editing !== undefined} title={editing ? `编辑 ${editing.name}` : '创建 CDP 客户端'} footer={null} onCancel={() => setEditing(undefined)} destroyOnClose>
-      <Form layout="vertical" initialValues={editing || { enabled: true }} onFinish={save}><ResourceFields definition={definition} record={editing} referenceOptions={{ mcp_users: formUsers }} /><Button htmlType="submit" type="primary">保存</Button></Form>
-    </Modal>
     <Modal open={!!oneTimeToken} title={`${oneTimeToken?.name || ''} 的 CDP token`} okText="我已保存" cancelButtonProps={{ style: { display: 'none' } }} onOk={() => setOneTimeToken(null)} closable={false} maskClosable={false}>
       <Paragraph type="warning">完整 token 仅显示这一次。请立即复制并安全保存，关闭后无法再次查看。</Paragraph>
       <Input.TextArea readOnly autoSize={{ minRows: 3, maxRows: 6 }} value={oneTimeToken?.token} />
@@ -865,8 +985,99 @@ function CdpClientsCollection({ service, resourceKey, definition, sessionsViewKe
   </Card>
 }
 
-function ResourceCollection({ service, resourceKey, definition, parentId, onChanged }: {
-  service: McpService; resourceKey: string; definition: McpResourceDefinition; parentId?: number; onChanged: () => void
+function MailAccountsCollection({ service, resourceKey, definition, addressesResource, addressesDefinition, referenceOptions, onChanged }: {
+  service: McpService; resourceKey: string; definition: McpResourceDefinition
+  addressesResource?: string; addressesDefinition?: McpResourceDefinition
+  referenceOptions?: McpReferenceOptions; onChanged: () => void
+}) {
+  const [rows, setRows] = useState<Record<string, any>[]>([])
+  const users = (referenceOptions?.mcp_users || []).map(user => ({ user_id: Number(user.value), name: user.label }))
+  const [loading, setLoading] = useState(false)
+  // editing: undefined=未编辑；null=新建；对象=编辑该行（内联展开在卡片下方）。
+  const [editing, setEditing] = useState<Record<string, any> | null | undefined>(undefined)
+  const [form] = Form.useForm()
+  const idField = definition.ui?.idField || 'id'
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try { const result = await listMcpResource(service.id, resourceKey); setRows(Array.isArray(result.data) ? result.data as Record<string, any>[] : []) }
+    catch (e: any) { message.error(e?.message || '加载邮箱服务失败') }
+    finally { setLoading(false) }
+  }, [service.id, resourceKey])
+  useEffect(() => { load() }, [load])
+
+  const openEdit = (row: Record<string, any> | null) => {
+    setEditing(row)
+    form.setFieldsValue(row ? { ...row } : { enabled: true, user_ids: [], mailbox_type: 'TempMail' })
+  }
+  const save = async (values: Record<string, unknown>) => {
+    try {
+      const isCreate = !editing || editing[idField] == null
+      let result
+      if (!isCreate) result = await updateMcpResource(service.id, resourceKey, (editing as Record<string, any>)[idField], values, { expectedRevision: Number((editing as Record<string, any>).revision) || undefined })
+      else result = await createMcpResource(service.id, resourceKey, values)
+      // 新建后保留编辑态（切到已保存行），以便继续维护「可查询邮箱」子表。
+      const saved = result.data as Record<string, any>
+      setEditing(isCreate ? saved : undefined); await load(); await onChanged()
+      notifyApply(result.meta, isCreate ? '邮箱服务已创建' : '邮箱服务已保存')
+    } catch (e: any) { if (isRevisionConflict(e)) await load(); message.error(isRevisionConflict(e) ? '配置已被其他操作修改，已刷新，请重试' : (e?.response?.data?.detail || e?.message || '保存邮箱服务失败')) }
+  }
+  const remove = (row: Record<string, any>) => Modal.confirm({
+    title: `删除邮箱服务 ${row.display_name}？`, content: '该服务下的可查询邮箱映射也会一并删除。', okType: 'danger',
+    onOk: async () => { const result = await deleteMcpResource(service.id, resourceKey, row[idField], { expectedRevision: Number(row.revision) || undefined }); if (editing && (editing as Record<string, any>)[idField] === row[idField]) setEditing(undefined); await load(); await onChanged(); notifyApply(result.meta, '邮箱服务已删除') },
+  })
+  const userName = (id: unknown) => users.find(user => user.user_id === Number(id))?.name || `用户 #${id}`
+  const userIdsOf = (row: Record<string, any>): number[] => Array.isArray(row.user_ids) ? row.user_ids.map((v: unknown) => Number(v)) : []
+  const formUsers = users.map(user => ({ value: user.user_id, label: user.name }))
+
+  // 内联编辑态：直接放在详情内，不再套内层卡片。字段两列排布。
+  const editForm = (row: Record<string, any> | null) => (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <Text strong>{row ? `编辑 ${row.display_name}` : '创建邮箱服务'}</Text>
+        <Button size="small" onClick={() => setEditing(undefined)}>退出编辑</Button>
+      </div>
+      <Form form={form} layout="vertical" onFinish={save}>
+        <ResourceFields definition={definition} record={row} referenceOptions={{ mcp_users: formUsers }} columns={2} fullWidthKeys={['user_ids']} />
+        <Button htmlType="submit" type="primary" size="small">保存</Button>
+      </Form>
+    </div>
+  )
+
+  return <Card size="small" title={definition.title} extra={<Button size="small" type="primary" disabled={users.length === 0} onClick={() => openEdit(null)}>+ 创建邮箱服务</Button>}>
+    {users.length === 0 && <Paragraph type="warning">暂无可选的 MCP 用户。请先在右上角「MCP 设置」中创建用户。</Paragraph>}
+    {editing === null && <div style={{ marginBottom: 12 }}>{editForm(null)}</div>}
+    {rows.length === 0 ? <Empty description={loading ? '加载中...' : '暂无邮箱服务'} /> : <Collapse items={rows.map(row => {
+      const isEditingRow = !!editing && (editing as Record<string, any>)[idField] === row[idField]
+      const rowUserIds = userIdsOf(row)
+      return {
+        key: String(row[idField]),
+        label: <Space wrap size={[6, 4]}><Text strong>{String(row.display_name || row[idField])}</Text><Tag color={row.enabled ? 'green' : 'default'}>{row.enabled ? '启用' : '停用'}</Tag><Text type="secondary">{String(row.username || '-')}</Text></Space>,
+        extra: <Space size={4} onClick={e => e.stopPropagation()}>
+          <Button size="small" onClick={() => openEdit(row)}>编辑</Button>
+          <Button size="small" danger onClick={() => remove(row)}>删除</Button>
+        </Space>,
+        children: isEditingRow ? editForm(row) : <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Descriptions size="small" column={2} items={[
+            { key: 'name', label: '服务名称', children: String(row.display_name || '-') },
+            { key: 'type', label: '邮箱服务类型', children: String(row.mailbox_type || 'TempMail') },
+            { key: 'users', label: '可操作用户', children: rowUserIds.length ? <Space wrap size={[4, 4]}>{rowUserIds.map(id => <Tag key={id}>{userName(id)}</Tag>)}</Space> : '-' },
+            { key: 'enabled', label: '状态', children: <Tag color={row.enabled ? 'green' : 'default'}>{row.enabled ? '启用' : '停用'}</Tag> },
+            { key: 'base_url', label: '服务器地址', children: String(row.base_url || '-') },
+            { key: 'username', label: '用户名', children: String(row.username || '-') },
+          ]} />
+          {/* 可查询邮箱（重定向）在非编辑态也直接维护：裸表格支持增删改。 */}
+          {addressesResource && addressesDefinition && (
+            <ResourceCollection service={service} resourceKey={addressesResource} definition={addressesDefinition} parentId={Number(row[idField])} onChanged={onChanged} bare />
+          )}
+        </Space>,
+      }
+    })} />}
+  </Card>
+}
+
+function ResourceCollection({ service, resourceKey, definition, parentId, onChanged, bare }: {
+  service: McpService; resourceKey: string; definition: McpResourceDefinition; parentId?: number; onChanged: () => void; bare?: boolean
 }) {
   const [rows, setRows] = useState<Record<string, unknown>[]>([])
   const [loading, setLoading] = useState(false)
@@ -901,17 +1112,29 @@ function ResourceCollection({ service, resourceKey, definition, parentId, onChan
       {definition.capabilities.includes('delete') && <Button size="small" danger onClick={() => remove(row)}>删除</Button>}
     </Space>,
   }] : []
-  return <Card size="small" title={definition.title} extra={definition.capabilities.includes('create') && <Button size="small" type="primary" onClick={() => setEditing(null)}>+ 添加</Button>}>
-    <Table size="small" loading={loading} rowKey={row => String(row[idField])} pagination={false} dataSource={rows} columns={[
-      ...columns.map(key => ({ title: definition.schema.properties[key]?.title || key, dataIndex: key, ellipsis: true, render: (value: unknown) => typeof value === 'boolean' ? <Tag color={value ? 'green' : 'default'}>{value ? '是' : '否'}</Tag> : String(value ?? '-') })),
-      ...actionColumn,
-    ]} />
-    <Modal open={editing !== undefined} title={`${editing ? '编辑' : '添加'}${definition.title}`} footer={null} onCancel={() => setEditing(undefined)} destroyOnClose>
-      <Form layout="vertical" initialValues={editing || Object.fromEntries(Object.entries(definition.schema.properties).filter(([, field]) => field.default !== undefined).map(([key, field]) => [key, field.default]))} onFinish={save}>
-        <ResourceFields definition={definition} record={editing} />
-        <Button htmlType="submit" type="primary">保存</Button>
-      </Form>
-    </Modal>
+  const table = <Table size="small" loading={loading} rowKey={row => String(row[idField])} pagination={false} dataSource={rows} columns={[
+    ...columns.map(key => ({ title: definition.schema.properties[key]?.title || key, dataIndex: key, ellipsis: true, render: (value: unknown) => typeof value === 'boolean' ? <Tag color={value ? 'green' : 'default'}>{value ? '是' : '否'}</Tag> : String(value ?? '-') })),
+    ...actionColumn,
+  ]} />
+  const addButton = definition.capabilities.includes('create') && <Button size="small" type="primary" onClick={() => setEditing(null)}>+ 添加</Button>
+  const editModal = <Modal open={editing !== undefined} title={`${editing ? '编辑' : '添加'}${definition.title}`} footer={null} onCancel={() => setEditing(undefined)} destroyOnClose>
+    <Form layout="vertical" initialValues={editing || Object.fromEntries(Object.entries(definition.schema.properties).filter(([, field]) => field.default !== undefined).map(([key, field]) => [key, field.default]))} onFinish={save}>
+      <ResourceFields definition={definition} record={editing} />
+      <Button htmlType="submit" type="primary">保存</Button>
+    </Form>
+  </Modal>
+  // bare：不套 Card（用于嵌进上级详情/编辑态），只渲染标题行 + 表格 + 编辑弹层。
+  if (bare) return <div>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+      <Text strong style={{ fontSize: 13 }}>{definition.title}</Text>
+      {addButton}
+    </div>
+    {table}
+    {editModal}
+  </div>
+  return <Card size="small" title={definition.title} extra={addButton}>
+    {table}
+    {editModal}
   </Card>
 }
 
@@ -935,6 +1158,10 @@ function ResourcePanel({ service, resources, contract, onChanged }: { service: M
     if (resourceRenderer(definition) === 'cdp_clients') {
       const sessionsViewKey = Object.entries(contract.views).find(([, view]) => view.ui?.renderer === 'cdp_sessions')?.[0]
       return <CdpClientsCollection key={key} service={service} resourceKey={key} definition={definition} sessionsViewKey={sessionsViewKey} referenceOptions={contract.reference_options} onChanged={onChanged} />
+    }
+    if (resourceRenderer(definition) === 'mail_accounts') {
+      const addressesEntry = Object.entries(contract.resources).find(([, def]) => def.relation?.parentResource === key)
+      return <MailAccountsCollection key={key} service={service} resourceKey={key} definition={definition} addressesResource={addressesEntry?.[0]} addressesDefinition={addressesEntry?.[1]} referenceOptions={contract.reference_options} onChanged={onChanged} />
     }
     if (definition.relation?.parentResource) {
       const parentDefinition = contract.resources[definition.relation.parentResource]
@@ -1174,7 +1401,7 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
               <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => setViewing(null)} />
               <Space wrap size={[4, 4]}>
                 <Tag color="blue">发件人：{viewingFromLabel}</Tag>
-                <Tag>收件：{String(viewing.requested_address || viewing.address || viewing.received_address || mailAddress || '-')}</Tag>
+                <Tag>收件：{String(viewing.received_address || viewing.requested_address || mailAddress || '-')}</Tag>
                 <Tag>{viewingDateLabel}</Tag>
               </Space>
             </div>
@@ -1201,7 +1428,7 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
             scroll={{ x: 980, y: 420 }}
             columns={[
               { title: '发送者', width: 220, ellipsis: true, render: (_, row) => { const s = mailSender(row); const label = s.email ? (s.name && s.name !== s.email ? `${s.name} <${s.email}>` : s.email) : '-'; return <Tooltip title={label}><Text ellipsis style={{ display: 'block', maxWidth: 205 }}>{label}</Text></Tooltip> } },
-              { title: '邮箱', width: 180, ellipsis: true, render: (_, row) => { const address = String(row.requested_address || row.address || row.received_address || mailAddress || '-'); return <Tooltip title={address}><Text ellipsis style={{ display: 'block', maxWidth: 165 }}>{address}</Text></Tooltip> } },
+              { title: '邮箱', width: 220, ellipsis: true, render: (_, row) => { const address = String(row.received_address || row.requested_address || mailAddress || '-'); return <Tooltip title={address}><Text ellipsis style={{ display: 'block', maxWidth: 205 }}>{address}</Text></Tooltip> } },
               { title: '主题', width: 300, ellipsis: true, render: (_, row) => { const subject = String(row.subject || row.title || '（无主题）'); return <Tooltip title={subject}><Text ellipsis style={{ display: 'block', maxWidth: 285 }}>{subject}</Text></Tooltip> } },
               { title: '发送时间', width: 180, ellipsis: true, render: (_, row) => { const label = formatMailDate(row); return <Tooltip title={label}><Text ellipsis style={{ display: 'block', maxWidth: 165 }}>{label}</Text></Tooltip> } },
               { title: '操作', width: 80, fixed: 'right', render: (_, row) => <Button size="small" onClick={() => { setViewing(row); setBodyMode('html') }}>查看</Button> },
@@ -1292,6 +1519,37 @@ function EnvPanel({ service, onChanged }: { service: McpService; onChanged: () =
   )
 }
 
+// 工具参数详情：把 JSON Schema 的 properties 平铺成可读的参数表。
+function ToolParamsDetail({ schema }: { schema: Record<string, unknown> }) {
+  const properties = (schema?.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<string, Record<string, unknown>>
+  const required = new Set(Array.isArray(schema?.required) ? (schema.required as unknown[]).map(String) : [])
+  const keys = Object.keys(properties)
+  if (keys.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>无参数</Text>
+  return (
+    <div style={{ maxWidth: 360, maxHeight: 360, overflow: 'auto' }}>
+      <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        {keys.map(key => {
+          const field = properties[key] || {}
+          const type = field.type ? String(field.type) : (Array.isArray(field.enum) ? 'enum' : '')
+          const desc = field.description ? String(field.description) : ''
+          const enumValues = Array.isArray(field.enum) ? field.enum : null
+          return (
+            <div key={key} style={{ fontSize: 12, lineHeight: 1.5 }}>
+              <Space size={6} wrap>
+                <Text code style={{ fontSize: 12 }}>{key}</Text>
+                {type && <Tag bordered={false}>{type}</Tag>}
+                {required.has(key) ? <Tag color="red" bordered={false}>必填</Tag> : <Tag bordered={false}>可选</Tag>}
+              </Space>
+              {desc && <div style={{ color: 'var(--text2)' }}>{desc}</div>}
+              {enumValues && <div><Space size={4} wrap style={{ marginTop: 2 }}>{enumValues.map(v => <Tag key={String(v)} bordered={false}>{String(v)}</Tag>)}</Space></div>}
+            </div>
+          )
+        })}
+      </Space>
+    </div>
+  )
+}
+
 function ToolsPanel({ service }: { service: McpService }) {
   const [tools, setTools] = useState<McpTool[]>([])
   const [loading, setLoading] = useState(true)
@@ -1315,7 +1573,26 @@ function ToolsPanel({ service }: { service: McpService }) {
       {error && <Text type="danger" style={{ display: 'block', marginBottom: 10 }}>{error}</Text>}
       {tools.length === 0 ? <Empty description="暂无工具数据。请确认 MCP Runtime 已启动后点击“刷新工具”。" /> : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 8 }}>
-          {tools.map(t => <Card key={t.name} size="small"><Text code style={{ fontSize: 12 }}>{t.name}</Text><div style={{ color: 'var(--text2)', fontSize: 12, marginTop: 4 }}>{t.description || '（无描述）'}</div></Card>)}
+          {tools.map(t => (
+            <Card key={t.name} size="small" styles={{ body: { position: 'relative' } }}>
+              <Popover
+                trigger="click"
+                placement="bottomRight"
+                title={<Text code style={{ fontSize: 12 }}>{t.name}</Text>}
+                content={<ToolParamsDetail schema={t.input_schema} />}
+              >
+                <Button
+                  size="small"
+                  type="text"
+                  shape="circle"
+                  aria-label="查看参数详情"
+                  style={{ position: 'absolute', top: 4, right: 4 }}
+                >?</Button>
+              </Popover>
+              <Text code style={{ fontSize: 12, paddingRight: 20, display: 'inline-block' }}>{t.name}</Text>
+              <div style={{ color: 'var(--text2)', fontSize: 12, marginTop: 4 }}>{t.description || '（无描述）'}</div>
+            </Card>
+          ))}
         </div>
       )}
     </div>

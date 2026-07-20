@@ -398,6 +398,11 @@ class PostgresClient:
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'intelligent'")
+            # MonkeyCode 平台归属（可空）：user_id 绑定 C 端用户；vm_id 绑定临时下发 key 的虚拟机。
+            # 仅作归属/审计标记，不参与路由/限流/预占；未绑定的存量 key 全部为 NULL，行为不变。
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id TEXT")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS vm_id TEXT")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id) WHERE user_id IS NOT NULL")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS operation_logs (
                     id BIGSERIAL PRIMARY KEY,
@@ -4126,7 +4131,7 @@ class PostgresClient:
     @classmethod
     async def list_api_keys(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
+            rows = await conn.fetch("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys ORDER BY id")
         return [cls._api_key_row(r) for r in rows]
 
     @classmethod
@@ -4146,7 +4151,7 @@ class PostgresClient:
     @classmethod
     async def get_api_key_by_key(cls, key: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled FROM api_keys WHERE key=$1", key)
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id FROM api_keys WHERE key=$1", key)
         return cls._api_key_row(row) if row else None
 
     @classmethod
@@ -4193,6 +4198,52 @@ class PostgresClient:
     async def delete_api_key(cls, key_id: int) -> bool:
         async with cls.pool.acquire() as conn:
             result = await conn.execute("DELETE FROM api_keys WHERE id=$1", key_id)
+        return int(result.split()[-1]) > 0
+
+    @classmethod
+    async def issue_runtime_api_key(cls, data: dict) -> dict:
+        """签发一枚绑定 user_id / vm_id 的运行时 Key（对应 MonkeyCode 的 ModelApiKey）。
+
+        复用 api_keys 表：主链路把它当普通 Key 处理，只是额外带上 user/vm 归属。
+        既有筛选/限流字段沿用 add_api_key 默认值，可由入参覆盖。VM 侧下发的临时 Key
+        通过这里创建，请求进主链路后 get_api_key_config 会自然带出 user_id/vm_id。
+        """
+        strategy = str(data.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
+        if strategy not in SELECTION_STRATEGIES:
+            strategy = DEFAULT_SELECTION_STRATEGY
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, user_id, vm_id) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9::jsonb, $10, $11) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id",
+                f"sk-{secrets.token_urlsafe(32)}",
+                data.get("name", ""),
+                cls._dumps(data.get("rate_limit", {})),
+                cls._dumps(data.get("provider_whitelist", [])),
+                cls._dumps(data.get("provider_blacklist", [])),
+                cls._dumps(data.get("model_whitelist", [])),
+                cls._dumps(data.get("model_blacklist", [])),
+                strategy,
+                cls._dumps(data.get("thinking_config", {})),
+                (str(data.get("user_id")) if data.get("user_id") else None),
+                (str(data.get("vm_id")) if data.get("vm_id") else None),
+            )
+        return cls._api_key_row(row)
+
+    @classmethod
+    async def list_api_keys_by_user(cls, user_id: str) -> list[dict]:
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys WHERE user_id=$1 ORDER BY id",
+                str(user_id),
+            )
+        return [cls._api_key_row(r) for r in rows]
+
+    @classmethod
+    async def delete_runtime_api_key_for_user(cls, key_id: int, user_id: str) -> bool:
+        """删除运行时 Key，双条件（id + user_id）防止越权删除他人 Key。"""
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM api_keys WHERE id=$1 AND user_id=$2", key_id, str(user_id)
+            )
         return int(result.split()[-1]) > 0
 
     @classmethod

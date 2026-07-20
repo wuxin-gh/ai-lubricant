@@ -140,6 +140,7 @@ class RequestLogWriter:
             self._count_drop(event, "writer_stopped")
             return
         self._events.append(event)
+        self._fanout_payload(event)
         self._metrics["events_enqueued"] += 1
         self._metrics["high_water_events"] = max(
             int(self._metrics["high_water_events"]), self._buffered_event_count()
@@ -149,6 +150,30 @@ class RequestLogWriter:
 
     def _buffered_event_count(self) -> int:
         return len(self._events) + len(self._states)
+
+    @staticmethod
+    def _fanout_payload(event: RequestLogEvent) -> None:
+        """Best-effort payload fan-out; the main PG writer remains authoritative."""
+        try:
+            from monkeycode_compat.config import settings
+
+            if not (settings.clickhouse_enabled and settings.clickhouse_capture_enabled):
+                return
+            from request_payload_writer import PayloadEvent, payload_writer
+
+            payload_writer.enqueue(
+                PayloadEvent(
+                    kind=event.kind,
+                    request_id=event.request_id,
+                    attempt_key=event.attempt_key,
+                    attempt_no=event.attempt_no,
+                    payload=dict(event.payload),
+                    version=1 if event.kind == "started" else 2,
+                )
+            )
+        except Exception:
+            # Logging fan-out must never affect queue admission or routing.
+            return
 
     @staticmethod
     def _payload_bytes(payload: dict | None) -> int:

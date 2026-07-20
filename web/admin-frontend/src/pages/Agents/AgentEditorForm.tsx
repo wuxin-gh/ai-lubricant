@@ -546,15 +546,15 @@ export function AgentEditorForm({ agent, onSave, onCancel }: AgentEditorFormProp
       children: (
         <>
           <Form.Item
-            label="绑定 MCP 用户（cdp 客户端）"
-            extra="绑定后：该用户浏览器扩展的网页对话面板可选到本 Agent；Agent 运行 cdp-bridge 工具时固定用该用户 token，操作打开面板的那个浏览器会话。"
+            label="MCP 用户"
+            extra="该 Agent 的所有 MCP 请求都使用此用户的 token 发起（含 cdp-bridge 浏览器操作）。留空则不带用户身份，仅能访问未开启鉴权的服务。"
           >
             <Select
               allowClear
               value={mcpUserId ?? undefined}
               placeholder="不绑定（默认）"
               onChange={(v) => setMcpUserId(v ?? null)}
-              options={mcpUsers.map((u) => ({ value: u.id, label: `${u.name}${u.chat_enabled ? '' : '（未开启对话）'}` }))}
+              options={mcpUsers.map((u) => ({ value: u.id, label: u.name }))}
             />
           </Form.Item>
           <Alert

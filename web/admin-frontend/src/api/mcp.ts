@@ -139,12 +139,13 @@ export interface McpResourceDefinition {
 }
 
 export interface McpResourceField {
-  type: "string" | "integer" | "number" | "boolean";
+  type: "string" | "integer" | "number" | "boolean" | "array";
   title?: string;
   description?: string;
   format?: string;
   default?: McpSchemaValue;
   enum?: McpSchemaValue[];
+  items?: { type?: string };
   minimum?: number;
   maximum?: number;
   readOnly?: boolean;

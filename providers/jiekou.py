@@ -18,7 +18,7 @@ from providers.custom import CustomProvider
 class JiekouProvider(CustomProvider):
     """Jiekou AI 模型提供商
 
-    继承 CustomProvider：token 即 API Key，域名与其他参数与自定义渠道一致。
+    继承 CustomProvider：凭据即 API Key（填在 password 字段），域名与其他参数与自定义渠道一致。
     仅模型列表来源固定（上游免费试用模型接口），不随前端配置变化。
     """
 
@@ -28,25 +28,19 @@ class JiekouProvider(CustomProvider):
     # 上游免费试用模型列表接口固定不变，不取前端 models_path。
     MODELS_URL = "https://api-server.highwayapi.ai/v1/free-trial/models"
 
-    def __init__(self, username: str, password: str = "", proxy: str = None, **kwargs):
-        # 兼容旧账号：历史上 Jiekou 凭据存在 `token` 字段，现统一视作 API Key。
-        token = kwargs.pop("token", None)
-        api_key = kwargs.get("api_key") or kwargs.get("key") or token or password
-        if api_key and not kwargs.get("api_key"):
-            kwargs["api_key"] = api_key
-        if password == "" and api_key:
-            password = api_key
-        super().__init__(username, password, proxy, **kwargs)
-
     @classmethod
     def account_schema(cls) -> dict:
         schema = super().account_schema()
         schema.update({
             "provider_name": cls.PROVIDER_NAME,
             "display_name": "Jiekou AI",
-            "add_guidance": "填写 Jiekou 的 API Key（即原 token）；域名等其余参数与自定义渠道一致，模型列表由系统固定拉取。",
+            "add_guidance": "填写 Jiekou 的 API Key；域名等其余参数与自定义渠道一致，模型列表由系统固定拉取。",
             "metadata_badges": [],
         })
+        for field in schema.get("fields", []):
+            if field.get("key") == "password":
+                field["label"] = "API Key"
+                field["placeholder"] = "Jiekou API Key"
         return schema
 
     async def fetch_upstream_model_list(self) -> list[dict]:

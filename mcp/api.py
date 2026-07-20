@@ -398,6 +398,14 @@ async def _configuration_context(service_id: int, resource_key: str | None = Non
 async def _apply_resource_change(service_id: int, definition: dict, authorization: str | None) -> dict | None:
     if "runtime-apply" not in (definition.get("capabilities") or []):
         return None
+    # 方向翻转：cdp_client / mail_account 实例携带「可操作用户」，保存后按各实例
+    # user_ids 并集回写服务级 mcp_service_users，使连接鉴权 allowed_tokens 立即对齐。
+    config_type = str((definition.get("storage") or {}).get("configType") or "")
+    if config_type in ("cdp_client", "mail_account"):
+        try:
+            await mcp_plugin_store.recompute_service_users_from_instances(service_id)
+        except Exception as exc:  # noqa: BLE001 — 重算失败不应回滚已保存的实例
+            return {"ok": False, "state": "failed", "error": f"授权用户重算失败: {exc}"}
     try:
         result = await _reload_service(service_id, authorization)
     except HTTPException as exc:
@@ -427,13 +435,19 @@ async def get_service_configuration(service_id: int, authorization: str | None =
         raise HTTPException(500, str(exc)) from exc
     contract["service_id"] = service_id
     contract["runtime_status"] = service.get("runtime_status")
-    authorized = set(await mcp_plugin_store.list_service_users(service_id))
+    # 方向翻转：可操作用户由实例的 user_ids 决定，因此选项给出所有 enabled 用户，
+    # 不再按「已授权该服务」预筛（否则会出现先有鸡还是先有蛋）。
     users = await mcp_plugin_store.list_mcp_users(mask_token=True)
+    agents = await mcp_plugin_store.list_all_agents_brief()
     contract["reference_options"] = {
         "mcp_users": [
             {"value": user["id"], "label": user["name"]}
-            for user in users if user.get("enabled") and user["id"] in authorized
-        ]
+            for user in users if user.get("enabled")
+        ],
+        "agents": [
+            {"value": agent["id"], "label": agent.get("display_name") or agent["name"]}
+            for agent in agents
+        ],
     }
     return contract
 

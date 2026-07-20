@@ -1,11 +1,14 @@
 """Token-scoped agent endpoints for the cdp-bridge webpage chat panel.
 
 These endpoints are called only by mcp_runtime (via X-Internal-Token), not by browsers.
-The MCP/CDP identity is injected by the authenticated runtime connection; chat frames
+The CDP identity is injected by the authenticated runtime connection; chat frames
 never carry credentials. Endpoints enforce:
-- user exists / enabled / chat_enabled
-- requested agent is bound to that user (agents.mcp_user_id)
+- CDP client exists / enabled
+- requested agent is in the client's operable agent_ids
 - client/session identity is coherent and conversations remain page-owned
+
+网页对话由 CDP 客户端驱动（会话池按 client_id 隔离）；可操作 agent 由该客户端的
+agent_ids 决定（未选则不允许操作）。这与 agent 侧绑定的 MCP 用户相互独立。
 
 Conversation system_prompt is injected with cdp context (client, tab, url) so the
 agent knows which browser session it is operating.
@@ -35,31 +38,33 @@ def _require_internal(authorization: str | None, internal_token: str | None) -> 
         raise HTTPException(status_code=401, detail="invalid internal token")
 
 
-async def _require_chat_user(user_id: str | int | None) -> dict:
+async def _require_chat_client(client_id: str | None) -> list[int]:
+    """校验发起对话的 CDP 客户端存在且已启用，返回其可操作 agent_ids。
+
+    网页对话改由 CDP 客户端驱动：门槛是「client 启用且 agent_ids 非空」，
+    不再依赖 mcp_users.chat_enabled。返回的 agent_ids 供后续 agent 授权校验。
+    """
     import mcp_plugin_store
 
-    try:
-        parsed_user_id = int(user_id) if user_id is not None else None
-    except (TypeError, ValueError):
-        parsed_user_id = None
-    if parsed_user_id is None:
-        raise HTTPException(status_code=401, detail="missing cdp user identity")
-    user = await mcp_plugin_store.get_mcp_user(parsed_user_id, mask_token=False)
-    if not user or not user.get("enabled"):
-        raise HTTPException(status_code=401, detail="invalid cdp user identity")
-    if not user.get("chat_enabled"):
-        raise HTTPException(status_code=403, detail="chat is disabled for this client")
-    return user
+    cid = (client_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=401, detail="missing cdp client identity")
+    agent_ids = await mcp_plugin_store.get_cdp_client_agent_ids(cid)
+    if agent_ids is None:
+        raise HTTPException(status_code=401, detail="invalid cdp client identity")
+    if not agent_ids:
+        raise HTTPException(status_code=403, detail="no operable agent for this client")
+    return agent_ids
 
 
-async def _require_bound_agent(user_id: int, agent_id: int) -> dict:
+async def _require_client_agent(agent_ids: list[int], agent_id: int) -> dict:
     from db import PostgresClient
 
     agent = await PostgresClient.get_agent(agent_id)
     if not agent or not agent.get("enabled"):
         raise HTTPException(status_code=404, detail="agent not found")
-    if agent.get("mcp_user_id") != user_id:
-        raise HTTPException(status_code=403, detail="agent is not bound to this client")
+    if agent_id not in agent_ids:
+        raise HTTPException(status_code=403, detail="agent is not allowed for this client")
     return agent
 
 
@@ -88,22 +93,22 @@ class ClientSendMessageRequest(BaseModel):
 @router.get("/agents")
 async def client_list_agents(
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
+    x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
     authorization: str | None = Header(None),
 ) -> dict:
     _require_internal(authorization, x_internal_token)
-    user = await _require_chat_user(x_cdp_user_id)
+    client_id = (x_cdp_client_id or "").strip()
+    await _require_chat_client(client_id)
     import mcp_plugin_store
 
-    agents = await mcp_plugin_store.list_agents_for_mcp_user(int(user["id"]))
-    return {"agents": agents, "user": {"id": user["id"], "name": user.get("name")}}
+    agents = await mcp_plugin_store.list_agents_for_cdp_client(client_id)
+    return {"agents": agents, "client": {"id": client_id}}
 
 
 @router.post("/messages")
 async def client_send_message(
     request: ClientSendMessageRequest,
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
     x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
     x_cdp_client_alias: str | None = Header(None, alias="X-Cdp-Client-Alias"),
     x_cdp_session_key: str | None = Header(None, alias="X-Cdp-Session-Key"),
@@ -118,13 +123,13 @@ async def client_send_message(
     from db import PostgresClient
 
     _require_internal(authorization, x_internal_token)
-    user = await _require_chat_user(x_cdp_user_id)
     client_id = (x_cdp_client_id or "").strip()
     client_alias = (x_cdp_client_alias or "").strip()
     session_key = (x_cdp_session_key or "").strip()
     if not client_id or not session_key or not session_key.startswith(f"{client_id}:"):
         raise HTTPException(status_code=403, detail="invalid cdp client/session identity")
-    agent = await _require_bound_agent(int(user["id"]), int(request.agent_id))
+    agent_ids = await _require_chat_client(client_id)
+    agent = await _require_client_agent(agent_ids, int(request.agent_id))
 
     system_prompt = _build_cdp_system_prompt(
         agent,
@@ -148,8 +153,7 @@ async def client_send_message(
             except (TypeError, ValueError, json.JSONDecodeError):
                 ownership = {}
         if (
-            ownership.get("cdp_user_id") != int(user["id"])
-            or ownership.get("cdp_client_id") != client_id
+            ownership.get("cdp_client_id") != client_id
             or ownership.get("cdp_session_key") != session_key
         ):
             raise HTTPException(status_code=403, detail="conversation does not belong to this page")
@@ -162,7 +166,6 @@ async def client_send_message(
             model=agent.get("model") or "",
             agent_id=request.agent_id,
             chat_settings={
-                "cdp_user_id": int(user["id"]),
                 "cdp_client_id": client_id,
                 "cdp_client_alias": client_alias or client_id,
                 "cdp_session_key": session_key,
@@ -302,7 +305,6 @@ async def client_send_message(
 async def client_abort_conversation(
     conv_id: str,
     x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
-    x_cdp_user_id: str | None = Header(None, alias="X-Cdp-User-Id"),
     x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
     x_cdp_session_key: str | None = Header(None, alias="X-Cdp-Session-Key"),
     authorization: str | None = Header(None),
@@ -310,7 +312,8 @@ async def client_abort_conversation(
     from db import PostgresClient
 
     _require_internal(authorization, x_internal_token)
-    user = await _require_chat_user(x_cdp_user_id)
+    client_id = (x_cdp_client_id or "").strip()
+    await _require_chat_client(client_id)
     conv = await PostgresClient.get_conversation(conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
@@ -321,8 +324,7 @@ async def client_abort_conversation(
         except (TypeError, ValueError, json.JSONDecodeError):
             ownership = {}
     if (
-        ownership.get("cdp_user_id") != int(user["id"])
-        or ownership.get("cdp_client_id") != (x_cdp_client_id or "").strip()
+        ownership.get("cdp_client_id") != client_id
         or ownership.get("cdp_session_key") != (x_cdp_session_key or "").strip()
     ):
         raise HTTPException(status_code=403, detail="conversation does not belong to this page")

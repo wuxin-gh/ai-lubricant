@@ -62,10 +62,19 @@ def test_inherits_custom_provider():
     assert JiekouProvider.PROVIDER_NAME == "jiekou"
 
 
-def test_token_field_treated_as_api_key():
-    """旧账号存在 token 字段，应被当作 API Key 使用。"""
+def test_legacy_token_field_is_discarded_not_used_as_api_key():
+    """旧账号残留的 token 字段一律丢弃，不再作为凭据；只认 api_key/key/password。
+
+    历史上 token 可能是已过期的旧值，若继续当 API Key 用会盖掉新填的 API Key，
+    上游返回 401 FAILED_TO_AUTH。"""
     provider = JiekouProvider("u", "", None, token="legacy-tok")
-    assert provider.api_key == "legacy-tok"
+    assert provider.api_key == ""
+
+
+def test_api_key_wins_over_legacy_token():
+    """同时存在新 api_key 和残留 token 时，只用 api_key，token 被丢弃。"""
+    provider = JiekouProvider("u", "", None, api_key="new-key", token="legacy-tok")
+    assert provider.api_key == "new-key"
 
 
 def test_password_treated_as_api_key():
@@ -180,6 +189,28 @@ def test_is_init_requires_api_key():
     assert _provider("tok").is_init() is True
 
 
+def test_chat_url_uses_api_highwayapi_domain_not_api_server():
+    """聊天默认地址必须是 api.highwayapi.ai/openai/v1/chat/completions。
+
+    历史上误把聊天也指到 api-server.highwayapi.ai，上游会拒绝并返回
+    {"code":401,"reason":"FAILED_TO_AUTH"}。模型列表才用 api-server 域名
+    （见 test_models_url_is_fixed_constant）。这条口径锁住聊天域名，防止再被改回。
+    """
+    from channel import Channel
+
+    provider = _provider("tok")
+    provider.attach_channel(Channel("jiekou", {
+        "base_url": "https://api.highwayapi.ai/openai",
+        "chat_path": "/v1/chat/completions",
+        "protocol": "openai",
+        "chat_protocols": [],
+    }))
+    assert provider._chat_url() == "https://api.highwayapi.ai/openai/v1/chat/completions"
+    assert provider._chat_url().startswith("https://api.highwayapi.ai/openai")
+    # 反向断言：聊天地址不能落在 model-list 域名
+    assert "api-server.highwayapi.ai" not in provider._chat_url()
+
+
 @pytest.mark.parametrize("bad_body", [{}, [], {"models": []}, None])
 def test_fetch_models_handles_missing_models_key(monkeypatch, bad_body):
     provider = _provider("tok")
@@ -187,3 +218,30 @@ def test_fetch_models_handles_missing_models_key(monkeypatch, bad_body):
     session = _FakeSession(200, body)
     monkeypatch.setattr(provider, "_make_session", lambda: session)
     assert asyncio.run(provider.fetch_upstream_model_list()) == []
+
+
+def test_in_place_update_password_syncs_api_key():
+    """前端只回传 password 时，热更新须同步刷新运行时 api_key（_api_key 缓存）。
+
+    Jiekou/自定义渠道 api_key 来自 api_key/key/password 兜底并缓存在 _api_key。
+    若就地更新只改 provider.password 而不重算 _api_key，运行时仍用旧凭据发请求，
+    表现为「改了 API Key 但上游仍 401」（DB 已更新、内存没更新）。
+    """
+    import admin
+    from rate_limiter import AccountClient, ProviderPool
+
+    provider = _provider("old-key")
+    client = AccountClient(provider, rpm_limit=0)
+    pool = ProviderPool("jiekou", JiekouProvider)
+    pool.clients = [client]
+
+    async def _run():
+        # 凭据变化会 create_task 触发重认证，需在事件循环内调用。
+        admin._apply_account_update_in_place(
+            pool, client, {"password": "new-key"}, rpm=0,
+            rate_limit_extra={}, is_disabled=False,
+        )
+
+    asyncio.run(_run())
+
+    assert provider.api_key == "new-key"

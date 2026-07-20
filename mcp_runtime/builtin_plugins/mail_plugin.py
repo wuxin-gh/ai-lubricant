@@ -73,7 +73,6 @@ async def _query_messages(args: dict, ctx: PluginContext, *, require_address: bo
     source_address = ""
     if resolved:
         source_address = (resolved["mapping"].get("source_address") or address).strip().lower()
-    forwarded = bool(source_address) and source_address != address
 
     client = MailClient(
         config.get("username") or "", config.get("password") or "",
@@ -89,18 +88,12 @@ async def _query_messages(args: dict, ctx: PluginContext, *, require_address: bo
         raise ValueError(str(exc)) from exc
 
     for message in messages:
-        message.update({
-            "requested_address": address,
-            "received_address": source_address,
-            "forwarded": forwarded,
-            "forwarded_from": source_address if forwarded else None,
-            "forwarded_to": address if forwarded else None,
-        })
+        # received_address 由 normalize_mail 从邮件 To 头解析得到；为空时回退到本次查询替换后的邮箱。
+        if not message.get("received_address"):
+            message["received_address"] = source_address or address
+        message["requested_address"] = address
     return {
-        "requested_address": address, "received_address": source_address,
-        "forwarded": forwarded,
-        "forwarded_from": source_address if forwarded else None,
-        "forwarded_to": address if forwarded else None,
+        "requested_address": address, "received_address": source_address or address,
         "messages": messages, "count": len(messages), "limit": limit, "offset": offset,
     }
 

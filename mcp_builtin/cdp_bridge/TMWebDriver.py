@@ -105,24 +105,22 @@ class TMWebDriver:
         self.is_remote = False
 
     def apply_clients(self, clients: List[dict]):
+        # 会话池按 client_id 隔离（插件单点登录=一个客户端一个浏览器）。
+        # 失效判定只看 client_id → token_hash 是否仍有效，不再依赖 user_id。
         old_hashes = set(self.token_manager.clients_by_hash)
         self.token_manager.update_clients(clients)
         valid_clients = {}
         for row in self.token_manager.clients_by_hash.values():
-            try:
-                user_id = int(row["user_id"])
-            except (KeyError, TypeError, ValueError):
-                continue
             client_id = str(row.get("instance_key") or row.get("id") or "")
             if client_id:
-                valid_clients[(user_id, client_id)] = str(row["token_hash"])
-        for user_id, ctx in self.token_manager.contexts.items():
-            for client_id, client in list(ctx.clients.items()):
-                token_hash = valid_clients.get((user_id, client_id))
+                valid_clients[client_id] = str(row["token_hash"])
+        for client_id, ctx in list(self.token_manager.contexts.items()):
+            for cid, client in list(ctx.clients.items()):
+                token_hash = valid_clients.get(cid)
                 active_hash = str(getattr(client.ws_client, "_token", "")) if client.ws_client is not None else ""
                 if token_hash is None or (active_hash and active_hash != token_hash):
                     self.disconnect_client(client.ws_client)
-                    ctx.clients.pop(client_id, None)
+                    ctx.clients.pop(cid, None)
         return old_hashes - set(self.token_manager.clients_by_hash)
 
     def authenticate_client(self, token: str, client_id: str | None = None) -> dict | None:
@@ -130,15 +128,15 @@ class TMWebDriver:
         if not row: return None
         configured_id = str(row.get("instance_key") or row.get("id"))
         if client_id and client_id != configured_id: return None
-        try:
-            user_id = int(row["user_id"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        return {**row, "user_id": user_id, "client_id": configured_id}
+        if not configured_id: return None
+        return {**row, "client_id": configured_id}
 
     def bind_client(self, ws_client, config: dict) -> ClientContext:
-        user_id, client_id = config.get("user_id"), str(config["client_id"])
-        ctx = self.token_manager.get_context(user_id)
+        # 会话池按 client_id 隔离：context key = client_id，每个 context 只承载
+        # 同一个 client（插件单点登录=一个客户端一个浏览器）。user_id 仅作元数据保留。
+        client_id = str(config["client_id"])
+        user_id = config.get("user_id")
+        ctx = self.token_manager.get_context(client_id)
         existing = ctx.clients.get(client_id)
         if existing and existing.ws_client is not None and existing.ws_client is not ws_client:
             raise ValueError("client token already connected")
@@ -154,9 +152,10 @@ class TMWebDriver:
         except Exception: pass
         self.unregister_client(ws_client)
 
-    def get_context(self, user_id=None):
-        if user_id is None: raise ValueError("CDP user identity required")
-        return self.token_manager.get_context(user_id)
+    def get_context(self, client_id=None):
+        # 会话池按 client_id 隔离；参数名沿用旧签名（token=）但语义现在是 client_id。
+        if client_id is None: raise ValueError("CDP client identity required")
+        return self.token_manager.get_context(client_id)
 
     def get_all_sessions(self, token=None): return self.get_context(token).get_all_active_sessions()
 
@@ -174,7 +173,7 @@ class TMWebDriver:
         data = json.loads(raw)
         if not hasattr(client, "_user_id") or not hasattr(client, "_client_id"):
             raise ValueError("client is not authenticated")
-        ctx = self.get_context(client._user_id); cctx = ctx.clients.get(client._client_id)
+        ctx = self.get_context(client._client_id); cctx = ctx.clients.get(client._client_id)
         if not cctx or cctx.ws_client is not client: raise ValueError("client authorization expired")
         kind = data.get("type")
         if kind in ("ext_ready", "tabs_update"):
@@ -197,21 +196,24 @@ class TMWebDriver:
             target[data.get("id", "")] = True if kind == "ack" else {"success": kind == "result", "data": data.get("result") if kind == "result" else data.get("error"), "newTabs": data.get("newTabs", [])}
 
     def unregister_client(self, client):
-        uid, cid = getattr(client, "_user_id", None), getattr(client, "_client_id", None)
-        if uid is None or cid is None: return
-        cctx = self.token_manager.get_context(uid).clients.get(cid)
+        cid = getattr(client, "_client_id", None)
+        if cid is None: return
+        cctx = self.token_manager.get_context(cid).clients.get(cid)
         if cctx and cctx.ws_client is client:
             cctx.ws_client = None
             for page in cctx.pages.values(): page.mark_disconnected()
 
     def snapshot_contexts(self, token_resolver=None):
+        # 会话池按 client_id 隔离：每个 context 即一个 CDP 客户端。保留
+        # {contexts:[{clients:[...]}]} 外层形状以兼容前端扁平化；context_id
+        # 就是 client_id（不再有跨客户端的 user 归属）。
         result = []
-        for uid, ctx in self.token_manager.contexts.items():
+        for client_key, ctx in self.token_manager.contexts.items():
             clients = []
             for cid, client in ctx.clients.items():
                 pages = [{"id": p.id, "session_key": p.id, "page_id": p.info.get("page_id"), "url": p.url, "title": p.info.get("title", ""), "active": p.is_active(), "status": "connected" if p.is_active() else "disconnected", "connected_at": p.connect_at, "connect_at": p.connect_at, "disconnect_at": p.disconnect_at} for p in client.pages.values()]
                 clients.append({"client_id": cid, "name": client.name, "connected": client.ws_client is not None, "pages": pages, "active_count": sum(p["active"] for p in pages)})
-            result.append({"user_id": uid, "default_session_id": ctx.default_session_id, "latest_session_id": ctx.latest_session_id, "clients": clients, "active_count": sum(c["active_count"] for c in clients)})
+            result.append({"context_id": str(client_key), "default_session_id": ctx.default_session_id, "latest_session_id": ctx.latest_session_id, "clients": clients, "active_count": sum(c["active_count"] for c in clients)})
         return result
 
     def resolve_session(self, session_id=None, token=None, *, require_active=True) -> Session:

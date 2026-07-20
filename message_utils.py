@@ -1657,8 +1657,13 @@ async def convert_stream_to_anthropic(
             if fr:
                 finish_reason = fr
 
-            # 收集 usage 信息
+            # 收集 usage 信息（部分 OpenAI 兼容上游把 usage 放在 choices[].usage）
             usage = chunk_data.get("usage")
+            if not isinstance(usage, dict):
+                for usage_choice in chunk_data.get("choices") or []:
+                    if isinstance(usage_choice, dict) and isinstance(usage_choice.get("usage"), dict):
+                        usage = usage_choice["usage"]
+                        break
             if usage:
                 usage = normalize_usage(usage)
                 total_input_tokens = max(total_input_tokens, usage.get("prompt_tokens", 0) or 0)

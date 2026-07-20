@@ -66,12 +66,24 @@ def validate_resource_value(definition: dict, value: dict, *, partial: bool = Fa
             or expected == "boolean" and isinstance(raw, bool)
             or expected == "integer" and isinstance(raw, int) and not isinstance(raw, bool)
             or expected == "number" and isinstance(raw, (int, float)) and not isinstance(raw, bool)
+            or expected == "array" and isinstance(raw, list)
         )
         if raw is not None and expected and not valid:
             raise ConfigurationError(f"字段 {key} 类型应为 {expected}")
+        # array 元素类型校验（用于 user_ids / agent_ids 这类 integer id 列表）。
+        if expected == "array" and isinstance(raw, list):
+            item_type = (field.get("items") or {}).get("type")
+            if item_type == "integer":
+                for element in raw:
+                    if not isinstance(element, int) or isinstance(element, bool):
+                        raise ConfigurationError(f"字段 {key} 的元素类型应为 integer")
+            elif item_type == "string":
+                for element in raw:
+                    if not isinstance(element, str):
+                        raise ConfigurationError(f"字段 {key} 的元素类型应为 string")
         if field.get("enum") and raw not in field["enum"]:
             raise ConfigurationError(f"字段 {key} 不在允许值中")
-        if raw is None or raw == "":
+        if raw is None or raw == "" or raw == []:
             continue
         minimum = field.get("minimum")
         maximum = field.get("maximum")
@@ -87,6 +99,22 @@ def validate_resource_value(definition: dict, value: dict, *, partial: bool = Fa
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise ConfigurationError(f"字段 {key} 不是有效 HTTP(S) 地址")
     return value
+
+
+def _normalize_id_list(raw: Any, *, fallback: Any = None) -> list[int]:
+    """把存储里的 id 列表规整成去重的 int 列表；兼容旧的单值 fallback。"""
+    items = raw if isinstance(raw, list) else None
+    if items is None and fallback not in (None, ""):
+        items = [fallback]
+    out: list[int] = []
+    for item in items or []:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value not in out:
+            out.append(value)
+    return out
 
 
 class ResourceTypeHandler(Protocol):
@@ -110,6 +138,8 @@ class MailAccountTypeHandler(ObjectTypeHandler):
                 result[key] = str(result[key]).strip()
         if "base_url" in result:
             result["base_url"] = result["base_url"].rstrip("/")
+        if "user_ids" in result:
+            result["user_ids"] = _normalize_id_list(result.get("user_ids"))
         return result
 
     def present(self, value: dict | None) -> dict | None:
@@ -121,6 +151,8 @@ class MailAccountTypeHandler(ObjectTypeHandler):
             result.pop(key, None)
             states.setdefault(key, {"state": "unset"})
         result["_secrets"] = states
+        result["user_ids"] = _normalize_id_list(result.get("user_ids"))
+        result["mailbox_type"] = str(result.get("mailbox_type") or "TempMail")
         return result
 
 
@@ -148,6 +180,10 @@ class CdpClientTypeHandler(ObjectTypeHandler):
         # immediate create/rotate response by SharedConfigAdapter.
         result.pop("token_hash", None)
         result["client_id"] = str(result.get("instance_key") or result.get("id") or "")
+        # 兼容旧数据：单 user_id → user_ids 列表；补齐缺省 agent_ids。
+        result["user_ids"] = _normalize_id_list(result.get("user_ids"), fallback=result.get("user_id"))
+        result["agent_ids"] = _normalize_id_list(result.get("agent_ids"))
+        result.pop("user_id", None)
         return result
 
 
@@ -178,18 +214,31 @@ class SharedConfigAdapter:
             raise ConfigurationError(f"未注册的配置类型处理器: {type_name}")
         return handler
 
-    async def _validate_cdp_owner(self, ctx: ResourceContext, prepared: dict) -> None:
-        if self._storage(ctx)["configType"] != "cdp_client" or "user_id" not in prepared:
+    async def _validate_users_agents(self, ctx: ResourceContext, prepared: dict) -> None:
+        """校验 cdp_client / mail_account 的可操作用户与可操作 agent 列表。
+
+        方向已翻转：不再要求用户预先获得服务授权——由本实例的 user_ids 反过来
+        决定该服务的授权用户集（保存后由 recompute_service_users_from_instances 回写）。
+        这里只校验 user_ids/agent_ids 引用的对象存在且已启用。
+        """
+        config_type = self._storage(ctx)["configType"]
+        if config_type not in ("cdp_client", "mail_account"):
             return
-        try:
-            user_id = int(prepared["user_id"])
-        except (TypeError, ValueError) as exc:
-            raise ConfigurationError("所属 MCP 用户无效") from exc
-        user = await mcp_plugin_store.get_mcp_user(user_id)
-        authorized = set(await mcp_plugin_store.list_service_users(ctx.service_id))
-        if not user or not user.get("enabled") or user_id not in authorized:
-            raise ConfigurationError("所属 MCP 用户不存在、未启用或未获该服务授权")
-        prepared["user_id"] = user_id
+        if "user_ids" in prepared:
+            user_ids = _normalize_id_list(prepared["user_ids"])
+            for user_id in user_ids:
+                user = await mcp_plugin_store.get_mcp_user(user_id)
+                if not user or not user.get("enabled"):
+                    raise ConfigurationError(f"可操作用户不存在或未启用: {user_id}")
+            prepared["user_ids"] = user_ids
+        if config_type == "cdp_client" and "agent_ids" in prepared:
+            agent_ids = _normalize_id_list(prepared["agent_ids"])
+            if agent_ids:
+                found = set(await mcp_plugin_store.list_agent_ids(agent_ids))
+                missing = [aid for aid in agent_ids if aid not in found]
+                if missing:
+                    raise ConfigurationError(f"可操作 agent 不存在或未启用: {missing}")
+            prepared["agent_ids"] = agent_ids
 
     async def list(self, ctx: ResourceContext, query: dict) -> list[dict]:
         storage = self._storage(ctx)
@@ -227,7 +276,7 @@ class SharedConfigAdapter:
     async def create(self, ctx: ResourceContext, value: dict) -> dict:
         storage, handler = self._storage(ctx), self._handler(ctx)
         prepared = handler.prepare({key: val for key, val in value.items() if key not in {"parent_id", "expected_revision"}})
-        await self._validate_cdp_owner(ctx, prepared)
+        await self._validate_users_agents(ctx, prepared)
         parent_type = storage.get("parentConfigType")
         if parent_type:
             try:
@@ -258,7 +307,7 @@ class SharedConfigAdapter:
         storage, handler = self._storage(ctx), self._handler(ctx)
         expected_revision = patch.get("expected_revision")
         prepared = handler.prepare({key: val for key, val in patch.items() if key not in {"parent_id", "expected_revision"}}, partial=True)
-        await self._validate_cdp_owner(ctx, prepared)
+        await self._validate_users_agents(ctx, prepared)
         try:
             if ctx.definition.get("cardinality") == "singleton":
                 row = await mcp_plugin_store.upsert_runtime_singleton(

@@ -892,6 +892,7 @@ const ACCOUNT_HANDLED_KEYS = new Set([
   'password',
   'api_key',
   'key',
+  'token',
   'account_id',
   'name',
   'model_name',
@@ -1086,7 +1087,10 @@ function AccountsTab({
   const docGuide = PROVIDER_DOC_GUIDE[channelType]
   const docUrl = builtinDocUrl
   const schemaPasswordField = normalizeSchemaFields(accountSchema).find((field) => field.key === 'password' || field.key === 'api_key')
-  const passwordLabel = safeString(schemaPasswordField?.label) || (isCloudflare ? 'API Key' : (isEdgeOne ? '密码 / API Key（可空）' : 'API Key / 密码'))
+  const passwordLabel = safeString(schemaPasswordField?.label)
+    || (isCloudflare ? 'API Key'
+      : isEdgeOne ? '密码 / API Key（可空）'
+      : 'API Key / 密码')
 
   const loadAccounts = useCallback(async () => {
     if (!provider) return
@@ -1185,8 +1189,8 @@ function AccountsTab({
     setForm({
       ...schemaValues,
       username: account.username,
-      password: safeString(raw.password),
-      api_key: safeString(raw.api_key || raw.key),
+      password: safeString(raw.password || raw.api_key || raw.key || raw.token),
+      api_key: safeString(raw.api_key || raw.key || raw.token),
       key: safeString(raw.key),
       proxy: (raw.proxy_id ?? raw.proxy) === null ? null : safeString(raw.proxy_id ?? raw.proxy),
       switch: account.switch,
@@ -1226,10 +1230,9 @@ function AccountsTab({
         switch: form.switch !== false,
         price_remark: safeString(form.price_remark).trim(),
       }
-      // 密码 / API Key（空值不发，避免覆盖既有值）
       const pwd = form.password?.trim() ?? ''
-      if (pwd) payload.password = pwd
       const apiKey = form.api_key?.trim() ?? ''
+      if (pwd) payload.password = pwd
       if (apiKey) payload.api_key = apiKey
       const key = form.key?.trim() ?? ''
       if (key) payload.key = key
@@ -2431,7 +2434,9 @@ export function UnifiedProviderModal({
   const isCustom = isCreate ? true : (provider?.custom_channel ?? false)
   const createBuiltinType = initialBuiltinType || ''
   const providerCategory = isCreate ? getProviderCategory(createBuiltinType) : (detail ? getProviderCategory(detail.builtin_type || '') : 0)
-  const protocolEditorEnabled = providerCategory === 0 || isProtocolEditableBuiltin(isCreate ? createBuiltinType : detail?.builtin_type)
+  const protocolBuiltinType = isCreate ? createBuiltinType : (detail?.builtin_type || '')
+  const isJiekouProvider = protocolBuiltinType === 'jiekou'
+  const protocolEditorEnabled = providerCategory === 0 || isProtocolEditableBuiltin(protocolBuiltinType)
 
   const [limitPolicyLoading, setLimitPolicyLoading] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
@@ -3186,7 +3191,11 @@ export function UnifiedProviderModal({
                         )}
                       </div>
                       <div style={grid2Style}>
-                        <div><label style={labelStyle}>模型列表路径</label><input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/models" /></div>
+                        <div>
+                          <label style={labelStyle}>模型列表路径（固定）</label>
+                          <input value={isJiekouProvider ? JIEKOU_FIXED_MODELS_URL : safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/models" disabled={isJiekouProvider} />
+                          {isJiekouProvider && <div style={{ color: 'var(--text2)', fontSize: '12px', marginTop: '4px' }}>Jiekou 模型列表由系统固定获取，前端配置不生效。</div>}
+                        </div>
                         <div><label style={labelStyle}>图片生成路径</label><input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/images/generations" /></div>
                         <div><label style={labelStyle}>视频生成路径</label><input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/videos/generations" /></div>
                         <div><label style={labelStyle}>语音合成路径</label><input value={safeString(detail.speech_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, speech_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/audio/speech" /></div>
@@ -3599,6 +3608,8 @@ const PROTOCOL_OPTIONS = [
 // 各协议的默认路径。来源：providers/custom.py 与各内置 provider 的 setdefault 默认值。
 // 注意：gemini 的聊天地址是按 {model}:generateContent 动态拼接的（见 gemini_proto.py），
 // 没有固定 chat_path，故留空；其余协议四个路径均预填，避免空值依赖后端补。
+const JIEKOU_FIXED_MODELS_URL = 'https://api-server.highwayapi.ai/v1/free-trial/models'
+
 const PROTOCOL_DEFAULT_PATHS: Record<string, { chat_path: string; models_path: string; image_path: string; video_path: string }> = {
   openai: { chat_path: '/v1/chat/completions', models_path: '/v1/models', image_path: '/v1/images/generations', video_path: '/v1/videos/generations' },
   anthropic: { chat_path: '/v1/messages', models_path: '/v1/models', image_path: '/v1/images/generations', video_path: '/v1/videos/generations' },
@@ -3996,6 +4007,7 @@ function CreateCustomProviderModal({
 }) {
   const category: number = getProviderCategory(initialBuiltinType)
   const protocolEditorEnabled = category === 0 || isProtocolEditableBuiltin(initialBuiltinType)
+  const isJiekouProvider = initialBuiltinType === 'jiekou'
   const builtinLabel = BUILTIN_TYPE_OPTIONS.find((o) => o.value === initialBuiltinType)?.label || initialBuiltinType
 
   type CreateAccount = { username: string; api_key: string; account_id: string; proxy: string; priority: number; weight: number }
@@ -4320,7 +4332,11 @@ function CreateCustomProviderModal({
                   {showAdvanced && (
                     <div style={grid2Style}>
                       <div><label style={labelStyle}>聊天路径</label><input value={form.chat_path} onChange={(e) => updateForm({ chat_path: e.target.value })} placeholder="/v1/chat/completions" style={inputStyle} /></div>
-                      <div><label style={labelStyle}>模型列表路径</label><input value={form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} /></div>
+                      <div>
+                        <label style={labelStyle}>模型列表路径（固定）</label>
+                        <input value={isJiekouProvider ? JIEKOU_FIXED_MODELS_URL : form.models_path} onChange={(e) => updateForm({ models_path: e.target.value })} placeholder="/v1/models" style={inputStyle} disabled={isJiekouProvider} />
+                        {isJiekouProvider && <div style={{ color: 'var(--text2)', fontSize: '12px', marginTop: '4px' }}>Jiekou 模型列表由系统固定获取，前端配置不生效。</div>}
+                      </div>
                       <div><label style={labelStyle}>图片生成路径</label><input value={form.image_path} onChange={(e) => updateForm({ image_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
                       <div><label style={labelStyle}>视频生成路径</label><input value={form.video_path} onChange={(e) => updateForm({ video_path: e.target.value })} placeholder="留空使用默认" style={inputStyle} /></div>
                       <div><label style={labelStyle}>语音合成路径</label><input value={safeString(form.speech_path)} onChange={(e) => updateForm({ speech_path: e.target.value })} placeholder="/v1/audio/speech" style={inputStyle} /></div>

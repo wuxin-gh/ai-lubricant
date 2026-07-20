@@ -57,15 +57,27 @@
               "type": "string",
               "title": "服务名称"
             },
-            "username": {
+            "user_ids": {
+              "type": "array",
+              "title": "可操作用户",
+              "items": { "type": "integer" },
+              "x-reference": "mcp_users"
+            },
+            "mailbox_type": {
               "type": "string",
-              "title": "上游登录邮箱",
-              "format": "email"
+              "title": "邮箱服务类型",
+              "enum": ["TempMail"],
+              "default": "TempMail"
             },
             "base_url": {
               "type": "string",
-              "title": "上游服务地址",
+              "title": "服务器地址",
               "format": "uri"
+            },
+            "username": {
+              "type": "string",
+              "title": "用户名",
+              "format": "email"
             },
             "password": {
               "type": "string",
@@ -75,7 +87,7 @@
             },
             "secret_key": {
               "type": "string",
-              "title": "JWT 签名密钥",
+              "title": "jwt",
               "writeOnly": true,
               "x-secret": true
             },
@@ -87,11 +99,13 @@
           },
           "required": [
             "display_name",
+            "user_ids",
             "username",
             "base_url"
           ]
         },
         "ui": {
+          "renderer": "mail_accounts",
           "idField": "id",
           "displayField": "display_name",
           "columns": [
@@ -102,11 +116,13 @@
           ],
           "order": [
             "display_name",
-            "username",
+            "user_ids",
+            "enabled",
+            "mailbox_type",
             "base_url",
+            "username",
             "password",
-            "secret_key",
-            "enabled"
+            "secret_key"
           ]
         },
         "storage": {
@@ -264,8 +280,7 @@
     "configuration": {
       "kind": "resource",
       "resources": [
-        "upstream_accounts",
-        "address_mappings"
+        "upstream_accounts"
       ],
       "read_only": false
     },

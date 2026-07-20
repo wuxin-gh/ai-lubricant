@@ -37,3 +37,41 @@ async def init_shared_services(lightweight: bool = False) -> None:
         if postgres_ready:
             await PostgresClient.close()
         raise
+
+    # 内部服务密钥：mcp_runtime 代理网页对话面板调 agent_server 的 /agent/client/* 时用。
+    # 三个进程（主服务 / agent_server / mcp_runtime）共享同一 DB config store，
+    # 这里统一自动置备，避免要求手动设置环境变量导致 token 未配置而对话报错。
+    try:
+        await _ensure_agent_internal_token(config)
+    except Exception:
+        logger.exception("[shared_init] ensure AGENT_INTERNAL_TOKEN failed; webpage chat proxy may be unavailable")
+
+    # Optional MonkeyCode compatibility layer (disabled by default). Failure
+    # here must never block the main service; it is best-effort only.
+    try:
+        import monkeycode_compat
+
+        await monkeycode_compat.init()
+    except Exception:
+        logger.exception("[shared_init] monkeycode-compat init failed; main service continues")
+
+
+async def _ensure_agent_internal_token(config) -> None:
+    """确保 AGENT_INTERNAL_TOKEN 在本进程 env 中就绪，并与共享配置一致。
+
+    优先级：已有环境变量 > 共享配置已存值 > 新生成。生成/采用后写回共享配置，
+    使主服务、agent_server、mcp_runtime 三个进程收敛到同一个 token。
+    """
+    import os
+    import secrets
+
+    env_token = (os.environ.get("AGENT_INTERNAL_TOKEN") or "").strip()
+    main_config = await config.CONFIG_STORE.read_main_async()
+    stored = str((main_config.get("agent_internal") or {}).get("token") or "").strip()
+
+    token = env_token or stored or ("agi_" + secrets.token_urlsafe(32))
+    if token != stored:
+        updated = dict(main_config)
+        updated["agent_internal"] = {**(main_config.get("agent_internal") or {}), "token": token}
+        await config.CONFIG_STORE.write_main_async(updated)
+    os.environ["AGENT_INTERNAL_TOKEN"] = token

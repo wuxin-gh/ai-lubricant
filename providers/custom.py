@@ -1256,6 +1256,9 @@ class CustomProvider(BaseProvider):
         response = payload.get("response")
         if isinstance(response, dict) and isinstance(response.get("usage"), dict):
             return response["usage"]
+        for choice in payload.get("choices") or []:
+            if isinstance(choice, dict) and isinstance(choice.get("usage"), dict):
+                return choice["usage"]
         return None
 
     async def _responses_passthrough_stream(self, model_id: str, body: dict, **kwargs):

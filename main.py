@@ -156,6 +156,13 @@ async def lifespan(_app: FastAPI):
 
     await init_shared_services()
     request_log_writer.start()
+    try:
+        from request_payload_writer import payload_writer
+        from monkeycode_compat.config import settings as compat_settings
+        if compat_settings.clickhouse_enabled and compat_settings.clickhouse_capture_enabled:
+            payload_writer.start()
+    except Exception:
+        logger.exception("[request-payload-writer] startup failed; main service continues")
 
     # 先订阅、再全量加载：注册 pubsub handler + 启动订阅/对账，避免加载空窗期漏消息。
     import runtime_sync
@@ -299,6 +306,11 @@ async def lifespan(_app: FastAPI):
     await _shutdown_step("relay_task_scheduler", RelayTaskScheduler.stop())
     await _shutdown_step("model_client_pool", ModelClientPool.stop())
     await _shutdown_step("request_log_writer", request_log_writer.stop(), timeout=10.0)
+    try:
+        from request_payload_writer import payload_writer
+        await _shutdown_step("request_payload_writer", payload_writer.stop(), timeout=10.0)
+    except Exception:
+        logger.exception("[request-payload-writer] shutdown failed")
     await _shutdown_step("postgres", PostgresClient.close())
     logger.info("服务关闭")
 
@@ -1916,6 +1928,9 @@ def _extract_usage_payload(data: dict) -> dict | None:
     message = data.get("message")
     if isinstance(message, dict) and isinstance(message.get("usage"), dict):
         return message["usage"]
+    for choice in data.get("choices") or []:
+        if isinstance(choice, dict) and isinstance(choice.get("usage"), dict):
+            return choice["usage"]
     return None
 
 
@@ -1964,8 +1979,9 @@ def _append_stream_log_body(log_body: dict, chunk) -> None:
 
 def _append_stream_summary(summary: dict, chunk) -> None:
     for data in _stream_payloads(chunk):
-        if data.get("usage"):
-            summary["usage"] = _merge_usage_dict(summary.get("usage"), data["usage"])
+        usage_payload = _extract_usage_payload(data)
+        if usage_payload:
+            summary["usage"] = _merge_usage_dict(summary.get("usage"), usage_payload)
         for choice in data.get("choices", []) or []:
             delta = choice.get("delta") or {}
             if choice.get("finish_reason"):
@@ -4302,6 +4318,15 @@ from mcp.api import router as mcp_router
 
 app.include_router(mcp_router)
 
+# Optional MonkeyCode platform routes (/api/v1/users). Disabled by default;
+# mounted only when MONKEYCODE_COMPAT_ENABLED is set. Import is lazy and
+# failure-tolerant — it never blocks the main app or the /v1 pipeline.
+try:
+    import monkeycode_compat
+    monkeycode_compat.mount_routes(app)
+except Exception:
+    logger.exception("[monkeycode-compat] mount skipped")
+
 
 # ── Admin 前端 SPA 静态资源与路由回退 ──────────────────────────────────
 # 生产环境：将 web/admin-frontend/dist 作为 SPA 资产目录暴露，并对未匹配的
@@ -4310,7 +4335,7 @@ _ADMIN_DIST_DIR = BASE_DIR / "web" / "admin-frontend" / "dist"
 _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
-_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
+_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
 
 if _ADMIN_DIST_DIR.exists():
     app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")
