@@ -30,6 +30,13 @@ class MonkeyCodeCompatSettings:
     clickhouse_password: str
     clickhouse_ttl_days: int
     clickhouse_max_payload_bytes: int
+    # agent-compose (external VM/task orchestration). Client adapter only;
+    # disabled by default. When disabled, task orchestration calls are no-ops
+    # and the task surface degrades to storage/read only.
+    agent_compose_enabled: bool
+    agent_compose_base_url: str
+    agent_compose_token: str
+    agent_compose_timeout: int
 
 
 def load_settings() -> MonkeyCodeCompatSettings:
@@ -52,6 +59,10 @@ def load_settings() -> MonkeyCodeCompatSettings:
         clickhouse_password=os.getenv("CLICKHOUSE_PASSWORD", "").strip(),
         clickhouse_ttl_days=int(os.getenv("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", "30")),
         clickhouse_max_payload_bytes=int(os.getenv("CLICKHOUSE_MAX_PAYLOAD_BYTES", "262144")),
+        agent_compose_enabled=_env_bool("AGENT_COMPOSE_ENABLED"),
+        agent_compose_base_url=os.getenv("AGENT_COMPOSE_BASE_URL", "").strip(),
+        agent_compose_token=os.getenv("AGENT_COMPOSE_TOKEN", "").strip(),
+        agent_compose_timeout=int(os.getenv("AGENT_COMPOSE_TIMEOUT", "30")),
     )
 
 

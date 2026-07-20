@@ -12,7 +12,13 @@ from .config import settings
 
 # Compatibility models live in their own namespace to avoid clashing with the
 # main service tables. Only additive ``mc_*`` tables are generated here.
-MODEL_MODULES = ["monkeycode_compat.models"]
+MODEL_MODULES = [
+    "monkeycode_compat.models",
+    "monkeycode_compat.models_task",
+    "monkeycode_compat.models_project",
+    "monkeycode_compat.models_git",
+    "monkeycode_compat.models_host",
+]
 APP_LABEL = "monkeycode_compat"
 
 _TORTOISE_CONFIG = {

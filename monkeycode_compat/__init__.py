@@ -65,8 +65,16 @@ def mount_routes(app) -> bool:
         return False
     try:
         from .routes import router as user_router
+        from .routes_task import router as task_router
+        from .routes_project import router as project_router
+        from .routes_git import router as git_router
+        from .routes_host import router as host_router
 
         app.include_router(user_router)
+        app.include_router(task_router)
+        app.include_router(project_router)
+        app.include_router(git_router)
+        app.include_router(host_router)
         logger.info("[monkeycode-compat] platform routes mounted")
         return True
     except Exception:

@@ -1,0 +1,90 @@
+"""Tortoise models for the project domain (``mc_*`` tables only).
+
+Mirror the MonkeyCode ent schema for projects, issues, collaborators and issue
+comments. Storage only; multi-user isolation is enforced by ``user_id`` in the
+service layer.
+
+Enums (from MonkeyCode consts):
+* GitPlatform:             github | gitlab | gitea | gitee | codeup | cnb | atomgit
+* ProjectIssueStatus:      open | closed | completed
+* ProjectIssuePriority:    1 | 2 | 3   (default 2)
+* ProjectCollaboratorRole: read_only | read_write
+"""
+from __future__ import annotations
+
+from tortoise import fields
+from tortoise.models import Model
+
+
+class Project(Model):
+    """A code-repository project owned by a platform user."""
+
+    id = fields.UUIDField(pk=True)
+    user_id = fields.UUIDField()
+    name = fields.CharField(max_length=255)
+    description = fields.TextField(null=True)
+    platform = fields.CharField(max_length=32, null=True)  # GitPlatform
+    repo_url = fields.CharField(max_length=512, null=True)
+    branch = fields.CharField(max_length=255, null=True)
+    git_identity_id = fields.UUIDField(null=True)
+    image_id = fields.UUIDField(null=True)
+    env_variables = fields.JSONField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_projects"
+        indexes = (("user_id",),)
+
+
+class ProjectIssue(Model):
+    """An issue inside a project (requirement/design/task tracking)."""
+
+    id = fields.UUIDField(pk=True)
+    user_id = fields.UUIDField()
+    project_id = fields.UUIDField()
+    status = fields.CharField(max_length=32, default="open")  # ProjectIssueStatus
+    title = fields.TextField()
+    requirement_document = fields.TextField(null=True)
+    design_document = fields.TextField(null=True)
+    summary = fields.TextField(null=True)
+    assignee_id = fields.UUIDField(null=True)
+    priority = fields.IntField(default=2)  # ProjectIssuePriority
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_project_issues"
+        indexes = (("project_id",), ("user_id",), ("assignee_id",))
+
+
+class ProjectCollaborator(Model):
+    """A collaborator binding between a user and a project."""
+
+    id = fields.UUIDField(pk=True)
+    project_id = fields.UUIDField()
+    user_id = fields.UUIDField()
+    role = fields.CharField(max_length=32, default="read_only")  # ProjectCollaboratorRole
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_project_collaborators"
+        unique_together = (("project_id", "user_id"),)
+        indexes = (("project_id",), ("user_id",))
+
+
+class ProjectIssueComment(Model):
+    """A comment (with optional threading) on a project issue."""
+
+    id = fields.UUIDField(pk=True)
+    user_id = fields.UUIDField()
+    issue_id = fields.UUIDField()
+    parent_id = fields.UUIDField(null=True)
+    comment = fields.TextField()
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_project_issue_comments"
+        indexes = (("issue_id",), ("user_id",))
