@@ -158,11 +158,20 @@ async def lifespan(_app: FastAPI):
     request_log_writer.start()
     try:
         from request_payload_writer import payload_writer
-        from monkeycode_compat.config import settings as compat_settings
-        if compat_settings.clickhouse_enabled and compat_settings.clickhouse_capture_enabled:
+        from clickhouse_config import get_settings
+        ch = get_settings()
+        if ch.enabled and ch.capture_enabled:
             payload_writer.start()
     except Exception:
         logger.exception("[request-payload-writer] startup failed; main service continues")
+
+    # MonkeyCode 兼容层初始化（建 mc_* 表 + 可选系统用户）。默认关闭；
+    # compat_enabled=false 时 init() 直接跳过，失败只 log 不影响主服务。
+    try:
+        import monkeycode_compat
+        await monkeycode_compat.init()
+    except Exception:
+        logger.exception("[monkeycode-compat] init failed; main service continues")
 
     # 先订阅、再全量加载：注册 pubsub handler + 启动订阅/对账，避免加载空窗期漏消息。
     import runtime_sync
@@ -311,6 +320,11 @@ async def lifespan(_app: FastAPI):
         await _shutdown_step("request_payload_writer", payload_writer.stop(), timeout=10.0)
     except Exception:
         logger.exception("[request-payload-writer] shutdown failed")
+    try:
+        import monkeycode_compat
+        await _shutdown_step("monkeycode_compat", monkeycode_compat.close())
+    except Exception:
+        logger.exception("[monkeycode-compat] shutdown failed")
     await _shutdown_step("postgres", PostgresClient.close())
     logger.info("服务关闭")
 
@@ -320,6 +334,19 @@ app = FastAPI(
     description="OpenAI Compatible API",
     lifespan=lifespan
 )
+
+@app.middleware("http")
+async def _capture_user_session_cookie(request, call_next):
+    """把当前请求的 C 端 session cookie 存入 contextvar，供 admin._require_admin
+    做「C 端 session + role==admin」主鉴权（141 处调用点无需改签名）。"""
+    try:
+        from admin import set_current_user_cookie
+        from monkeycode_compat.session import USER_SESSION_COOKIE
+        set_current_user_cookie(request.cookies.get(USER_SESSION_COOKIE))
+    except Exception:
+        pass
+    return await call_next(request)
+
 
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(admin_router)
@@ -457,6 +484,17 @@ def _anthropic_error_type_for_status(status_code: int) -> str:
 @app.exception_handler(HTTPException)
 async def openai_http_exception_handler(request: Request, exc: HTTPException):
     detail = exc.detail
+    # 上游错误语义归一：把客户端需要靠 type/code 识别才能自愈的错误（如上下文超限 →
+    # Claude Code 自动压缩上下文重发）改写成标准 type/code/status，message 保持不变；
+    # 识别不出（返回 None）则交回下方逐字透传逻辑，其余错误一个字不改。
+    canonical = retry_policy.canonicalize_upstream_error(exc.status_code, detail)
+    if canonical is not None:
+        message = _error_message_from_detail(detail)
+        if request.url.path in ("/v1/messages", "/messages"):
+            body = {"type": "error", "error": {"type": canonical.anthropic_type, "message": message}}
+        else:
+            body = _openai_error(message, canonical.openai_type, canonical.openai_code)
+        return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
         normalized_detail = dict(detail)
         normalized_error = dict(normalized_detail["error"])
@@ -1670,8 +1708,22 @@ class StreamStartedChannelError(Exception):
 def _stream_error_from_exception(error: Exception, last_route_info: dict | None = None) -> StreamStartedChannelError:
     message = _error_message_from_detail(error.detail) if isinstance(error, HTTPException) else str(error)
     upstream_status = error.status_code if isinstance(error, HTTPException) else None
+    # 流中段失败同样要归一：上游上下文超限等错误若发生在已开始输出之后，客户端仍需靠
+    # code/type 识别自愈逻辑（如自动压缩），不能一律落成 rate_limit_*。
+    code = "rate_limit_exceeded"
+    error_type = "rate_limit_error"
+    status_code = 429
+    if isinstance(error, HTTPException):
+        canonical = retry_policy.canonicalize_upstream_error(upstream_status, error.detail)
+        if canonical is not None:
+            code = canonical.openai_code
+            error_type = canonical.openai_type
+            status_code = canonical.status_code
     return StreamStartedChannelError(
         message or "upstream stream failed after response started",
+        status_code=status_code,
+        code=code,
+        error_type=error_type,
         last_route_info=last_route_info or getattr(error, "_last_route_info", {}) or {},
         upstream_status=upstream_status,
     )

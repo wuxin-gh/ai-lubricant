@@ -57,6 +57,18 @@ ACCOUNT_AUTH_STATE_TTL = 900
 _admin_sessions_mem: dict[str, dict] = {}
 _account_auth_states_mem: dict[str, dict] = {}
 
+# 当前请求的 C 端 session cookie（由 main.py 的 middleware 填充）。
+# _require_admin 从这里读 cookie 做「C 端 session + role==admin」主鉴权，
+# 无需改动 141 处调用点的签名（它们仍只传 Authorization header 作应急兜底）。
+from contextvars import ContextVar
+
+_current_user_cookie: ContextVar[str | None] = ContextVar("_current_user_cookie", default=None)
+
+
+def set_current_user_cookie(cookie: str | None) -> None:
+    """供 main.py middleware 调用：把当前请求的 C 端 session cookie 存入 contextvar。"""
+    _current_user_cookie.set(cookie or None)
+
 
 def _get_redis():
     return JdbcClient.redis
@@ -635,6 +647,34 @@ async def _log_operation(token: str, action: str, target_type: str = None, targe
         pass
 
 
+# 删除渠道/账号前把被删数据落成独立备份文件，防误删无法恢复。
+# 与 config.json 同级的 deleted_backups/ 目录（已随 config.json 一并 gitignore）。
+_DELETE_BACKUP_DIR = CONFIG_FILE.parent / "deleted_backups"
+
+
+def _write_delete_backup(kind: str, name: str, payload: dict) -> None:
+    """把一次删除的完整快照写入 deleted_backups/{kind}-{name}-{ts}.json。
+
+    kind: "provider" | "account"。写文件是同步 IO，但内容是内存快照、体积很小，
+    不打上游、不查库；任何异常都吞掉，绝不阻断删除主流程。
+    """
+    try:
+        _DELETE_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{kind}-{name}")
+        path = _DELETE_BACKUP_DIR / f"{safe}-{ts}.json"
+        record = {
+            "kind": kind,
+            "name": name,
+            "deleted_at": datetime.now().isoformat(timespec="seconds"),
+            "data": payload,
+        }
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.info(f"[admin] delete backup written kind={kind} name={name} path={path}")
+    except Exception as exc:
+        logger.warning(f"[admin] delete backup failed kind={kind} name={name}: {exc}")
+
+
 async def _write_json_async(path: Path, data: dict):
     if path == CONFIG_FILE and hasattr(CONFIG_STORE, "write_main_async"):
         await CONFIG_STORE.write_main_async(data)
@@ -1207,7 +1247,11 @@ def _remove_account_from_routing_config(cfg: dict, provider_name: str, username:
 
 async def _remove_provider_runtime(name: str):
     ModelClientPool._provider_pools.pop(name, None)
-    await ModelClientPool.refresh_models()
+    # 删除渠道只需从 DB 重建剩余渠道路由 + /v1/models 响应缓存（纯 DB + 内存），
+    # 不能带 sync_upstream=True——那会遍历所有剩余渠道逐个打上游拉模型列表，
+    # 任一上游慢/挂起就会把整个 DELETE 请求串行拖住（表现为"删除渠道卡住"）。
+    # 上游模型同步交由后台 refresh_models_loop 负责。
+    await ModelClientPool.refresh_models(sync_upstream=False)
 
 
 async def _cleanup_account_routes(provider_name: str, username: str) -> bool:
@@ -1238,8 +1282,45 @@ def _save_admin_config(admin_cfg: dict):
     _write_json(CONFIG_FILE, cfg)
 
 
+async def _resolve_admin_from_user_session() -> Optional[str]:
+    """主鉴权：C 端 session cookie + role==admin。
+
+    从 contextvar 取当前请求的 C 端 session cookie（由 main.py middleware 填充），
+    经 monkeycode_compat 解析用户；role=="admin" 且 active 则通过，返回 user_id。
+    compat 未启用 / cookie 缺失 / 非 admin / 任何异常都返回 None（交由应急兜底）。
+    """
+    cookie = _current_user_cookie.get()
+    if not cookie:
+        return None
+    try:
+        from monkeycode_compat.config import settings as _compat_settings
+        if not _compat_settings.enabled:
+            return None
+        from monkeycode_compat.auth_service import auth_service
+        authed = await auth_service.resolve_session(cookie)
+    except Exception:
+        return None
+    if authed is None:
+        return None
+    if getattr(authed, "role", None) != "admin":
+        return None
+    return str(authed.id)
+
+
 async def _require_admin(authorization: Optional[str] = Header(None)):
-    """admin 接口鉴权依赖（异步，支持 Redis）"""
+    """admin 接口鉴权（异步，支持 Redis）。
+
+    主路径：C 端 session cookie + role==admin（无需前端显式传 token，cookie 同源自动带）。
+    应急兜底：旧的 Bearer admin token（/admin/login 单密码换取），用于 compat 关闭
+    或 session 服务异常时仍能进管理端，避免把自己锁在外面。
+    返回一个字符串身份标识（user_id 或 admin token），兼容审计用法。
+    """
+    # 主路径：C 端 admin 用户会话
+    user_id = await _resolve_admin_from_user_session()
+    if user_id:
+        return user_id
+
+    # 应急兜底：Bearer admin token
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="需要登录")
     token = authorization[7:]
@@ -1703,6 +1784,7 @@ async def change_admin_password(data: dict, authorization: Optional[str] = Heade
     admin_cfg["password_hash"] = new_h
     admin_cfg["password_salt"] = new_s
     _save_admin_config(admin_cfg)
+    await _log_operation(authorization, "change_admin_password", "admin", "admin", None, {"changed": True})
     return {"ok": True}
 
 
@@ -1723,8 +1805,10 @@ async def update_admin_session(duration_hours: int = 24, authorization: Optional
     if duration_hours < 1 or duration_hours > 720:
         raise HTTPException(status_code=400, detail="时长范围: 1-720 小时")
     admin_cfg = _get_admin_config()
+    old_duration = admin_cfg.get("session_duration_hours", 24)
     admin_cfg["session_duration_hours"] = duration_hours
     _save_admin_config(admin_cfg)
+    await _log_operation(authorization, "update_admin_session", "admin", "admin", {"session_duration_hours": old_duration}, {"session_duration_hours": duration_hours})
     return {"ok": True}
 
 
@@ -1842,6 +1926,7 @@ async def update_main_config(data: dict, token: str = Header(None, alias="Author
         current = await _read_json_async(CONFIG_FILE)
         merged = _merge_main_config_patch(current, data)
         await _write_json_async(CONFIG_FILE, merged)
+        await _log_operation(token, "update_main_config", "main_config", "main", _scrub_relay_secret(current), _scrub_relay_secret(data))
         return _strip_bootstrap_config(merged)
     except HTTPException:
         raise
@@ -1893,8 +1978,10 @@ async def update_tokenizer_rules(data: dict, token: str = Header(None, alias="Au
     await _require_admin(token)
     rules = _clean_tokenizer_rules((data or {}).get("rules"))
     cfg = _read_json(CONFIG_FILE)
+    old_rules = (cfg.get("tokenizer") or {}).get("rules") or []
     cfg.setdefault("tokenizer", {})["rules"] = rules
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_tokenizer_rules", "main_config", "tokenizer", {"rules": old_rules}, {"rules": rules})
     return {"ok": True, "rules": rules}
 
 
@@ -1930,6 +2017,7 @@ async def update_thinking_global_config(data: dict, token: str = Header(None, al
         if not isinstance(sc, dict):
             raise HTTPException(status_code=400, detail="simulated_client_defaults 必须是对象")
         config.Config.set_simulated_client_defaults(sc)
+    await _log_operation(token, "update_thinking_global", "main_config", "thinking_global", None, data)
     return {"ok": True}
 
 
@@ -1953,6 +2041,7 @@ async def update_server_config(host: str = "0.0.0.0", port: int = 8001, token: s
     cfg.setdefault("server", {})["host"] = host
     cfg["server"]["port"] = port
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_server_config", "main_config", "server", None, {"host": host, "port": port})
     return {"ok": True}
 
 
@@ -1962,6 +2051,7 @@ async def update_logging_config(level: str = "DEBUG", token: str = Header(None, 
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("logging", {})["level"] = level.upper()
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_logging_config", "main_config", "logging", None, {"level": level.upper()})
     return {"ok": True}
 
 
@@ -1971,6 +2061,7 @@ async def update_model_refresh(interval_minutes: int = 30, token: str = Header(N
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("model_refresh", {})["interval_minutes"] = interval_minutes
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_model_refresh", "main_config", "model_refresh", None, {"interval_minutes": interval_minutes})
     return {"ok": True}
 
 
@@ -1981,6 +2072,7 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
     cfg.setdefault("message_delete", {})["enabled"] = enabled
     cfg["message_delete"]["interval_minutes"] = interval_minutes
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_message_delete", "main_config", "message_delete", None, {"enabled": enabled, "interval_minutes": interval_minutes})
     return {"ok": True}
 
 
@@ -1998,6 +2090,7 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
     _main._MAX_LOG_ENTRIES = max_entries
     while len(_recent_logs) > max_entries:
         _recent_logs.popleft()
+    await _log_operation(token, "update_log_retention", "main_config", "log_retention", None, {"max_entries": max_entries})
     return {"ok": True, "max_entries": max_entries}
 
 
@@ -2015,6 +2108,7 @@ async def update_data_retention_config(
     # 响应体保留已下线，移除旧键避免残留策略生效
     retention.pop("keep_response_hours", None)
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_data_retention", "main_config", "data_retention", None, {"log_days": log_days})
     return {
         "ok": True,
         "log_days": log_days,
@@ -2076,6 +2170,7 @@ async def _trigger_archive_logs(token: str) -> dict:
     _archive_task_running = True
     # 后台执行，不阻塞响应；完成情况见控制台日志与通知中心
     asyncio.create_task(_run_archive_logs(keep_entries))
+    await _log_operation(token, "archive_logs", "main_config", "archive_logs", None, {"keep_entries": keep_entries, "started": True})
     return {
         "ok": True,
         "keep_entries": keep_entries,
@@ -2158,6 +2253,7 @@ async def update_retry_config(data: dict | None = None, max_retries: int = 3, to
     if isinstance(data, dict) and "non_retryable_parameter_errors" in data:
         retry["non_retryable_parameter_errors"] = _clean_non_retryable_rules(data.get("non_retryable_parameter_errors"))
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_retry_config", "main_config", "retry", None, {"max_retries": max_retries, "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")})
     return {"ok": True, "max_retries": max_retries, "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")}
 
 
@@ -2167,6 +2263,7 @@ async def update_stream_config(data: dict, token: str = Header(None, alias="Auth
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("stream", {})["incomplete_error_enabled"] = data.get("incomplete_error_enabled") is not False
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_stream_config", "main_config", "stream", None, {"incomplete_error_enabled": cfg["stream"]["incomplete_error_enabled"]})
     return {"ok": True, "incomplete_error_enabled": cfg["stream"]["incomplete_error_enabled"]}
 
 
@@ -2203,6 +2300,7 @@ async def update_rate_limit_config(data: dict, token: str = Header(None, alias="
     _write_json(CONFIG_FILE, cfg)
     from config import Config
     Config.reload()
+    await _log_operation(token, "update_rate_limit_config", "main_config", "rate_limit", None, {"status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown})
     return {"ok": True, "status_codes": codes, "cooldown_seconds": cooldown, "exception_cooldown_seconds": exception_cooldown}
 
 
@@ -2212,6 +2310,7 @@ async def update_system_config(debug: bool = False, token: str = Header(None, al
     cfg = _read_json(CONFIG_FILE)
     cfg.setdefault("system", {})["debug"] = debug
     _write_json(CONFIG_FILE, cfg)
+    await _log_operation(token, "update_system_config", "main_config", "system", None, {"debug": debug})
     return {"ok": True, "debug": debug}
 
 
@@ -2232,6 +2331,7 @@ async def toggle_api_keys(enabled: bool, token: str = Header(None, alias="Author
     cfg = await _read_json_async(CONFIG_FILE)
     cfg.setdefault("api_keys", {})["enabled"] = enabled
     await _write_json_async(CONFIG_FILE, cfg)
+    await _log_operation(token, "toggle_api_keys", "api_key", "enabled", None, {"enabled": enabled})
     return {"ok": True}
 
 
@@ -2241,27 +2341,32 @@ async def add_api_key(data: dict, token: str = Header(None, alias="Authorization
     row = await PostgresClient.add_api_key(data)
     await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
+    await _log_operation(token, "add_api_key", "api_key", str(row.get("id")), None, _scrub_relay_secret(row))
     return {"ok": True, "key": row}
 
 
 @router.put("/config/api-keys/{key_id}")
 async def update_api_key(key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
+    old_row = next((k for k in await PostgresClient.list_api_keys() if k.get("id") == key_id), None)
     row = await PostgresClient.update_api_key(key_id, data)
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
     await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
+    await _log_operation(token, "update_api_key", "api_key", str(key_id), _scrub_relay_secret(old_row) if old_row else None, _scrub_relay_secret(row))
     return {"ok": True, "key": row}
 
 
 @router.delete("/config/api-keys/{key_id}")
 async def delete_api_key(key_id: int, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
+    old_row = next((k for k in await PostgresClient.list_api_keys() if k.get("id") == key_id), None)
     ok = await PostgresClient.delete_api_key(key_id)
     if not ok:
         raise HTTPException(status_code=404, detail="key 不存在")
     await config.Config.refresh_api_keys_cache()
+    await _log_operation(token, "delete_api_key", "api_key", str(key_id), _scrub_relay_secret(old_row) if old_row else None, None)
     return {"ok": True}
 
 
@@ -2287,6 +2392,7 @@ async def disable_api_key(key_id: int, disabled: bool = True, token: str = Heade
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
     await config.Config.refresh_api_keys_cache()
+    await _log_operation(token, "disable_api_key", "api_key", str(key_id), None, {"disabled": disabled})
     return {"ok": True}
 
 
@@ -2675,6 +2781,9 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     account_cooldowns_map = await RedisLimitBackend.batch_get_account_cooldowns(
         name, list(client_by_username.keys())
     )
+    # 批量预取 RPD 已用值（Redis 固定窗口，账号级）。account_key 与 LimitSubject.account_key 一致。
+    rpd_account_keys = [f"account:{name}:{u}" for u in client_by_username.keys()]
+    rpd_used_map = await RedisLimitBackend.batch_get_account_rpd(rpd_account_keys)
 
     accounts = []
     seen_usernames: set[str] = set()
@@ -2713,6 +2822,9 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
                 "rpm_available": 0,
                 "tpm_used": 0,
                 "tpm_available": acc.get("tpm_limit", rate_limit.get("tpm_per_account", 0)),
+                "rpd_limit": acc.get("rpd_limit", rate_limit.get("rpd_per_account", 0)),
+                "rpd_used": 0,
+                "rpd_available": acc.get("rpd_limit", rate_limit.get("rpd_per_account", 0)),
                 "disabled": True,
                 "disable_reason": "账号开关已关闭" if acc.get("switch") is False else "账号未加载",
                 "priority": channel_priority,
@@ -2730,6 +2842,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         now = time.time()
         rpm_used = len([t for t in client._requests if now - t < 60])
         tpm_used = sum(n for t, n in client._token_usages if now - t < 60)
+        rpd_used = rpd_used_map.get(f"account:{name}:{client.username}", 0)
         # 冷却状态直接以 Redis TTL 为准，避免内存冷却原因自然过期后残留。
         cooldown_info = account_cooldowns_map.get(client.username)
         cooldown_remaining = int(cooldown_info["remaining"]) if cooldown_info else 0
@@ -2766,6 +2879,9 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "rpm_available": max(0, client.rpm_limit - rpm_used),
             "tpm_used": tpm_used,
             "tpm_available": max(0, client.tpm_limit - tpm_used) if client.tpm_limit > 0 else 0,
+            "rpd_limit": client.rpd_limit,
+            "rpd_used": rpd_used,
+            "rpd_available": max(0, client.rpd_limit - rpd_used) if client.rpd_limit > 0 else 0,
             "disabled": client.disabled,
             "disable_reason": client.disable_reason,
             "priority": client.priority,
@@ -2877,6 +2993,111 @@ def _provider_account_status_response(
     return {"ok": True, "provider": name, "accounts": accounts}
 
 
+# 可用性诊断标签：把 LimitDecision.reason 映射为中文说明（与 rate_limiter._format_skip_reasons 口径一致）。
+# 仅收录“账号静态状态”维度；请求级维度（excluded_account/selection_returned_none/
+# reservation_denied/concurrent_limit/redis_uncertain）刻意不在此视图出现——它们是重试排除或
+# 预占瞬时结果，不是账号此刻的可用性，展示会误导。
+_AVAILABILITY_REASON_LABELS = {
+    "available": "可用",
+    "provider_filtered": "模型组 provider 白/黑名单过滤",
+    "no_model_route": "该模型未在此渠道注册路由",
+    "account_disabled": "账号已禁用",
+    "account_frozen": "账号被持久冻结",
+    "channel_disabled": "渠道已禁用",
+    "provider_not_initialized": "账号尚未完成初始化",
+    "account_cooldown": "账号处于冷却期",
+    "account_model_cooldown": "账号的当前模型处于冷却期",
+    "provider_quota_cooldown": "上游配额处于冷却期",
+    "provider_daily_quota_exhausted": "上游每日配额耗尽",
+    "provider_quota_exhausted": "上游配额耗尽",
+    "provider_message_quota_exceeded": "消息级上游配额不足",
+}
+
+
+async def _provider_accounts_availability(name: str, cfg: dict, model_id: str) -> dict:
+    """按目标模型 / 模型组诊断该渠道每个账号此刻能否被路由选中。
+
+    只读：复用 ``LimitManager.account_available_locked``（账号级权威判定，不 reserve、不占并发）
+    + 模型组 provider 白/黑名单复判（account_available_locked 覆盖不到的一层，发生在候选收集时的
+    账号循环之前）。model 可传真实模型名或模型组名；组则遍历成员模型取“任一可用即可用”。
+    """
+    from limits.manager import LimitManager
+
+    pool = ModelClientPool.get_provider_pool(name)
+    clients = pool.clients if pool else []
+    channel = getattr(pool, "channel", None) if pool else None
+
+    is_group = await config.Config.is_model_group(model_id)
+    if is_group:
+        member_models = await config.Config.get_model_group_models(model_id)
+        group_whitelist, group_blacklist = await config.Config.get_model_group_provider_filter(model_id)
+    else:
+        member_models = [model_id]
+        group_whitelist, group_blacklist = set(), set()
+
+    # provider 级过滤（对齐 _collect_candidates 顺序，只做静态维度）
+    provider_status: str | None = None
+    if group_whitelist and name not in group_whitelist:
+        provider_status = "provider_filtered"
+        provider_reason = "模型组白名单未包含该 provider"
+    elif group_blacklist and name in group_blacklist:
+        provider_status = "provider_filtered"
+        provider_reason = "模型组黑名单已排除该 provider"
+    else:
+        # 成员模型是否在该渠道注册了路由（channel.models 命中）
+        registered = bool(channel) and any(channel.models.get(m) for m in member_models)
+        if not registered:
+            provider_status = "no_model_route"
+            provider_reason = "该模型未在此渠道注册路由"
+
+    accounts: list[dict] = []
+    for client in clients:
+        if provider_status is not None:
+            accounts.append({
+                "username": client.username,
+                "status": provider_status,
+                "reason": provider_reason,
+                "retry_after": 0,
+                "cooldown_scope": "none",
+            })
+            continue
+
+        # 账号级：组内成员“任一可用即可用”，否则取最后一个成员的拒绝原因作为代表。
+        decision = None
+        for member in member_models:
+            decision = await LimitManager.account_available_locked(
+                client, member, messages=None, is_test=False
+            )
+            if decision.allowed:
+                break
+        if decision is not None and decision.allowed:
+            status = "available"
+            reason = _AVAILABILITY_REASON_LABELS["available"]
+            retry_after = 0
+        else:
+            reason_key = (decision.reason if decision else "") or "unavailable"
+            status = reason_key
+            reason = _AVAILABILITY_REASON_LABELS.get(reason_key, reason_key)
+            retry_after = int(getattr(decision, "retry_after", 0) or 0) if decision else 0
+        scope = "model" if status == "account_model_cooldown" else ("account" if status == "account_cooldown" else "none")
+        accounts.append({
+            "username": client.username,
+            "status": status,
+            "reason": reason,
+            "retry_after": retry_after,
+            "cooldown_scope": scope,
+        })
+
+    return {
+        "ok": True,
+        "provider": name,
+        "model": model_id,
+        "is_group": is_group,
+        "member_models": member_models,
+        "accounts": accounts,
+    }
+
+
 def _provider_lite_response(name: str, cfg: dict, models: list[str]) -> dict:
     return {
         "id": name,
@@ -2977,6 +3198,7 @@ async def delete_provider(name: str, token: str = Header(None, alias="Authorizat
         "model_routes": main_cfg.get("model_routes", {}),
         "model_groups": main_cfg.get("model_groups", {}),
     }
+    _write_delete_backup("provider", name, old_data)
     routing_changed = _remove_provider_from_routing_config(main_cfg, name)
     if routing_changed:
         await _write_json_async(CONFIG_FILE, main_cfg)
@@ -3225,6 +3447,7 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
     if not isinstance(result, dict):
         await _del_account_auth_state(state)
         raise HTTPException(status_code=500, detail="渠道授权入口返回格式错误")
+    await _log_operation(admin_token, "start_account_auth", "account", account.get("username") or name, None, {"provider": name, "state": state})
     return {"ok": True, "state": state, "redirect_uri": redirect_uri, **result}
 
 
@@ -3358,6 +3581,7 @@ async def cancel_provider_account_auth(name: str, state: str, token: str = Heade
     if state_data and state_data.get("provider") == name:
         await _del_account_auth_state(state)
         logger.info(f"[admin] auth/cancel provider={name} state={state} deleted")
+        await _log_operation(token, "cancel_account_auth", "account", state, {"provider": name}, None)
     return {"ok": True}
 
 
@@ -3441,6 +3665,25 @@ async def get_provider_account_status(name: str, token: str = Header(None, alias
         RedisLimitBackend.batch_get_provider_model_cooldowns(name),
     )
     return _provider_account_status_response(name, account_cooldowns, model_cooldowns)
+
+
+@router.get("/providers/{name}/accounts/availability")
+async def get_provider_accounts_availability(
+    name: str,
+    model: str = "",
+    token: str = Header(None, alias="Authorization"),
+):
+    """按目标模型 / 模型组诊断该渠道每个账号此刻能否被路由选中（只读）。
+
+    区分“模型组配置过滤”（provider_filtered）与“运行态冷却/冻结”，
+    帮助定位“账号没冻结但模型组不可用”的场景。
+    """
+    await _require_admin(token)
+    model_id = (model or "").strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model 参数必填（真实模型名或模型组名）")
+    cfg = await _read_provider_config(name)
+    return await _provider_accounts_availability(name, cfg, model_id)
 
 
 def _apply_policy_to_runtime(provider_name: str, policy: dict):
@@ -3960,19 +4203,25 @@ async def create_api_key_for_relay_account(site_id: int, account_id: int, data: 
 @router.post("/relay-sites/{site_id}/login-test")
 async def relay_login_test(site_id: int, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    return await _run_relay_action(site_id, "login")
+    result = await _run_relay_action(site_id, "login")
+    await _log_operation(token, "relay_login_test", "relay_site", str(site_id), None, {"ok": result.get("ok")})
+    return result
 
 
 @router.post("/relay-sites/{site_id}/checkin")
 async def relay_checkin(site_id: int, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    return await _run_relay_action(site_id, "checkin")
+    result = await _run_relay_action(site_id, "checkin")
+    await _log_operation(token, "relay_checkin", "relay_site", str(site_id), None, {"ok": result.get("ok")})
+    return result
 
 
 @router.post("/relay-sites/{site_id}/check-balance")
 async def relay_check_balance(site_id: int, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
-    return await _run_relay_action(site_id, "balance")
+    result = await _run_relay_action(site_id, "balance")
+    await _log_operation(token, "relay_check_balance", "relay_site", str(site_id), None, {"ok": result.get("ok")})
+    return result
 
 
 @router.get("/relay-sites/{site_id}/groups")
@@ -4188,6 +4437,7 @@ async def checkin_all_relay_accounts(site_id: int, token: str = Header(None, ali
         result = await client.checkin()
         await PostgresClient.update_relay_site_account_result(acc["id"], "checkin", result.to_dict())
         results.append({"account_id": acc["id"], "ok": result.ok, "error": result.error})
+    await _log_operation(token, "checkin_all_relay_accounts", "relay_site", str(site_id), None, {"checked": len(results), "results": results})
     return {"ok": True, "results": results}
 
 
@@ -4407,6 +4657,7 @@ async def update_clear_conversation(name: str, enabled: bool, max_age_hours: int
     cfg = await _read_provider_config(name)
     cfg["clear_conversation"] = {"enabled": enabled, "max_age_hours": max_age_hours}
     await _write_provider_base(name, cfg)
+    await _log_operation(token, "update_clear_conversation", "provider", name, None, {"enabled": enabled, "max_age_hours": max_age_hours})
     return {"ok": True}
 
 
@@ -4454,6 +4705,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
         })
     await PostgresClient.bulk_replace_provider_models(name, rows)
     await _reload_provider_models_local(name)
+    await _log_operation(authorization, "replace_provider_models", "provider", name, None, {"count": len(rows), "model_ids": [r["model_id"] for r in rows]})
     return {"ok": True, "count": len(rows)}
 
 
@@ -4476,6 +4728,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
         extra_config=data.get("extra_config") if isinstance(data.get("extra_config"), dict) else {},
     )
     await _reload_provider_models_local(name)
+    await _log_operation(authorization, "upsert_provider_model", "provider", name, None, {"upstream_model_id": upstream_id, "model_id": model_id})
     return {"ok": True}
 
 
@@ -4484,6 +4737,7 @@ async def delete_provider_model_endpoint(name: str, upstream_model_id: str, auth
     await _require_admin(authorization)
     ok = await PostgresClient.delete_provider_model(name, upstream_model_id)
     await _reload_provider_models_local(name)
+    await _log_operation(authorization, "delete_provider_model", "provider", name, {"upstream_model_id": upstream_model_id}, None)
     return {"ok": ok}
 
 
@@ -4495,6 +4749,7 @@ async def refresh_provider_models(name: str, authorization: Optional[str] = Head
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     upstream = await ModelClientPool.fetch_provider_upstream_models(name)
     await ModelClientPool.refresh_models()
+    await _log_operation(authorization, "refresh_provider_models", "provider", name, None, {"count": upstream.get("count") if isinstance(upstream, dict) else None})
     return {"ok": True, **upstream}
 
 
@@ -4523,6 +4778,7 @@ async def health_check_provider(name: str, authorization: Optional[str] = Header
         c.auth_checked_at = time.time()
         c.auth_error = "" if ok else "检测失败"
         results.append({"username": c.username, "ok": ok, "error": c.auth_error})
+    await _log_operation(authorization, "health_check_provider", "provider", name, None, {"accounts": results})
     return {"ok": True, "accounts": results}
 
 
@@ -4568,6 +4824,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
     await _require_admin(token)
     try:
         cfg = await _read_provider_config(name)
+        old_cfg = _scrub_relay_secret(dict(cfg))
         if "supports_stream" in data and "upstream_stream" not in data:
             data["upstream_stream"] = data["supports_stream"]
         changed_keys: set[str] = set()
@@ -4597,6 +4854,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         else:
             # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
             await _load_provider_runtime(name, cfg)
+        await _log_operation(token, "update_custom_provider", "provider", name, old_cfg, _scrub_relay_secret(dict(cfg)))
         return {"ok": True}
     except HTTPException as e:
         # uvicorn 访问日志只记状态码，HTTPException.detail 只进响应体、不落控制台。
@@ -4673,6 +4931,7 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
                 _remove_account_from_pool(name, username)
             await _persist_account(name, merged)
             _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg))
+            await _log_operation(token, "update_account", "account", username, _scrub_relay_secret(dict(acc)), _scrub_relay_secret(dict(merged)))
             return {"ok": True}
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
 
@@ -4682,8 +4941,16 @@ async def delete_account(name: str, username: str, token: str = Header(None, ali
     await _require_admin(token)
     cfg = await _read_provider_config(name)
     accounts = cfg.get("accounts", [])
-    if not any(a.get("username") == username for a in accounts):
+    removed_account = next((a for a in accounts if a.get("username") == username), None)
+    if removed_account is None:
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
+    # 删除前落备份：被删账号 + 当时完整渠道配置（含账号列表），供误删恢复。
+    _write_delete_backup("account", f"{name}-{username}", {
+        "provider": name,
+        "username": username,
+        "account": removed_account,
+        "provider_config": cfg,
+    })
     await _remove_account_row(name, username)
     _remove_account_from_pool(name, username)
     await _cleanup_account_routes(name, username)
@@ -4708,6 +4975,7 @@ async def toggle_account_switch(name: str, username: str, switch: bool, token: s
     # switch 只翻转账号发送门禁，不移除运行时账号；手动测试/拉模型仍可直接使用。
     if not _set_account_disabled(name, username, not switch):
         _reload_account_into_pool(name, found, _provider_rpm(cfg), _provider_extra(name, cfg))
+    await _log_operation(token, "toggle_account_switch", "account", username, {"provider": name}, {"switch": switch})
     return {"ok": True}
 
 
@@ -4719,6 +4987,7 @@ async def check_provider_accounts(name: str, authorization: Optional[str] = Head
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     await pool.check_account(force=True)
+    await _log_operation(authorization, "check_provider_accounts", "provider", name, None, {"ok": True})
     return {"ok": True, "message": "账号状态检查已完成"}
 
 
@@ -5895,6 +6164,7 @@ async def init_account(name: str, username: str, authorization: Optional[str] = 
                 c.auth_ok = ok
                 c.auth_checked_at = now
                 c.auth_error = "" if ok else "初始化返回失败"
+                await _log_operation(authorization, "init_account", "account", username, {"provider": name}, {"ok": ok})
                 return {"ok": ok, "username": username}
             except Exception as e:
                 c.auth_ok = False
@@ -6008,12 +6278,14 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
     """全量更新代理池 [{name, url}]"""
     await _require_admin(token)
     cfg = _read_json(CONFIG_FILE)
+    old_proxies = cfg.get("proxies", [])
     proxies = _normalize_proxies(data)
     cfg["proxies"] = proxies
     # 异步等待持久化 + 配置缓存刷新完成，再原地刷新运行态代理并广播跨实例事件。
     await _write_json_async(CONFIG_FILE, cfg)
     update_result = _hot_update_proxy_pool(proxies)
     await _publish_proxy_event()
+    await _log_operation(token, "update_proxies", "proxy", "proxies", _scrub_relay_secret(old_proxies), _scrub_relay_secret(proxies))
     return {"ok": True, "count": len(proxies), "hot_reloaded": update_result["changed"]}
 
 

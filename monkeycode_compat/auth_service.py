@@ -14,9 +14,10 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from .crypto import verify_password
+from .crypto import hash_password, verify_password
 from .models import User, UserIdentity
 from .session import SessionStore, USER_SESSION_COOKIE, session_store
+from .validation import validate_new_credentials
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,35 @@ class AuthService:
 
     def __init__(self, store: SessionStore | None = None) -> None:
         self._store = store or session_store
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        name: str | None = None,
+        role: str = "individual",
+        status: str = "active",
+    ) -> AuthedUser:
+        """Create a C-side platform user with a bcrypt-hashed password.
+
+        Raises ValueError with a stable reason code on invalid input or when the
+        email is already taken. Never touches the model request pipeline.
+        """
+        email = validate_new_credentials(email, password)
+        existing = await User.filter(email=email, is_deleted=False).first()
+        if existing is not None:
+            raise ValueError("email_taken")
+        user = await User.create(
+            id=uuid.uuid4(),
+            name=(name or email.split("@", 1)[0]).strip() or email,
+            email=email,
+            password=hash_password(password),
+            role=role,
+            status=status,
+        )
+        logger.info("[monkeycode-compat] user created id={} email={}", user.id, email)
+        return _to_authed(user)
 
     async def password_login(self, email: str, password: str) -> tuple[AuthedUser, str]:
         """Validate credentials; return (user, session_cookie) on success."""

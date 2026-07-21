@@ -21,6 +21,7 @@ MODEL_MODULES = [
     "monkeycode_compat.models_mcp",
     "monkeycode_compat.models_skill",
     "monkeycode_compat.models_notify",
+    "monkeycode_compat.models_team_admin",
 ]
 APP_LABEL = "monkeycode_compat"
 

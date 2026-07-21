@@ -140,6 +140,103 @@ def is_non_retryable_upstream_error(status_code: int, detail: Any, rules: dict |
     return any(marker in haystack for marker in as_lower_str_list(rules.get("markers")))
 
 
+# ── 上游错误语义归一 ─────────────────────────────────────────────
+# 有些上游把真实错误语义丢进通用包装（例如 type/code = "bad_response_status_code"），
+# 客户端（Claude Code / Codex / OpenAI SDK 等）靠 error.type / error.code 判断错误类别
+# 来决定后续行为——最典型的是「上下文超限」时自动压缩上下文并重发。若 code 不是它们认
+# 得的标准值，客户端只会把错误原样抛给用户，不触发任何自愈。
+#
+# 这里把**可识别**的上游错误归一到标准 type/code/status，只改这三个字段、不动 message，
+# 其余一律返回 None 交回原透传逻辑（同协议原样直通口径不变）。表驱动：要支持新的错误类别，
+# 只需在 _ERROR_CANONICAL_RULES 里加一条，无需改任何调用点。
+
+@dataclass(frozen=True, slots=True)
+class CanonicalError:
+    """一条上游错误归一后的标准出口字段（协议无关，出口层按协议取用）。"""
+
+    category: str
+    openai_type: str
+    openai_code: str
+    anthropic_type: str
+    status_code: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CanonicalRule:
+    category: str
+    # 上游 error.code 精确命中（小写）任一即归类
+    codes: tuple[str, ...]
+    # err_type/code/param/message 拼成的 haystack 命中任一子串（小写）即归类
+    markers: tuple[str, ...]
+    openai_type: str
+    openai_code: str
+    anthropic_type: str
+    status_code: int
+
+    def result(self) -> CanonicalError:
+        return CanonicalError(
+            category=self.category,
+            openai_type=self.openai_type,
+            openai_code=self.openai_code,
+            anthropic_type=self.anthropic_type,
+            status_code=self.status_code,
+        )
+
+
+# 归一规则表：按顺序匹配，先命中先返回——把更具体的类别放前面。新增一类错误的
+# 归一只需在此加一条，出口层无需改动。
+_ERROR_CANONICAL_RULES: tuple[_CanonicalRule, ...] = (
+    # 上下文/token 超限：客户端据此自动压缩上下文后重发。
+    _CanonicalRule(
+        category="context_length_exceeded",
+        codes=(
+            "context_too_large",
+            "context_length_exceeded",
+            "request_too_large",
+            "payload_too_large",
+        ),
+        markers=(
+            "context_too_large",
+            "context_length_exceeded",
+            "context window",
+            "context length",
+            "maximum context",
+            "too many tokens",
+            "token limit",
+            "reduce the length",
+            "prompt is too long",
+            "input is too long",
+            "request too large",
+            "payload too large",
+        ),
+        openai_type="invalid_request_error",
+        openai_code="context_length_exceeded",
+        anthropic_type="invalid_request_error",
+        status_code=400,
+    ),
+)
+
+
+def canonicalize_upstream_error(status_code: int | None, detail: Any) -> CanonicalError | None:
+    """把**可识别**的上游错误归一为标准出口字段；识别不出时返回 ``None``。
+
+    纯函数、零 IO：只看错误 detail 的 type/code/param/message，命中
+    ``_ERROR_CANONICAL_RULES`` 任一规则即返回该规则的标准 (type, code, status)，
+    否则返回 None——调用方据此保留原样透传，绝不越权改写无关错误。
+
+    ``status_code`` 目前不参与判定，保留在签名里供未来「仅在特定状态码下归一」的
+    规则使用，也与 :func:`is_non_retryable_upstream_error` 的签名保持对称。
+    """
+    err_type, code, param, message = parse_error_detail(detail)
+    haystack = f"{err_type} {code} {param} {message}"
+    for rule in _ERROR_CANONICAL_RULES:
+        if code and code in rule.codes:
+            return rule.result()
+        if any(marker in haystack for marker in rule.markers):
+            return rule.result()
+    return None
+
+
 # ── 失败决策 ────────────────────────────────────────────────────
 
 class FailureAction(str, Enum):

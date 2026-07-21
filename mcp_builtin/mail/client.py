@@ -216,17 +216,58 @@ def _part_content(part) -> str:
         return ""
 
 
-def _repair_mojibake(value: str) -> str:
-    """Repair common UTF-8-as-cp1252/latin1 mojibake without touching normal Unicode."""
-    if not value or not any(marker in value for marker in ("Ã", "Â", "ä", "å", "æ", "ç", "é", "–", "‡")):
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _decode_unicode_escapes(value: str) -> str:
+    """Decode literal ``\\uXXXX`` escapes upstream left un-decoded inside content/html.
+
+    某些上游把已 JSON 转义的字符串又当纯文本回传，导致 content/html 里出现字面量
+    ``\\u9a8c\\u8bc1``（一个反斜杠 + uXXXX）而非中文。这里按码点还原，并合并可能出现的
+    UTF-16 代理对（如 emoji 的 ``\\ud83d\\ude00``）。
+    """
+    if not value or "\\u" not in value:
         return value
-    for source_encoding in ("cp1252", "latin-1"):
+    decoded = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), value)
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in decoded):
         try:
-            repaired = value.encode(source_encoding).decode("utf-8")
-            if repaired.count("�") <= value.count("�"):
+            decoded = decoded.encode("utf-16", "surrogatepass").decode("utf-16")
+        except UnicodeError:
+            return value
+    return decoded
+
+
+def _repair_mojibake(value: str) -> str:
+    """Repair text whose bytes were decoded with the wrong charset, without touching normal Unicode.
+
+    Two upstream faults are handled:
+    - UTF-8 bytes mis-decoded as cp1252/latin-1 (西文 mojibake：Ã©, Â …)。
+    - 双字节中文（GBK/gb2312/gb18030）字节被当 latin-1 解码，整串退化成 <=0xFF 的裸字节
+      （中文 -> \\xd6\\xd0… = ÖÐ…），上游直接返回这种 content/html 时 JSON 里就是字节而非中文。
+    """
+    if not value:
+        return value
+    # 1) UTF-8-as-cp1252/latin-1：靠典型 mojibake 标记触发，避免误伤正常文本。
+    if any(marker in value for marker in ("Ã", "Â", "ä", "å", "æ", "ç", "é", "–", "‡")):
+        for source_encoding in ("cp1252", "latin-1"):
+            try:
+                repaired = value.encode(source_encoding).decode("utf-8")
+                if repaired.count("�") <= value.count("�"):
+                    return repaired
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+    # 2) 双字节中文被当 latin-1 解码：整串都是 <=0xFF 的字节且含高位字节。正确解码的中文码点
+    #    会 >0xFF，因此这里天然不会碰到已正常的 Unicode。先按 latin-1 还原字节，utf-8 解不出再
+    #    试 gb18030；仅当结果确实包含 CJK 才采纳，避免把正常西文 latin-1 文本改坏。
+    if any(ord(ch) >= 0x80 for ch in value) and all(ord(ch) <= 0xFF for ch in value):
+        raw = value.encode("latin-1")
+        for charset in ("utf-8", "gb18030"):
+            try:
+                repaired = raw.decode(charset)
+            except (LookupError, UnicodeDecodeError):
+                continue
+            if any("一" <= ch <= "鿿" for ch in repaired):
                 return repaired
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            continue
     return value
 
 
@@ -311,8 +352,8 @@ def normalize_mail(item: dict[str, Any]) -> dict[str, Any]:
     if not html_content:
         direct_html = item.get("html_content") or item.get("html")
         html_content = direct_html if isinstance(direct_html, str) else ""
-    text_content = _repair_mojibake(text_content)
-    html_content = _repair_mojibake(html_content)
+    text_content = _repair_mojibake(_decode_unicode_escapes(text_content))
+    html_content = _repair_mojibake(_decode_unicode_escapes(html_content))
     if not text_content and html_content:
         text_content = _html_to_text(html_content)
 

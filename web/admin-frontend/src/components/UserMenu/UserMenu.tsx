@@ -62,7 +62,7 @@ export function UserMenu() {
       console.error('退出登录失败:', error)
     } finally {
       clearAuth()
-      navigate('/login')
+      navigate('/admin/login')
     }
   }
 

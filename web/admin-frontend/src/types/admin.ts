@@ -461,6 +461,24 @@ export interface ProviderAccountStatusResponse {
   accounts: ProviderAccountStatus[];
 }
 
+/** 账号可用性诊断项（按目标模型 / 模型组） */
+export interface AccountAvailability {
+  username: string;
+  status: string;
+  reason: string;
+  retry_after: number;
+  cooldown_scope: "none" | "account" | "model" | "mixed";
+}
+
+export interface ProviderAccountsAvailabilityResponse {
+  ok: boolean;
+  provider: string;
+  model: string;
+  is_group: boolean;
+  member_models: string[];
+  accounts: AccountAvailability[];
+}
+
 export interface ProviderAccountLite {
   username: string;
   switch: boolean;
@@ -488,6 +506,9 @@ export interface ProviderAccount extends ProviderAccountPayload {
   rpm_available: number;
   tpm_used: number;
   tpm_available: number;
+  rpd_limit: number;
+  rpd_used: number;
+  rpd_available: number;
   disabled: boolean;
   disable_reason: string | null;
   priority: number;

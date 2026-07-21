@@ -60,6 +60,47 @@ def test_configured_status_code_makes_non_retryable():
     assert rp.is_non_retryable_upstream_error(422, detail, rules) is True
 
 
+# ── canonicalize_upstream_error ─────────────────────────────────
+
+def test_canonicalize_context_overflow_by_generic_message():
+    # 上游把语义丢进通用包装（bad_response_status_code），仅靠 message 也要归类。
+    detail = {
+        "error": {
+            "message": "This model's maximum context length is 202752 tokens. However, your messages resulted in 312644 tokens. Please reduce the length of the messages.",
+            "type": "bad_response_status_code",
+            "code": "bad_response_status_code",
+        }
+    }
+    result = rp.canonicalize_upstream_error(400, detail)
+    assert result is not None
+    assert result.category == "context_length_exceeded"
+    assert result.openai_type == "invalid_request_error"
+    assert result.openai_code == "context_length_exceeded"
+    assert result.anthropic_type == "invalid_request_error"
+    assert result.status_code == 400
+
+
+def test_canonicalize_context_overflow_by_code():
+    detail = {"error": {"message": "too big", "type": "invalid_request_error", "code": "context_too_large"}}
+    result = rp.canonicalize_upstream_error(413, detail)
+    assert result is not None
+    assert result.openai_code == "context_length_exceeded"
+
+
+def test_canonicalize_context_overflow_from_plain_string():
+    result = rp.canonicalize_upstream_error(502, "Request too large for this model")
+    assert result is not None
+    assert result.category == "context_length_exceeded"
+
+
+def test_canonicalize_returns_none_for_unrelated_errors():
+    # 鉴权/限流/普通参数错误都不属于可归一类别 → None → 原样透传。
+    assert rp.canonicalize_upstream_error(401, "invalid api key") is None
+    assert rp.canonicalize_upstream_error(429, {"error": {"message": "rate limited", "code": "rate_limit"}}) is None
+    assert rp.canonicalize_upstream_error(400, {"error": {"message": "bad metadata", "param": "metadata"}}) is None
+    assert rp.canonicalize_upstream_error(500, "internal server error") is None
+
+
 # ── classify_failure ────────────────────────────────────────────
 
 def _mk(**kw) -> FailureInput:

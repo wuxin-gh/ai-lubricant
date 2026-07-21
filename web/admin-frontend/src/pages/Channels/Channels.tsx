@@ -16,6 +16,7 @@ import {
   getAccountDailyUsage,
   getBuiltinProviders,
   getProviderAccounts,
+  getProviderAccountAvailability,
   getProviderAccountSchema,
   getProviderDetail,
   getProviderLimitPolicy,
@@ -45,6 +46,7 @@ import { getProxies } from '../../api/proxyPool'
 import type { ProxyEntry } from '../../api/proxyPool'
 import { getDashboardStats } from '../../api/dashboard'
 import type {
+  AccountAvailability,
   AccountDailyUsageResponse,
   AccountSchemaField,
   BuiltinProviderInfo,
@@ -841,6 +843,62 @@ function StatusTag({
   )
 }
 
+// 限额进度条：limit<=0 视为不限（灰色文字）；否则文字 used/limit + 4px 填充条，
+// 达 80% 橙色、达 100% 红色。纯内联样式，不引三方组件。
+function LimitBar({
+  label,
+  used,
+  limit,
+}: {
+  label: string
+  used: number
+  limit: number
+}) {
+  const unlimited = !limit || limit <= 0
+  const ratio = unlimited ? 0 : Math.min(1, used / limit)
+  const pct = Math.round(ratio * 100)
+  const barColor = ratio >= 1 ? 'var(--red)' : ratio >= 0.8 ? 'var(--yellow)' : 'var(--green)'
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '96px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text2)' }}>
+        <span>{label}</span>
+        <span style={{ fontFamily: 'var(--fontM)', color: unlimited ? 'var(--text2)' : 'var(--text)' }}>
+          {unlimited ? '不限' : `${used}/${limit}`}
+        </span>
+      </div>
+      {!unlimited && (
+        <div style={{ height: '4px', borderRadius: '2px', background: 'var(--bg3)', overflow: 'hidden' }}>
+          <div style={{ width: `${pct}%`, height: '100%', background: barColor, transition: 'width 0.2s' }} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+// 可用性诊断状态 → 徽章色（区分模型组配置过滤 / 运行态冷却冻结 / 可用）。
+function availabilityBadge(status: string): { color: string; fill: boolean } {
+  switch (status) {
+    case 'available':
+      return { color: 'var(--green)', fill: false }
+    case 'provider_filtered':
+    case 'no_model_route':
+      return { color: 'var(--text2)', fill: false }
+    case 'account_cooldown':
+    case 'account_model_cooldown':
+    case 'provider_quota_cooldown':
+    case 'provider_daily_quota_exhausted':
+    case 'provider_quota_exhausted':
+    case 'provider_message_quota_exceeded':
+      return { color: 'var(--yellow)', fill: true }
+    case 'account_frozen':
+    case 'account_disabled':
+    case 'channel_disabled':
+      return { color: 'var(--red)', fill: true }
+    default:
+      return { color: 'var(--text2)', fill: false }
+  }
+}
+
 function SectionBlock({
   title,
   children,
@@ -1075,6 +1133,10 @@ function AccountsTab({
   const [usageModal, setUsageModal] = useState<{ username: string; usage: AccountDailyUsageResponse | null; loading: boolean; error: string | null } | null>(null)
   const [initiating, setInitiating] = useState<Record<string, boolean>>({})
   const [thawing, setThawing] = useState<Record<string, boolean>>({})
+  // 可用性诊断：按目标模型 / 模型组查看每个账号此刻能否被路由选中
+  const [availModel, setAvailModel] = useState<string>('')
+  const [availMap, setAvailMap] = useState<Record<string, AccountAvailability>>({})
+  const [availLoading, setAvailLoading] = useState(false)
 
   const providerId = provider?.id ?? ''
   const channelType = provider?.builtin_type || providerId
@@ -1114,6 +1176,27 @@ function AccountsTab({
     }
   }, [provider])
 
+  // 按目标模型 / 模型组拉取账号可用性诊断（只读；不选模型时清空回归默认状态列）
+  const loadAvailability = useCallback(async (model: string) => {
+    const target = model.trim()
+    if (!provider || !target) {
+      setAvailMap({})
+      return
+    }
+    setAvailLoading(true)
+    try {
+      const resp = await getProviderAccountAvailability(provider.id, target)
+      const next: Record<string, AccountAvailability> = {}
+      for (const item of resp.accounts) next[item.username] = item
+      setAvailMap(next)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载可用性诊断失败')
+      setAvailMap({})
+    } finally {
+      setAvailLoading(false)
+    }
+  }, [provider])
+
   useEffect(() => {
     if (active) {
       void loadAccounts()
@@ -1122,6 +1205,16 @@ function AccountsTab({
       setUsageModal(null)
     }
   }, [active, loadAccounts])
+
+  // availModel 变化后防抖拉取可用性诊断（清空则回归默认状态列）
+  useEffect(() => {
+    if (!availModel.trim()) {
+      setAvailMap({})
+      return
+    }
+    const timer = setTimeout(() => { void loadAvailability(availModel) }, 400)
+    return () => clearTimeout(timer)
+  }, [availModel, loadAvailability])
 
   // 加载内置渠道的文档链接（仅部分渠道有，如 Cloudflare）
   useEffect(() => {
@@ -1727,12 +1820,32 @@ function AccountsTab({
               <span style={{ fontSize: '13px', color: 'var(--text2)', marginLeft: 'auto' }}>共 {accounts.length} 个账号</span>
             </div>
 
+            {/* 按模型 / 模型组查看可用性：选中后“状态”列切换为该模型的路由可用性诊断 */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '13px', color: 'var(--text2)' }}>按模型/模型组查看可用性</span>
+              <input
+                list={`avail-models-${providerId}`}
+                value={availModel}
+                onChange={(e) => setAvailModel(e.target.value)}
+                placeholder="输入真实模型名或模型组名（如 opus）"
+                style={{ ...inputStyle, width: '280px' }}
+              />
+              <datalist id={`avail-models-${providerId}`}>
+                {(provider?.models ?? []).map((m) => <option key={m} value={m} />)}
+              </datalist>
+              {availLoading && <span style={{ fontSize: '12px', color: 'var(--text2)' }}>诊断中…</span>}
+              {availModel && Object.keys(availMap).length > 0 && (
+                <button onClick={() => { setAvailModel(''); setAvailMap({}) }} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>清除</button>
+              )}
+            </div>
+
             <div style={{ overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14px' }}>
                 <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0 }}>
                   <tr>
                     <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>用户名</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>状态</th>
+                    <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>限额</th>
                     <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>代理</th>
                     <th style={{ padding: '8px 12px', textAlign: 'left', fontWeight: 600 }}>冻结原因</th>
                     <th style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 600 }}>开关</th>
@@ -1742,7 +1855,7 @@ function AccountsTab({
                 <tbody>
                   {accounts.length === 0 ? (
                     <tr>
-                      <td colSpan={6} style={{ padding: '24px', textAlign: 'center', color: 'var(--text2)' }}>
+                      <td colSpan={7} style={{ padding: '24px', textAlign: 'center', color: 'var(--text2)' }}>
                         {loading ? '加载中...' : '暂无账号，点击上方按钮新增'}
                       </td>
                     </tr>
@@ -1754,6 +1867,8 @@ function AccountsTab({
                       const materialBadges = accountAuthMaterialBadges(a)
                       const metaBadges = metadataBadges(a, accountSchema)
                       const proxyText = safeString(a.proxy_url || a.proxy)
+                      const avail = availModel ? availMap[a.username] : undefined
+                      const availBadge = avail ? availabilityBadge(avail.status) : { color: 'var(--text2)', fill: false }
                       return (
                         <tr key={a.username} style={{ borderBottom: '1px solid var(--border)' }}>
                           <td style={{ padding: '8px 12px', color: 'var(--text)' }}>
@@ -1768,7 +1883,19 @@ function AccountsTab({
                             </div>
                           </td>
                           <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                            <StatusTag label={badge.label} color={badge.color} fill={a.cooldown} />
+                            {avail ? (
+                              <StatusTag label={shortenReason(avail.reason || avail.status, 16)} color={availBadge.color} fill={availBadge.fill} />
+                            ) : (
+                              <StatusTag label={badge.label} color={badge.color} fill={a.cooldown} />
+                            )}
+                          </td>
+                          <td style={{ padding: '8px 12px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <LimitBar label="TPM" used={a.tpm_used} limit={a.tpm_limit} />
+                              <LimitBar label="RPM" used={a.rpm_used} limit={a.rpm_limit} />
+                              <LimitBar label="RPD" used={a.rpd_used} limit={a.rpd_limit} />
+                              <LimitBar label="并发" used={a.concurrent_used} limit={a.concurrent_limit} />
+                            </div>
                           </td>
                           <td title={proxyText} style={{ padding: '8px 12px', color: proxyText ? 'var(--text)' : 'var(--text2)', fontSize: '13px', fontFamily: 'var(--fontM)' }}>{displayString(proxyText)}</td>
                           <td title={a.cooldown_reason || a.auth_error || a.disable_reason || ''} style={{ padding: '8px 12px', color: reason === '—' ? 'var(--text2)' : 'var(--text)', fontSize: '13px' }}>{reason}</td>

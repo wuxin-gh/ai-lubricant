@@ -60,7 +60,7 @@ export default function Login() {
     try {
       const { token } = await login(password)
       setAuth(token)
-      navigate('/')
+      navigate('/manager')
     } catch (err) {
       setError(extractLoginError(err))
     } finally {

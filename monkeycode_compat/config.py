@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import quote
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -63,14 +64,12 @@ class MonkeyCodeCompatSettings:
     system_user_id: str
     system_user_name: str
     system_user_email: str
-    clickhouse_enabled: bool
-    clickhouse_capture_enabled: bool
-    clickhouse_addr: str
-    clickhouse_database: str
-    clickhouse_username: str
-    clickhouse_password: str
-    clickhouse_ttl_days: int
-    clickhouse_max_payload_bytes: int
+    # Bootstrap admin (idempotent first C-side platform user). Empty email
+    # disables seeding — the layer then starts with an empty ``mc_users`` table.
+    # This gives a login-able account out of the box for verification.
+    bootstrap_admin_email: str
+    bootstrap_admin_password: str
+    bootstrap_admin_name: str
     # agent-compose (external VM/task orchestration). Client adapter only;
     # disabled by default. When disabled, task orchestration calls are no-ops
     # and the task surface degrades to storage/read only.
@@ -80,12 +79,39 @@ class MonkeyCodeCompatSettings:
     agent_compose_timeout: int
 
 
+def _derive_main_database_url() -> str:
+    """Build a Tortoise/asyncpg DSN from the main PostgreSQL bootstrap config.
+
+    Used when ``MONKEYCODE_DATABASE_URL`` / ``[monkeycode] database_url`` is not
+    set: the compatibility layer then shares the *same* PostgreSQL database as the
+    main service. This is safe because all compat tables are additive ``mc_*``
+    tables that never clash with the main service tables. Returns "" if the main
+    postgres config cannot be resolved (compat layer then stays disabled).
+    """
+    try:
+        from bootstrap_config import get_postgres_config
+
+        pg = get_postgres_config()
+    except Exception:
+        return ""
+    user = quote(str(pg["user"]), safe="")
+    password = quote(str(pg["password"]), safe="")
+    host = pg["host"]
+    port = pg["port"]
+    database = pg["database"]
+    return f"asyncpg://{user}:{password}@{host}:{port}/{database}"
+
+
 def load_settings() -> MonkeyCodeCompatSettings:
     mc = _ini("monkeycode")
-    ch = _ini("clickhouse")
+    database_url = _resolve("MONKEYCODE_DATABASE_URL", mc, "database_url", "")
+    if not database_url:
+        # No dedicated URL configured: reuse the main service's PostgreSQL
+        # database (additive mc_* tables only).
+        database_url = _derive_main_database_url()
     return MonkeyCodeCompatSettings(
         enabled=_resolve_bool("MONKEYCODE_COMPAT_ENABLED", mc, "compat_enabled"),
-        database_url=_resolve("MONKEYCODE_DATABASE_URL", mc, "database_url", ""),
+        database_url=database_url,
         user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED", mc, "user_adapter_enabled"),
         system_user_id=_resolve(
             "MONKEYCODE_SYSTEM_USER_ID", mc, "system_user_id", "00000000-0000-0000-0000-000000000001"
@@ -94,20 +120,13 @@ def load_settings() -> MonkeyCodeCompatSettings:
         system_user_email=_resolve(
             "MONKEYCODE_SYSTEM_USER_EMAIL", mc, "system_user_email", "system@model-api.local"
         ),
-        clickhouse_enabled=_resolve_bool("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED", ch, "request_payload_enabled"),
-        clickhouse_capture_enabled=_resolve_bool(
-            "CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED", ch, "request_payload_capture_enabled"
-        ),
-        clickhouse_addr=_resolve("CLICKHOUSE_ADDR", ch, "addr", ""),
-        clickhouse_database=_resolve("CLICKHOUSE_DATABASE", ch, "database", "model_api_logs"),
-        clickhouse_username=_resolve("CLICKHOUSE_USERNAME", ch, "username", ""),
-        clickhouse_password=_resolve("CLICKHOUSE_PASSWORD", ch, "password", ""),
-        clickhouse_ttl_days=_resolve_int("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", ch, "request_payload_ttl_days", 30),
-        clickhouse_max_payload_bytes=_resolve_int("CLICKHOUSE_MAX_PAYLOAD_BYTES", ch, "max_payload_bytes", 262144),
         agent_compose_enabled=_resolve_bool("AGENT_COMPOSE_ENABLED", mc, "agent_compose_enabled"),
         agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", mc, "agent_compose_base_url", ""),
         agent_compose_token=_resolve("AGENT_COMPOSE_TOKEN", mc, "agent_compose_token", ""),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", mc, "agent_compose_timeout", 30),
+        bootstrap_admin_email=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL", mc, "bootstrap_admin_email", ""),
+        bootstrap_admin_password=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_PASSWORD", mc, "bootstrap_admin_password", ""),
+        bootstrap_admin_name=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_NAME", mc, "bootstrap_admin_name", ""),
     )
 
 

@@ -12,6 +12,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 import NavTeams from "./nav-teams"
+import NavPlatform from "./nav-platform"
 
 export default function ManagerSidebar({ 
   ...props 
@@ -37,6 +38,7 @@ export default function ManagerSidebar({
       </SidebarHeader>
       <SidebarContent>
         <NavTeams />
+        <NavPlatform />
       </SidebarContent>
       <SidebarFooter>
         <NavManager />

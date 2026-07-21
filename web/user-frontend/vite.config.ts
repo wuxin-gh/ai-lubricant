@@ -29,7 +29,15 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: {
         "@": path.resolve(__dirname, "./src"),
+        "@admin": path.resolve(__dirname, "../admin-frontend/src"),
       },
+      // ``@admin`` pulls source from ../admin-frontend which has its own
+      // node_modules; dedupe forces a single copy of these packages so hooks
+      // don't crash with "Invalid hook call" (two React instances). We use
+      // dedupe (not hard path aliases) so package.json ``exports`` still
+      // resolve correctly — a directory alias breaks named exports like
+      // zustand's ``create``.
+      dedupe: ["react", "react-dom", "react-router-dom", "zustand"],
     },
     define: {
       "global": "globalThis",
@@ -57,7 +65,46 @@ export default defineConfig(({ mode }) => {
                 headers: proxyHeaders,
               }
             : {}),
-        }
+        },
+        // Admin-console (model-api) endpoints: management pages, chat, agent, mcp.
+        // Same backend (env.TARGET) — one npm run dev serves the whole portal.
+        // ``/admin/*`` is a dual-purpose prefix: it's both a frontend SPA route
+        // (browser navigation → must serve index.html) and the backend API
+        // (axios XHR → must reach the backend). ``bypass`` splits them: browser
+        // HTML navigations fall through to Vite's SPA; XHR/fetch API calls proxy.
+        '/admin': {
+          target: env.TARGET,
+          changeOrigin: true,
+          secure: false,
+          bypass: (req: { headers: Record<string, string | string[] | undefined>; method?: string }) => {
+            const accept = String(req.headers['accept'] || '')
+            const isNavigation = req.method === 'GET' && accept.includes('text/html')
+            if (isNavigation) {
+              // Let the SPA handle client-side routes like /admin/login.
+              return '/index.html'
+            }
+            // API request: proceed with the proxy to the backend.
+            return undefined
+          },
+        },
+        '/v1': {
+          target: env.TARGET,
+          changeOrigin: true,
+          secure: false,
+        },
+        '/agent': {
+          target: env.TARGET,
+          changeOrigin: true,
+          secure: false,
+        },
+        // MCP market/runtime endpoints (model-api's own MCP, not MonkeyCode's).
+        // The admin ``mcp.ts`` client hits ``/mcp/*`` directly; without this the
+        // requests fall through to the SPA and the market shows nothing.
+        '/mcp': {
+          target: env.TARGET,
+          changeOrigin: true,
+          secure: false,
+        },
       }
     }
   }

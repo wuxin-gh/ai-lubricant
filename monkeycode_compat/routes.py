@@ -28,6 +28,18 @@ class PasswordLoginReq(BaseModel):
     password: str
 
 
+class RegisterReq(BaseModel):
+    email: str
+    password: str
+    name: str | None = None
+
+
+class RegisterReq(BaseModel):
+    email: str
+    password: str
+    name: str | None = None
+
+
 class UserResp(BaseModel):
     id: str
     name: str
@@ -74,24 +86,89 @@ async def password_login(body: PasswordLoginReq, response: Response) -> UserResp
     )
 
 
+@router.post("/register", response_model=UserResp)
+async def register(body: RegisterReq, response: Response) -> UserResp:
+    """Create a C-side platform user and start a session immediately.
+
+    Independent of ``/admin/*``. Never touches the model request pipeline.
+    """
+    try:
+        authed = await auth_service.create_user(
+            email=body.email, password=body.password, name=body.name
+        )
+    except ValueError as exc:
+        reason = str(exc)
+        detail = {
+            "invalid_email": "邮箱格式不正确",
+            "weak_password": "密码至少 6 位",
+            "email_taken": "邮箱已被注册",
+        }.get(reason, "注册失败")
+        status_code = 409 if reason == "email_taken" else 400
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    # Issue a session so the client is logged in right after registering.
+    _, cookie = await auth_service.password_login(body.email, body.password)
+    response.set_cookie(
+        key=USER_SESSION_COOKIE,
+        value=cookie,
+        max_age=session_store.expire_seconds,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return UserResp(
+        id=authed.id,
+        name=authed.name,
+        email=authed.email,
+        role=authed.role,
+        status=authed.status,
+    )
+
+
 @router.get("/status")
 async def status(request: Request) -> dict:
-    """Soft auth: returns login state without forcing a 401."""
+    """Soft auth: returns login state without forcing a 401.
+
+    The generated MonkeyCode client expects the Go ``web.Resp`` envelope
+    ``{code, message, data}`` with ``code === 0`` on success, and reads
+    ``data.user`` (DomainTeamUserInfo shape). We match that so the portal's
+    runtime provider resolves the session correctly.
+    """
     cookie = request.cookies.get(USER_SESSION_COOKIE)
-    if not cookie:
-        return {"logged_in": False}
-    authed: AuthedUser | None = await auth_service.resolve_session(cookie)
-    if authed is None:
-        return {"logged_in": False}
+    user_data: dict | None = None
+    if cookie:
+        authed: AuthedUser | None = await auth_service.resolve_session(cookie)
+        if authed is not None:
+            user_data = {
+                "id": authed.id,
+                "name": authed.name,
+                "email": authed.email,
+                "role": authed.role,
+                "status": authed.status,
+                "avatar_url": None,
+                "has_password": True,
+                "is_blocked": False,
+                "team": None,
+                "identities": [],
+            }
     return {
-        "logged_in": True,
-        "user": {
-            "id": authed.id,
-            "name": authed.name,
-            "email": authed.email,
-            "role": authed.role,
-            "status": authed.status,
-        },
+        "code": 0,
+        "message": "",
+        "data": {"user": user_data, "teams": None} if user_data else None,
+    }
+
+
+@router.get("/oidc/default-team")
+async def oidc_default_team() -> dict:
+    """Default team OIDC public config probe (offline edition login page).
+
+    We do not ship team-scoped OIDC yet. Returning ``enabled: false`` in the
+    Go ``web.Resp`` envelope makes the login page skip the OIDC button and fall
+    back to password login — no 404 noise, contract stays complete.
+    """
+    return {
+        "code": 0,
+        "message": "",
+        "data": {"enabled": False, "login_url": "", "team_id": "", "team_name": ""},
     }
 
 

@@ -59,10 +59,17 @@ async function executeMapped(
 ): Promise<Envelope> {
   const hasBody = method === 'POST' || method === 'PUT';
   const finalUrl = hasBody ? url : `${url}${toQuery(params)}`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  // 应急管理员用 admin token（Bearer）进管理端，没有 C 端 session cookie。
+  // 带上 token，让后端 deps 的兜底鉴权认它为管理员，避免 /api/v1/teams/* 401。
+  const adminToken = localStorage.getItem('admin_access_token');
+  if (adminToken) {
+    headers.Authorization = `Bearer ${adminToken}`;
+  }
   const init: RequestInit = {
     method,
     credentials: 'include', // C-side session cookie
-    headers: { 'Content-Type': 'application/json' },
+    headers,
   };
   if (hasBody) {
     init.body = JSON.stringify(formData ?? params ?? {});
@@ -133,10 +140,22 @@ export const apiRequest = async (
     return;
   } catch (e) {
     if (e instanceof Response && e.status === 401) {
-      if (
-        window.location.pathname.includes('/console') ||
-        window.location.pathname.includes('/manager')
-      ) {
+      // 应急管理员用 admin token（Bearer）登录，没有 C 端 session cookie；
+      // /api/v1/teams/* 这类 MonkeyCode 接口只认 C 端 session，对其必然 401。
+      // 此时不能把人踢出去：admin token 对 model-api 的 /admin/*、/mcp/* 有效
+      // （那些页走 @admin/api 的 axios，带 Bearer）。有 admin token 就让 401
+      // 落到 onError 优雅降级，不重定向。
+      const hasAdminToken = !!localStorage.getItem('admin_access_token');
+      if (window.location.pathname.startsWith('/manager')) {
+        if (!hasAdminToken) {
+          window.location.href = '/manager/login';
+          return;
+        }
+        // 应急管理员：不登出，把 401 交给调用方处理（降级为空/提示）。
+        if (onError) onError(new Error('unauthorized'));
+        return;
+      }
+      if (window.location.pathname.includes('/console')) {
         window.location.href = '/login';
       }
       return;

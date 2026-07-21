@@ -30,6 +30,10 @@ export function clearToken(): void {
 const request: AxiosInstance = axios.create({
   baseURL: "", // 开发环境通过 Vite proxy 转发
   timeout: 15000,
+  // withCredentials：带上 C 端 session cookie（monkeycode_ai_session），
+  // 后端 _require_admin 主路径认「session + role==admin」；localStorage 里
+  // 若还有 admin token，请求拦截也会带 Bearer 作应急兜底。
+  withCredentials: true,
   headers: {
     "Content-Type": "application/json",
   },
@@ -52,6 +56,7 @@ export function getAgentBaseURL(): string {
 const agentRequest: AxiosInstance = axios.create({
   baseURL: getAgentBaseURL(),
   timeout: 60000,
+  withCredentials: true,
   headers: {
     "Content-Type": "application/json",
   },
@@ -72,7 +77,8 @@ function attachInterceptors(instance: AxiosInstance): void {
     (error) => {
       if (error.response?.status === 401) {
         clearToken();
-        // 只在非登录页时跳转，避免循环重定向
+        // 主路径：跳 C 端统一登录（session + role==admin）。应急管理员可手动
+        // 访问 /manager/login 用单密码换 token。只在非登录页时跳转，避免循环重定向。
         if (!window.location.pathname.includes("/login")) {
           window.location.href = "/login";
         }

@@ -120,6 +120,7 @@ class TeamMember(Model):
     team_id = fields.UUIDField()
     user_id = fields.UUIDField()
     role = fields.CharField(max_length=32, default="user")
+    last_active_at = fields.DatetimeField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
@@ -136,6 +137,7 @@ class TeamGroup(Model):
     name = fields.CharField(max_length=255)
     is_deleted = fields.BooleanField(default=False)
     created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
         table = "mc_team_groups"

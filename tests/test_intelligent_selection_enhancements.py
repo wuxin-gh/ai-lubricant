@@ -198,16 +198,16 @@ def test_non_account_failure_not_counted(monkeypatch):
 # ── 二、计费滑动偏好 + 余量联动 ──────────────────────────────────
 
 def test_billing_preference_short_messages_unchanged():
-    """短请求 token 计费账号偏好较高（~1.2）。"""
+    """token 计费账号不依赖请求大小，恒为中性 1.0（不触碰 token 估算）。"""
     ModelClientPool._provider_billing_mode["custom"] = "token"
     msgs = [{"role": "user", "content": "hi"}]  # <500 字符走粗估
     factor = ModelClientPool._billing_preference("custom", msgs, "m1")
-    # 短请求 ratio 接近 0，token 模式 ≈ 1.2
-    assert factor == pytest.approx(1.2, abs=0.05)
+    # token 模式恒为 1.0：请求大小不改变 token 计费的性价比，无需估算 token
+    assert factor == pytest.approx(1.0, abs=1e-9)
 
 
 def test_billing_preference_continuous_and_monotonic():
-    """token 账号偏好随 token 数单调递减；request 账号单调递增。"""
+    """token 账号恒为 1.0；request 账号偏好随 token 数单调递增。"""
     ModelClientPool._provider_billing_mode["tok"] = "token"
     ModelClientPool._provider_billing_mode["req"] = "request"
 
@@ -220,7 +220,9 @@ def test_billing_preference_continuous_and_monotonic():
     tok_factors = [ModelClientPool._billing_preference("tok", msgs_for(t), "m1") for t in (500, 1500, 3000, 6000)]
     req_factors = [ModelClientPool._billing_preference("req", msgs_for(t), "m1") for t in (500, 1500, 3000, 6000)]
 
-    assert all(tok_factors[i] >= tok_factors[i + 1] - 1e-9 for i in range(len(tok_factors) - 1)), tok_factors
+    # token 模式恒定中性
+    assert all(abs(f - 1.0) < 1e-9 for f in tok_factors), tok_factors
+    # request 模式单调递增（大请求更偏好按次计费）
     assert all(req_factors[i] <= req_factors[i + 1] + 1e-9 for i in range(len(req_factors) - 1)), req_factors
 
 

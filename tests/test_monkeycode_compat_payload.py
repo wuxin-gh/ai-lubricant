@@ -11,21 +11,20 @@ properties of the dual-write path:
 """
 from __future__ import annotations
 
+import types
+
 
 def test_fanout_is_noop_when_disabled(monkeypatch):
     """With capture flags off, _fanout_payload must not enqueue or raise."""
-    import types
-    import monkeycode_compat.config as cfg
+    import clickhouse_config
     from request_log_writer import RequestLogEvent, RequestLogWriter
     import request_payload_writer as rpw
 
-    # MonkeyCodeCompatSettings is a frozen dataclass, so we can't setattr on it.
-    # Replace the module-level ``settings`` with a disabled stand-in instead
-    # (``_fanout_payload`` re-reads ``monkeycode_compat.config.settings`` per call).
+    # Replace the cached ClickHouse settings with a disabled stand-in.
     disabled = types.SimpleNamespace(
-        clickhouse_enabled=False, clickhouse_capture_enabled=False
+        enabled=False, capture_enabled=False
     )
-    monkeypatch.setattr(cfg, "settings", disabled, raising=False)
+    monkeypatch.setattr(clickhouse_config, "get_settings", lambda: disabled, raising=False)
 
     enqueued: list = []
     monkeypatch.setattr(rpw.payload_writer, "enqueue", lambda ev: enqueued.append(ev))

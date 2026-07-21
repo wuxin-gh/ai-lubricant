@@ -13,6 +13,35 @@ from typing import Any
 from loguru import logger
 
 
+def _parse_addr(addr: str) -> tuple[str, int | None]:
+    """Split ``host[:port]`` into (host, port). Allows IPv6 literals in brackets.
+
+    Returns (host, None) when no port is given; the caller then falls back to
+    clickhouse-connect's default HTTP port (8123).
+    """
+    text = addr.strip()
+    if not text:
+        return "", None
+    # IPv6 literal: [::1]:8123 or [::1]
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return text, None
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, None
+    # IPv6 without brackets but multiple colons and no port: return as-is host
+    if text.count(":") > 1 and not text.rsplit(":", 1)[-1].isdigit():
+        return text, None
+    if ":" in text:
+        host, _, port = text.rpartition(":")
+        if port.isdigit():
+            return host, int(port)
+    return text, None
+
+
 @dataclass(frozen=True)
 class ClickHousePayloadEvent:
     kind: str
@@ -40,13 +69,17 @@ class ClickHousePayloadClient:
             return
         import clickhouse_connect
 
-        self._client = await asyncio.to_thread(
-            clickhouse_connect.get_client,
-            host=self.addr,
-            username=self.username or None,
-            password=self.password or None,
-            database=self.database,
-        )
+        host, port = _parse_addr(self.addr)
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "username": self.username or None,
+            "password": self.password or None,
+            "database": self.database,
+        }
+        # 只有显式解析出端口才传；否则交给 clickhouse-connect 用默认端口（8123）。
+        if port is not None:
+            kwargs["port"] = port
+        self._client = await asyncio.to_thread(clickhouse_connect.get_client, **kwargs)
 
     async def close(self) -> None:
         client, self._client = self._client, None

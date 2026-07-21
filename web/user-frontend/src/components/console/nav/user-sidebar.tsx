@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/sidebar"
 import { Badge } from "@/components/ui/badge"
 import { useSettingsDialog } from "@/pages/console/user/settings-dialog-context"
-import { ExternalLink, Settings } from "lucide-react"
+import { ExternalLink, Settings, ShieldCheck } from "lucide-react"
 import { IS_OFFLINE_EDITION, IS_ONLINE_EDITION } from "@/utils/edition"
 import { useTranslation } from "react-i18next"
 import { useAppRuntime } from "@/components/app-runtime-provider"
@@ -29,7 +29,8 @@ export default function UserSidebar({
 }: React.ComponentProps<typeof Sidebar>) {
   const { t } = useTranslation()
   const { open: settingsOpen, setOpen: setSettingsOpen } = useSettingsDialog()
-  const { serverConfig } = useAppRuntime()
+  const { serverConfig, auth } = useAppRuntime()
+  const isAdmin = auth.user?.role === "admin"
   const isCnRegion = serverConfig?.region === "cn"
   const isGlobalRegion = serverConfig?.region === "global"
   const brandSubtitleKey = isGlobalRegion ? "consoleShell.sidebar.globalBrandSubtitle" : "consoleShell.sidebar.brandSubtitle"
@@ -103,6 +104,21 @@ export default function UserSidebar({
                   </div>
                 </div>
               </div>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        )}
+        {isAdmin && (
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                tooltip={t("consoleShell.sidebar.adminConsole")}
+                asChild
+              >
+                <a href="/admin/data-dashboard">
+                  <ShieldCheck className="size-4" />
+                  <span>{t("consoleShell.sidebar.adminConsole")}</span>
+                </a>
+              </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>
         )}

@@ -1,3 +1,4 @@
+import "@/styles/admin-scoped.css"
 import { Outlet, useLocation } from "react-router-dom"
 import {
   Breadcrumb,
@@ -87,7 +88,7 @@ export default function ManagerConsolePage() {
             <SidebarTrigger className="-ml-1" />
             <Separator
               orientation="vertical"
-              className="mr-2 data-[orientation=vertical]:h-4"
+              className="mr-2 self-center data-[orientation=vertical]:h-4"
             />
             <Breadcrumb>
               <BreadcrumbList>
@@ -132,7 +133,9 @@ export default function ManagerConsolePage() {
             <ModeToggle />
           </div>
         </header>
-        <div className="flex flex-1 flex-col gap-4 p-4 pt-0">
+        {/* platform-scope：把平台页内联读取的 admin 主题变量桥接为浅/深色，
+            跟随 shadcn 壳，避免 Channels 等页整片变黑（见 admin-scoped.css）。 */}
+        <div className="platform-scope flex flex-1 flex-col gap-4 p-4 pt-0">
           <Outlet />
         </div>
       </SidebarInset>

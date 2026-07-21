@@ -157,6 +157,107 @@ export const ENDPOINT_MAP: Record<string, EndpointSpec> = {
   v1UsersNotifyChannelsUpdate: { method: "PUT", path: "/api/v1/users/notify/channels/{0}" },
   v1UsersNotifyChannelsDelete: { method: "DELETE", path: "/api/v1/users/notify/channels/{0}" },
   v1UsersNotifyEventTypesList: { method: "GET", path: "/api/v1/users/notify/event-types" },
+
+  // ---- Team administration (MonkeyCode manager) ---------------------------
+  // Users / passwords / membership
+  v1TeamsUsersList: { method: "GET", path: "/api/v1/teams/users" },
+  v1TeamsUsersStatusList: { method: "GET", path: "/api/v1/teams/users/status" },
+  v1TeamsUsersLogoutCreate: { method: "POST", path: "/api/v1/teams/users/logout" },
+  v1TeamsUsersWithPasswordCreate: { method: "POST", path: "/api/v1/teams/users/with-password" },
+  // Keep the misspelled swagger operationId used by older generated clients.
+  v1TeamsUsersWithPaswordCreate: { method: "POST", path: "/api/v1/teams/users/with-password" },
+  v1TeamsUsersDelete: { method: "DELETE", path: "/api/v1/teams/users/{0}" },
+  v1TeamsUsersPasswordsChangeUpdate: {
+    method: "PUT",
+    path: "/api/v1/teams/users/passwords/change",
+  },
+  v1TeamsUsersPasswordsResetUpdate: {
+    method: "PUT",
+    path: "/api/v1/teams/users/{0}/passwords/reset",
+  },
+  // 统一「用户与权限」页：一张全量用户表 + 每行管理员开关。
+  v1TeamsUsersAllList: { method: "GET", path: "/api/v1/teams/users/all" },
+  v1TeamsUsersAdminUpdate: { method: "PUT", path: "/api/v1/teams/users/{0}/admin" },
+  v1TeamsUsersCreate: { method: "POST", path: "/api/v1/teams/users" },
+  v1TeamsUsersUpdate: { method: "PUT", path: "/api/v1/teams/users/{0}" },
+
+  // Team groups
+  v1TeamsGroupsList: { method: "GET", path: "/api/v1/teams/groups" },
+  v1TeamsGroupsCreate: { method: "POST", path: "/api/v1/teams/groups" },
+  v1TeamsGroupsUpdate: { method: "PUT", path: "/api/v1/teams/groups/{0}" },
+  v1TeamsGroupsDelete: { method: "DELETE", path: "/api/v1/teams/groups/{0}" },
+  v1TeamsGroupsUsersUpdate: { method: "PUT", path: "/api/v1/teams/groups/{0}/users" },
+
+  // Hosts / images
+  v1TeamsHostsList: { method: "GET", path: "/api/v1/teams/hosts" },
+  v1TeamsHostsInstallCommandList: {
+    method: "GET",
+    path: "/api/v1/teams/hosts/install-command",
+  },
+  v1TeamsHostsUpdate: { method: "PUT", path: "/api/v1/teams/hosts/{0}" },
+  v1TeamsHostsDelete: { method: "DELETE", path: "/api/v1/teams/hosts/{0}" },
+  v1TeamsImagesList: { method: "GET", path: "/api/v1/teams/images" },
+  v1TeamsImagesCreate: { method: "POST", path: "/api/v1/teams/images" },
+  v1TeamsImagesUpdate: { method: "PUT", path: "/api/v1/teams/images/{0}" },
+  v1TeamsImagesDelete: { method: "DELETE", path: "/api/v1/teams/images/{0}" },
+
+  // Team models / health-check
+  v1TeamsModelsList: { method: "GET", path: "/api/v1/teams/models" },
+  v1TeamsModelsCreate: { method: "POST", path: "/api/v1/teams/models" },
+  v1TeamsModelsUpdate: { method: "PUT", path: "/api/v1/teams/models/{0}" },
+  v1TeamsModelsDelete: { method: "DELETE", path: "/api/v1/teams/models/{0}" },
+  v1TeamsModelsHealthCheckCreate: {
+    method: "POST",
+    path: "/api/v1/teams/models/health-check",
+  },
+  v1TeamsModelsHealthCheckDetail: {
+    method: "GET",
+    path: "/api/v1/teams/models/{0}/health-check",
+  },
+
+  // OIDC / VM idle policy / audit / license
+  v1TeamsOidcList: { method: "GET", path: "/api/v1/teams/oidc" },
+  v1TeamsOidcUpdate: { method: "PUT", path: "/api/v1/teams/oidc" },
+  v1TeamsOidcTestCreate: { method: "POST", path: "/api/v1/teams/oidc/test" },
+  v1TeamsTaskVmIdlePolicyList: {
+    method: "GET",
+    path: "/api/v1/teams/task-vm-idle-policy",
+  },
+  v1TeamsTaskVmIdlePolicyUpdate: {
+    method: "PUT",
+    path: "/api/v1/teams/task-vm-idle-policy",
+  },
+  v1TeamsAuditsList: { method: "GET", path: "/api/v1/teams/audits" },
+  v1LicenseStatusList: { method: "GET", path: "/api/v1/license/status" },
+
+  // ---- Team-scoped resource lists (MonkeyCode manager 团队视图) ------------
+  // These console pages want a team-wide view. The backend exposes the same
+  // resources as user-scoped routes; the admin role is privileged there and
+  // returns every row, so we point the team-list methods at the user routes
+  // and reshape ``{rows}`` into the key each page reads. Cursor pagination
+  // degrades to page-based (no ``page.cursor`` ⇒ single page) until the
+  // backend grows real cursor endpoints. Task is the "conversation" unit, so
+  // conversations reuses the tasks route.
+  v1TeamsProjectsList: {
+    method: "GET",
+    path: "/api/v1/users/projects",
+    transform: listUnder("projects"),
+  },
+  v1TeamsTasksList: {
+    method: "GET",
+    path: "/api/v1/users/tasks",
+    transform: listUnder("tasks"),
+  },
+  v1TeamsConversationsList: {
+    method: "GET",
+    path: "/api/v1/users/tasks",
+    transform: listUnder("conversations"),
+  },
+  v1TeamsSkillsList: {
+    method: "GET",
+    path: "/api/v1/skills",
+    transform: listUnder("skills"),
+  },
 };
 
 export interface ResolvedEndpoint {

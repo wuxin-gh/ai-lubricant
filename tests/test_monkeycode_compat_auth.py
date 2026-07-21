@@ -41,9 +41,14 @@ def test_verify_go_style_2a_hash():
     assert isinstance(crypto.verify_password("myPassword", go_hash), bool)
 
 
-def test_mount_routes_noop_when_disabled(monkeypatch):
+def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
     """The single most important safety property: disabled => no mount."""
     monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
+    # Isolate from the real env.ini (which may enable compat locally): point the
+    # bootstrap config at a nonexistent file so the [monkeycode] section is empty
+    # and the default (disabled) applies.
+    import bootstrap_config
+    monkeypatch.setattr(bootstrap_config, "CONFIG_FILE", tmp_path / "no-such.ini")
     import monkeycode_compat.config as cfg
 
     importlib.reload(cfg)
@@ -72,3 +77,27 @@ def test_session_key_construction():
     # cookie namespaces mirror MonkeyCode
     assert session.USER_SESSION_COOKIE == "monkeycode_ai_session"
     assert session.TEAM_SESSION_COOKIE == "monkeycode_ai_team_session"
+
+
+def test_validate_new_credentials_rejects_invalid_email():
+    """Email/password validation is tortoise-free (own module) — no DB needed."""
+    import pytest
+    from monkeycode_compat.validation import validate_new_credentials
+
+    with pytest.raises(ValueError, match="invalid_email"):
+        validate_new_credentials("not-an-email", "strongpw")
+
+
+def test_validate_new_credentials_rejects_weak_password():
+    import pytest
+    from monkeycode_compat.validation import validate_new_credentials
+
+    with pytest.raises(ValueError, match="weak_password"):
+        validate_new_credentials("a@b.com", "123")
+
+
+def test_validate_new_credentials_normalizes_email():
+    """A valid email is trimmed + lowercased so lookups are canonical."""
+    from monkeycode_compat.validation import validate_new_credentials
+
+    assert validate_new_credentials("  User@Example.COM ", "strongpw") == "user@example.com"

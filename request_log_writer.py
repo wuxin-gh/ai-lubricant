@@ -155,9 +155,10 @@ class RequestLogWriter:
     def _fanout_payload(event: RequestLogEvent) -> None:
         """Best-effort payload fan-out; the main PG writer remains authoritative."""
         try:
-            from monkeycode_compat.config import settings
+            from clickhouse_config import get_settings
 
-            if not (settings.clickhouse_enabled and settings.clickhouse_capture_enabled):
+            ch = get_settings()
+            if not (ch.enabled and ch.capture_enabled):
                 return
             from request_payload_writer import PayloadEvent, payload_writer
 

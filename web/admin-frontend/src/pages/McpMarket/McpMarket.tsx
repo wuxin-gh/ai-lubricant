@@ -1284,9 +1284,15 @@ function formatMailDate(row: Record<string, any>): string {
 // 给邮件 HTML 注入 <base target="_blank">，使正文中的链接在新标签页打开而非导航 iframe 自身。
 function withBaseTargetBlank(html: string): string {
   if (!html) return html
-  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, m => `${m}<base target="_blank">`)
-  if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, m => `${m}<head><base target="_blank"></head>`)
-  return `<base target="_blank">${html}`
+  // srcDoc 内容已是解码后的 Unicode 文本；邮件自带的 <meta charset="gb2312/gbk"> 会让 iframe
+  // 按错误编码重解析，导致中文乱码。移除冲突声明并强制注入 UTF-8，同时保留 base target=_blank。
+  const cleaned = html
+    .replace(/<meta[^>]*charset[^>]*>/gi, '')
+    .replace(/<meta[^>]*http-equiv=["']?content-type["']?[^>]*>/gi, '')
+  const inject = '<meta charset="utf-8"><base target="_blank">'
+  if (/<head[^>]*>/i.test(cleaned)) return cleaned.replace(/<head[^>]*>/i, m => `${m}${inject}`)
+  if (/<html[^>]*>/i.test(cleaned)) return cleaned.replace(/<html[^>]*>/i, m => `${m}<head>${inject}</head>`)
+  return `${inject}${cleaned}`
 }
 
 function MailMessagesPanel({ service, actionKey, accountsResource, addressesResource }: { service: McpService; actionKey: string; accountsResource: string; addressesResource: string }) {
@@ -1329,7 +1335,8 @@ function MailMessagesPanel({ service, actionKey, accountsResource, addressesReso
     setLoading(true)
     try {
       const params = { config_id: mailConfigId, address: mailAddress || undefined, keyword: keyword || undefined, limit: 20, offset: (nextPage - 1) * 20 }
-      const data = (await executeMcpAction(service.id, actionKey, params)).data as unknown as { messages?: Record<string, unknown>[] }
+      // 实时查询要访问上游邮箱服务，耗时可能远超默认 15s，单独放宽到 90s。
+      const data = (await executeMcpAction(service.id, actionKey, params, 90000)).data as unknown as { messages?: Record<string, unknown>[] }
       if (sequence !== searchSequence.current) return
       setMessages(data.messages || [])
       setPage(nextPage)

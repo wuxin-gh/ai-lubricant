@@ -15,7 +15,7 @@ from typing import Any
 
 from loguru import logger
 
-from monkeycode_compat.config import settings
+from clickhouse_config import get_settings
 
 _PAYLOAD_FIELDS = (
     "request_body",
@@ -104,16 +104,18 @@ class RequestPayloadWriter:
 
     async def _run(self) -> None:
         from integrations.clickhouse import ClickHousePayloadClient
+        from clickhouse_config import get_settings
 
+        ch = get_settings()
         try:
             client = ClickHousePayloadClient(
-                addr=settings.clickhouse_addr,
-                database=settings.clickhouse_database,
-                username=settings.clickhouse_username,
-                password=settings.clickhouse_password,
+                addr=ch.addr,
+                database=ch.database,
+                username=ch.username,
+                password=ch.password,
             )
             await client.connect()
-            await client.ensure_schema(ttl_days=settings.clickhouse_ttl_days)
+            await client.ensure_schema(ttl_days=ch.ttl_days)
             self._client = client
         except Exception:
             logger.exception("[request-payload-writer] failed to init ClickHouse client; events dropped")

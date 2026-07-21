@@ -159,3 +159,66 @@ def get_redis_config() -> dict[str, Any]:
         "decode_responses": _required_bool(section, "decode_responses", "redis.decode_responses"),
         "max_connections": max_connections,
     }
+
+
+def _optional_text(section: dict[str, Any], name: str, env_names: tuple[str, ...], default: str) -> str:
+    """可选文本：环境变量优先，其次 env.ini，最后默认（缺失不报错）。"""
+    for env_name in env_names:
+        raw = os.getenv(env_name)
+        if raw is not None and raw.strip():
+            return raw.strip()
+    value = section.get(name)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return default
+
+
+def _optional_bool(section: dict[str, Any], name: str, env_names: tuple[str, ...], default: bool = False) -> bool:
+    """可选布尔：环境变量优先，其次 env.ini，最后默认。无法解析视为默认。"""
+    for env_name in env_names:
+        raw = os.getenv(env_name)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip().lower() in _TRUE_VALUES
+    value = section.get(name)
+    if value is not None and str(value).strip():
+        return str(value).strip().lower() in _TRUE_VALUES
+    return default
+
+
+def _optional_int(section: dict[str, Any], name: str, env_names: tuple[str, ...], default: int) -> int:
+    """可选整数：环境变量优先，其次 env.ini，最后默认。无法解析视为默认。"""
+    raw: Any = None
+    for env_name in env_names:
+        candidate = os.getenv(env_name)
+        if candidate is not None and candidate.strip():
+            raw = candidate
+            break
+    if raw is None:
+        raw = section.get(name)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def get_clickhouse_config() -> dict[str, Any]:
+    """ClickHouse 请求 payload 双写数据源配置（可选，默认关闭）。
+
+    与 postgres/redis 并列的一等数据源：环境变量优先，其次 env.ini [clickhouse]，
+    最后内置默认。缺失不报错——未启用时整个双写通道短路。
+    """
+    section = _section("clickhouse")
+    return {
+        "enabled": _optional_bool(section, "request_payload_enabled", ("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED",)),
+        "capture_enabled": _optional_bool(
+            section, "request_payload_capture_enabled", ("CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED",)
+        ),
+        "addr": _optional_text(section, "addr", ("CLICKHOUSE_ADDR",), ""),
+        "database": _optional_text(section, "database", ("CLICKHOUSE_DATABASE",), "model_api_logs"),
+        "username": _optional_text(section, "username", ("CLICKHOUSE_USERNAME",), ""),
+        "password": _optional_text(section, "password", ("CLICKHOUSE_PASSWORD",), ""),
+        "ttl_days": _optional_int(section, "request_payload_ttl_days", ("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS",), 30),
+        "max_payload_bytes": _optional_int(section, "max_payload_bytes", ("CLICKHOUSE_MAX_PAYLOAD_BYTES",), 262144),
+    }

@@ -28,3 +28,37 @@ async def ensure_system_user() -> SystemUser:
     if created:
         logger.info("[monkeycode-compat] system user created id={}", user_id)
     return user
+
+
+async def seed_bootstrap_admin() -> None:
+    """Idempotently create the first login-able C-side platform admin.
+
+    Driven by ``[monkeycode] bootstrap_admin_email/password`` (env overrides
+    ``MONKEYCODE_BOOTSTRAP_ADMIN_*``). Empty email disables seeding — the layer
+    then starts with an empty ``mc_users`` table. Existing email is left
+    untouched (never resets a password on restart). This exists so the platform
+    has a working login out of the box for verification without a separate
+    registration round-trip.
+    """
+    email = (settings.bootstrap_admin_email or "").strip().lower()
+    password = settings.bootstrap_admin_password or ""
+    if not email or not password:
+        return
+    from .auth_service import auth_service
+
+    from .models import User
+
+    existing = await User.filter(email=email, is_deleted=False).first()
+    if existing is not None:
+        return
+    try:
+        await auth_service.create_user(
+            email=email,
+            password=password,
+            name=settings.bootstrap_admin_name or None,
+            role="admin",
+            status="active",
+        )
+        logger.info("[monkeycode-compat] bootstrap admin created email={}", email)
+    except ValueError as exc:
+        logger.warning("[monkeycode-compat] bootstrap admin skipped: {}", exc)

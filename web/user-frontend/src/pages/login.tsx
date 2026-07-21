@@ -11,12 +11,6 @@ import {
 } from "@/components/ui/field"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
-import {
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-} from "@/components/ui/tabs"
 import { Spinner } from "@/components/ui/spinner"
 import React from "react"
 import { toast } from "sonner"
@@ -32,7 +26,6 @@ import { useTranslation } from "react-i18next"
 import { useAppRuntime } from "@/components/app-runtime-provider"
 
 const USER_STORAGE_KEY = 'login_user'
-const MANAGER_STORAGE_KEY = 'login_manager'
 type OAuthProvider = "github" | "google"
 
 export default function LoginPage({
@@ -41,11 +34,8 @@ export default function LoginPage({
 }: React.ComponentProps<"div">) {
   const [userEmail, setUserEmail] = React.useState('')
   const [userPassword, setUserPassword] = React.useState('')
-  const [teamManagerEmail, setTeamManagerEmail] = React.useState('')
-  const [teamManagerPassword, setTeamManagerPassword] = React.useState('')
   const [logging, setLogging] = React.useState(false)
   const [showUserPassword, setShowUserPassword] = React.useState(false)
-  const [showManagerPassword, setShowManagerPassword] = React.useState(false)
   const [userLoginView, setUserLoginView] = React.useState<'choices' | 'password'>('choices')
   const [agreedToTerms, setAgreedToTerms] = React.useState(true)
   const [oauthLoggingProvider, setOauthLoggingProvider] = React.useState<OAuthProvider | null>(null)
@@ -73,12 +63,6 @@ export default function LoginPage({
         const { email, password } = JSON.parse(savedUser)
         if (email) setUserEmail(email)
         if (password) setUserPassword(password)
-      }
-      const savedManager = localStorage.getItem(MANAGER_STORAGE_KEY)
-      if (savedManager) {
-        const { email, password } = JSON.parse(savedManager)
-        if (email) setTeamManagerEmail(email)
-        if (password) setTeamManagerPassword(password)
       }
     } catch {
       // ignore
@@ -161,38 +145,6 @@ export default function LoginPage({
     }
   }
 
-  const handleTeamManagerLogin = async () => {
-    if (!ensureTermsAccepted()) return
-
-    if (teamManagerEmail.trim() === '' || teamManagerPassword.trim() === '') {
-      toast.error(t("login.toast.missingCredentials"))
-      return
-    }
-
-    setLogging(true)
-
-    const token = await captchaChallenge();
-    if (token) {
-
-      await apiRequest('v1TeamsUsersLoginCreate', {
-        email: teamManagerEmail.trim(),
-        password: teamManagerPassword.trim(),
-        captcha_token: token,
-      }, [], (resp) => {
-        if (resp.code === 0) {
-          localStorage.setItem(MANAGER_STORAGE_KEY, JSON.stringify({ email: teamManagerEmail.trim(), password: teamManagerPassword.trim() }))
-          navigate('/manager/')
-        } else {
-          toast.error(t("login.toast.loginFailed"))
-        }
-      })
-    } else {
-      toast.error(t("login.toast.captchaFailed"))
-    }
-    setLogging(false)
-
-  }
-
   return (
     <div className="flex min-h-svh w-full items-center justify-center p-6 md:p-10">
       <div className="w-full max-w-sm">
@@ -202,13 +154,7 @@ export default function LoginPage({
           </Link>
           <Card>
             <CardContent>
-              <Tabs defaultValue="user">
-                <TabsList className="grid w-full grid-cols-2">
-                  <TabsTrigger value="user">{t("login.tabs.user")}</TabsTrigger>
-                  <TabsTrigger value="manager">{t("login.tabs.manager")}</TabsTrigger>
-                </TabsList>
-
-                <TabsContent value="user" className="mt-4">
+              <div className="mt-4">
                   {userLoginView === 'choices' ? (
                     <div className="mt-1 flex flex-col gap-4">
                       <div className="text-sm font-medium">{t("login.choices.title")}</div>
@@ -356,55 +302,7 @@ export default function LoginPage({
                       </form>
                     </div>
                   )}
-                </TabsContent>
-                <TabsContent value="manager" className="mt-4">
-                  <form onSubmit={(e) => { e.preventDefault(); handleTeamManagerLogin(); }}>
-                    <FieldGroup>
-                      <Field>
-                        <FieldLabel htmlFor="email">{t("login.fields.account")}</FieldLabel>
-                        <Input
-                          value={teamManagerEmail}
-                          placeholder="monkeycode@example.com"
-                          onChange={(e) => setTeamManagerEmail(e.target.value)}
-                          id="email"
-                          type="email"
-                          required
-                          disabled={logging}
-                        />
-                      </Field>
-                      <Field>
-                        <FieldLabel htmlFor="password">{t("login.fields.password")}</FieldLabel>
-                        <div className="relative">
-                          <Input
-                            id="password"
-                            placeholder="************"
-                            type={showManagerPassword ? "text" : "password"}
-                            required
-                            disabled={logging}
-                            value={teamManagerPassword}
-                            onChange={(e) => setTeamManagerPassword(e.target.value)}
-                            className="pr-9"
-                          />
-                          <button
-                            type="button"
-                            tabIndex={-1}
-                            onClick={() => setShowManagerPassword(v => !v)}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                          >
-                            {showManagerPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                          </button>
-                        </div>
-                      </Field>
-                      <Field>
-                        <Button type="submit" disabled={logging || !agreedToTerms}>
-                        {logging && <Spinner />}
-                        {t("login.actions.login")}
-                      </Button>
-                    </Field>
-                  </FieldGroup>
-                  </form>
-                </TabsContent>
-              </Tabs>
+              </div>
               <div className="mt-5 flex items-start gap-2.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
                 <Checkbox
                   id="login-user-agreement"

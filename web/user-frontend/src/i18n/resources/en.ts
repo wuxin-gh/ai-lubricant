@@ -1368,6 +1368,7 @@ const en = {
       brandSubtitle: "Chaitin Baizhi Cloud",
       globalBrandSubtitle: "CyberServal",
       consultPurchase: "Contact sales",
+      adminConsole: "Admin console",
       currentVersion: "Current version",
       unknownVersion: "Unknown version",
       update: "Update",

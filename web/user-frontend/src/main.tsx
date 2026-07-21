@@ -3,6 +3,11 @@ import { createRoot } from 'react-dom/client'
 import '@fontsource-variable/jetbrains-mono/wght.css'
 import '@fontsource-variable/noto-sans-sc/wght.css'
 import './index.css'
+// Admin theme variables are just CSS custom properties (:root scoped) — harmless
+// globally. Admin's global reset (antd reset + global.css) is NOT imported here
+// because it overrides Tailwind's preflight and breaks the user-facing pages.
+// Those are loaded scoped to the admin console via admin-console-shell.tsx.
+import '@admin/styles/variables.css'
 import App from './App.tsx'
 import { initI18n } from './i18n'
 import { AppRuntimeProvider } from './components/app-runtime-provider'

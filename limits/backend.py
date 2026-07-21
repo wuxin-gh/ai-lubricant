@@ -369,6 +369,63 @@ class RedisLimitBackend:
             return 0, 0
 
     @classmethod
+    async def get_account_rpd_used(cls, account_key: str) -> tuple[int, int]:
+        """读账号 RPD 固定窗口当前 (已用值, 剩余TTL秒)；不存在返回 (0, 0)。仅用于展示。
+
+        对应 reserve_account_limits 中的 ``limit:account-reserve:{account_key}:rpd``
+        （INCR 累加，TTL=86400）。account_key 由 LimitSubject.account_key 生成。
+        """
+        redis = cls.redis()
+        if redis is None:
+            return 0, 0
+        bare_key = f"limit:account-reserve:{account_key}:rpd"
+        redis_key = cls._key(bare_key)
+        try:
+            raw = await redis.get(bare_key)
+            value = int(raw) if raw is not None else 0
+            ttl = await redis.ttl(redis_key)
+            ttl = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
+            return value, ttl
+        except Exception:
+            return 0, 0
+
+    @classmethod
+    async def batch_get_account_rpd(cls, account_keys: list[str]) -> dict[str, int]:
+        """批量读多个账号的 RPD 已用值（给渠道详情页用）。
+
+        单次 pipeline（GET），替代逐账号 Redis 调用。返回 {account_key: used}；
+        不存在或 Redis 不可用的账号不进结果（调用方按缺省 0 处理）。
+        """
+        redis = cls.redis()
+        if redis is None or not account_keys:
+            return {}
+        try:
+            bare_keys = [f"limit:account-reserve:{k}:rpd" for k in account_keys]
+            full_keys = [cls._key(k) for k in bare_keys]
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in full_keys:
+                    pipe.get(key)
+
+            result: dict[str, int] = {}
+            raw_results = pipe._results or ()
+            for i, account_key in enumerate(account_keys):
+                raw = raw_results[i] if i < len(raw_results) else None
+                if raw is None:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                try:
+                    used = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if used > 0:
+                    result[account_key] = used
+            return result
+        except Exception:
+            return {}
+
+    @classmethod
     async def reserve_account_limits(
         cls,
         account_key: str,

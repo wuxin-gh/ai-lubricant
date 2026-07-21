@@ -422,11 +422,11 @@ export async function queryMcpView(serviceId: number, viewKey: string, params?: 
   return data;
 }
 
-export async function executeMcpAction(serviceId: number, actionKey: string, value: Record<string, unknown>): Promise<McpResourceResponse<unknown>> {
+export async function executeMcpAction(serviceId: number, actionKey: string, value: Record<string, unknown>, timeout?: number): Promise<McpResourceResponse<unknown>> {
   const { data } = await request.post(
     `/mcp/services/${serviceId}/actions/${actionKey}`,
     { value },
-    { headers: { "Cache-Control": "no-store, no-cache, must-revalidate", Pragma: "no-cache" } },
+    { headers: { "Cache-Control": "no-store, no-cache, must-revalidate", Pragma: "no-cache" }, timeout },
   );
   return data;
 }

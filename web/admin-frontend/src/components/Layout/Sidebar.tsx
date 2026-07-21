@@ -168,7 +168,7 @@ function NavIcon({ icon, color }: { icon: ReactNode; color?: string }) {
 
 function activeKey(pathname: string): string | undefined {
   const match = navItems.find(
-    (item) => pathname === `/${item.page}` || pathname.startsWith(`/${item.page}/`),
+    (item) => pathname === `/admin/${item.page}` || pathname.startsWith(`/admin/${item.page}/`),
   )
   return match?.page
 }
@@ -218,7 +218,7 @@ export default function Sidebar() {
         theme="light"
         selectedKeys={selected ? [selected] : []}
         items={menuItems}
-        onClick={({ key }) => navigate(`/${key}`)}
+        onClick={({ key }) => navigate(`/admin/${key}`)}
         style={{ flex: 1, background: 'transparent', borderInlineEnd: 'none' }}
         inlineIndent={20}
       />

@@ -3682,37 +3682,61 @@ class ModelClientPool:
         return total
 
     @classmethod
-    def _billing_preference(cls, provider_name: str, messages: list[dict] | None, model_id: str = "") -> float:
-        """计费偏好系数：连续平滑曲线，2000 token 为 token/request 计费的交叉点。
+    def _billing_preference(cls, provider_name: str, messages: list[dict] | None, model_id: str = "", estimated_tokens: int | None = None) -> float:
+        """计费偏好系数：仅“按次（request）计费”渠道需要按请求大小调偏好。
 
-        token 计费账号：请求越大越不划算 → 偏好随 token 上升而下降（1.2 → 0.3）
-        request 计费账号：请求越大越划算 → 偏好随 token 上升而上升（0.8 → 2.0）
-        取代旧的硬编码阈值分档（<1000 / >4000 / 中间 1.0 死区）。
+        request 计费账号：请求越大越划算 → 偏好随 token 上升而上升（0.8 → 2.0）。
+        token 计费账号（绝大多数、默认）：请求大小不改变计费性价比 → 中性 1.0，
+        直接短路，不触碰 tiktoken 估算（选路热路径 O(N) 候选 × 多轮重试会放大成本）。
+
+        estimated_tokens：调用方在请求级已算好的 prompt token（复用，避免每候选每轮重算）；
+        未传时才按需惰性估算，且仅在 request 计费分支才会真正计算。
         """
         pool = cls._provider_pools.get(provider_name)
         channel = getattr(pool, "channel", None) if pool else None
         billing_mode = getattr(channel, "billing_mode", cls._provider_billing_mode.get(provider_name, "token"))
+        # token 计费（默认）不依赖请求大小，直接中性，跳过 token 估算。
+        if billing_mode == "token":
+            return 1.0
         if not messages:
             return 1.0
-        estimated_tokens = cls._estimate_prompt_tokens(messages, model_id)
+        tokens = estimated_tokens if estimated_tokens is not None else cls._estimate_prompt_tokens(messages, model_id)
         # 2000 token 为交叉点；ratio 钳制在 [0, 3]
-        ratio = max(0.0, min(3.0, estimated_tokens / 2000.0))
-        if billing_mode == "token":
-            return 1.2 - 0.3 * ratio          # 1.2 → 0.3
+        ratio = max(0.0, min(3.0, tokens / 2000.0))
         return 0.8 + 0.4 * ratio              # 0.8 → 2.0（request 计费）
 
     @classmethod
+    def _prompt_tokens_once(cls, candidates: list[dict], messages: list[dict] | None) -> int:
+        """整轮选路只估算一次 prompt token（评分用的计费偏好惰性复用）。
+
+        缓存在候选集共享的 route_info 之外——挂到本次 _select_* 调用的局部；
+        因评分只在首轮跑（见 _scored 缓存），实际每请求只计算一次。tokenizer 规则用首个候选
+        的 routed_model（billing 偏好只需量级，规则差异可忽略）。"""
+        if not messages:
+            return 0
+        model_id = candidates[0].get("routed_model", "") if candidates else ""
+        return cls._estimate_prompt_tokens(messages, model_id)
+
+    @classmethod
     async def _select_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """智能选择：多维度评分（速度 25% + 错误率 25% + 余额 15% + 优先级 25% + 权重 15%）× 长期可靠性。"""
+        """智能选择：多维度评分（速度 25% + 错误率 25% + 余额 15% + 优先级 25% + 权重 15%）× 长期可靠性。
+
+        评分只对“尚未评分”的候选执行一次并缓存到候选 dict；reserve 失败后 remaining 剔除该账号、
+        再次进入本方法时，其余候选直接复用缓存分数（不重跑 Redis 可靠性查询 / token 估算），
+        彻底消除“异常重试导致每轮 O(N) 重评分”的 O(N²) 开销。加权随机挑选仍逐轮在当前有效集上进行。"""
         if not candidates:
             return None
-        reliability = await cls._candidate_reliability(candidates)
-        ttft_min = cls._candidate_ttft_min(candidates)
-        for c in candidates:
-            rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
-            score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
-            billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
-            c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        unscored = [c for c in candidates if not c.get("_scored")]
+        if unscored:
+            reliability = await cls._candidate_reliability(unscored)
+            ttft_min = cls._candidate_ttft_min(candidates)
+            est_tokens = cls._prompt_tokens_once(unscored, messages)
+            for c in unscored:
+                rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
+                score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
+                billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"], estimated_tokens=est_tokens)
+                c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+                c["_scored"] = True
         # 评分全 0（全部冻结 / 熔断冷却 / 余额不足）时不再做"恢复性探测"：选路无时间成本，
         # LRU 探测没有意义，反而会反复重试已知在报错的渠道。直接返回 None，交由组回退 / 429。
         valid = [c for c in candidates if c["route_info"]["score"] > 0]
@@ -3722,16 +3746,22 @@ class ModelClientPool:
 
     @classmethod
     async def _select_fast_intelligent(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
-        """智能快速选择：速度 × 可靠性 乘性主导（最快 + 低失败率），无速度数据给中位分。"""
+        """智能快速选择：速度 × 可靠性 乘性主导（最快 + 低失败率），无速度数据给中位分。
+
+        与 _select_intelligent 相同的“评分一次 + 缓存复用”策略：见其 docstring。"""
         if not candidates:
             return None
-        reliability = await cls._candidate_reliability(candidates)
-        ttft_min = cls._candidate_ttft_min(candidates)
-        for c in candidates:
-            rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
-            score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
-            billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"])
-            c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+        unscored = [c for c in candidates if not c.get("_scored")]
+        if unscored:
+            reliability = await cls._candidate_reliability(unscored)
+            ttft_min = cls._candidate_ttft_min(candidates)
+            est_tokens = cls._prompt_tokens_once(unscored, messages)
+            for c in unscored:
+                rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
+                score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
+                billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"], estimated_tokens=est_tokens)
+                c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
+                c["_scored"] = True
         # 评分全 0（全部冻结 / 熔断冷却 / 余额不足）时不再做"恢复性探测"：选路无时间成本，
         # LRU 探测没有意义，反而会反复重试已知在报错的渠道。直接返回 None，交由组回退 / 429。
         valid = [c for c in candidates if c["route_info"]["score"] > 0]

@@ -11,6 +11,7 @@ import type {
   ProviderAccountLite,
   ProviderAccountPayload,
   ProviderAccountStatusResponse,
+  ProviderAccountsAvailabilityResponse,
   ProviderAccountAuthStartResponse,
   ProviderAccountAuthStatusResponse,
   ProviderAccountSchema,
@@ -93,6 +94,21 @@ export async function getProviderAccountStatus(
 ): Promise<ProviderAccountStatusResponse> {
   const response = await request.get<ProviderAccountStatusResponse>(
     `/admin/providers/${encodeURIComponent(id)}/accounts/status`,
+  );
+  return response.data;
+}
+
+/**
+ * 按目标模型 / 模型组诊断渠道每个账号的可用性
+ * GET /admin/providers/{id}/accounts/availability?model=<model_id_or_group>
+ */
+export async function getProviderAccountAvailability(
+  id: string,
+  model: string,
+): Promise<ProviderAccountsAvailabilityResponse> {
+  const response = await request.get<ProviderAccountsAvailabilityResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/accounts/availability`,
+    { params: { model } },
   );
   return response.data;
 }
