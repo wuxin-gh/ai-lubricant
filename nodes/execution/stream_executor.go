@@ -130,6 +130,16 @@ func (e *streamExecutor) start(ctx context.Context, session *nodeSession) (*exec
 			e.mu.Lock()
 			e.closed = true
 			e.mu.Unlock()
+			// The process is gone, so no configure_ack can ever arrive. Drop every
+			// waiter now (closing its channel yields the zero value =
+			// appliedImmediately:false) so an in-flight switch fails over to a
+			// restart immediately instead of stalling for the full ack timeout.
+			e.acksMu.Lock()
+			for seq, ch := range e.pendingAcks {
+				close(ch)
+				delete(e.pendingAcks, seq)
+			}
+			e.acksMu.Unlock()
 			if waitErr == nil {
 				return 0, nil
 			}

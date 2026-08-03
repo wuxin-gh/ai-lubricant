@@ -24,6 +24,8 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
+import { Switch } from "@/components/ui/switch"
 import {
   Popover,
   PopoverContent,
@@ -40,6 +42,7 @@ import { toast } from "sonner"
 import { Spinner } from "@/components/ui/spinner"
 import { useCommonData } from "@/components/console/data-provider"
 import { useIdentityRepos } from "@/hooks/useIdentityRepos"
+import { createRepositoryForIdentity } from "@/api/editorClient"
 import { useTranslation } from "react-i18next"
 
 interface RepoOption {
@@ -47,6 +50,17 @@ interface RepoOption {
   username: string
   repository: DomainAuthRepository
 }
+
+/** 平台是否支持在本系统内直接远端建仓（与后端 CREATE_CAPABLE_PLATFORMS 对齐）。 */
+const CREATE_CAPABLE_PLATFORMS: string[] = [
+  ConstsGitPlatform.GitPlatformGithub,
+  ConstsGitPlatform.GitPlatformGitLab,
+  ConstsGitPlatform.GitPlatformGitea,
+  ConstsGitPlatform.GitPlatformGitee,
+]
+
+/** 仓库来源：选择身份下已有仓库，或在远端新建一个仓库。 */
+type RepoMode = "existing" | "new"
 
 interface AddProjectDialogProps {
   open: boolean
@@ -64,6 +78,11 @@ export default function AddProjectDialog({
   const [selectedRepoValue, setSelectedRepoValue] = useState("")
   // 持久化已选仓库，避免分页/搜索后当前页不含它时标签丢失
   const [selectedRepoOption, setSelectedRepoOption] = useState<RepoOption | null>(null)
+  const [repoMode, setRepoMode] = useState<RepoMode>("existing")
+  const [newRepoName, setNewRepoName] = useState("")
+  const [newRepoDescription, setNewRepoDescription] = useState("")
+  const [newRepoPrivate, setNewRepoPrivate] = useState(true)
+  const [newRepoOwner, setNewRepoOwner] = useState("")
   const [repoPopoverOpen, setRepoPopoverOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
@@ -112,15 +131,35 @@ export default function AddProjectDialog({
   const identityLabel = (identity: DomainGitIdentity) =>
     identity.remark || identity.username || identity.base_url || t("consoleProject.create.unnamedIdentity")
 
-  // 切换身份时清空已选仓库（仓库列表由 useIdentityRepos 自动按身份重新拉取）
+  // 当前身份平台是否支持远端建仓；不支持时隐藏「新建仓库」入口并回落到「已有仓库」。
+  const canCreateRepo = useMemo(
+    () => !!selectedIdentity && CREATE_CAPABLE_PLATFORMS.includes(selectedIdentity.platform as ConstsGitPlatform),
+    [selectedIdentity]
+  )
+
+  useEffect(() => {
+    if (!canCreateRepo && repoMode === "new") {
+      setRepoMode("existing")
+    }
+  }, [canCreateRepo, repoMode])
+
+  // 切换身份时清空已选仓库与新建仓库表单（仓库列表由 useIdentityRepos 自动重拉）
   useEffect(() => {
     setSelectedRepoValue("")
     setSelectedRepoOption(null)
+    setNewRepoName("")
+    setNewRepoDescription("")
+    setNewRepoOwner("")
+    setNewRepoPrivate(true)
   }, [selectedIdentityId])
 
   const handleSave = async () => {
     if (!name.trim()) {
       toast.error(t("consoleProject.create.toast.nameRequired"))
+      return
+    }
+    if (!selectedIdentityId) {
+      toast.error(t("consoleProject.create.toast.identityRequired"))
       return
     }
 
@@ -130,26 +169,62 @@ export default function AddProjectDialog({
       platform?: ConstsGitPlatform
       git_identity_id?: string
       repo_url?: string
-    } = { name: name.trim() }
+    } = {
+      name: name.trim(),
+      platform: selectedIdentity?.platform as ConstsGitPlatform,
+      git_identity_id: selectedIdentityId,
+    }
 
-    if (!selectedIdentityId) {
-      toast.error(t("consoleProject.create.toast.identityRequired"))
-      return
+    if (repoMode === "new") {
+      // 先在远端真实建仓，拿到 canonical URL，再建本系统项目。
+      const repoName = newRepoName.trim()
+      if (!repoName) {
+        toast.error(t("consoleProject.create.toast.newRepoNameRequired", "请填写新仓库名称"))
+        return
+      }
+      setLoading(true)
+      let repoUrl = ""
+      try {
+        const created = await createRepositoryForIdentity(selectedIdentityId, {
+          name: repoName,
+          description: newRepoDescription.trim() || undefined,
+          private: newRepoPrivate,
+          owner: newRepoOwner.trim() || undefined,
+        })
+        repoUrl = created.url
+        // 新仓库需在下次列出时出现；刷新身份仓库缓存。
+        reload(true)
+        toast.success(t("consoleProject.create.toast.repoCreated", "远程仓库创建成功"))
+      } catch (error) {
+        setLoading(false)
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t("consoleProject.create.toast.repoCreateFailed", "创建远程仓库失败")
+        )
+        return
+      }
+      if (!repoUrl) {
+        setLoading(false)
+        toast.error(t("consoleProject.create.toast.repoCreateFailed", "创建远程仓库失败"))
+        return
+      }
+      createReq.repo_url = repoUrl
+    } else {
+      if (!selectedRepoValue) {
+        toast.error(t("consoleProject.create.toast.repositoryRequired"))
+        return
+      }
+      const repo = selectedRepoOption
+      if (!repo?.repository.url) {
+        toast.error(t("consoleProject.create.toast.availableRepositoryRequired"))
+        return
+      }
+      createReq.git_identity_id = repo.gitIdentityId
+      createReq.repo_url = repo.repository.url
+      setLoading(true)
     }
-    if (!selectedRepoValue) {
-      toast.error(t("consoleProject.create.toast.repositoryRequired"))
-      return
-    }
-    const repo = selectedRepoOption
-    if (!repo?.repository.url) {
-      toast.error(t("consoleProject.create.toast.availableRepositoryRequired"))
-      return
-    }
-    createReq.platform = selectedIdentity?.platform as ConstsGitPlatform
-    createReq.git_identity_id = repo.gitIdentityId
-    createReq.repo_url = repo.repository.url
 
-    setLoading(true)
     await apiRequest(
       "v1UsersProjectsCreate",
       createReq,
@@ -158,31 +233,48 @@ export default function AddProjectDialog({
         if (resp.code === 0) {
           toast.success(t("consoleProject.create.toast.created"))
           onOpenChange(false)
-          setName("")
-          setSelectedSource("")
-          setSelectedRepoValue("")
-          setSelectedRepoOption(null)
+          resetForm()
           onSuccess?.()
           if (resp.data?.id) {
             navigate(`/console/project/${resp.data.id}`)
           }
         } else {
-          toast.error(resp.message || t("consoleProject.create.toast.createFailed"))
+          // 远端仓库可能已创建成功，仅本地建项目失败：提示用户仓库已存在，可重试。
+          toast.error(
+            repoMode === "new"
+              ? t("consoleProject.create.toast.repoCreatedButProjectFailed", {
+                  message: resp.message || "",
+                  defaultValue: "远程仓库已创建，但项目创建失败，请重试（仓库已存在，无需重复新建）。{{message}}",
+                })
+              : resp.message || t("consoleProject.create.toast.createFailed")
+          )
         }
       }
     )
     setLoading(false)
   }
 
-  const handleCancel = () => {
-    onOpenChange(false)
+  const resetForm = () => {
     setName("")
     setSelectedSource("")
     setSelectedRepoValue("")
     setSelectedRepoOption(null)
+    setRepoMode("existing")
+    setNewRepoName("")
+    setNewRepoDescription("")
+    setNewRepoOwner("")
+    setNewRepoPrivate(true)
   }
 
-  const canSubmit = name.trim() && selectedIdentityId && selectedRepoValue
+  const handleCancel = () => {
+    onOpenChange(false)
+    resetForm()
+  }
+
+  const canSubmit =
+    !!name.trim() &&
+    !!selectedIdentityId &&
+    (repoMode === "new" ? !!newRepoName.trim() : !!selectedRepoValue)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -256,11 +348,78 @@ export default function AddProjectDialog({
             </div>
 
             {selectedIdentityId ? (
-              <div className="flex flex-col gap-2">
-                <Label>{t("consoleProject.create.selectRepositoryLabel")}</Label>
-                <div className="flex items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <Popover open={repoPopoverOpen} onOpenChange={setRepoPopoverOpen} modal={true}>
+              <div className="flex flex-col gap-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant={repoMode === "existing" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setRepoMode("existing")}
+                    disabled={loading}
+                  >
+                    {t("consoleProject.create.modeExisting", "选择已有仓库")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={repoMode === "new" ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setRepoMode("new")}
+                    disabled={loading || !canCreateRepo}
+                    title={!canCreateRepo ? t("consoleProject.create.newRepoUnsupported", "当前 Git 平台暂不支持远端建仓") : undefined}
+                  >
+                    {t("consoleProject.create.modeNew", "新建远程仓库")}
+                  </Button>
+                </div>
+
+                {repoMode === "new" ? (
+                  <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+                    <div className="grid gap-2">
+                      <Label htmlFor="new-repo-name">{t("consoleProject.create.newRepoName", "仓库名称")}</Label>
+                      <Input
+                        id="new-repo-name"
+                        value={newRepoName}
+                        onChange={(e) => setNewRepoName(e.target.value)}
+                        placeholder={t("consoleProject.create.newRepoNamePlaceholder", "例如：my-new-project")}
+                        disabled={loading}
+                      />
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="new-repo-description">{t("consoleProject.create.newRepoDescription", "仓库描述（可选）")}</Label>
+                      <Textarea
+                        id="new-repo-description"
+                        value={newRepoDescription}
+                        onChange={(e) => setNewRepoDescription(e.target.value)}
+                        placeholder={t("consoleProject.create.newRepoDescriptionPlaceholder", "简要说明这个仓库的用途")}
+                        disabled={loading}
+                        className="min-h-16"
+                      />
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="new-repo-owner">{t("consoleProject.create.newRepoOwner", "组织 / Namespace（可选）")}</Label>
+                      <Input
+                        id="new-repo-owner"
+                        value={newRepoOwner}
+                        onChange={(e) => setNewRepoOwner(e.target.value)}
+                        placeholder={t("consoleProject.create.newRepoOwnerPlaceholder", "留空则创建在当前账户下")}
+                        disabled={loading}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between rounded-md border bg-background p-3">
+                      <div>
+                        <Label>{t("consoleProject.create.newRepoPrivate", "私有仓库")}</Label>
+                        <p className="text-xs text-muted-foreground">
+                          {t("consoleProject.create.newRepoPrivateHint", "关闭后创建公开仓库。")}
+                        </p>
+                      </div>
+                      <Switch checked={newRepoPrivate} onCheckedChange={setNewRepoPrivate} disabled={loading} />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <Label>{t("consoleProject.create.selectRepositoryLabel")}</Label>
+                    <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <Popover open={repoPopoverOpen} onOpenChange={setRepoPopoverOpen} modal={true}>
                       <PopoverTrigger asChild>
                         <Button
                           variant="outline"
@@ -370,18 +529,20 @@ export default function AddProjectDialog({
                       </PopoverContent>
                     </Popover>
                   </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="shrink-0"
-                    onClick={() => reload(true)}
-                    disabled={loading || loadingIdentityRepos || !selectedIdentityId}
-                    aria-label={t("consoleProject.create.refreshRepositoriesAria")}
-                  >
-                    <IconReload className={cn("size-4", loadingIdentityRepos && "animate-spin")} />
-                  </Button>
-                </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="shrink-0"
+                        onClick={() => reload(true)}
+                        disabled={loading || loadingIdentityRepos || !selectedIdentityId}
+                        aria-label={t("consoleProject.create.refreshRepositoriesAria")}
+                      >
+                        <IconReload className={cn("size-4", loadingIdentityRepos && "animate-spin")} />
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>

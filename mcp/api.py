@@ -742,7 +742,12 @@ async def get_runtime_settings(authorization: str | None = Header(None)) -> dict
 
 @router.put("/runtime-settings")
 async def update_runtime_settings(payload: MCPRuntimeSettingsRequest, authorization: str | None = Header(None)) -> dict:
-    """保存 MCP Runtime 设置；端口在下次重启整个 Runtime 后生效。"""
+    """保存 MCP 对外连接显示设置（端口 + IP）。
+
+    MCP Runtime 已合并进主程序，这两项不再控制内部监听端口/进程，仅用于拼接连接
+    配置里展示给外部 MCP 客户端的 SSE / WebSocket 地址（外部经反向代理接入时的对外
+    端口与 IP，可与主服务内部监听端口不同）。保存即用于后续生成连接串，无需重启。
+    """
     await _require_admin(authorization)
     display_host = payload.display_host.strip().rstrip("/")
     if not display_host:
@@ -758,20 +763,7 @@ async def update_runtime_settings(payload: MCPRuntimeSettingsRequest, authorizat
         "port": payload.port,
         "display_host": display_host,
         "connection_base": _runtime_public_base(),
-        "restart_required": True,
     }
-
-
-@router.post("/runtime/restart")
-async def restart_runtime(authorization: str | None = Header(None)) -> dict:
-    """通过主服务 supervisor 重启整个 MCP Runtime（默认 127.0.0.1:8003）。"""
-    await _require_admin(authorization)
-    from mcp_runtime.supervisor import restart
-    result = await restart()
-    if not result.get("ok"):
-        raise HTTPException(503, result.get("error") or "MCP Runtime 重启失败")
-    settings = _runtime_settings()
-    return {**result, "port": settings["port"], "display_host": settings["display_host"]}
 
 
 @router.get("/market-settings")
@@ -1239,23 +1231,26 @@ async def _require_admin(authorization: str | None) -> None:
 
 
 def _runtime_settings() -> dict:
-    """从主配置读取 MCP Runtime 设置；保持环境变量和默认值兼容。"""
-    default_port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
-    default_host = "127.0.0.1"
+    """读取 MCP 连接展示设置（对外拼接 SSE / CDP WS 地址用）。
+
+    MCP Runtime 已合并进主程序：SSE 网关与 CDP WS 会话（/mcp/cdp-bridge/session）都
+    挂在**主服务端口**上，退役的独立进程端口 8003 已无人监听。故默认端口跟随主服务
+    端口（env.ini [server] port），不再写死 8003——否则前端接入教程/扩展默认地址会
+    指向一个连不上的端口。admin 可另存 mcp_runtime.port/display_host 覆盖，用于外部
+    经反向代理接入时展示与内部监听不同的对外端口 / IP。
+    """
     try:
         import config
         main_config = config.CONFIG_STORE.read_main()
-        saved = main_config.get("mcp_runtime") or {}
     except Exception:
-        saved = {}
+        main_config = {}
+    saved = main_config.get("mcp_runtime") or {}
+    server_port = int((main_config.get("server") or {}).get("port") or 8001)
+    default_port = int(os.environ.get("MCP_RUNTIME_PORT") or server_port)
+    default_host = "127.0.0.1"
     port = int(saved.get("port") or default_port)
     display_host = str(saved.get("display_host") or default_host).strip() or default_host
     return {"port": port, "display_host": display_host}
-
-
-def _runtime_base() -> str:
-    settings = _runtime_settings()
-    return f"http://127.0.0.1:{settings['port']}"
 
 
 def _runtime_public_base() -> str:
@@ -1266,24 +1261,33 @@ def _runtime_public_base() -> str:
 
 
 async def _runtime_proxy(method: str, path: str, authorization: str | None, *, json_body: Any = None, query: dict[str, Any] | None = None) -> Any:
-    """转发请求到 MCP Runtime，透传 admin token、query 与错误状态码。"""
-    url = f"{_runtime_base()}{path}"
+    """进程内调用 MCP Runtime 的 /mcp/admin/* 路由（合并后，零网络）。
+
+    MCP Runtime 已合并进主程序：admin_api 的 router 直接挂在主 app 上。这里用
+    httpx 的 ASGITransport 打主 app 自身，透传 admin token、query 与错误状态码，
+    保持原有 (method, path) 调用点与鉴权语义完全不变（admin_api 各 handler 自带
+    _require_admin，透传 authorization 即可）。
+    """
+    import httpx
+    from main import app as _main_app
+
     headers = {"Authorization": authorization or ""}
+    transport = httpx.ASGITransport(app=_main_app)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, headers=headers, json=json_body, params=query, timeout=aiohttp.ClientTimeout(total=120)) as resp:
-                text = await resp.text()
-                try:
-                    data = json.loads(text) if text else None
-                except Exception:
-                    data = text
-                if resp.status >= 400:
-                    raise HTTPException(resp.status, data if isinstance(data, str) else (data or {}).get("detail", text))
-                return data
+        async with httpx.AsyncClient(transport=transport, base_url="http://mcp-runtime-inproc", timeout=120) as client:
+            resp = await client.request(method, path, headers=headers, json=json_body, params=query)
+            text = resp.text
+            try:
+                data = json.loads(text) if text else None
+            except Exception:
+                data = text
+            if resp.status_code >= 400:
+                raise HTTPException(resp.status_code, data if isinstance(data, str) else (data or {}).get("detail", text))
+            return data
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(503, f"MCP Runtime 不可达: {e}")
+        raise HTTPException(503, f"MCP Runtime 调用失败: {e}")
 
 
 async def _reload_service(service_id: int, authorization: str | None) -> Any:
@@ -1447,3 +1451,482 @@ async def runtime_client_config(service_id: int, authorization: str | None = Hea
 async def client_config(service_id: int, authorization: str | None = Header(None)):
     """返回第三方客户端连接配置（管理页使用的短路径）。"""
     return await runtime_client_config(service_id, authorization)
+
+
+@router.get("/builtin-tools/instances")
+async def list_builtin_tool_instances(authorization: str | None = Header(None)):
+    """管理端内置工具总览：实例 + 安全配置 + token 摘要 + CDP 实时状态。
+
+    内置工具不是 MCP 服务；本端点只为管理端“工具”Tab提供跨 owner 运维视图。
+    secret_data、token_hash、完整 token 永不返回。
+    """
+    await _require_admin(authorization)
+    import builtin_tool_store
+
+    instances = await builtin_tool_store.list_instances()
+    all_tokens = await builtin_tool_store.list_all_tokens()
+    tokens_by_instance: dict[int, list[dict]] = {}
+    for token in all_tokens:
+        instance_id = token.get("instance_id")
+        if instance_id is not None:
+            tokens_by_instance.setdefault(int(instance_id), []).append(token)
+
+    # CDP runtime 是 best-effort：driver 未初始化时只返回空 contexts，不让管理页报错。
+    try:
+        from mcp_builtin.cdp_bridge import server as cdp_server
+
+        all_contexts = cdp_server.driver.snapshot_contexts() if cdp_server.driver else []
+    except Exception:
+        all_contexts = []
+
+    rows: list[dict] = []
+    for instance in instances:
+        instance_id = int(instance["id"])
+        details = await builtin_tool_store.list_details(instance_id)
+        safe_details: list[dict] = []
+        for detail in details:
+            item = dict(detail)
+            item.pop("token_hash", None)
+            item.pop("secret_data", None)
+            safe_details.append(item)
+
+        tokens = tokens_by_instance.get(instance_id, [])
+        token_summary = {
+            "total": len(tokens),
+            "active": sum(t.get("status") == "active" for t in tokens),
+            "disabled": sum(t.get("status") == "disabled" for t in tokens),
+            "external": sum(t.get("target_type") == "external" for t in tokens),
+        }
+        row = {
+            **instance,
+            "details": safe_details,
+            "tokens": tokens,
+            "token_summary": token_summary,
+        }
+
+        if instance.get("tool_kind") == "cdp":
+            clients = [d for d in safe_details if d.get("detail_type") == "cdp_client"]
+            client_ids = {str(c["id"]) for c in clients}
+            contexts = []
+            for context in all_contexts or []:
+                context_clients = [
+                    c for c in (context.get("clients") or [])
+                    if str(c.get("client_id")) in client_ids
+                ]
+                if str(context.get("context_id")) in client_ids or context_clients:
+                    contexts.append({**context, "clients": context_clients})
+            connected_ids = {
+                str(c.get("client_id"))
+                for context in contexts
+                for c in (context.get("clients") or [])
+                if c.get("connected")
+            }
+            row["cdp"] = {
+                "clients_total": len(clients),
+                "clients_enabled": sum(c.get("enabled", True) for c in clients),
+                "clients_connected": len(connected_ids),
+                "active_pages": sum(
+                    int(c.get("active_count") or 0)
+                    for ctx in contexts
+                    for c in (ctx.get("clients") or [])
+                ),
+                "contexts": contexts,
+            }
+        elif instance.get("tool_kind") == "mail":
+            accounts = [d for d in safe_details if d.get("detail_type") == "mail_account"]
+            addresses = [d for d in safe_details if d.get("detail_type") == "mail_address"]
+            account = accounts[0] if accounts else None
+            row["mail"] = {
+                "account_configured": account is not None,
+                "account_enabled": bool(account and account.get("enabled", True)),
+                "mailbox_type": account.get("mailbox_type") if account else None,
+                "addresses_total": len(addresses),
+            }
+        rows.append(row)
+    return {"instances": rows}
+
+
+@router.get("/builtin-tools/tokens")
+async def list_builtin_tool_tokens(authorization: str | None = Header(None)):
+    """管理端全量 token 视图：用户建的 external + 服务自动建的 agent/node/user。
+
+    用户侧（``/api/v1/users/builtin-tools``）只显示 external；服务自动签发的
+    agent/node/user 只在这里可见。只读 + 名称快照，不含明文（明文只在签发时一次性
+    返回，只留 hint）。
+    """
+    await _require_admin(authorization)
+    import builtin_tool_store
+
+    tokens = await builtin_tool_store.list_all_tokens()
+    return {"tokens": tokens}
+
+
+class BuiltinTokenStatusPayload(BaseModel):
+    status: str  # 'active' | 'disabled'
+
+
+@router.put("/builtin-tools/tokens/{token_id}/status")
+async def set_builtin_tool_token_status(
+    token_id: int, payload: BuiltinTokenStatusPayload, authorization: str | None = Header(None)
+):
+    """管理端启用 / 禁用任意 token（含服务自动签发的 agent/node/user）。"""
+    await _require_admin(authorization)
+    if payload.status not in ("active", "disabled"):
+        raise HTTPException(400, "不支持的 token 状态")
+    import builtin_tool_store
+
+    row = await builtin_tool_store.set_token_status(token_id, payload.status)
+    if row is None:
+        raise HTTPException(404, "token 不存在")
+    return row
+
+
+@router.delete("/builtin-tools/tokens/{token_id}")
+async def delete_builtin_tool_token(token_id: int, authorization: str | None = Header(None)):
+    """管理端删除任意 token。"""
+    await _require_admin(authorization)
+    import builtin_tool_store
+
+    deleted = await builtin_tool_store.delete_token(token_id)
+    return {"deleted": deleted}
+
+
+# ── 用户侧 MCP 服务（my-services）：个人 kind=sse MCP CRUD ──────────────────
+# 个人 MCP 上游：user_id=自己、kind=sse；headers 支持 Bearer token 便捷入口和自定义请求头。
+# 管理端/内置服务对用户只读，不在此处改动。
+
+class CreateMyMcpServiceRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    display_name: str | None = None
+    description: str = ""
+    url: str = Field(..., min_length=1)
+    token: str = ""  # 明文 token，组装为 Authorization: Bearer 存储
+    headers: dict[str, str] | None = None
+    enabled: bool = True
+
+
+class UpdateMyMcpServiceRequest(BaseModel):
+    display_name: str | None = None
+    description: str | None = None
+    url: str | None = None
+    token: str | None = None  # 字段缺省时不改；空串清除 Bearer token
+    headers: dict[str, str] | None = None
+    enabled: bool | None = None
+
+
+def _bearer_headers(token: str | None) -> dict[str, str]:
+    """统一鉴权头组装：token → {"Authorization": "Bearer <token>"}。空 token → 空头。"""
+    token = (token or "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _is_sensitive_header(name: str) -> bool:
+    normalized = name.lower().replace("-", "_")
+    return normalized in {"authorization", "cookie", "set_cookie"} or any(
+        marker in normalized for marker in ("token", "api_key", "apikey", "secret", "password")
+    )
+
+
+def _merge_service_headers(
+    token: str | None,
+    custom_headers: dict[str, str] | None,
+    *,
+    existing_headers: dict[str, str] | None = None,
+    token_provided: bool = True,
+) -> dict[str, str]:
+    """合并 Bearer 与自定义头。
+
+    - 自定义含 ``Authorization`` 时以自定义为准（token 让位）。
+    - 敏感头：提交值为空、或等于旧值的脱敏串（``_mask_token(old)``）时保留旧密文，
+      避免编辑表单回填的遮蔽串覆盖真实凭据。
+    - 编辑时 ``Authorization`` 不在脱敏视图里回显，故未显式覆盖时保留已存储的 bearer。
+    """
+    existing = {
+        str(key).strip(): str(value)
+        for key, value in (existing_headers or {}).items()
+        if str(key).strip()
+    }
+
+    def _find_existing(name: str) -> str | None:
+        for key, value in existing.items():
+            if key.lower() == name.lower():
+                return value
+        return None
+
+    def _dedupe(name: str, target: dict) -> None:
+        for key in list(target):
+            if key.lower() == name.lower():
+                del target[key]
+
+    if custom_headers is None:
+        merged = dict(existing)
+    else:
+        merged: dict[str, str] = {}
+        # Authorization 不在脱敏视图里回显；编辑其他头时保留已存储的 bearer，
+        # 除非本次显式覆盖。
+        for key, value in existing.items():
+            if key.lower() == "authorization":
+                merged[key] = value
+        for raw_key, raw_value in custom_headers.items():
+            key = str(raw_key).strip()
+            if not key:
+                continue
+            value = str(raw_value)
+            old = _find_existing(key)
+            _dedupe(key, merged)
+            if _is_sensitive_header(key):
+                if not value.strip() or (old is not None and value == _mask_token(old)):
+                    if old is not None:
+                        merged[next(k for k in existing if k.lower() == key.lower())] = old
+                else:
+                    merged[key] = value
+            elif value.strip():
+                merged[key] = value
+
+    custom_has_auth = bool(custom_headers) and any(
+        str(k).strip().lower() == "authorization" for k in custom_headers
+    )
+    if token_provided and not custom_has_auth:
+        _dedupe("authorization", merged)
+        merged.update(_bearer_headers(token))
+
+    return merged
+
+
+async def _async_user_id() -> str | None:
+    """复用 /agent 的 C 端用户解析（session cookie）。"""
+    from agent.api import _resolve_user_from_session
+    return await _resolve_user_from_session()
+
+
+async def _require_my_service_owner(service_id: int, user_id: str) -> dict:
+    """取服务行并校验归属；非 owner 或不存在 → 404/403。"""
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    if service.get("user_id") != user_id:
+        # 不泄露他人服务存在性
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return service
+
+
+async def _my_service_to_dict(service: dict, *, mask_token: bool = True) -> dict:
+    """对外脱敏视图：headers 拆出 token 字段便于前端展示，可选脱敏。"""
+    headers = service.get("headers") or {}
+    auth_header = headers.get("Authorization") or headers.get("authorization") or ""
+    token = ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    shown = token
+    if mask_token and token:
+        shown = _mask_token(token)
+    visible_headers = {
+        key: (_mask_token(value) if _is_sensitive_header(key) else value)
+        for key, value in headers.items()
+        if key.lower() != "authorization"
+    }
+    tools_cache = service.get("tools_cache") or []
+    return {
+        "id": service["id"],
+        "name": service.get("name"),
+        "display_name": service.get("display_name") or service.get("name"),
+        "description": service.get("description") or "",
+        "kind": service.get("kind") or "sse",
+        "url": service.get("url"),
+        "token": shown,
+        "has_token": bool(token),
+        "headers": visible_headers,
+        "enabled": bool(service.get("enabled")),
+        "runtime_status": service.get("runtime_status"),
+        "runtime_last_error": service.get("runtime_last_error"),
+        "tool_count": len(tools_cache) if isinstance(tools_cache, list) else 0,
+        "tools": [
+            {"name": t.get("name"), "description": t.get("description") or ""}
+            for t in tools_cache if isinstance(t, dict)
+        ] if isinstance(tools_cache, list) else [],
+    }
+
+
+def _resolve_my_caller(authorization: str | None) -> str:
+    """已弃用：保留为同步包装以防外部引用；新代码用 _async_user_id。"""
+    raise HTTPException(401, "未登录")
+
+
+@router.get("/my-services")
+async def list_my_services(authorization: str | None = Header(None)) -> list[dict]:
+    """列出当前用户的个人 MCP 服务（kind=sse, user_id=自己）。"""
+    user_id = await _async_user_id()
+    if not user_id:
+        raise HTTPException(401, "未登录")
+    services = await mcp_plugin_store.list_services_by_user(user_id)
+    return [await _my_service_to_dict(s) for s in services]
+
+
+@router.post("/my-services")
+async def create_my_service(payload: CreateMyMcpServiceRequest, authorization: str | None = Header(None)) -> dict:
+    user_id = await _async_user_id()
+    if not user_id:
+        raise HTTPException(401, "未登录")
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    headers = _merge_service_headers(payload.token, payload.headers)
+    async with PostgresClient.pool.acquire() as conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO mcp_services(
+                    name, display_name, description, category, transport, url,
+                    headers, kind, scope, user_id, source, enabled
+                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12)
+                RETURNING *
+                """,
+                payload.name,
+                payload.display_name or payload.name,
+                payload.description,
+                "custom",
+                "streamable-http",
+                payload.url,
+                json.dumps(headers, ensure_ascii=False),
+                "sse",
+                "user",
+                user_id,
+                "user",
+                payload.enabled,
+            )
+        except Exception as e:
+            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
+                raise HTTPException(409, f"MCP 服务名 '{payload.name}' 已存在")
+            raise HTTPException(500, str(e))
+    service = mcp_plugin_store.service_row_to_dict(row)
+    # 建好后立刻试拉工具缓存，失败不阻断创建（返回里 runtime_status 自会反映）。
+    await _sync_my_service_tools(service["id"], user_id)
+    fresh = await mcp_plugin_store.get_service(service["id"])
+    return await _my_service_to_dict(fresh or service)
+
+
+@router.patch("/my-services/{service_id}")
+async def update_my_service(
+    service_id: int,
+    payload: UpdateMyMcpServiceRequest,
+    authorization: str | None = Header(None),
+) -> dict:
+    user_id = await _async_user_id()
+    if not user_id:
+        raise HTTPException(401, "未登录")
+    service = await _require_my_service_owner(service_id, user_id)
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    updates: list[str] = []
+    params: list[Any] = [service_id]
+    idx = 2
+    if payload.display_name is not None:
+        updates.append(f"display_name=${idx}"); params.append(payload.display_name); idx += 1
+    if payload.description is not None:
+        updates.append(f"description=${idx}"); params.append(payload.description); idx += 1
+    if payload.url is not None:
+        updates.append(f"url=${idx}"); params.append(payload.url); idx += 1
+    if payload.enabled is not None:
+        updates.append(f"enabled=${idx}"); params.append(payload.enabled); idx += 1
+    if payload.token is not None or payload.headers is not None:
+        new_headers = _merge_service_headers(
+            payload.token,
+            payload.headers,
+            existing_headers=service.get("headers"),
+            token_provided=payload.token is not None,
+        )
+        updates.append(f"headers=${idx}::jsonb"); params.append(json.dumps(new_headers, ensure_ascii=False)); idx += 1
+    if not updates:
+        return await _my_service_to_dict(service)
+    updates.append("updated_at=now()")
+    set_clause = ", ".join(updates)
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(f"UPDATE mcp_services SET {set_clause} WHERE id=$1 RETURNING *", *params)
+    if not row:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    # 鉴权/URL 变了需要 runtime 重注册；token/url 改动触发一次工具再发现。
+    if payload.token is not None or payload.headers is not None or payload.url is not None or payload.enabled is not None:
+        await _sync_my_service_tools(service_id, user_id)
+    fresh = await mcp_plugin_store.get_service(service_id)
+    return await _my_service_to_dict(fresh or mcp_plugin_store.service_row_to_dict(row))
+
+
+@router.delete("/my-services/{service_id}")
+async def delete_my_service(service_id: int, authorization: str | None = Header(None)) -> dict:
+    user_id = await _async_user_id()
+    if not user_id:
+        raise HTTPException(401, "未登录")
+    service = await _require_my_service_owner(service_id, user_id)
+    # 先从 runtime 卸载，避免删表后 registry 里留死引用。
+    try:
+        from mcp_runtime.registry import registry
+        name = service.get("name")
+        if name and registry.get(name) is not None:
+            await registry.deactivate(name)
+    except Exception as exc:  # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).warning("[mcp] my-service delete deactivate failed: %s", exc)
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute("DELETE FROM mcp_services WHERE id=$1 AND user_id=$2", service_id, user_id)
+    if result.endswith("0"):
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return {"ok": True, "msg": f"MCP service {service_id} deleted"}
+
+
+@router.post("/my-services/{service_id}/sync")
+async def sync_my_service(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """触发外部 SSE tools/list 刷新 tools_cache。"""
+    user_id = await _async_user_id()
+    if not user_id:
+        raise HTTPException(401, "未登录")
+    # 先按 owner 取出实际服务行用来查 name/放入过滤条件
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service or service.get("user_id") != user_id:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return await _sync_my_service_tools(service_id, user_id)
+
+
+async def _sync_my_service_tools(service_id: int, user_id: str) -> dict:
+    """通过 SSE 直连客户端拉取外部工具列表并写回 tools_cache/runtime_status。"""
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service or service.get("user_id") != user_id:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    url = service.get("url")
+    if not url:
+        raise HTTPException(400, "sse 服务缺少 url")
+    headers = service.get("headers") or {}
+    from mcp_runtime.sse_client import SSEClient, SSEClientError
+    client = SSEClient(url, headers)
+    try:
+        tools = await client.list_tools()
+    except SSEClientError as exc:
+        await mcp_plugin_store.mark_runtime_error(service_id, str(exc))
+        return {"ok": False, "error": str(exc), "tool_count": 0}
+    normalized = [
+        {
+            "name": t.get("name") or "",
+            "description": t.get("description") or "",
+            "input_schema": t.get("inputSchema") or t.get("input_schema") or {"type": "object", "properties": {}},
+            "service_name": service.get("name"),
+        }
+        for t in tools if isinstance(t, dict) and t.get("name")
+    ]
+    await mcp_plugin_store.mark_runtime_status(service_id, "loaded", tools_cache=normalized)
+    # 服务已在 runtime registry 注册过的话，原地重激活刷新工具集
+    try:
+        from mcp_runtime.registry import registry
+        name = service.get("name")
+        if name and registry.get(name) is not None:
+            auth = await mcp_plugin_store.get_service_auth(service_id)
+            await registry.activate_sse(
+                name, url, headers=headers,
+                auth_enabled=auth["auth_enabled"], allowed_tokens=auth["allowed_tokens"],
+            )
+    except Exception as exc:  # noqa: BLE001 — 同步失败不影响缓存写入，前端能看到 tool_count
+        import logging
+        logging.getLogger(__name__).warning("[mcp] my-service sync re-activate failed: %s", exc)
+    return {"ok": True, "tool_count": len(normalized), "tools": [{"name": t["name"], "description": t["description"]} for t in normalized]}

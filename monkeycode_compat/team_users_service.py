@@ -10,6 +10,9 @@ never adds an envelope itself. Timestamps are emitted as unix seconds (int).
 """
 from __future__ import annotations
 
+import copy
+import json
+import logging
 import secrets
 import string
 import uuid
@@ -23,14 +26,109 @@ from .models import (
     TeamMember,
     User,
 )
-from .models_team_admin import Audit
+from .models_team_admin import Audit, TeamSkill
 from .validation import normalize_email
+
+logger = logging.getLogger("monkeycode_compat.audit")
 
 # Password rules for generated + user-chosen passwords.
 _GENERATED_PASSWORD_LEN = 12
 _MIN_CHANGE_PASSWORD_LEN = 8
 _MAX_CHANGE_PASSWORD_LEN = 32
 _PASSWORD_ALPHABET = string.ascii_letters + string.digits
+
+# Plaintext-credential keys whose *values* must never land in the audit log.
+# The user asked to persist everything for recoverability, but these are
+# secrets — storing them in a queryable audit table is a credential leak and
+# does nothing for "undo a mistaken delete". Beyond passwords, C-side write
+# operations carry Git tokens, MCP/channel secrets and API keys in their
+# request bodies; redact all of them regardless of nesting depth.
+_SECRET_KEYS = frozenset({
+    "password", "new_password", "current_password",
+    "access_token", "token", "secret", "secret_token",
+    "oauth_refresh_token", "api_key",
+    # ``headers`` (git identity / MCP upstream) carry auth under arbitrary key
+    # names (``Authorization`` etc.), so redact the whole value, not by key.
+    "headers",
+})
+
+
+def _mask_secrets(value: Any) -> Any:
+    """Deep-copy ``value``, replacing any plaintext-credential value with ``***``.
+
+    Recurses through dicts/lists. A key in :data:`_SECRET_KEYS` has its value
+    redacted regardless of nesting; every other field is preserved verbatim.
+    Pure function — never mutates the input.
+    """
+    if isinstance(value, dict):
+        return {
+            k: ("***" if k in _SECRET_KEYS else _mask_secrets(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_secrets(item) for item in value]
+    return copy.deepcopy(value)
+
+
+# Keys, in priority order, that best identify *what* an action acted on. Used to
+# derive the audit "target" (具体值) shown in the table without opening details:
+# a human-friendly name/email wins over an opaque id.
+_TARGET_KEYS = (
+    "email", "name", "username", "model_id", "group_id",
+    "upstream_id", "node_id", "user_id",
+)
+
+
+def _extract_target(request_obj: Any) -> str | None:
+    """Pull a representative object identifier out of an audit request dict.
+
+    Returns the first present, non-empty value among :data:`_TARGET_KEYS`
+    (e.g. the email of a created user, the name of a deleted provider). ``None``
+    when nothing recognizable is present — the caller then leaves target blank.
+    """
+    if not isinstance(request_obj, dict):
+        return None
+    for key in _TARGET_KEYS:
+        val = request_obj.get(key)
+        if val:
+            return str(val)
+    return None
+
+
+def _loads_or_none(text: Any) -> Any:
+    """Parse JSON text to an object, tolerating already-parsed / bad / empty input."""
+    if text is None or isinstance(text, (dict, list)):
+        return text
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _oplog_target(row: dict) -> str | None:
+    """Best "具体值" for an admin ``operation_logs`` row.
+
+    Channel/account operations should read as the *channel name*: provider ops
+    already store it in ``target_name``, but account ops store the account's
+    username there and keep the channel name under a ``provider`` key inside
+    ``old_data``/``new_data``. So prefer that ``provider`` name; when the row's
+    own ``target_name`` differs (an account username), append it as
+    ``渠道 / 账号`` so both are visible. Falls back to ``target_name``.
+    """
+    target_name = row.get("target_name") or None
+    provider: str | None = None
+    for field in ("old_data", "new_data"):
+        obj = _loads_or_none(row.get(field))
+        if isinstance(obj, dict):
+            candidate = obj.get("provider")
+            if candidate:
+                provider = str(candidate)
+                break
+    if provider:
+        if target_name and target_name != provider:
+            return f"{provider} / {target_name}"
+        return provider
+    return target_name
 
 
 # ── serialization helpers ────────────────────────────────────────────────────
@@ -413,7 +511,119 @@ class TeamUsersService:
         users = await self._group_users(group.id)
         return {"users": users}
 
+    # ── team skills / group bindings ─────────────────────────────────────────
+
+    async def list_team_skills(self, team_id: str) -> list[dict]:
+        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id)).order_by("name")
+        groups = await TeamGroup.filter(
+            team_id=uuid.UUID(team_id), is_deleted=False
+        )
+        groups_by_id = {str(group.id): {"id": str(group.id), "name": group.name} for group in groups}
+        return [
+            {
+                "id": str(skill.id),
+                "name": skill.name,
+                "description": skill.description or "",
+                "tags": list(skill.tags or []),
+                "content": skill.content or "",
+                "source_type": skill.source_type,
+                "source_label": skill.source_label or "",
+                "skill_md_path": skill.skill_md_path,
+                "groups": [
+                    groups_by_id[group_id]
+                    for group_id in [str(value) for value in (skill.group_ids or [])]
+                    if group_id in groups_by_id
+                ],
+                "created_at": _unix(skill.created_at),
+                "updated_at": _unix(skill.updated_at),
+            }
+            for skill in rows
+        ]
+
+    async def list_group_skills(self, team_id: str, group_id: str) -> list[dict]:
+        group = await self._owned_group(team_id, group_id)
+        if group is None:
+            raise ValueError("group_not_found")
+        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id)).order_by("name")
+        gid = str(group.id)
+        return [
+            {
+                "id": str(skill.id),
+                "name": skill.name,
+                "description": skill.description or "",
+                "tags": list(skill.tags or []),
+                "source_type": skill.source_type,
+                "source_label": skill.source_label or "",
+                "skill_md_path": skill.skill_md_path,
+                "bound": gid in [str(value) for value in (skill.group_ids or [])],
+            }
+            for skill in rows
+        ]
+
+    async def set_group_skills(self, team_id: str, group_id: str, skill_ids: list[str]) -> dict:
+        group = await self._owned_group(team_id, group_id)
+        if group is None:
+            raise ValueError("group_not_found")
+        selected = {str(value) for value in (skill_ids or [])}
+        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id))
+        for skill in rows:
+            groups = [str(value) for value in (skill.group_ids or [])]
+            if str(skill.id) in selected:
+                if str(group.id) not in groups:
+                    groups.append(str(group.id))
+            else:
+                groups = [value for value in groups if value != str(group.id)]
+            skill.group_ids = groups
+            await skill.save(update_fields=["group_ids", "updated_at"])
+        return {"ok": True}
+
     # ── audits ────────────────────────────────────────────────────────────────
+
+    async def record_audit(
+        self,
+        team_id: str | None,
+        user_id: str | None,
+        operation: str,
+        *,
+        request: Any = None,
+        response: Any = None,
+        source_ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        """Write one ``mc_audits`` row for a state-changing team action.
+
+        ``request``/``response`` are masked (:func:`_mask_secrets`) then stored
+        as JSON text. The whole body is wrapped in try/except and swallows any
+        error: an audit failure must never break the business action it records
+        (mirrors ``admin._log_operation``).
+        """
+        try:
+            tid = _maybe_uuid(team_id)
+            if tid is None:
+                return
+            uid = _maybe_uuid(user_id)
+            request_text = None
+            if request is not None:
+                request_text = json.dumps(
+                    _mask_secrets(request), ensure_ascii=False, default=str
+                )
+            response_text = None
+            if response is not None:
+                response_text = json.dumps(
+                    _mask_secrets(response), ensure_ascii=False, default=str
+                )
+            await Audit.create(
+                id=uuid.uuid4(),
+                team_id=tid,
+                user_id=uid,
+                operation=operation,
+                request=request_text,
+                response=response_text,
+                source_ip=(source_ip or None),
+                user_agent=(user_agent[:512] if user_agent else None),
+            )
+        except Exception:
+            logger.exception("[monkeycode-compat] audit write failed: %s", operation)
 
     async def list_audits(
         self,
@@ -436,51 +646,102 @@ class TeamUsersService:
             limit = 20
         limit = max(1, min(limit, 100))
 
+        before_ts: int | None = None
+        if cursor:
+            try:
+                before_ts = int(cursor)
+            except (ValueError, TypeError):
+                before_ts = None
+
+        # ── team-scoped audit rows (mc_audits, Tortoise) ──────────────────────
         query = Audit.filter(team_id=uuid.UUID(team_id))
         if operation:
             query = query.filter(operation=operation)
         target_user = _maybe_uuid(user_id)
         if target_user is not None:
             query = query.filter(user_id=target_user)
-        if cursor:
+        if before_ts is not None:
             try:
                 from datetime import datetime, timezone
 
-                boundary = datetime.fromtimestamp(int(cursor), tz=timezone.utc)
+                boundary = datetime.fromtimestamp(before_ts, tz=timezone.utc)
                 query = query.filter(created_at__lt=boundary)
             except (ValueError, TypeError, OSError):
                 pass
 
         rows = await query.order_by("-created_at").limit(limit + 1)
-        has_next = len(rows) > limit
-        page_rows = rows[:limit]
 
-        # Resolve the users referenced by this page in one query.
-        uids = [r.user_id for r in page_rows if r.user_id is not None]
+        # Resolve the users referenced by these rows in one query.
+        uids = [r.user_id for r in rows if r.user_id is not None]
         users_by_id: dict[str, User] = {}
         if uids:
             users = await User.filter(id__in=uids)
             users_by_id = {str(u.id): u for u in users}
 
-        audits = []
-        for r in page_rows:
+        merged: list[dict] = []
+        for r in rows:
             user = users_by_id.get(str(r.user_id)) if r.user_id is not None else None
-            audits.append(
+            # ``target`` (具体值) is the object acted on, derived from the request
+            # so the table is readable without opening details; request/response
+            # keep the full JSON for the recovery details view.
+            target = _extract_target(_loads_or_none(r.request))
+            merged.append(
                 {
                     "id": str(r.id),
                     "operation": r.operation,
+                    "target": target,
                     "request": r.request,
                     "response": r.response,
-                    "source_ip": r.source_ip,
-                    "user_agent": r.user_agent,
                     "created_at": _unix(r.created_at),
                     "user": _domain_user(user) if user is not None else None,
                 }
             )
 
+        # ── admin-side operation_logs (asyncpg) merged into the same stream ───
+        # api_key / provider / account / proxy / model changes already write here
+        # (admin._log_operation) but had no read surface. Map each row onto the
+        # DomainAudit shape and merge by time so one page shows both. The whole
+        # block is best-effort: any failure leaves the mc_audits result intact.
+        # ``user_id`` filtering is team-audit only (operation_logs has no user),
+        # so skip admin rows when that filter is active.
+        if target_user is None:
+            try:
+                from db import PostgresClient
+
+                op_rows = await PostgresClient.list_operation_logs(
+                    before_ts=before_ts, limit=limit + 1, action=operation
+                )
+                for r in op_rows:
+                    merged.append(
+                        {
+                            # Prefix so the id never collides with mc_audits UUIDs
+                            # (frontend uses it only as a React row key).
+                            "id": f"oplog:{r.get('id')}",
+                            # Stable action code; the frontend maps it to a
+                            # localized label. ``target_name`` is the object.
+                            "operation": r.get("action") or "",
+                            "target": _oplog_target(r),
+                            # old_data = before, new_data = after: the full diff,
+                            # kept for the recovery details view.
+                            "request": r.get("old_data"),
+                            "response": r.get("new_data"),
+                            "created_at": r.get("created_at"),
+                            # Single-password admin channel: no per-user identity,
+                            # so operator is shown as "管理员" (not the token).
+                            "user": {"id": None, "name": "管理员", "email": None},
+                        }
+                    )
+            except Exception:
+                logger.exception("[monkeycode-compat] operation_logs merge failed")
+
+        # ── merge + paginate the combined stream (newest first) ───────────────
+        merged.sort(key=lambda a: (a.get("created_at") or 0), reverse=True)
+        has_next = len(merged) > limit
+        audits = merged[:limit]
+
         next_cursor = None
-        if has_next and page_rows:
-            next_cursor = str(_unix(page_rows[-1].created_at))
+        if has_next and audits:
+            next_cursor = str(audits[-1]["created_at"])
         return {
             "audits": audits,
             "page": {"cursor": next_cursor, "has_next_page": has_next},

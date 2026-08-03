@@ -25,6 +25,18 @@ def test_main_app_includes_agent_task_routes():
     assert ("/agent/task/{task_id}", ("GET",)) in routes
 
 
+def test_main_app_includes_cdp_chat_routes():
+    main = importlib.import_module("main")
+
+    routes = _route_signatures(main.app)
+
+    assert ("/agent/client/messages", ("POST",)) in routes
+    assert ("/agent/client/conversations", ("GET",)) in routes
+    assert ("/agent/client/conversations", ("POST",)) in routes
+    assert ("/agent/client/conversations/{conv_id}", ("GET",)) in routes
+    assert ("/agent/client/conversations/{conv_id}/abort", ("POST",)) in routes
+
+
 def test_agent_package_exports_phase1_public_symbols():
     import agent
     from agent.agent_main import GenericAgent

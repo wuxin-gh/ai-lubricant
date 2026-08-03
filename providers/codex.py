@@ -144,7 +144,7 @@ class CodexProvider(CustomProvider):
         logger.info(f"[codex] begin_device_flow POST {DEVICE_AUTH_USERCODE_URL} proxy={self.proxy!r}")
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.post(DEVICE_AUTH_USERCODE_URL, headers=headers, json=body, proxy=self.proxy) as resp:
                     raw_text = ""
                     if resp.status != 200:
@@ -218,7 +218,7 @@ class CodexProvider(CustomProvider):
         logger.debug(f"[codex] poll_device_flow POST {DEVICE_AUTH_TOKEN_URL} device_auth_id={device_auth_id}")
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.post(DEVICE_AUTH_TOKEN_URL, headers=headers, json=body, proxy=self.proxy) as resp:
                     if resp.status == 403 or resp.status == 404:
                         return {"status": "pending"}
@@ -270,7 +270,7 @@ class CodexProvider(CustomProvider):
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 logger.info(f"[codex] token exchange POST {OAUTH_TOKEN_URL}")
                 async with session.post(OAUTH_TOKEN_URL, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status != 200:
@@ -329,7 +329,7 @@ class CodexProvider(CustomProvider):
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.post(OAUTH_TOKEN_URL, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status in (401, 403):
                         text = await resp.text()

@@ -16,15 +16,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { useState, useEffect } from "react"
-import { Api, ConstsGitPlatform, ConstsHostStatus } from "@/api/Api"
+import { useState } from "react"
+import { Api, ConstsGitPlatform } from "@/api/Api"
 import { toast } from "sonner"
-import type { DomainGitBot, DomainHost } from "@/api/Api"
+import type { DomainGitBot } from "@/api/Api"
 import Icon from "@/components/common/Icon"
-import { Badge } from "@/components/ui/badge"
-import { useCommonData } from "../data-provider"
-import { getHostBadges } from "@/utils/common"
 import { useTranslation } from "react-i18next"
+
+// 宿主机/开发环境已下线（运行时改为 agent-compose 节点）。git-bot 仍需一个
+// host_id 落库，统一走内置 "public_host"，不再提供宿主机选择。
+const GIT_BOT_HOST_ID = "public_host"
 
 interface CreateGitBotDialogProps {
   open: boolean
@@ -37,26 +38,7 @@ export function CreateGitBotDialog({ open, onOpenChange, onSuccess }: CreateGitB
   const [remark, setRemark] = useState("")
   const [platform, setPlatform] = useState<ConstsGitPlatform>(ConstsGitPlatform.GitPlatformGitLab)
   const [accessToken, setAccessToken] = useState("")
-  const [selectedHostId, setSelectedHostId] = useState<string>("")
   const [loading, setLoading] = useState(false)
-
-  const { hosts } = useCommonData()
-
-  useEffect(() => {
-    if (open) {
-      const defaultHost = [...hosts].sort((a) => {
-        return a.status === ConstsHostStatus.HostStatusOnline ? -1 : 1
-      }).find((host: DomainHost) => (
-        host.status === ConstsHostStatus.HostStatusOnline
-      )) || hosts[0]
-      
-      if (defaultHost?.id) {
-        setSelectedHostId(defaultHost?.id)
-      } else {
-        setSelectedHostId("public_host")
-      }
-    }
-  }, [open, hosts])
 
   const handleSubmit = async () => {
     if (!accessToken) {
@@ -68,7 +50,7 @@ export function CreateGitBotDialog({ open, onOpenChange, onSuccess }: CreateGitB
     try {
       const api = new Api()
       const res = await api.api.v1UsersGitBotsCreate({
-        host_id: selectedHostId,
+        host_id: GIT_BOT_HOST_ID,
         name: remark || undefined,
         token: accessToken,
         platform: platform,
@@ -79,7 +61,6 @@ export function CreateGitBotDialog({ open, onOpenChange, onSuccess }: CreateGitB
         setRemark("")
         setPlatform(ConstsGitPlatform.GitPlatformGitLab)
         setAccessToken("")
-        setSelectedHostId("")
         if (res.data.data && onSuccess) {
           onSuccess(res.data.data)
         }
@@ -97,7 +78,6 @@ export function CreateGitBotDialog({ open, onOpenChange, onSuccess }: CreateGitB
     setRemark("")
     setPlatform(ConstsGitPlatform.GitPlatformGitLab)
     setAccessToken("")
-    setSelectedHostId("")
     onOpenChange(false)
   }
 
@@ -119,34 +99,6 @@ export function CreateGitBotDialog({ open, onOpenChange, onSuccess }: CreateGitB
                 value={remark}
                 onChange={(e) => setRemark(e.target.value)}
               />
-            </FieldContent>
-          </Field>
-          <Field>
-            <FieldLabel>{t("consoleGitBot.fields.host")}</FieldLabel>
-            <FieldContent>
-              <Select value={selectedHostId} onValueChange={setSelectedHostId}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder={t("consoleGitBot.placeholders.host")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={"public_host"}>
-                    <div className="flex items-center gap-2">
-                      <span>MonkeyCode</span>
-                      <Badge variant="outline">{t("consoleGitBot.fields.builtin")}</Badge>
-                    </div>
-                  </SelectItem>
-                  {hosts.map((host) => {
-                    return (
-                      <SelectItem key={host.id} value={host.id!} disabled={host.status !== ConstsHostStatus.HostStatusOnline}>
-                        <div className="flex items-center gap-2">
-                          <span>{host.remark || `${host.name}-${host.external_ip}`}</span>
-                          {getHostBadges(host)}
-                        </div>
-                      </SelectItem>
-                    )
-                  })}
-                </SelectContent>
-              </Select>
             </FieldContent>
           </Field>
           <Field>

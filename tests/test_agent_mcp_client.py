@@ -1,7 +1,8 @@
-"""MCP 客户端桥接单测：resolve_effective_services / _ensure_tools 注册 / SSE 帧解析。
+"""MCP 客户端桥接单测：resolve_effective_services / _ensure_tools 注册 / 进程内网关调用。
 
-不依赖真实 8003 端口：list_services、get_service_auth、MCPManager.call_tool 都用
-monkeypatch 替身；SSE 帧解析用内存假流对拍网关 _handle_rpc 的输出格式。
+MCP Runtime 已合并进主程序：agent 直调 sse_gateway._handle_rpc（同进程、同 registry
+单例），不再绕 127.0.0.1:8003 回环。list_services、get_service_auth、_handle_rpc 都用
+monkeypatch 替身。
 """
 import json
 import os
@@ -14,7 +15,7 @@ if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
 from agent.config import AgentConfig
-from agent.mcp_client import MCPManager, resolve_effective_services, _SSEStream  # noqa: E402
+from agent.mcp_client import MCPManager, resolve_effective_services  # noqa: E402
 from agent.tools import ToolContext, ToolRegistry  # noqa: E402
 import mcp_plugin_store as mps  # noqa: E402
 
@@ -228,74 +229,6 @@ async def test_agent_config_schema_aggregates_manifest_and_agent_scoped_config_j
     assert "runtime_only" not in fields
 
 
-# ── _SSEStream 帧解析 ──────────────────────────────────────────────────────────
-
-class _FakeContent:
-    def __init__(self, frames: list[bytes]):
-        self._frames = frames
-
-    async def read(self, _n: int) -> bytes:
-        if not self._frames:
-            return b""
-        return self._frames.pop(0)
-
-
-class _FakeResp:
-    def __init__(self, frames: list[bytes]):
-        self.content = _FakeContent(frames)
-
-
-@pytest.mark.asyncio
-async def test_sse_stream_parses_endpoint_then_message_by_id():
-    """读 endpoint 帧拿到 messages URL，再按 JSON-RPC id 回读 message 帧。"""
-    frames = [
-        b": keepalive\n\n",
-        b"event: endpoint\ndata: /mcp/cdp-bridge/messages?session_id=abc\n\n",
-        b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode() + b"\n\n",
-        b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "hi"}]}}).encode() + b"\n\n",
-    ]
-    stream = _SSEStream(_FakeResp(frames))
-    endpoint = await stream.read_endpoint()
-    assert endpoint == "/mcp/cdp-bridge/messages?session_id=abc"
-    msg1 = await stream.read_message(1)
-    assert msg1["id"] == 1
-    msg2 = await stream.read_message(2)
-    assert msg2["result"]["content"][0]["text"] == "hi"
-
-
-@pytest.mark.asyncio
-async def test_sse_stream_skips_non_matching_ids_and_keepalive():
-    """keepalive 帧与 id 不匹配的 message 帧都不影响按 id 回读。"""
-    frames = [
-        b"event: endpoint\ndata: /mcp/svc/messages?session_id=x\n\n",
-        b": keepalive\n\n",
-        b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode() + b"\n\n",
-        b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": 99, "result": {}}).encode() + b"\n\n",
-        b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": []}}).encode() + b"\n\n",
-    ]
-    stream = _SSEStream(_FakeResp(frames))
-    await stream.read_endpoint()
-    await stream.read_message(1)
-    msg2 = await stream.read_message(2)
-    assert msg2["id"] == 2
-
-
-@pytest.mark.asyncio
-async def test_sse_stream_multiline_data_is_joined():
-    """网关 json.dumps 含换行时，SSE 会按协议拆成多条 data: 行，解析时要用 '\n' 重组。"""
-    payload = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "a\nb"}]}}
-    # 人为把同一 JSON 拆成两行 data，模拟 SSE 多行 data 重组。
-    raw = json.dumps(payload).replace("\n", "\n")
-    frames = [
-        b"event: endpoint\ndata: /mcp/svc/messages?session_id=y\n\n",
-        b"event: message\ndata: " + raw.encode().replace(b"\n", b"\ndata: ") + b"\n\n",
-    ]
-    stream = _SSEStream(_FakeResp(frames))
-    await stream.read_endpoint()
-    msg = await stream.read_message(1)
-    assert msg["result"]["content"][0]["text"] == "a\nb"
-
-
 # ── MCPManager.call_tool 返回 ToolResult 形状 ──────────────────────────────────
 
 @pytest.mark.asyncio
@@ -334,6 +267,48 @@ async def test_call_tool_sse_failure_returns_error_toolresult(monkeypatch):
     result = await mgr.call_tool("cdp-bridge__oops", {})
     assert result["status"] == "error"
     assert "gateway 503" in result["msg"]
+
+
+# ── 进程内网关路由：不再绕 8003，直调 _handle_rpc ──────────────────────────────
+
+@pytest.mark.asyncio
+async def test_call_tool_routes_through_in_process_gateway(monkeypatch):
+    """call_tool 走进程内 _handle_rpc，透传 service/method/params/token，整形出 content。"""
+    import mcp_runtime.sse_gateway as gw
+
+    seen = {}
+
+    async def fake_handle_rpc(service_name, payload, token):
+        seen.update(service=service_name, payload=payload, token=token)
+        return {"jsonrpc": "2.0", "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": "ran"}]}}
+    monkeypatch.setattr(gw, "_handle_rpc", fake_handle_rpc)
+
+    mgr = MCPManager(service_tokens={"cdp-bridge": "tok-abc"})
+    result = await mgr.call_tool("cdp-bridge__browser_get_tabs", {"url": "x"})
+
+    assert result["status"] == "ok"
+    assert result["content"] == [{"type": "text", "text": "ran"}]
+    assert seen["service"] == "cdp-bridge"
+    assert seen["token"] == "tok-abc"  # 服务 token 透传给网关做鉴权 + ContextVar 注入
+    assert seen["payload"]["method"] == "tools/call"
+    assert seen["payload"]["params"] == {"name": "browser_get_tabs", "arguments": {"url": "x"}}
+
+
+@pytest.mark.asyncio
+async def test_gateway_rpc_maps_jsonrpc_error_to_connection_error(monkeypatch):
+    """网关返回 JSON-RPC error（如鉴权失败）→ _gateway_rpc 抛 MCPConnectionError。"""
+    import mcp_runtime.sse_gateway as gw
+    from agent.mcp_client import MCPConnectionError
+
+    async def fake_handle_rpc(service_name, payload, token):
+        return {"jsonrpc": "2.0", "id": payload["id"],
+                "error": {"code": -32000, "message": "token 未被授权访问该 MCP 服务"}}
+    monkeypatch.setattr(gw, "_handle_rpc", fake_handle_rpc)
+
+    mgr = MCPManager()
+    with pytest.raises(MCPConnectionError, match="未被授权"):
+        await mgr._gateway_rpc("cdp-bridge", "tools/list", {}, "")
 
 
 @pytest.mark.asyncio

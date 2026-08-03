@@ -1,5 +1,4 @@
-import { ConstsCliName, ConstsTaskType, ConstsGitPlatform, ConstsHostStatus, ConstsOwnerType, type DomainProject, type DomainBranch, type DomainSkillListItem } from "@/api/Api"
-import Icon from "@/components/common/Icon"
+import { ConstsGitPlatform, type DomainProject, type DomainBranch, type DomainSkillListItem } from "@/api/Api"
 import { useCommonData } from "@/components/console/data-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -8,20 +7,11 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
-import ModelSelect from "@/components/console/task/model-select"
+import ModelMultiSelect from "@/components/console/task/model-multi-select"
 import { MAX_TASK_CONTENT_LENGTH } from "@/components/console/task/task-content-limit"
-import {
-  getImageShortName,
-  getOSFromImageName,
-  getOwnerTypeBadge,
-  selectHost,
-  selectImage,
-  selectPreferredTaskModel,
-} from "@/utils/common"
-import { IS_OFFLINE_EDITION } from "@/utils/edition"
+import { selectPreferredTaskModel } from "@/utils/common"
 import { defaultSkills } from "@/utils/config"
 import { apiRequest } from "@/utils/requestUtils"
 import { cn } from "@/lib/utils"
@@ -32,6 +22,7 @@ import { toast } from "sonner"
 import { TaskConcurrentLimitDialog } from "@/components/console/task/task-concurrent-limit-dialog"
 import { ALL_SKILLS_TAG, TaskSkillSelector } from "@/components/console/task/task-skill-selector"
 import { filterSelectableSkillIds } from "@/components/console/task/task-skill-selection"
+import { listProjectEditors, createProjectEditorSession, listParentKeys, type EditorInstance, type ParentKeyItem } from "@/api/editorClient"
 import { useTranslation } from "react-i18next"
 
 type DomainSkill = DomainSkillListItem & { tags?: string[] }
@@ -40,12 +31,14 @@ interface StartDevelopTaskDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   project?: DomainProject
+  initialMessage?: string
 }
 
 export default function StartDevelopTaskDialog({
   open,
   onOpenChange,
-  project
+  project,
+  initialMessage = ""
 }: StartDevelopTaskDialogProps) {
   const navigate = useNavigate()
   const [submitting, setSubmitting] = useState<boolean>(false)
@@ -55,31 +48,29 @@ export default function StartDevelopTaskDialog({
   const [loadingBranches, setLoadingBranches] = useState<boolean>(false)
   const [branchFetchFailed, setBranchFetchFailed] = useState<boolean>(false)
   const [userMessage, setUserMessage] = useState<string>('')
-  const [selectedModelId, setSelectedModelId] = useState<string>('')
-  const [selectedHostId, setSelectedHostId] = useState<string>('')
-  const [selectedImageId, setSelectedImageId] = useState<string>('')
+  const [selectedModelIds, setSelectedModelIds] = useState<string[]>([])
+  const [parentKeys, setParentKeys] = useState<ParentKeyItem[]>([])
+  const [selectedParentKeyId, setSelectedParentKeyId] = useState<string>('')
+  const [maxRequests, setMaxRequests] = useState<string>('')
+  const [maxTotalTokens, setMaxTotalTokens] = useState<string>('')
+  const [expiresAt, setExpiresAt] = useState<string>('')
   const [advancedOptionsOpen, setAdvancedOptionsOpen] = useState(false)
   const [skillPopoverOpen, setSkillPopoverOpen] = useState(false)
   const [selectedSkill, setSelectedSkill] = useState<string[]>(defaultSkills)
   const [skillList, setSkillList] = useState<DomainSkill[]>([])
   const [activeSkillTag, setActiveSkillTag] = useState(ALL_SKILLS_TAG)
-  const { images, models, hosts, subscription } = useCommonData()
+  const [projectEditors, setProjectEditors] = useState<EditorInstance[]>([])
+  const [selectedEditorId, setSelectedEditorId] = useState<string>('')
+  const [codexInstallationId, setCodexInstallationId] = useState<string>('')
+  const { models, subscription } = useCommonData()
   const { t } = useTranslation()
   const branchRequestIdRef = useRef(0)
   const branchTouchedRef = useRef(false)
   const prevOpenRef = useRef(false)
-  const selectedModel = useMemo(
-    () => models.find((model) => model.id === selectedModelId),
-    [models, selectedModelId]
+  const selectedEditor = useMemo(
+    () => projectEditors.find((item) => item.id === selectedEditorId),
+    [projectEditors, selectedEditorId]
   )
-  const selectedPublicModel = selectedModel?.owner?.type === ConstsOwnerType.OwnerTypePublic
-  const selectDefaultHostId = useCallback(() => {
-    if (IS_OFFLINE_EDITION) {
-      return hosts.find((host) => host.id && host.status === ConstsHostStatus.HostStatusOnline)?.id || ""
-    }
-
-    return selectHost(hosts, true)
-  }, [hosts])
   const userMessageLength = userMessage.length
   const userMessageTooLong = userMessageLength > MAX_TASK_CONTENT_LENGTH
   const branchSourceKey = useMemo(() => {
@@ -187,10 +178,8 @@ export default function StartDevelopTaskDialog({
       const justOpened = !prevOpenRef.current
       prevOpenRef.current = true
       if (justOpened) {
-        setUserMessage('')
-        setSelectedModelId(selectPreferredTaskModel(models, subscription))
-        setSelectedHostId(selectDefaultHostId())
-        setSelectedImageId(selectImage(images, true))
+        setUserMessage(initialMessage)
+        setSelectedModelIds([selectPreferredTaskModel(models, subscription)])
         setSelectedBranch('main')
         setSkillPopoverOpen(false)
         setSelectedSkill(
@@ -199,15 +188,49 @@ export default function StartDevelopTaskDialog({
             : defaultSkills
         )
         setActiveSkillTag(ALL_SKILLS_TAG)
+        setCodexInstallationId('')
+        setSelectedParentKeyId('')
+        setMaxRequests('')
+        setMaxTotalTokens('')
+        setExpiresAt('')
       }
     } else {
       prevOpenRef.current = false
       branchRequestIdRef.current += 1
-      setSelectedHostId('')
-      setSelectedImageId('')
       setSkillPopoverOpen(false)
     }
-  }, [open, models, subscription, images, selectDefaultHostId, skillList])
+  }, [open, models, subscription, skillList])
+
+  useEffect(() => {
+    if (!open || !project?.id) {
+      setProjectEditors([])
+      setSelectedEditorId('')
+      return
+    }
+    let active = true
+    void listProjectEditors(project.id).then((rows) => {
+      if (!active) return
+      setProjectEditors(rows)
+      setSelectedEditorId((current) => current && rows.some((item) => item.id === current) ? current : rows[0]?.id || '')
+    }).catch(() => { if (active) setProjectEditors([]) })
+    return () => { active = false }
+  }, [open, project?.id])
+
+  // 一 session 一 key：建会话时必须选父 Key，子 Key 由后端派生。
+  useEffect(() => {
+    if (!open) {
+      setParentKeys([])
+      return
+    }
+    let active = true
+    void listParentKeys().then((rows) => {
+      if (!active) return
+      const usable = rows.filter((key) => !key.disabled)
+      setParentKeys(usable)
+      setSelectedParentKeyId((current) => current && usable.some((key) => String(key.id) === current) ? current : (usable[0] ? String(usable[0].id) : ''))
+    }).catch(() => { if (active) setParentKeys([]) })
+    return () => { active = false }
+  }, [open])
 
   useEffect(() => {
     if (!open) {
@@ -229,41 +252,6 @@ export default function StartDevelopTaskDialog({
 
     setSelectedSkill((prev) => filterSelectableSkillIds(prev, skillList))
   }, [open, skillList, skillList.length, t])
-
-  useEffect(() => {
-    if (!open) {
-      return
-    }
-
-    if (!selectedHostId) {
-      setSelectedHostId(selectDefaultHostId())
-      return
-    }
-
-    const hostIsValid = selectedHostId === "public_host"
-      ? !IS_OFFLINE_EDITION
-      : hosts.some((host) => host.id === selectedHostId && host.status === ConstsHostStatus.HostStatusOnline)
-
-    if (!hostIsValid) {
-      setSelectedHostId(selectDefaultHostId())
-    }
-  }, [hosts, open, selectedHostId, selectDefaultHostId])
-
-  useEffect(() => {
-    if (!IS_OFFLINE_EDITION && selectedPublicModel && selectedHostId !== "public_host") {
-      setSelectedHostId("public_host")
-    }
-  }, [selectedPublicModel, selectedHostId])
-
-  useEffect(() => {
-    if (!open) {
-      return
-    }
-
-    if (!selectedImageId || !images.some((image) => image.id === selectedImageId)) {
-      setSelectedImageId(selectImage(images, true))
-    }
-  }, [images, open, selectedImageId])
 
   useEffect(() => {
     if (!open || !branchSourceKey) return
@@ -316,70 +304,65 @@ export default function StartDevelopTaskDialog({
       return
     }
 
-    if (project?.platform !== ConstsGitPlatform.GitPlatformInternal && loadingBranches) {
-      toast.error(t("consoleProject.startTask.toast.branchesLoading"))
+    if (!project?.id) {
+      toast.error("缺少项目信息")
       return
     }
 
-    if (project?.platform !== ConstsGitPlatform.GitPlatformInternal && !selectedBranch.trim()) {
-      toast.error(t("consoleProject.startTask.toast.branchRequired"))
+    if (!selectedEditorId || !selectedEditor) {
+      toast.error("请选择一个编辑器；任务会在该编辑器下创建会话")
       return
     }
 
-    if (!selectedModelId) {
-      toast.error(t("consoleProject.startTask.toast.modelRequired"))
+    if (!selectedParentKeyId) {
+      toast.error("请选择父 API Key；会话会派生一把独立的子 Key")
       return
     }
 
-    if (!selectedHostId) {
-      toast.error(t("consoleProject.startTask.toast.hostRequired"))
+    if (selectedModelIds.length === 0) {
+      toast.error("请至少选择一个大模型")
       return
     }
 
-    if (!selectedImageId) {
-      toast.error(t("consoleProject.startTask.toast.imageRequired"))
+    // Codex 会话必须预注册 installation_id + 首条消息，网关据此绑定 provider thread。
+    if (selectedEditor.provider === "codex" && !codexInstallationId.trim()) {
+      toast.error("Codex 编辑器需要填写 installation_id")
       return
     }
 
-    if (!IS_OFFLINE_EDITION && selectedPublicModel && selectedHostId !== "public_host") {
-      toast.warning(t("consoleProject.startTask.toast.publicModelHostOnly"))
-      return
+    const usageLimit: { max_requests?: number; max_total_tokens?: number } = {}
+    const parsedRequests = Number(maxRequests)
+    if (maxRequests.trim() && Number.isFinite(parsedRequests) && parsedRequests > 0) {
+      usageLimit.max_requests = Math.floor(parsedRequests)
     }
+    const parsedTokens = Number(maxTotalTokens)
+    if (maxTotalTokens.trim() && Number.isFinite(parsedTokens) && parsedTokens > 0) {
+      usageLimit.max_total_tokens = Math.floor(parsedTokens)
+    }
+    const expiresEpoch = expiresAt.trim() ? Math.floor(new Date(expiresAt).getTime() / 1000) : NaN
 
     setSubmitting(true)
-
-    await apiRequest('v1UsersTasksCreate', {
-      content: userMessage.trim(),
-      cli_name: ConstsCliName.CliNameOpencode,
-      model_id: selectedModelId,
-      image_id: selectedImageId,
-      host_id: selectedHostId,
-      repo: {
-        branch: project?.platform === ConstsGitPlatform.GitPlatformInternal ? '' : selectedBranch.trim(),
-      },
-      resource: {
-        core: 2,
-        memory: 8 * 1024 * 1024 * 1024,
-        life: 2 * 60 * 60,
-      },
-      extra: {
-        project_id: project?.id,
-        skill_ids: selectedSkill,
-      },
-      task_type: ConstsTaskType.TaskTypeDevelop,
-    }, [], (resp) => {
-      if (resp.code === 0) {
-        toast.success(t("consoleProject.startTask.toast.started"))
-        onOpenChange(false)
-        navigate(`/console/task/${resp.data?.id}`)
-      } else if (resp.code === 10811) {
-        setLimitDialogOpen(true)
-      } else {
-        toast.error(resp.message || t("consoleProject.startTask.toast.startFailed"))
-      }
-    })
-
-    setSubmitting(false)
+    try {
+      const session = await createProjectEditorSession(project.id, selectedEditorId, {
+        parent_api_key_id: Number(selectedParentKeyId),
+        // 一个 session 携带整组模型，运行时在其中切换；第一个为初始激活模型。
+        models: selectedModelIds,
+        model: selectedModelIds[0],
+        ...(Object.keys(usageLimit).length ? { usage_limit: usageLimit } : {}),
+        ...(Number.isFinite(expiresEpoch) && expiresEpoch > 0 ? { expires_at: expiresEpoch } : {}),
+        first_content: userMessage.trim(),
+        ...(selectedEditor.provider === "codex"
+          ? { expected_client_id: codexInstallationId.trim() }
+          : {}),
+      })
+      toast.success("会话已创建")
+      onOpenChange(false)
+      navigate(`/console/editor/${selectedEditorId}/session/${session.id}`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "创建会话失败")
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   return (
@@ -430,6 +413,78 @@ export default function StartDevelopTaskDialog({
               )}
             </div>
           )}
+          <div className="space-y-2">
+            <Label>编辑器</Label>
+            {projectEditors.length === 0 ? (
+              <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm text-muted-foreground">
+                <span>该项目还没有编辑器</span>
+                <Button type="button" variant="outline" size="sm" onClick={() => { onOpenChange(false); navigate(`/console/project/${project?.id}?tab=editors`) }}>
+                  去创建编辑器
+                </Button>
+              </div>
+            ) : (
+              <Select value={selectedEditorId} onValueChange={setSelectedEditorId}>
+                <SelectTrigger className="w-full">
+                  <SelectValue placeholder="选择编辑器" />
+                </SelectTrigger>
+                <SelectContent>
+                  {projectEditors.map((editor) => (
+                    <SelectItem key={editor.id} value={editor.id}>
+                      <div className="flex items-center gap-2">
+                        <span>{editor.name || editor.id}</span>
+                        <Badge variant="outline">{editor.provider}</Badge>
+                      </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            {selectedEditor ? (
+              <p className="text-xs text-muted-foreground">
+                「启动」会在该编辑器下创建一个 session，并继承其 provider、分支、节点与工具配置。
+              </p>
+            ) : null}
+            {selectedEditor?.provider === "codex" ? (
+              <div className="space-y-2">
+                <Label>Codex installation_id</Label>
+                <Input value={codexInstallationId} onChange={(event) => setCodexInstallationId(event.target.value)} placeholder="来自 Codex 请求 metadata，网关据此绑定 thread" />
+              </div>
+            ) : null}
+          </div>
+          <div className="space-y-2">
+            <Label>{t("consoleProject.startTask.model")}</Label>
+            <ModelMultiSelect
+              models={models}
+              selectedModelIds={selectedModelIds}
+              setSelectedModelIds={setSelectedModelIds}
+              subscription={subscription}
+            />
+            <p className="text-xs text-muted-foreground">可多选；会话会携带整组模型，运行时可切换。</p>
+          </div>
+          <div className="space-y-2">
+            <Label>父 API Key</Label>
+            {parentKeys.length === 0 ? (
+              <div className="rounded-md border px-3 py-2 text-sm text-muted-foreground">暂无可用的父 API Key</div>
+            ) : (
+              <Select value={selectedParentKeyId} onValueChange={setSelectedParentKeyId}>
+                <SelectTrigger className="w-full">
+                  <SelectValue placeholder="选择父 API Key" />
+                </SelectTrigger>
+                <SelectContent>
+                  {parentKeys.map((key) => (
+                    <SelectItem key={key.id} value={String(key.id)}>
+                      <div className="flex items-center gap-2">
+                        <span>{key.name}</span>
+                        <Badge variant="outline">{key.source}</Badge>
+                        <span className="text-xs text-muted-foreground">{key.key_masked}</span>
+                      </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <p className="text-xs text-muted-foreground">会话会从该父 Key 派生一把独立的子 Key（一会话一 Key）。</p>
+          </div>
           <Collapsible
             open={advancedOptionsOpen}
             onOpenChange={setAdvancedOptionsOpen}
@@ -466,67 +521,12 @@ export default function StartDevelopTaskDialog({
                 />
               </div>
               <div className="space-y-2">
-                <Label>{t("consoleProject.startTask.model")}</Label>
-                <ModelSelect
-                  models={models}
-                  selectedModel={selectedModel}
-                  selectedModelId={selectedModelId}
-                  setSelectedModelId={setSelectedModelId}
-                  subscription={subscription}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>{t("consoleProject.startTask.host")}</Label>
-                <Select value={selectedHostId} onValueChange={setSelectedHostId}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("consoleProject.startTask.selectHost")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {!IS_OFFLINE_EDITION && (
-                      <SelectItem value="public_host">
-                        <div className="flex items-center gap-2">
-                          <span>MonkeyCode</span>
-                          <Badge className="!text-primary-foreground">{t("consoleProject.startTask.free")}</Badge>
-                        </div>
-                      </SelectItem>
-                    )}
-                    {hosts.map((host) => (
-                      <SelectItem
-                        key={host.id}
-                        value={host.id!}
-                        disabled={host.status !== ConstsHostStatus.HostStatusOnline || (!IS_OFFLINE_EDITION && selectedPublicModel)}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span>{host.remark || `${host.name}-${host.external_ip}`}</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>{t("consoleProject.startTask.image")}</Label>
-                <Select value={selectedImageId} onValueChange={setSelectedImageId}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("consoleProject.startTask.selectImage")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {images.filter((image) => image.id).map((image) => (
-                      <SelectItem key={image.id} value={image.id!}>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <div className="flex items-center gap-2">
-                              <Icon name={getOSFromImageName(image.name || "")} className="h-4 w-4" />
-                              <span>{image.remark || getImageShortName(image.name || "")}</span>
-                              {getOwnerTypeBadge(image.owner)}
-                            </div>
-                          </TooltipTrigger>
-                          <TooltipContent side="right">{image.name}</TooltipContent>
-                        </Tooltip>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Label>子 API Key 额度（留空 = 继承父 Key）</Label>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input type="number" min={0} value={maxRequests} onChange={(event) => setMaxRequests(event.target.value)} placeholder="请求数上限 max_requests" />
+                  <Input type="number" min={0} value={maxTotalTokens} onChange={(event) => setMaxTotalTokens(event.target.value)} placeholder="Token 总量上限 max_total_tokens" />
+                </div>
+                <Input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} placeholder="有效期" />
               </div>
             </CollapsibleContent>
           </Collapsible>

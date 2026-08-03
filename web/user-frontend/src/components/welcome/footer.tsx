@@ -66,8 +66,8 @@ const Footer = () => {
       <div className="flex flex-col lg:flex-row gap-10 lg:gap-0 justify-between mx-auto max-w-[1200px] py-10">
         <div className="flex flex-col gap-4">
           <h3 className="text-background flex flex-row items-center gap-4">
-            <img src="/logo.png" className="size-8" />
-            {t("welcomeShell.footer.brandTitle")}
+            <img src="/ai-lubricant.svg" className="size-8" alt="Ai Lubricant" />
+            Ai Lubricant
           </h3>
           <p className="text-background/50 text-sm max-w-[350px]">
             {t("welcomeShell.footer.brandDescription")}

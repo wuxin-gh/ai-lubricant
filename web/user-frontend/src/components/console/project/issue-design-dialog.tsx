@@ -3,7 +3,7 @@ import { useCommonData } from "@/components/console/data-provider"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
-import { selectHost, selectImage } from "@/utils/common"
+import { selectNode } from "@/utils/common"
 import { apiRequest } from "@/utils/requestUtils"
 import { IconSparkles } from "@tabler/icons-react"
 import { useMemo, useState } from "react"
@@ -33,7 +33,7 @@ export default function IssueDesignDialog({
   const navigate = useNavigate()
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [limitDialogOpen, setLimitDialogOpen] = useState(false)
-  const { images, models, hosts, reloadProjects, reloadUnlinkedTasks, subscription } = useCommonData()
+  const { nodes, models, reloadProjects, reloadUnlinkedTasks, subscription } = useCommonData()
   const { branches, loadingBranches, selectedBranch, selectBranch } = useProjectBranchSelection(open, project)
   const { selectedModel, selectedModelId, setSelectedModelId } = useIssueTaskModelSelection(open, models, subscription)
   const { t } = useTranslation()
@@ -75,8 +75,7 @@ ${issue?.requirement_document?.replaceAll("`", "\\`")}
       content: renderPrompt,
       cli_name: ConstsCliName.CliNameOpencode,
       model_id: selectedModelId,
-      image_id: selectImage(images, false),
-      host_id: selectHost(hosts, false),
+      node_id: selectNode(nodes, false),
       repo: {
         branch: project?.platform === ConstsGitPlatform.GitPlatformInternal ? '' : selectedBranch,
       },

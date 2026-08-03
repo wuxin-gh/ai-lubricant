@@ -245,3 +245,100 @@ def test_in_place_update_password_syncs_api_key():
     asyncio.run(_run())
 
     assert provider.api_key == "new-key"
+
+
+def test_in_place_update_new_password_wins_over_stale_api_key():
+    """前端「密钥」输入框绑定的是 password，提交时会连带回传旧 api_key（表单预填的陈旧回显），
+    或被 update_account 的 secret 保留逻辑补回。旧实现里 api_key 优先级最高，陈旧 api_key
+    会遮蔽用户新填的 password，表现为「改了 API Key 却不生效」。就地更新须以「更新前」的
+    api_key 为基准裁决：陈旧 api_key（== 旧值）忽略，采纳真正变化的 password。
+    """
+    import admin
+    from rate_limiter import AccountClient, ProviderPool
+
+    provider = _provider("old-key")
+    client = AccountClient(provider, rpm_limit=0)
+    pool = ProviderPool("jiekou", JiekouProvider)
+    pool.clients = [client]
+
+    async def _run():
+        admin._apply_account_update_in_place(
+            pool, client,
+            # 用户改了 password，但 api_key 仍是旧值（陈旧回显）。
+            {"password": "new-key", "api_key": "old-key"}, rpm=0,
+            rate_limit_extra={}, is_disabled=False,
+        )
+
+    asyncio.run(_run())
+
+    assert provider.api_key == "new-key"
+
+
+def test_in_place_update_explicit_new_api_key_wins():
+    """显式回传且确有变化的 api_key 优先于 password。"""
+    import admin
+    from rate_limiter import AccountClient, ProviderPool
+
+    provider = _provider("old-key")
+    client = AccountClient(provider, rpm_limit=0)
+    pool = ProviderPool("jiekou", JiekouProvider)
+    pool.clients = [client]
+
+    async def _run():
+        admin._apply_account_update_in_place(
+            pool, client,
+            {"password": "pw", "api_key": "brand-new-key"}, rpm=0,
+            rate_limit_extra={}, is_disabled=False,
+        )
+
+    asyncio.run(_run())
+
+    assert provider.api_key == "brand-new-key"
+
+
+def test_demask_drops_stale_api_key_so_restart_uses_new_password():
+    """持久化前须清掉陈旧 api_key/key，否则重启 init（api_key>key>password）会遮蔽新 password。
+
+    这是「改了密钥、重启仍不生效」的 DB 侧根因：编辑账号新值写入 password，
+    但旧 api_key 作为陈旧回显被连带回传/被 secret 保留逻辑补回，与新 password 一起落库。
+    """
+    import admin
+
+    acc = {"username": "u", "password": "old-key", "api_key": "old-key"}
+    data = {"password": "new-key", "api_key": "old-key"}  # 前端连带回传陈旧 api_key
+    merged = dict(acc)
+    merged.update(data)
+
+    admin._demask_custom_account_credentials(JiekouProvider, acc, data, merged)
+
+    assert "api_key" not in merged
+    assert "key" not in merged
+    assert merged["password"] == "new-key"
+
+
+def test_demask_keeps_explicit_new_api_key():
+    """确有变化的 api_key 是用户真填的新值，不能被消解。"""
+    import admin
+
+    acc = {"username": "u", "password": "old-key", "api_key": "old-key"}
+    data = {"api_key": "brand-new-key"}
+    merged = dict(acc)
+    merged.update(data)
+
+    admin._demask_custom_account_credentials(JiekouProvider, acc, data, merged)
+
+    assert merged["api_key"] == "brand-new-key"
+
+
+def test_demask_noop_when_password_unchanged():
+    """password 没变（如只改备注）时不应动 api_key/key。"""
+    import admin
+
+    acc = {"username": "u", "password": "old-key", "api_key": "old-key"}
+    data = {"price_remark": "note"}
+    merged = dict(acc)
+    merged.update(data)
+
+    admin._demask_custom_account_credentials(JiekouProvider, acc, data, merged)
+
+    assert merged["api_key"] == "old-key"

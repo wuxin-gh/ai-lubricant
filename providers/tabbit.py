@@ -140,7 +140,7 @@ class TabbitProvider(BaseProvider):
             'Cookie': f'NEXT_LOCALE=zh; user_id=unknown; managed=tab_browser; token={self.access_token}',
         }
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     return resp.status == 200
         except Exception:
@@ -160,7 +160,7 @@ class TabbitProvider(BaseProvider):
             'refresh_token': self.refresh_token,
             'scope': 'tab',
         }
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, headers=headers, data=data, proxy=self.proxy) as resp:
                 if resp.status != 200:
                     raise HTTPException(status_code=resp.status, detail=f"Tabbit 登录失败: {await resp.text()}")
@@ -196,7 +196,7 @@ class TabbitProvider(BaseProvider):
             'Cookie': f'NEXT_LOCALE=zh; user_id=unknown; managed=tab_browser; token={self.access_token}',
         }
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -214,7 +214,7 @@ class TabbitProvider(BaseProvider):
             return []
 
         url = f"{self.BASE_URL}/proxy/v1/model_config/models?a=0"
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.get(url, headers=self._build_headers(), proxy=self.proxy) as resp:
                 if resp.status != 200:
                     raise HTTPException(status_code=resp.status, detail=await resp.text())
@@ -272,7 +272,7 @@ class TabbitProvider(BaseProvider):
 
         for attempt in range(3):
             try:
-                async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+                async with self._make_session() as session:
                     async with session.get(
                         f"{self.BASE_URL}/chat/new",
                         params={"_rsc": "auto"},
@@ -336,7 +336,7 @@ class TabbitProvider(BaseProvider):
         self.apply_common_payload_params(data, kwargs, {"stop": "stop_sequences"})
         logger.debug(f"[Tabbit] chat request session_id={session_id}, model={real_model_id}, agent_mode={bool(tools)}, content_len={len(combined_content)}")
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             await self.record_router_request_body(data, kwargs)
             await self.record_router_request_path(url, kwargs)
             async with session.post(url, headers=headers, json=data, cookies=cookies, proxy=self.proxy) as resp:

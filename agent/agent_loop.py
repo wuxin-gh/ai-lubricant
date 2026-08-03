@@ -154,6 +154,22 @@ def _extract_summary(content: str, tool_calls: list[dict]) -> str:
     return "Responded without tool call"
 
 
+def _serialize_tool_result(value: Any) -> str:
+    """Serialize one tool result deterministically for an OpenAI tool message.
+
+    Plain strings pass through unquoted; everything else becomes stable JSON so
+    the same result never produces two different payloads across turns.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def _detect_max_tokens_truncation(response) -> bool:
     """Check if LLM output was truncated by max_tokens."""
     # Check stop_reason if available
@@ -471,18 +487,28 @@ async def agent_runner_loop(
             raw_args = function.get("arguments") or "{}"
             args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
 
+            # Some OpenAI-compatible upstreams omit an id.  Keep the generated id
+            # on both sides of the assistant/tool pair so the next request remains
+            # valid for providers that enforce tool-call correlation.
+            tool_call_id = str(tool_call.get("id") or f"call_agent_{turn}_{index}")
+            tool_call["id"] = tool_call_id
+            tool_call.setdefault("type", "function")
+
             if on_event:
                 await on_event({
-                    "type": "tool_call", "name": tool_name, "args": args, "index": index,
+                    "type": "tool_call", "id": tool_call_id, "name": tool_name, "args": args, "index": index,
                 })
 
             outcome = await handler.dispatch(tool_name, args, response, index=index, tool_num=index + 1)
             last_data = outcome.data
 
-            # Build anchor prompt for tool result
+            # Keep results structured for events/history, but send each result as
+            # a standard role=tool message below instead of misclassifying it as
+            # user-authored content.
             anchor = handler.build_anchor_prompt()
             result_with_anchor = {
                 "tool_name": tool_name,
+                "tool_call_id": tool_call_id,
                 "args": args,
                 "data": outcome.data,
             }
@@ -490,7 +516,7 @@ async def agent_runner_loop(
 
             if on_event:
                 await on_event({
-                    "type": "tool_result", "name": tool_name, "data": outcome.data, "index": index,
+                    "type": "tool_result", "id": tool_call_id, "name": tool_name, "data": outcome.data, "index": index,
                 })
 
             if outcome.should_exit:
@@ -561,25 +587,32 @@ async def agent_runner_loop(
         if anchor:
             next_prompt += f"\n\n<anchor>\n{anchor}\n</anchor>"
 
-        # Build assistant message (with content + tool_calls)
+        # Build assistant message. Only advertise the tool_calls we actually
+        # executed and can answer — a mid-batch should_exit must not leave a
+        # declared tool_call without its matching role=tool reply, which some
+        # providers reject.
+        executed_ids = {r["tool_call_id"] for r in tool_results}
+        executed_tool_calls = [tc for tc in tool_calls if tc.get("id") in executed_ids]
         messages.append({
             "role": "assistant",
             "content": content,
-            "tool_calls": tool_calls,
+            "tool_calls": executed_tool_calls,
         })
-        # Build user message (with next_prompt + tool_results summary)
-        user_content = next_prompt
-        if tool_results:
-            result_summary = json.dumps(
-                [{"tool": r["tool_name"], "result": r["data"]} for r in tool_results],
-                ensure_ascii=False,
-                default=str,
-            )
-            user_content = f"Tool results:\n{result_summary}\n\n{next_prompt}"
-
+        # One standard role=tool message per executed call, in dispatch order.
+        # Tool data stays attributed to the tool role instead of being folded
+        # into a user message (which upstreams may treat as user-authored bulk
+        # content and moderate).
+        for result in tool_results:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": result["tool_call_id"],
+                "name": result["tool_name"],
+                "content": _serialize_tool_result(result["data"]),
+            })
+        # Continuation prompt is a separate user message carrying no tool data.
         messages.append({
             "role": "user",
-            "content": user_content,
+            "content": next_prompt,
         })
 
     if on_event:

@@ -3,7 +3,7 @@
  * 从 admin-frontend 的 antd + @ant-design/charts 版重写为 shadcn + recharts。
  * 逻辑与投影口径（projectSeries / deriveSuccessFail / buildTokenTrend / buildFailureRate）
  * 完全照搬，仅把渲染层从 @ant-design/charts 换成 recharts，Typography/Empty 换成原生 + tailwind。
- * 数据层复用 @admin/api（纯 axios），此文件仅是视图。
+ * 数据层复用 @/@admin-port/api（纯 axios），此文件仅是视图。
  */
 import { useMemo } from 'react'
 import {
@@ -18,7 +18,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import type { DashboardSeriesItem } from '@admin/types/admin'
+import type { DashboardSeriesItem } from '@/@admin-port/types/admin'
 import {
   type ChartType,
   type RangeFilters,
@@ -28,7 +28,7 @@ import {
   deriveSuccessFail,
   formatValue,
   projectSeries,
-} from '@admin/pages/shared/chartUtils'
+} from '@/@admin-port/pages/shared/chartUtils'
 
 export type MetricType = 'token' | 'calls' | 'modelToken' | 'successFail' | 'duration' | 'tokenTrend' | 'failureRate'
 export type ScopeType = 'summary' | 'provider' | 'api_key'

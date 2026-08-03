@@ -172,7 +172,7 @@ class CodeBuddyProvider(CustomProvider):
         headers = self._no_auth_headers()
         params = {"platform": self.auth_platform}
 
-        async with aiohttp.ClientSession() as session:
+        async with self._make_session() as session:
             async with session.post(self.auth_state_url, headers=headers, params=params, proxy=self.proxy) as resp:
                 if resp.status != 200:
                     text = await resp.text()
@@ -208,7 +208,7 @@ class CodeBuddyProvider(CustomProvider):
         params = {"state": state}
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(self.auth_token_url, headers=headers, params=params, proxy=self.proxy) as resp:
                     if resp.status == 410:
                         return {"status": "expired"}
@@ -262,7 +262,7 @@ class CodeBuddyProvider(CustomProvider):
             "X-No-Department-Info": "true",
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(self.login_account_url, headers=headers, params={"state": state}, proxy=self.proxy, ssl=False) as resp:
                     if resp.status != 200:
                         return
@@ -299,7 +299,7 @@ class CodeBuddyProvider(CustomProvider):
             "X-Auth-Refresh-Source": "plugin",
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with self._make_session() as session:
             async with session.post(self.auth_refresh_url, headers=headers, json={}, proxy=self.proxy) as resp:
                 if resp.status in (401, 403):
                     raise HTTPException(status_code=401, detail="CodeBuddy refresh token 已失效，请重新登录")
@@ -423,7 +423,7 @@ class CodeBuddyProvider(CustomProvider):
         if not self.access_token:
             return False
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(
                     self.accounts_url,
                     headers=self._headers(kwargs=None),
@@ -501,7 +501,7 @@ class CodeBuddyProvider(CustomProvider):
         }
         logger.info(f"[codebuddy] fetch_models GET {url} headers={safe_header_summary} proxy={self.proxy!r}")
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy, ssl=False,
                                        timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     text = await resp.text()

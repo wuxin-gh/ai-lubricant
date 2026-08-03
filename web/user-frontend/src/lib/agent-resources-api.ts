@@ -83,3 +83,11 @@ export type SkillListItem = {
   skill_id?: string
   is_force_delivery?: boolean
 }
+
+export function fetchSkillListing(): Promise<SkillListItem[]> {
+  return fetch("/api/v1/skills", { credentials: "include" }).then(async (response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const body = await response.json()
+    return (body?.data || body?.skills || body || []) as SkillListItem[]
+  })
+}

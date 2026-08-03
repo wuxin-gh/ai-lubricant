@@ -1,8 +1,6 @@
 import {
   ChevronsUpDown,
   LogOut,
-  Settings,
-  Bell,
   ExternalLink,
   ShieldUser,
 } from "lucide-react"
@@ -47,10 +45,6 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "sonner"
 import { useTranslation } from "react-i18next"
-import PlatformPageEmbed from "@/components/manager/platform-page-embed"
-import { MainConfig as AdminMainConfig } from "@admin/pages/MainConfig/MainConfig"
-import { NotificationsDialog, fetchUnreadCount } from "@admin/components/NotificationsDialog/NotificationsDialog"
-
 export default function NavManager() {
   const { t } = useTranslation()
   const [userEmail, setUserEmail] = React.useState<string>('');
@@ -58,24 +52,14 @@ export default function NavManager() {
   const [userName, setUserName] = React.useState<string>('');
   const [showLogoutDialog, setShowLogoutDialog] = React.useState(false);
   const [showChangePasswordDialog, setShowChangePasswordDialog] = React.useState(false);
-  const [showConfigDialog, setShowConfigDialog] = React.useState(false);
-  const [showNotifDialog, setShowNotifDialog] = React.useState(false);
   const [currentPassword, setCurrentPassword] = React.useState<string>('');
   const [newPassword, setNewPassword] = React.useState<string>('');
   const [confirmPassword, setConfirmPassword] = React.useState<string>('');
   const [changingPassword, setChangingPassword] = React.useState<boolean>(false);
-  const [unreadCount, setUnreadCount] = React.useState<number>(0);
   const navigate = useNavigate()
 
   // localStorage 存在 admin_access_token 即为紧急管理员（超级管理员）登录。
   const isEmergencyAdmin = !!localStorage.getItem('admin_access_token');
-
-  // 拉取未读通知数，挂载时及通知中心开关变化后刷新。
-  const refreshUnreadCount = React.useCallback(() => {
-    fetchUnreadCount()
-      .then((count) => setUnreadCount(count))
-      .catch(() => setUnreadCount(0));
-  }, []);
 
   React.useEffect(() => {
     apiRequest('v1TeamsUsersStatusList', {}, [], (resp) => {
@@ -90,11 +74,6 @@ export default function NavManager() {
       }
     })
   }, [t]);
-
-  // 挂载时拉取未读数；通知中心开关变化后重新拉取。
-  React.useEffect(() => {
-    refreshUnreadCount();
-  }, [refreshUnreadCount, showNotifDialog]);
 
   // 头像首字母取用户名优先，其次邮箱、团队名，避免整体显示 '-'。
   const avatarInitial = (userName || userEmail || teamName || '?').charAt(0).toUpperCase();
@@ -152,19 +131,12 @@ export default function NavManager() {
                 size="lg"
                 className="flex-1 data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
               >
-                <div className="relative">
-                  <Avatar className="size-8 rounded-lg">
-                    <AvatarImage alt={displayName} />
-                    <AvatarFallback className="rounded-lg">
-                      {isEmergencyAdmin ? <ShieldUser className="size-4" /> : avatarInitial}
-                    </AvatarFallback>
-                  </Avatar>
-                  {unreadCount > 0 && (
-                    <span className="absolute -top-1 -right-1 flex min-w-4 h-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-medium leading-none text-white">
-                      {unreadCount > 99 ? '99+' : unreadCount}
-                    </span>
-                  )}
-                </div>
+                <Avatar className="size-8 rounded-lg">
+                  <AvatarImage alt={displayName} />
+                  <AvatarFallback className="rounded-lg">
+                    {isEmergencyAdmin ? <ShieldUser className="size-4" /> : avatarInitial}
+                  </AvatarFallback>
+                </Avatar>
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-medium">
                     {displayName}
@@ -185,7 +157,7 @@ export default function NavManager() {
             >
               <DropdownMenuLabel className="p-0 font-normal">
                 <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-                  <Avatar className="size-8 rounded-lg">
+                  <Avatar className="size-8 shrink-0 rounded-lg">
                     <AvatarImage alt={displayName} />
                     <AvatarFallback className="rounded-lg">
                       {isEmergencyAdmin ? <ShieldUser className="size-4" /> : avatarInitial}
@@ -202,15 +174,6 @@ export default function NavManager() {
                   </div>
                 </div>
               </DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => setShowConfigDialog(true)}>
-                <Settings />
-                {t("managerShell.account.globalConfig", "全局配置")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setShowNotifDialog(true)}>
-                <Bell />
-                {t("managerShell.account.notifications", "通知中心")}
-              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={() => setShowChangePasswordDialog(true)}>
                 <IconLockCode />
@@ -314,29 +277,6 @@ export default function NavManager() {
         </SidebarMenuItem>
       </SidebarMenu>
 
-      {/* 全局配置（model-api MainConfig，antd 经 PlatformPageEmbed 隔离内嵌）。 */}
-      <Dialog open={showConfigDialog} onOpenChange={setShowConfigDialog}>
-        <DialogContent className="max-w-[min(1400px,95vw)] max-h-[90vh] overflow-auto">
-          <DialogHeader>
-            <DialogTitle>{t("managerShell.account.globalConfig", "全局配置")}</DialogTitle>
-          </DialogHeader>
-          {/* platform-scope：把内嵌 antd 页面的 admin 主题变量桥接为跟随 shadcn 明暗，保持配色一致。 */}
-          <div className="platform-scope">
-            <PlatformPageEmbed>
-              <AdminMainConfig />
-            </PlatformPageEmbed>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* 通知中心：admin 的 antd 弹窗自带 Modal，用 open/onClose 控制。 */}
-      {showNotifDialog && (
-        <div className="platform-scope">
-          <PlatformPageEmbed>
-            <NotificationsDialog open={showNotifDialog} onClose={() => setShowNotifDialog(false)} />
-          </PlatformPageEmbed>
-        </div>
-      )}
     </>
   )
 }

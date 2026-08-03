@@ -55,6 +55,28 @@ class XiaomiProvider(BaseProvider):
         'Origin': 'https://aistudio.xiaomimimo.com/',
     }
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        # 运行时凭据是 cookies（__init__ 读 kwargs['cookies']，无 password 兜底）。
+        # base 默认只声明 password，会导致前端表单填不进 cookies → is_init 恒为 False。
+        # 这里覆盖为真正消费的字段，字段名与 __init__ 逐字对齐。
+        schema = super().account_schema()
+        schema.update({
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "小米 AI Studio",
+            "add_guidance": "登录 aistudio.xiaomimimo.com 后，从浏览器开发者工具复制完整 Cookie（需包含 xiaomichatbot_ph）填入下方。",
+        })
+        schema["fields"] = [{
+            "key": "cookies",
+            "label": "Cookie",
+            "type": "password",
+            "secret": True,
+            "required": True,
+            "placeholder": "完整 Cookie 字符串（含 xiaomichatbot_ph）",
+            "section": "基础信息",
+        }]
+        return schema
+
     def __init__(self, username: str, password: str, proxy: str = None, cookies=None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.cookies = cookies
@@ -85,7 +107,7 @@ class XiaomiProvider(BaseProvider):
         url = f"{self.BASE_URL}/open-apis/user/mi/get"
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
                 if resp.get('code') != 0:
@@ -117,7 +139,7 @@ class XiaomiProvider(BaseProvider):
             }
         }
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, params=params, json=data,
                                     headers=headers, proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -178,7 +200,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.get(url, params=params, headers=headers,
                                    proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -442,7 +464,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, params=params, json=data, headers=headers,
                                     proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -461,7 +483,7 @@ class XiaomiProvider(BaseProvider):
         params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, params=params, json=data, headers=headers,
                                     proxy=self.proxy) as response:
                 resp = json.loads(await response.text())
@@ -474,7 +496,7 @@ class XiaomiProvider(BaseProvider):
             params = {'xiaomichatbot_ph': self.xiaomichatbot_ph} if self.xiaomichatbot_ph else {}
             headers = self._build_headers()
 
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.post(url, params=params, json=[conversation_id],
                                         headers=headers, proxy=self.proxy) as response:
                     resp = json.loads(await response.text())

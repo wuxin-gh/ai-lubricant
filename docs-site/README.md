@@ -1,0 +1,89 @@
+# Ai Lubricant 智能开发平台独立文档站
+
+这是 **Ai Lubricant 智能开发平台** 的独立纯静态产品文档。它不属于数据服务、Web 前端、移动端或节点控制服务的运行时部署，应该单独作为静态网站发布。
+
+## 产品主张
+
+> 带上可用的 LLM Token，Ai Lubricant 为你准备好模型网关、Agent、开发工作区、远程节点与治理能力；节点主动连接平台，日常使用无需开放 SSH，也无需维护 SSH Key。
+
+这里的“只带 Token”是产品体验主张，不是“零部署”承诺：私有化客户仍需部署平台及依赖；使用自有机器时仍需安装节点并允许其主动访问控制服务；Git、外部 MCP 与第三方系统仍需自己的授权凭据。
+
+## 文档导航
+
+### 产品
+
+- `index.html`：产品首页、价值叙事、能力闭环、场景入口、责任边界
+- `capabilities.html`：模型网关、Agent、项目工作区、远程节点、工具生态、治理
+- `solutions.html`：企业模型入口、AI 开发交付、自有节点、工具自动化、私有化
+- `screenshots.html`：完整产品界面画廊与截图采集规范
+
+### 操作手册
+
+- `guide-developer.html`：开发者的项目、任务、Agent、编辑器、终端、文件与资源
+- `users-admin.html`：平台管理员的渠道、账号池、路由、API Key、日志、MCP、节点
+- `guide-node.html`：节点管理员的 onboard、角色、审批、主动连接、终端与代理
+- `users-mobile.html`：移动端登录、项目、任务、EAS、OTA 与发布安全
+
+### 技术与运维
+
+- `users-api.html`：OpenAI / Anthropic 兼容 API、SDK、流式、错误与重试
+- `governance.html`：凭据、API Key、Agent、节点、MCP、日志、私有化与事件响应
+- `deploy.html`：Docker Compose、源码/裸机、前端 nginx、控制服务与生产清单
+- `local-debug.html`：本地依赖、启动、探针、日志和故障排查
+
+## 浏览与独立部署
+
+直接双击 `index.html`，或在本目录启动任意静态文件服务器：
+
+```bash
+python -m http.server 8088
+```
+
+然后访问 `http://127.0.0.1:8088/`。
+
+生产发布时，把整个 `docs-site/` 目录复制到 nginx、Caddy、对象存储静态网站或其他静态托管服务。必须保留目录结构，特别是 `assets/docs.css`、`assets/docs.js` 和 `assets/screenshots/`。
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name docs.example.com;
+    root /srv/ai-lubricant-docs;
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+```
+
+文档站自身不需要反向代理到 Ai Lubricant 后端；操作手册中的 API 地址、端口和命令只是被记录系统的使用说明。
+
+## 截图占位规则
+
+产品页面已经预留当前实机截图位，图片统一放在：
+
+```text
+docs-site/assets/screenshots/
+```
+
+例如补入 `manager-nodes.png` 后，首页、能力中心、管理员手册和截图画廊中的对应占位会自动显示真实图片；无需修改 HTML。图片加载失败时会保留“实机截图待补”占位，因此截图未就绪时文档仍可发布。
+
+截图发布前必须检查并遮盖：
+
+- API Key、模型 Token、Cookie、TOTP secret、节点安装命令
+- 真实邮箱、用户名、IP、内网域名和仓库 URL
+- 客户代码、任务提示词、个人数据和浏览器敏感标签页
+
+## 特性
+
+- 不需要 npm、Node.js 或构建步骤
+- 不引用 CDN 或第三方运行时资源
+- 支持 `file://` 直接打开
+- 浅色/深色主题、响应式导航、代码复制、打印和截图 Lightbox
+- 页面内容按决策者、开发者、管理员、节点管理员、API 调用者和移动端用户分层
+
+## 内容真值
+
+文档根据当前源码、`docker-compose.yml`、`env.ini.example`、Web 路由、移动端配置和节点控制服务实现编写。仓库根目录旧 `README.md` 的部分 Qwen 单渠道、`config.json` 和 8000 端口描述已经过时，不应作为当前部署依据。
+
+工程名/组件名 `model-api` 只在技术语境中表示统一模型网关后端；本产品文档的对外品牌统一为 **Ai Lubricant**。

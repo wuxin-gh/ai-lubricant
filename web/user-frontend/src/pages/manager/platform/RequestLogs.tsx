@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import dayjs, { type Dayjs } from 'dayjs'
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   ChevronsUpDown,
+  Clock,
   Copy,
   Eraser,
   RefreshCw,
@@ -11,6 +16,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { AdminPage } from '@/components/manager/platform-page'
+import { ConfigSettingsModal } from './ConfigSettingsModal'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Accordion,
@@ -55,19 +61,20 @@ import {
 } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import { getRequestLogDetail, getRequestLogs } from '@admin/api/logs'
-import type { RequestLogQuery } from '@admin/api/logs'
-import { getProviders } from '@admin/api/providers'
-import { getApiKeys } from '@admin/api/apiKeys'
-import { UnifiedProviderModal } from '@admin/pages/Channels/Channels'
+import { getRequestLogDetail, getRequestLogs } from '@/@admin-port/api/logs'
+import type { RequestLogQuery } from '@/@admin-port/api/logs'
+import { getProviders } from '@/@admin-port/api/providers'
+import { getApiKeys } from '@/@admin-port/api/apiKeys'
+import { UnifiedProviderModal } from './Channels'
 import type {
   ApiKey,
   ProviderLite,
   RequestLog,
   RequestLogAttempt,
   RequestLogDetail,
+  RequestLogProxyInfo,
   RequestLogSecurityEvent,
-} from '@admin/types/admin'
+} from '@/@admin-port/types/admin'
 
 // ==================== 常量 ====================
 
@@ -83,11 +90,18 @@ function presetEnd(): Dayjs {
   return dayjs().add(2, 'hour')
 }
 
-const RANGE_PRESETS: { label: string; value: () => [Dayjs, Dayjs] }[] = [
-  { label: '1h', value: () => [dayjs().subtract(1, 'hour'), presetEnd()] },
-  { label: '6h', value: () => [dayjs().subtract(6, 'hour'), presetEnd()] },
-  { label: '24h', value: () => [dayjs().subtract(24, 'hour'), presetEnd()] },
-  { label: '今天', value: () => [dayjs().startOf('day'), presetEnd()] },
+const RANGE_PRESETS: { key: string; label: string; value: () => [Dayjs, Dayjs] }[] = [
+  { key: '15m', label: '近 15 分钟', value: () => [dayjs().subtract(15, 'minute'), presetEnd()] },
+  { key: '1h', label: '近 1 小时', value: () => [dayjs().subtract(1, 'hour'), presetEnd()] },
+  { key: '3h', label: '近 3 小时', value: () => [dayjs().subtract(3, 'hour'), presetEnd()] },
+  { key: '6h', label: '近 6 小时', value: () => [dayjs().subtract(6, 'hour'), presetEnd()] },
+  { key: '12h', label: '近 12 小时', value: () => [dayjs().subtract(12, 'hour'), presetEnd()] },
+  { key: '24h', label: '近 24 小时', value: () => [dayjs().subtract(24, 'hour'), presetEnd()] },
+  { key: 'today', label: '今天', value: () => [dayjs().startOf('day'), presetEnd()] },
+  { key: 'yesterday', label: '昨天', value: () => [dayjs().subtract(1, 'day').startOf('day'), dayjs().subtract(1, 'day').endOf('day')] },
+  { key: '3d', label: '近 3 天', value: () => [dayjs().subtract(3, 'day'), presetEnd()] },
+  { key: '7d', label: '近 7 天', value: () => [dayjs().subtract(7, 'day'), presetEnd()] },
+  { key: '30d', label: '近 30 天', value: () => [dayjs().subtract(30, 'day'), presetEnd()] },
 ]
 
 const STATUS_OPTIONS: { value: string; label: string }[] = [
@@ -311,6 +325,37 @@ function Muted({ children, className }: { children: ReactNode; className?: strin
   return <span className={cn('text-muted-foreground', className)}>{children}</span>
 }
 
+/** 实际出站代理：值由服务端在真正发请求处记录，代理密码已脱敏。 */
+function ProxyInfoView({ info }: { info?: RequestLogProxyInfo }) {
+  if (!info || !info.mode) return <>-</>
+  const target =
+    info.mode === 'network'
+      ? info.proxy_url
+      : info.mode === 'url_prefix'
+        ? info.url_prefix
+        : info.mode === 'node'
+          ? info.node_id
+          : ''
+  const modeLabel =
+    info.mode === 'direct'
+      ? '直连'
+      : info.mode === 'network'
+        ? '网络代理'
+        : info.mode === 'url_prefix'
+          ? 'URL 前缀'
+          : info.mode === 'node'
+            ? '节点'
+            : info.mode
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      <ColorTag color={info.mode === 'direct' ? 'default' : 'processing'}>{modeLabel}</ColorTag>
+      {target ? <code className="rounded bg-muted px-1">{target}</code> : null}
+      {info.target_host ? <Muted>→ {info.target_host}</Muted> : null}
+      {info.proxy_config_id ? <Muted>#{info.proxy_config_id}</Muted> : null}
+    </span>
+  )
+}
+
 /** 可搜索、可清空的单选下拉（对齐 antd Select showSearch allowClear）。 */
 function SearchSelect({
   value,
@@ -398,6 +443,101 @@ function FilterField({ label, children }: { label: string; children: ReactNode }
       <span className="text-[13px] font-bold text-muted-foreground">{label}</span>
       {children}
     </div>
+  )
+}
+
+/** 判断当前 range 是否匹配某个预设（匹配时给出预设 label，否则显示自定义区间）。 */
+function matchPresetKey(range: [Dayjs, Dayjs]): string | null {
+  for (const preset of RANGE_PRESETS) {
+    const [ps, pe] = preset.value()
+    // 预设的结束时间是「当前 + 2h」，秒级会漂移，用分钟粒度比较起点即可
+    if (
+      Math.abs(range[0].diff(ps, 'minute')) <= 1 &&
+      Math.abs(range[1].diff(pe, 'minute')) <= 1
+    ) {
+      return preset.key
+    }
+  }
+  return null
+}
+
+/**
+ * 时间范围选择器：单个触发按钮 + 弹层。
+ * 弹层里上方是 1h/6h/24h/今天 快捷预设，下方是自定义起止时间。
+ * 把原先「两个 datetime-local 输入 + 一排预设按钮」合并为一个入口。
+ */
+function TimeRangePicker({
+  range,
+  onChange,
+}: {
+  range: [Dayjs, Dayjs]
+  onChange: (r: [Dayjs, Dayjs]) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const activePreset = matchPresetKey(range)
+  const activeLabel =
+    RANGE_PRESETS.find((p) => p.key === activePreset)?.label ??
+    `${range[0].format('MM-DD HH:mm')} ~ ${range[1].format('MM-DD HH:mm')}`
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="outline" className="h-9 justify-between gap-2 font-normal" style={{ minWidth: 220 }}>
+          <span className="flex items-center gap-2 truncate">
+            <Clock className="size-3.5 opacity-60" />
+            <span className="truncate">{activeLabel}</span>
+          </span>
+          <ChevronsUpDown className="size-3.5 opacity-50" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-[360px] p-3" align="start">
+        <div className="flex flex-col gap-3">
+          <div className="grid grid-cols-3 gap-1.5">
+            {RANGE_PRESETS.map((preset) => (
+              <Button
+                key={preset.key}
+                size="sm"
+                variant={activePreset === preset.key ? 'default' : 'outline'}
+                className="h-7 px-1 text-xs"
+                onClick={() => {
+                  onChange(preset.value())
+                  setOpen(false)
+                }}
+              >
+                {preset.label}
+              </Button>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2 border-t pt-3">
+            <span className="text-xs text-muted-foreground">自定义区间</span>
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] text-muted-foreground">开始</span>
+              <Input
+                type="datetime-local"
+                className="h-9"
+                value={toDateTimeLocal(range[0])}
+                onChange={(e) => {
+                  const d = dayjs(e.target.value)
+                  if (d.isValid()) onChange([d, range[1]])
+                }}
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] text-muted-foreground">结束</span>
+              <Input
+                type="datetime-local"
+                className="h-9"
+                value={toDateTimeLocal(range[1])}
+                onChange={(e) => {
+                  const d = dayjs(e.target.value)
+                  if (d.isValid()) onChange([range[0], d])
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -1034,6 +1174,16 @@ function DetailModal({
           children: <code className="rounded bg-muted px-1">{detail.session_id || '-'}</code>,
         },
         {
+          key: 'editor',
+          label: 'Editor ID',
+          children: <code className="rounded bg-muted px-1">{detail.editor_id || '-'}</code>,
+        },
+        {
+          key: 'editor_session',
+          label: 'Editor Session',
+          children: <code className="rounded bg-muted px-1">{detail.editor_session_id || '-'}</code>,
+        },
+        {
           key: 'model',
           label: '模型',
           children:
@@ -1071,6 +1221,11 @@ function DetailModal({
           key: 'router_path',
           label: '渠道请求路径',
           children: <code className="rounded bg-muted px-1">{detail.router_request_path || '-'}</code>,
+        },
+        {
+          key: 'proxy',
+          label: '实际代理',
+          children: <ProxyInfoView info={detail.proxy_info} />,
         },
         { key: 'api_key', label: 'API Key', children: detail.api_key_name || '-' },
         {
@@ -1301,6 +1456,122 @@ function DetailModal({
   )
 }
 
+// ==================== 分页 ====================
+
+/**
+ * 分页控件：条数汇总 + 每页条数选择 + 首页/上一页/页码跳转/下一页/末页。
+ * 页码支持直接输入跳转（回车或失焦生效，越界自动夹到 [1, totalPages]）。
+ */
+function Pagination({
+  page,
+  pageSize,
+  total,
+  totalPages,
+  onPageChange,
+  onPageSizeChange,
+}: {
+  page: number
+  pageSize: number
+  total: number
+  totalPages: number
+  onPageChange: (p: number) => void
+  onPageSizeChange: (size: number) => void
+}) {
+  const [jumpValue, setJumpValue] = useState('')
+
+  const commitJump = () => {
+    if (!jumpValue) return
+    const raw = Number(jumpValue)
+    setJumpValue('')
+    if (!Number.isFinite(raw)) return
+    const target = Math.min(totalPages, Math.max(1, Math.floor(raw)))
+    if (target !== page) onPageChange(target)
+  }
+
+  const rangeStart = total === 0 ? 0 : (page - 1) * pageSize + 1
+  const rangeEnd = Math.min(total, page * pageSize)
+
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 pt-3">
+      <Muted className="text-[13px]">
+        共 {total} 条，第 {rangeStart}-{rangeEnd} 条
+      </Muted>
+      <div className="flex flex-wrap items-center gap-3">
+        <Select value={String(pageSize)} onValueChange={(v) => onPageSizeChange(Number(v))}>
+          <SelectTrigger className="h-8 w-[110px]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {PAGE_SIZE_OPTIONS.map((size) => (
+              <SelectItem key={size} value={String(size)}>
+                {size} 条/页
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <div className="flex items-center gap-1">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 w-8 p-0"
+            disabled={page <= 1}
+            aria-label="首页"
+            onClick={() => onPageChange(1)}
+          >
+            <ChevronsLeft className="size-4" />
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 w-8 p-0"
+            disabled={page <= 1}
+            aria-label="上一页"
+            onClick={() => onPageChange(Math.max(1, page - 1))}
+          >
+            <ChevronLeft className="size-4" />
+          </Button>
+          <span className="flex items-center gap-1 px-1 text-[13px]">
+            <Input
+              className="h-8 w-12 text-center"
+              inputMode="numeric"
+              value={jumpValue === '' ? String(page) : jumpValue}
+              onChange={(e) => setJumpValue(e.target.value.replace(/[^\d]/g, ''))}
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={commitJump}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur()
+                }
+              }}
+            />
+            <Muted>/ {totalPages}</Muted>
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 w-8 p-0"
+            disabled={page >= totalPages}
+            aria-label="下一页"
+            onClick={() => onPageChange(Math.min(totalPages, page + 1))}
+          >
+            <ChevronRight className="size-4" />
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 w-8 p-0"
+            disabled={page >= totalPages}
+            aria-label="末页"
+            onClick={() => onPageChange(totalPages)}
+          >
+            <ChevronsRight className="size-4" />
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ==================== 主组件 ====================
 
 export function RequestLogs() {
@@ -1314,9 +1585,10 @@ export function RequestLogs() {
   const [modelFilter, setModelFilter] = useState<string>('')
   const [clientTypeFilter, setClientTypeFilter] = useState<string>('')
   const [sessionIdFilter, setSessionIdFilter] = useState<string>('')
+  const [editorIdFilter, setEditorIdFilter] = useState<string>('')
+  const [editorSessionIdFilter, setEditorSessionIdFilter] = useState<string>('')
   const [apiKeyFilter, setApiKeyFilter] = useState<string>('')
   const [statusFilter, setStatusFilter] = useState<string>('')
-  const [sourceFilter, setSourceFilter] = useState<'live' | 'archive' | 'all'>('live')
   const [appliedFilters, setAppliedFilters] = useState({
     start_time: initialNow.subtract(24, 'hour').unix(),
     end_time: initialNow.add(2, 'hour').unix(),
@@ -1324,9 +1596,10 @@ export function RequestLogs() {
     model: '',
     client_type: '',
     session_id: '',
+    editor_id: '',
+    editor_session_id: '',
     api_key_name: '',
     status: '',
-    source: 'live' as 'live' | 'archive' | 'all',
   })
 
   const [providers, setProviders] = useState<ProviderLite[]>([])
@@ -1337,19 +1610,21 @@ export function RequestLogs() {
   const [error, setError] = useState<string | null>(null)
   const [data, setData] = useState<{ total: number; rows: RequestLog[] } | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
-  const [editingProvider, setEditingProvider] = useState<ProviderLite | null>(null)
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
+  const [retentionOpen, setRetentionOpen] = useState(false)
 
-  useEffect(() => {
-    let cancelled = false
-    getProviders({ lite: true })
-      .then((value) => {
-        if (!cancelled) setProviders(value)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
+  const refreshProviders = useCallback(async () => {
+    try {
+      const value = await getProviders({ lite: true })
+      setProviders(value)
+    } catch {
+      // 渠道刷新失败不应阻断请求日志页面；下次打开页面会再次加载。
     }
   }, [])
+
+  useEffect(() => {
+    void refreshProviders()
+  }, [refreshProviders])
 
   useEffect(() => {
     let cancelled = false
@@ -1392,9 +1667,9 @@ export function RequestLogs() {
       if (appliedFilters.model) query.model = appliedFilters.model
       if (appliedFilters.client_type) query.client_type = appliedFilters.client_type
       if (appliedFilters.session_id) query.session_id = appliedFilters.session_id
+      if (appliedFilters.editor_id) query.editor_id = appliedFilters.editor_id
+      if (appliedFilters.editor_session_id) query.editor_session_id = appliedFilters.editor_session_id
       if (appliedFilters.api_key_name) query.api_key_name = appliedFilters.api_key_name
-      if (appliedFilters.source && appliedFilters.source !== 'live')
-        query.source = appliedFilters.source
       const statusValue = appliedFilters.status
       if (statusValue === 'success') {
         query.success = true
@@ -1448,9 +1723,10 @@ export function RequestLogs() {
       model: modelFilter,
       client_type: clientTypeFilter,
       session_id: sessionIdFilter,
+      editor_id: editorIdFilter,
+      editor_session_id: editorSessionIdFilter,
       api_key_name: apiKeyFilter,
       status: statusFilter,
-      source: sourceFilter,
     })
     setPage(1)
   }
@@ -1464,9 +1740,10 @@ export function RequestLogs() {
     setModelFilter('')
     setClientTypeFilter('')
     setSessionIdFilter('')
+    setEditorIdFilter('')
+    setEditorSessionIdFilter('')
     setApiKeyFilter('')
     setStatusFilter('')
-    setSourceFilter('live')
     setAppliedFilters({
       start_time: start.unix(),
       end_time: end.unix(),
@@ -1474,9 +1751,10 @@ export function RequestLogs() {
       model: '',
       client_type: '',
       session_id: '',
+      editor_id: '',
+      editor_session_id: '',
       api_key_name: '',
       status: '',
-      source: 'live',
     })
     setPage(1)
   }
@@ -1486,44 +1764,27 @@ export function RequestLogs() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
   return (
-    <AdminPage title="请求日志" description="查看所有 API 请求的详细记录和状态" contentStyle={{ gap: 16 }}>
+    <AdminPage
+      title="请求日志"
+      description="查看所有 API 请求的详细记录和状态"
+      contentStyle={{ gap: 16 }}
+      actions={
+        <>
+          <Button variant="outline" size="sm" onClick={() => setRetentionOpen(true)}>
+            日志保留配置
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void fetchData(page, pageSize)} disabled={loading}>
+            <RefreshCw className="h-4 w-4" />
+            刷新
+          </Button>
+        </>
+      }
+    >
       {/* 筛选栏 */}
       <Card size="sm" className="shrink-0 p-4 shadow-none">
         <div className="flex flex-wrap items-end gap-3">
           <FilterField label="时间范围">
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                type="datetime-local"
-                className="h-9 w-[190px]"
-                value={toDateTimeLocal(range[0])}
-                onChange={(e) => {
-                  const d = dayjs(e.target.value)
-                  if (d.isValid()) setRange([d, range[1]])
-                }}
-              />
-              <span className="text-muted-foreground">~</span>
-              <Input
-                type="datetime-local"
-                className="h-9 w-[190px]"
-                value={toDateTimeLocal(range[1])}
-                onChange={(e) => {
-                  const d = dayjs(e.target.value)
-                  if (d.isValid()) setRange([range[0], d])
-                }}
-              />
-              <div className="flex items-center gap-1">
-                {RANGE_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.label}
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setRange(preset.value())}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            <TimeRangePicker range={range} onChange={setRange} />
           </FilterField>
 
           <FilterField label="渠道">
@@ -1581,6 +1842,30 @@ export function RequestLogs() {
             />
           </FilterField>
 
+          <FilterField label="Editor ID">
+            <Input
+              placeholder="精确匹配"
+              className="h-9 w-[180px]"
+              value={editorIdFilter}
+              onChange={(e) => setEditorIdFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleQuery()
+              }}
+            />
+          </FilterField>
+
+          <FilterField label="Editor Session">
+            <Input
+              placeholder="精确匹配"
+              className="h-9 w-[180px]"
+              value={editorSessionIdFilter}
+              onChange={(e) => setEditorSessionIdFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleQuery()
+              }}
+            />
+          </FilterField>
+
           <FilterField label="状态">
             <Select
               value={statusFilter || ALL}
@@ -1596,22 +1881,6 @@ export function RequestLogs() {
                     {opt.label}
                   </SelectItem>
                 ))}
-              </SelectContent>
-            </Select>
-          </FilterField>
-
-          <FilterField label="数据源">
-            <Select
-              value={sourceFilter}
-              onValueChange={(v) => setSourceFilter(v as 'live' | 'archive' | 'all')}
-            >
-              <SelectTrigger className="h-9 w-[120px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="live">实时日志</SelectItem>
-                <SelectItem value="archive">归档日志</SelectItem>
-                <SelectItem value="all">全部</SelectItem>
               </SelectContent>
             </Select>
           </FilterField>
@@ -1649,13 +1918,14 @@ export function RequestLogs() {
       )}
 
       {/* 数据表格 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <div className="min-h-0 flex-1 overflow-auto rounded-md border">
-          <Table>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto">
+          <div className="min-w-0 rounded-md border">
+            <Table className="min-w-[1350px] table-fixed">
             <TableHeader className="sticky top-0 z-10 bg-background">
               <TableRow>
                 <TableHead className="w-[76px] text-center">ID</TableHead>
-                <TableHead className="w-[138px] text-center">时间</TableHead>
+                <TableHead className="w-[138px] text-center">创建时间</TableHead>
                 <TableHead className="w-[110px] text-center">客户端 / 会话ID</TableHead>
                 <TableHead className="w-[122px] text-center">渠道 / 账号</TableHead>
                 <TableHead className="w-[92px] text-center">API Key</TableHead>
@@ -1721,36 +1991,59 @@ export function RequestLogs() {
                       </TableCell>
                       <TableCell className="text-center">
                         <div
-                          className="flex cursor-pointer flex-col items-center gap-0.5"
+                          className="flex w-full min-w-0 cursor-pointer flex-col items-center gap-0.5"
                           onClick={() => {
-                            const p = providers.find((it) => it.id === record.provider_name)
-                            if (p) setEditingProvider(p)
+                            // 日志里的 provider_name 就是渠道 id（后端 id 即 name），直接用，无需反查列表。
+                            if (record.provider_name) setEditingProviderId(record.provider_name)
                           }}
                         >
-                          <span
-                            className="font-bold underline"
-                            style={{ color: 'var(--blue)' }}
-                          >
-                            {providerDisplay}
-                          </span>
-                          <Muted className="text-[13px]">{record.account_username || '-'}</Muted>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                className="block max-w-full truncate font-bold underline"
+                                style={{ color: 'var(--blue)' }}
+                              >
+                                {providerDisplay}
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent>{providerDisplay}</TooltipContent>
+                          </Tooltip>
+                          <Muted className="block max-w-full truncate text-[13px]">
+                            {record.account_username || '-'}
+                          </Muted>
                         </div>
                       </TableCell>
                       <TableCell className="text-center text-[13px]">
-                        {record.api_key_name || '-'}
+                        <span className="block max-w-full truncate">{record.api_key_name || '-'}</span>
                       </TableCell>
                       <TableCell className="text-center">
-                        <div className="flex flex-col items-center gap-0.5">
-                          <code
-                            className={cn('break-words', hasDiff && 'text-muted-foreground line-through opacity-70')}
-                            style={hasDiff ? undefined : { color: 'var(--blue)' }}
-                          >
-                            {requestedModel}
-                          </code>
+                        <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <code
+                                className={cn(
+                                  'block max-w-full truncate',
+                                  hasDiff && 'text-muted-foreground line-through opacity-70',
+                                )}
+                                style={hasDiff ? undefined : { color: 'var(--blue)' }}
+                              >
+                                {requestedModel}
+                              </code>
+                            </TooltipTrigger>
+                            <TooltipContent>{requestedModel}</TooltipContent>
+                          </Tooltip>
                           {hasDiff && (
-                            <code className="break-words font-bold" style={{ color: 'var(--blue)' }}>
-                              {actualModel}
-                            </code>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <code
+                                  className="block max-w-full truncate font-bold"
+                                  style={{ color: 'var(--blue)' }}
+                                >
+                                  {actualModel}
+                                </code>
+                              </TooltipTrigger>
+                              <TooltipContent>{actualModel}</TooltipContent>
+                            </Tooltip>
                           )}
                         </div>
                       </TableCell>
@@ -1818,7 +2111,7 @@ export function RequestLogs() {
                             <TooltipTrigger asChild>
                               <span
                                 className={cn(
-                                  'block break-words text-[13px]',
+                                  'block whitespace-normal break-words text-[13px]',
                                   record.status === 'security_blocked'
                                     ? 'text-yellow-600 dark:text-yellow-500'
                                     : 'text-red-600 dark:text-red-400',
@@ -1849,51 +2142,21 @@ export function RequestLogs() {
               )}
             </TableBody>
           </Table>
+          </div>
         </div>
 
         {/* 分页 */}
-        <div className="flex shrink-0 items-center justify-end gap-3 pt-3">
-          <Muted className="text-[13px]">共 {total} 条</Muted>
-          <Select
-            value={String(pageSize)}
-            onValueChange={(v) => {
-              setPageSize(Number(v))
-              setPage(1)
-            }}
-          >
-            <SelectTrigger className="h-8 w-[110px]">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {PAGE_SIZE_OPTIONS.map((size) => (
-                <SelectItem key={size} value={String(size)}>
-                  {size} 条/页
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <div className="flex items-center gap-1">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              上一页
-            </Button>
-            <span className="px-2 text-[13px]">
-              {page} / {totalPages}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              下一页
-            </Button>
-          </div>
-        </div>
+        <Pagination
+          page={page}
+          pageSize={pageSize}
+          total={total}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size)
+            setPage(1)
+          }}
+        />
       </div>
 
       {/* 详情弹窗 */}
@@ -1901,15 +2164,23 @@ export function RequestLogs() {
         <DetailModal logId={detailId} onClose={() => setDetailId(null)} onNavigate={setDetailId} />
       )}
 
-      {/* 渠道编辑弹窗 */}
-      {editingProvider && (
+      {/* 渠道编辑弹窗：任何页面只传渠道 id，弹窗自己加载和执行增删改。 */}
+      {editingProviderId && (
         <UnifiedProviderModal
-          open={!!editingProvider}
-          provider={editingProvider}
-          onClose={() => setEditingProvider(null)}
-          onRefresh={() => {}}
+          open
+          providerId={editingProviderId}
+          onClose={() => setEditingProviderId(null)}
+          onChanged={() => { void refreshProviders() }}
         />
       )}
+
+      {/* 日志保留配置 */}
+      <ConfigSettingsModal
+        open={retentionOpen}
+        onClose={() => setRetentionOpen(false)}
+        sections={['retention']}
+        title="日志保留配置"
+      />
     </AdminPage>
   )
 }

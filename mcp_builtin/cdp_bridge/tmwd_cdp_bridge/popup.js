@@ -1,5 +1,5 @@
 const DEFAULT_CONFIG = {
-  bridgeUrl: 'ws://127.0.0.1:8003/mcp/cdp-bridge/session',
+  bridgeUrl: 'ws://127.0.0.1:8001/mcp/cdp-bridge/session',
   clientToken: '',
   bridgeEnabled: true,
 };

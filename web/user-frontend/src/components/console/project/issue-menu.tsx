@@ -13,7 +13,7 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { apiRequest } from "@/utils/requestUtils"
-import { IconDeviceImacCode, IconSparkles, IconTrash } from "@tabler/icons-react"
+import { IconBug, IconDeviceImacCode, IconSparkles, IconTrash } from "@tabler/icons-react"
 import { MoreVertical } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
@@ -39,6 +39,8 @@ export default function IssueMenu({ issue, projectId, project, onTaskCreated, on
   if (!issue) {
     return null
   }
+
+  const isBug = issue.type === "bug"
 
   const handleDeleteIssue = () => {
     if (!issue.id) {
@@ -80,12 +82,12 @@ export default function IssueMenu({ issue, projectId, project, onTaskCreated, on
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-36">
           <DropdownMenuItem onClick={() => setDesignDialogOpen(true)}>
-            <IconSparkles />
-            {t("consoleProject.issue.actions.startDesign")}
+            {isBug ? <IconBug /> : <IconSparkles />}
+            {isBug ? "开始定位" : t("consoleProject.issue.actions.startDesign")}
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => setDevelopDialogOpen(true)}>
             <IconDeviceImacCode />
-            {t("consoleProject.issue.actions.startDevelop")}
+            {isBug ? "开始修复" : t("consoleProject.issue.actions.startDevelop")}
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => setDeleteDialogOpen(true)}>
             <IconTrash />

@@ -8,6 +8,9 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
+import { Button } from "@/components/ui/button"
+import { ShieldCheck } from "lucide-react"
+import { Link } from "react-router-dom"
 import { useCommonData } from "@/components/console/data-provider"
 import { cn } from "@/lib/utils"
 import { useTranslation } from "react-i18next"
@@ -30,6 +33,11 @@ export default function NavUser({ className }: { className?: string }) {
   const planLabel = t(`consoleShell.rewards.plans.${normalizePlan(subscription?.plan)}`)
   const unknownUser = t("consoleShell.user.unknown")
 
+  // 管理后台入口：role==admin（普通管理员）或存在应急管理员 token（紧急超管，
+  // 无 C 端 session/role）均放行。点击进 model-api 管理端。
+  const isEmergencyAdmin = !!localStorage.getItem("admin_access_token")
+  const showAdminEntry = user?.role === "admin" || isEmergencyAdmin
+
   const handleOpenProfile = () => {
     window.dispatchEvent(new CustomEvent(OPEN_WALLET_DIALOG_EVENT, {
       detail: { section: "account" },
@@ -38,10 +46,10 @@ export default function NavUser({ className }: { className?: string }) {
 
   return (
     <SidebarMenu className={className}>
-      <SidebarMenuItem>
+      <SidebarMenuItem className="flex items-center gap-1">
         <SidebarMenuButton
           size="lg"
-          className={cn("cursor-pointer", className)}
+          className={cn("flex-1 cursor-pointer", className)}
           onClick={handleOpenProfile}
         >
           <Avatar className="h-8 w-8 rounded-lg">
@@ -53,6 +61,19 @@ export default function NavUser({ className }: { className?: string }) {
             <span className="truncate text-xs">{planLabel}</span>
           </div>
         </SidebarMenuButton>
+        {showAdminEntry && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8 shrink-0 group-data-[collapsible=icon]:hidden"
+            title={t("consoleShell.sidebar.adminConsole", "管理后台")}
+            asChild
+          >
+            <Link to="/manager/overview">
+              <ShieldCheck className="size-4" />
+            </Link>
+          </Button>
+        )}
       </SidebarMenuItem>
     </SidebarMenu>
   )

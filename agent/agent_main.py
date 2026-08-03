@@ -14,7 +14,7 @@ from typing import Any
 
 from agent.agent_loop import BaseHandler, agent_runner_loop
 from agent.config import AgentConfig
-from agent.llm_bridge import LLMBridge
+from agent.llm_bridge import GatewayLLMBridge
 from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
 
@@ -38,7 +38,7 @@ def _decode_json_list(value: Any) -> list[dict]:
 @dataclass(slots=True)
 class SubagentHandle:
     task: str
-    llm: LLMBridge
+    llm: GatewayLLMBridge
     asyncio_task: asyncio.Task
 
 
@@ -52,8 +52,9 @@ class GenericAgent:
         self,
         config: AgentConfig | None = None,
         agent_id: int | None = None,
-        llm: LLMBridge | None = None,
+        llm: GatewayLLMBridge | None = None,
         tools: ToolRegistry | None = None,
+        run_as_caller: str | None = None,
     ) -> None:
         self.agent_id = agent_id
         self._llm = llm
@@ -67,6 +68,12 @@ class GenericAgent:
         # MCP 工具仅需要附加一次；子 agent 复用同一 ToolRegistry 时保持幂等。
         self._mcp_attached = False
         self._mcp_manager = None
+        # Agent 归属 user_id（_ensure_config 时从 DB 填充，仅供展示/日志）。
+        self._agent_owner: str | None = None
+        # 运行身份：解析网关 api_key 时按「当前发起请求的用户」校验权限，而非 Agent
+        # owner。这样平台 Agent（owner=NULL）对所有用户可见，但每个用户运行时用自己的
+        # 身份校验绑定 key —— 无权访问该 key 就发送失败。None = 管理员上下文（全量查找）。
+        self._run_as_caller: str | None = run_as_caller
 
         if config is not None:
             self.config = config
@@ -76,7 +83,7 @@ class GenericAgent:
             self.config = AgentConfig()
 
         if self.config is not None:
-            # LLM 延迟解析：需要从 DB 读 agent_llm_configs，交由 _ensure_llm 处理
+            # LLM 延迟解析：运行时按绑定的网关 API Key + 模型构造桥。
             if self._tools is None:
                 self._tools = ToolRegistry(ToolContext(self.config))
 
@@ -100,10 +107,17 @@ class GenericAgent:
             return self.config
 
         d = dict(row)
+        # 记录 owner，供网关 key 归属校验用（NULL=平台 Agent，走管理员全量查找分支）。
+        self._agent_owner = d.get("user_id")
         self.config = AgentConfig.from_dict({
             "api_key": d.get("api_key", ""),
             "model": d.get("model", ""),
             "llm_config_id": d.get("llm_config_id"),
+            # 网关秘钥绑定（新链路）：主/子 Agent 各自的网关 key + 模型名。
+            "main_api_key_id": d.get("main_api_key_id"),
+            "main_model": d.get("main_model", ""),
+            "subagent_api_key_id": d.get("subagent_api_key_id"),
+            "subagent_model": d.get("subagent_model", ""),
             "max_turns": d.get("max_turns", 80),
             "memory_enabled": d.get("memory_enabled", True),
             "skill_auto_learn": d.get("skill_auto_learn", True),
@@ -117,78 +131,74 @@ class GenericAgent:
         })
         return self.config
 
-    def _merge_thinking(self, llm_config: dict) -> dict:
-        """把 agent 级思考模式配置合并进 llm_config dict。
-
-        LLMBridge 只认 llm_config，故在构造前把 thinking_enabled/reasoning_effort 写进去；
-        fork() 会逐字拷贝 self.llm_config，子 agent 自动继承。
-        """
-        if not llm_config:
-            return llm_config
-        cfg = self.config or AgentConfig()
-        merged = dict(llm_config)
-        merged["thinking_enabled"] = cfg.thinking_enabled
-        merged["reasoning_effort"] = cfg.reasoning_effort
-        return merged
-
-    async def _ensure_llm(self) -> LLMBridge:
+    async def _ensure_llm(self) -> "GatewayLLMBridge":
         if self._llm is not None:
             return self._llm
         await self._ensure_config()
-        llm_config, model_name = await self._resolve_llm_for_role("main_agent")
-        self._llm = LLMBridge(llm_config, model_name)
+        self._llm = await self._resolve_gateway_bridge(
+            self.config.main_api_key_id, self.config.main_model, role="main_agent"
+        )
         return self._llm
 
-    async def _resolve_llm_for_role(self, role: str) -> tuple[dict, str]:
-        """按角色解析 (llm_config, model_name)。
+    async def _resolve_gateway_bridge(
+        self, api_key_id: int | None, model: str, *, role: str
+    ) -> "GatewayLLMBridge":
+        """按（网关 api_key_id + 模型名）构造走网关的 LLM 桥。
 
-        顺序：角色映射 -> 旧字段 llm_config_id + model -> 默认 LLM 配置 + model。
-        解析失败抛 RuntimeError，提示需要配置。
+        - api_key 归属校验按「当前运行用户」（_run_as_caller），而非 Agent owner：
+          平台 Agent（owner=NULL）对所有用户可见，但每个用户运行时用自己的身份校验
+          绑定 key —— 无权访问该 key（不在自己名下、也不在所在分组授权内）就发送失败。
+          _run_as_caller=None 表示管理员上下文，走全量查找。复用 agent.api 的解析器。
+        - 无绑定 / 无权 / 已禁用 / 未选模型 → 抛 RuntimeError（Agent 使用失败），
+          满足"没有网关 key 权限则不可用/使用失败"的诉求。
+        - provider 白/黑名单由该 key 的配置决定（与聊天发送链路口径一致）。
         """
-        from db import PostgresClient
-        config = self.config or await self._ensure_config()
-        if PostgresClient.pool and self.agent_id is not None:
-            resolved = await PostgresClient.resolve_agent_llm_role(self.agent_id, role)
-            if resolved:
-                return self._merge_thinking(resolved), resolved.get("model_name") or config.model
+        from agent.llm_bridge import GatewayLLMBridge
+        from agent.api import _resolve_caller_api_key
+        import config as _config_mod
+        from fastapi import HTTPException
 
-        # fallback：旧字段 / 默认 LLM 配置
-        llm_config = await self._resolve_llm_config(config)
-        if not llm_config:
+        if not api_key_id:
             raise RuntimeError(
-                f"Agent 没有关联可用的 LLM 配置（role={role}, llm_config_id={config.llm_config_id}），"
-                "请在 Agent 编辑器的「模型选择」中关联模型"
+                f"Agent 未绑定网关 API Key（role={role}），"
+                "请在 Agent 编辑器的「模型」中选择秘钥与模型"
             )
-        model_name = config.model or (llm_config.get("models") or [None])[0]
-        if not model_name:
+        if not model:
             raise RuntimeError(
-                f"Agent 未配置 role={role} 的模型名，请在「模型选择」中选择模型"
+                f"Agent 未选择 role={role} 的模型，请在「模型」中选择模型"
             )
-        return self._merge_thinking(llm_config), model_name
-
-    async def _resolve_subagent_llm(self) -> LLMBridge | None:
-        """子 agent 角色映射解析；找不到则返回 None，由调用方 fallback。"""
-        from db import PostgresClient
-        if not PostgresClient.pool or self.agent_id is None:
-            return None
         try:
-            resolved = await PostgresClient.resolve_agent_llm_role(self.agent_id, "subagent")
-        except Exception:
-            return None
-        if not resolved:
-            return None
-        return LLMBridge(self._merge_thinking(resolved), resolved.get("model_name") or "")
+            key_row = await _resolve_caller_api_key(api_key_id, self._run_as_caller)
+        except HTTPException as exc:
+            # 无权/不存在/已禁用 → 转成 agent 层可读错误（Agent 使用失败）。
+            raise RuntimeError(f"Agent 绑定的网关 API Key 不可用：{exc.detail}") from exc
+        api_key = key_row["key"]
+        api_key_name = key_row.get("name") or ""
+        cfg = self.config or AgentConfig()
+        provider_whitelist, provider_blacklist = await _config_mod.Config.get_api_key_provider_filter(api_key)
+        return GatewayLLMBridge(
+            api_key=api_key,
+            api_key_name=api_key_name,
+            model=model,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            thinking_enabled=cfg.thinking_enabled,
+            reasoning_effort=cfg.reasoning_effort,
+        )
 
-    async def _resolve_llm_config(self, config: AgentConfig) -> dict | None:
-        """按 llm_config_id 解析 LLM 配置行；空则取默认（第一个 enabled）。"""
-        from db import PostgresClient
-        if not PostgresClient.pool:
+    async def _resolve_subagent_llm(self) -> "GatewayLLMBridge | None":
+        """子 agent 网关桥解析；未绑定专用 key/模型则返回 None，由调用方 fallback 到主桥。"""
+        config = self.config or await self._ensure_config()
+        if not config.subagent_api_key_id and not config.subagent_model:
             return None
-        if config.llm_config_id:
-            row = await PostgresClient.get_agent_llm_config(config.llm_config_id)
-            if row and row.get("enabled"):
-                return row
-        return await PostgresClient.get_default_agent_llm_config()
+        # 子 Agent 有独立 key → 用它；仅有独立模型 → 复用主 key 换模型（在 spawn 侧 fork 处理）。
+        if config.subagent_api_key_id:
+            return await self._resolve_gateway_bridge(
+                config.subagent_api_key_id,
+                config.subagent_model or config.main_model,
+                role="subagent",
+            )
+        return None
 
     async def _ensure_tools(self) -> ToolRegistry:
         if self._tools is None:
@@ -361,7 +371,7 @@ class GenericAgent:
         return await mgr.discover_tools(cfg)
 
     @property
-    def llm(self) -> LLMBridge | None:
+    def llm(self) -> GatewayLLMBridge | None:
         return self._llm
 
     @property
@@ -412,37 +422,20 @@ class GenericAgent:
         api_key: str | None = None,
         llm_model_id: int | None = None,
     ) -> SubagentHandle:
-        """异步派生子 agent，支持按角色映射/显式覆盖选择 LLM 与模型。
+        """异步派生子 agent，选择走网关的 LLM 桥与模型。
 
         解析顺序：
-        1. 显式 llm_model_id：从模型库存解析具体 LLM 配置+模型名
-        2. 显式 model 字符串：复用主 agent 的 LLM 配置，仅覆盖模型名
-        3. subagent 角色映射：使用映射的 LLM 配置+模型
-        4. 旧配置 config.subagent_model：复用主 LLM 配置
-        5. 跟随主 agent
+        1. 显式 model 字符串：复用主 agent 的网关桥（同 key），仅覆盖模型名。
+        2. 子 Agent 专用绑定（subagent_api_key_id）：独立网关 key + 模型。
+        3. 旧配置 config.subagent_model：复用主桥（同 key）换模型。
+        4. 跟随主 agent。
+
+        ``llm_model_id`` 为历史签名保留（已不再走 agent_llm_models 库存），传入时按
+        「跟随主桥」处理，避免调用方报错。
         """
         parent_llm = await self._ensure_llm()
-        child_llm: LLMBridge
-        if llm_model_id is not None:
-            from db import PostgresClient
-            row = await PostgresClient.get_agent_llm_model_with_config(llm_model_id)
-            if not row or not row.get("model_enabled") or not row.get("config_enabled"):
-                raise RuntimeError(f"子 Agent 模型 {llm_model_id} 不可用")
-            child_llm = LLMBridge(
-                {
-                    "id": row.get("llm_config_id"),
-                    "name": row.get("name"),
-                    "base_url": row.get("base_url"),
-                    "chat_path": row.get("chat_path"),
-                    "api_key": row.get("api_key"),
-                    "protocol": row.get("protocol"),
-                    "enabled": row.get("config_enabled"),
-                    "timeout_seconds": row.get("timeout_seconds"),
-                    "max_retries": row.get("max_retries"),
-                },
-                row["model_name"],
-            )
-        elif model is not None:
+        child_llm: "GatewayLLMBridge"
+        if model is not None:
             child_llm = parent_llm.fork(model=model)
         else:
             config = self.config or await self._ensure_config()
@@ -488,13 +481,14 @@ class GenericAgent:
         handle_id: str,
         handle_name: str,
         task: str,
-        llm: LLMBridge | None,
+        llm: GatewayLLMBridge | None,
     ) -> list[dict[str, Any]]:
         child = GenericAgent(
             config=self.config,
             agent_id=self.agent_id,
             llm=llm,
             tools=self._tools,
+            run_as_caller=self._run_as_caller,
         )
 
         # 构造事件转发器：把子 agent 的事件改写为 subagent_* 前缀并带上 handle_id，

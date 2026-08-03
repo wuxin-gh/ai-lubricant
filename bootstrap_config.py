@@ -44,6 +44,73 @@ def _section(name: str) -> dict[str, str]:
     return load_bootstrap_config().get(name, {})
 
 
+def update_ini_section(section: str, updates: dict[str, str]) -> None:
+    """Read-modify-write a single ``env.ini`` section, touching only given keys.
+
+    Comment-preserving: operates line-by-line rather than through
+    ``configparser.write`` (which would strip every ``#`` comment and blank
+    line — env.ini is heavily documented in Chinese). Existing ``key = value``
+    lines inside the target section are rewritten in place; keys not already
+    present are appended at the end of the section. Every other section, key,
+    comment, and blank line is preserved byte-for-byte. Creates the section (and
+    the file) when missing. Values are written verbatim as strings — the caller
+    serializes bool/int to INI text (``true``/``false`` for bools). The write is
+    atomic: a temp file in the same directory is fully written then
+    ``os.replace``-d over the target, so a crash mid-write never truncates
+    env.ini.
+    """
+    remaining = dict(updates)
+    lines = CONFIG_FILE.read_text(encoding="utf-8").splitlines() if CONFIG_FILE.exists() else []
+
+    out: list[str] = []
+    in_target = False
+    section_seen = False
+    target_header = f"[{section}]"
+
+    def _flush_remaining() -> None:
+        """Append any keys not found in the section before leaving it."""
+        for key, value in remaining.items():
+            out.append(f"{key} = {'' if value is None else str(value)}")
+        remaining.clear()
+
+    for raw in lines:
+        stripped = raw.strip()
+        # Section header line: entering/leaving sections.
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_target:
+                # Leaving the target section — append leftover keys first.
+                _flush_remaining()
+                in_target = False
+            if stripped == target_header:
+                in_target = True
+                section_seen = True
+            out.append(raw)
+            continue
+        if in_target and remaining:
+            # Match ``key = value`` / ``key=value`` (ignore comment lines).
+            if stripped and not stripped.startswith(("#", ";")) and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in remaining:
+                    value = remaining.pop(key)
+                    out.append(f"{key} = {'' if value is None else str(value)}")
+                    continue
+        out.append(raw)
+
+    # File ended while still inside the target section: flush leftovers there.
+    if in_target and remaining:
+        _flush_remaining()
+    # Target section never appeared: append it (with remaining keys) at EOF.
+    if not section_seen and remaining:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(target_header)
+        _flush_remaining()
+
+    tmp_path = CONFIG_FILE.with_suffix(CONFIG_FILE.suffix + ".tmp")
+    tmp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    os.replace(tmp_path, CONFIG_FILE)
+
+
 def get_ini_section(name: str) -> dict[str, str]:
     """公开的 section 读取入口，供可选兼容层（monkeycode/clickhouse）复用。"""
     return _section(name)
@@ -158,6 +225,16 @@ def get_redis_config() -> dict[str, Any]:
         "db": _required_int(section, "db", "REDIS_DB", "redis.db", minimum=0),
         "decode_responses": _required_bool(section, "decode_responses", "redis.decode_responses"),
         "max_connections": max_connections,
+        # 命令级响应超时（秒）：单条 Redis 命令等回包超过此值即抛 TimeoutError，由
+        # coredis 默认 RetryPolicy 重试/重连自愈，避免网络半开/服务端卡顿时命令永久
+        # 挂死拖垮整个进程（所有 admin 接口鉴权都要过 Redis）。默认 10s；正常命令毫秒
+        # 返回，绝不会误伤。不影响 pubsub 消息消费（走独立 push buffer，不经此超时）。
+        "stream_timeout": _optional_int(section, "stream_timeout", ("REDIS_STREAM_TIMEOUT",), 10),
+        # 连接获取超时（秒）：从连接池 acquire 一条可用连接的最长等待。stream_timeout 只
+        # 管「拿到连接后等回包」，管不到「等着从池里拿连接」——若某条连接被弄脏/卡死后
+        # 未能正确归还，后续请求会在 pool.get_connection() 里永久无超时等待（不自愈、
+        # 必须重启）。此值给「等连接」也加上硬超时兜底。默认 10s。
+        "pool_timeout": _optional_int(section, "pool_timeout", ("REDIS_POOL_TIMEOUT",), 10),
     }
 
 

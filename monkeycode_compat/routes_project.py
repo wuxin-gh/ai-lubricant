@@ -7,12 +7,20 @@ model request pipeline.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .deps import get_current_user
+from .deps import audit_user_action, get_current_user
 from .models import User
-from .project_service import project_service
+from .project_service import IssueTransitionError, project_service
+from .routes_editors import (
+    CreateEditorReq,
+    CreateSessionReq,
+    _create_editor_session_core,
+    _redact_editor,
+    _redact_sessions,
+)
+from db import PostgresClient
 
 router = APIRouter(prefix="/api/v1/users/projects", tags=["monkeycode-projects"])
 
@@ -24,7 +32,6 @@ class CreateProjectReq(BaseModel):
     repo_url: str | None = None
     branch: str | None = None
     git_identity_id: str | None = None
-    image_id: str | None = None
     env_variables: dict | None = None
 
 
@@ -44,9 +51,13 @@ class AddCollaboratorReq(BaseModel):
 
 class CreateIssueReq(BaseModel):
     title: str
-    status: str | None = None
+    # requirement | bug —— 服务端归一化，未知值落回 requirement
+    type: str | None = None
     requirement_document: str | None = None
     design_document: str | None = None
+    bug_reason: str | None = None
+    pending_items: list | None = None
+    resolution_note: str | None = None
     summary: str | None = None
     assignee_id: str | None = None
     priority: int | None = None
@@ -57,6 +68,9 @@ class UpdateIssueReq(BaseModel):
     status: str | None = None
     requirement_document: str | None = None
     design_document: str | None = None
+    bug_reason: str | None = None
+    pending_items: list | None = None
+    resolution_note: str | None = None
     summary: str | None = None
     assignee_id: str | None = None
     priority: int | None = None
@@ -65,6 +79,32 @@ class UpdateIssueReq(BaseModel):
 class AddCommentReq(BaseModel):
     comment: str
     parent_id: str | None = None
+
+
+class AssignIssueReq(BaseModel):
+    # Runtime selections are the same fields accepted by CreateTaskReq. Mode is
+    # provider/editor-defined and therefore deliberately not an enum.
+    node_id: str | None = None
+    model_id: str | None = None
+    cli_name: str | None = None
+    mode: str | None = None
+    mode_label: str | None = None
+    mode_capability_snapshot: dict | None = None
+    git_identity_id: str | None = None
+    assignee_id: str | None = None
+
+
+class ConfirmIssueReq(BaseModel):
+    approve: bool = True
+    note: str | None = None
+    start_task: bool = False
+    node_id: str | None = None
+    model_id: str | None = None
+    cli_name: str | None = None
+    mode: str | None = None
+    mode_label: str | None = None
+    mode_capability_snapshot: dict | None = None
+    git_identity_id: str | None = None
 
 
 # ---- Projects -------------------------------------------------------------
@@ -77,24 +117,39 @@ async def list_projects(
     result = await project_service.list_projects(
         str(user.id), role=user.role, page=page, page_size=page_size
     )
+    editor_map = await PostgresClient.list_editor_summaries_for_projects(
+        [str(row.get("id") or "") for row in result.rows]
+    )
+    rows = []
+    for row in result.rows:
+        item = dict(row)
+        item["editors"] = editor_map.get(str(item.get("id") or ""), [])
+        rows.append(item)
     return {
         "total": result.total,
         "page": result.page,
         "page_size": result.page_size,
-        "rows": result.rows,
+        "rows": rows,
     }
 
 
 @router.post("")
-async def create_project(body: CreateProjectReq, user: User = Depends(get_current_user)) -> dict:
+async def create_project(
+    body: CreateProjectReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
     try:
-        return await project_service.create_project(
+        result = await project_service.create_project(
             str(user.id), body.model_dump(exclude_none=True)
         )
     except ValueError as exc:
         if str(exc) == "name_required":
             raise HTTPException(status_code=400, detail="缺少项目名称") from exc
         raise HTTPException(status_code=400, detail="创建项目失败") from exc
+    await audit_user_action(
+        request, user, "project.create",
+        request_body=body.model_dump(exclude_none=True), response=result,
+    )
+    return result
 
 
 @router.get("/{project_id}")
@@ -107,22 +162,264 @@ async def get_project(project_id: str, user: User = Depends(get_current_user)) -
 
 @router.put("/{project_id}")
 async def update_project(
-    project_id: str, body: UpdateProjectReq, user: User = Depends(get_current_user)
+    project_id: str, body: UpdateProjectReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     ok = await project_service.update_project(
         str(user.id), project_id, body.model_dump(exclude_none=True), role=user.role
     )
     if not ok:
         raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    await audit_user_action(
+        request, user, "project.update",
+        request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
+        response={"ok": True},
+    )
     return {"ok": True}
 
 
 @router.delete("/{project_id}")
-async def delete_project(project_id: str, user: User = Depends(get_current_user)) -> dict:
+async def delete_project(
+    project_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
     ok = await project_service.delete_project(str(user.id), project_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="项目不存在或非所有者")
+    await audit_user_action(
+        request, user, "project.delete",
+        request_body={"project_id": project_id}, response={"deleted": True},
+    )
     return {"deleted": True}
+
+
+@router.get("/{project_id}/editors")
+async def list_project_editors(project_id: str, user: User = Depends(get_current_user)) -> list[dict]:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return [_redact_editor(row) for row in await PostgresClient.list_project_editors(project_id)]
+
+
+@router.post("/{project_id}/editors")
+async def create_project_editor_plural(
+    project_id: str, body: CreateEditorReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    return await create_project_editor(project_id, body, request, user)
+
+
+@router.get("/{project_id}/editors/{editor_id}")
+async def get_project_editor_detail(project_id: str, editor_id: str, user: User = Depends(get_current_user)) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    editor = await PostgresClient.get_project_editor_by_id(editor_id, project_id) if project else None
+    if not editor:
+        raise HTTPException(status_code=404, detail="编辑器不存在或无权访问")
+    editor["sessions"] = _redact_sessions(await PostgresClient.list_editor_sessions(editor_id))
+    return _redact_editor(editor)
+
+
+@router.post("/{project_id}/editors/{editor_id}/duplicate")
+async def duplicate_project_editor(project_id: str, editor_id: str, request: Request, user: User = Depends(get_current_user)) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    try:
+        result = await PostgresClient.duplicate_editor_for_user(editor_id, project_id, str(user.id))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="编辑器不存在")
+    await audit_user_action(request, user, "project.editor.duplicate", request_body={"project_id": project_id, "editor_id": editor_id}, response={"id": result["id"]})
+    return _redact_editor(result)
+
+
+@router.delete("/{project_id}/editors/{editor_id}")
+async def delete_project_editor(project_id: str, editor_id: str, request: Request, user: User = Depends(get_current_user)) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    ok = await PostgresClient.close_editor(editor_id, str(user.id))
+    if not ok:
+        raise HTTPException(status_code=404, detail="编辑器不存在")
+    await audit_user_action(request, user, "project.editor.delete", request_body={"project_id": project_id, "editor_id": editor_id}, response={"deleted": True})
+    return {"deleted": True, "editor_id": editor_id}
+
+
+@router.post("/{project_id}/editors/{editor_id}/sessions")
+async def create_project_editor_session_plural(
+    project_id: str,
+    editor_id: str,
+    body: CreateSessionReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Create a session under a concrete project editor.
+
+    Validates project access and that the editor belongs to the project, then
+    reuses the standard editor-session dispatch flow.
+    """
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    editor = await PostgresClient.get_project_editor_by_id(editor_id, project_id)
+    if not editor:
+        raise HTTPException(status_code=404, detail="编辑器不存在或不属于当前项目")
+    return await _create_editor_session_core(editor_id, body, request, user, editor)
+
+
+@router.get("/{project_id}/editor")
+async def get_project_editor(project_id: str, user: User = Depends(get_current_user)) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    editor = await PostgresClient.get_project_editor(project_id)
+    if not editor:
+        return {"project_id": project_id, "editor": None}
+    editor["sessions"] = _redact_sessions(await PostgresClient.list_editor_sessions(editor["id"]))
+    return {"project_id": project_id, "editor": _redact_editor(editor), "access_role": project.get("access_role")}
+
+
+@router.post("/{project_id}/editor")
+async def create_project_editor(
+    project_id: str,
+    body: CreateEditorReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    if body.project_id and body.project_id != project_id:
+        raise HTTPException(status_code=400, detail="编辑器项目归属不一致")
+    try:
+        payload = body.model_dump(exclude_none=True)
+        payload.pop("parent_api_key_id", None)  # Key 反转：编辑器不再持有 Key，父 Key 在建 session 时选。
+        result = await PostgresClient.create_editor_only(
+            {"owner_user_id": str(user.id), **payload, "project_id": project_id}
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # 创建时若选了提示词，尽力写入工作目录的 CLAUDE.md / AGENTS.md；workspace 可能尚未就绪，
+    # 写失败不阻断创建（保存配置时仍会按 resync 流程写并上报）。
+    prompt_id = (payload.get("prompt_id") or "").strip()
+    if prompt_id:
+        try:
+            from . import project_prompt_store
+            from .routes_editors_workspace import write_editor_prompt_file
+
+            prompt = await project_prompt_store.get_prompt(prompt_id)
+            if prompt:
+                await write_editor_prompt_file(result, prompt.get("content") or "")
+        except Exception:  # noqa: BLE001 - 创建期写文件失败不阻断
+            pass
+    await audit_user_action(
+        request, user, "project.editor.create",
+        request_body={"project_id": project_id, "provider": body.provider},
+        response={"id": result["id"], "provider": result["provider"]},
+    )
+    return _redact_editor(result)
+
+
+@router.get("/{project_id}/editor/sessions")
+async def list_project_editor_sessions(project_id: str, user: User = Depends(get_current_user)) -> list[dict]:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    editor = await PostgresClient.get_project_editor(project_id)
+    if not editor:
+        return []
+    rows = await PostgresClient.list_editor_sessions(editor["id"])
+    for row in rows:
+        row["provider"] = editor["provider"]
+    return _redact_sessions(rows)
+
+
+@router.patch("/{project_id}/editor")
+async def update_project_editor(
+    project_id: str,
+    body: UpdateEditorReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    editor = await PostgresClient.get_project_editor(project_id)
+    if not editor:
+        raise HTTPException(status_code=404, detail="项目尚未配置编辑器")
+    updated = await PostgresClient.update_editor_for_user(editor["id"], str(user.id), body.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=409, detail="编辑器当前不可修改")
+
+    # 项目提示词写入工作目录的 CLAUDE.md / AGENTS.md（先持久化 prompt_id 再写文件）。
+    resync: dict[str, list[str]] = {"applied": [], "failed": []}
+    patch = body.model_dump(exclude_none=True)
+    if "prompt_id" in patch:
+        prompt_id = (patch.get("prompt_id") or "").strip()
+        if prompt_id:
+            try:
+                from . import project_prompt_store
+                from .routes_editors_workspace import write_editor_prompt_file
+
+                prompt = await project_prompt_store.get_prompt(prompt_id)
+                if not prompt:
+                    resync["failed"].append(f"prompt {prompt_id}: 提示词不存在")
+                else:
+                    filename = await write_editor_prompt_file(updated, prompt.get("content") or "")
+                    resync["applied"].append(f"prompt:{filename}")
+            except Exception as exc:  # noqa: BLE001 - 写文件失败要如实上报
+                resync["failed"].append(f"prompt {prompt_id}: {exc}")
+
+    await audit_user_action(request, user, "project.editor.update", request_body={"project_id": project_id}, response={"id": editor["id"]})
+    updated["sessions"] = _redact_sessions(await PostgresClient.list_editor_sessions(editor["id"]))
+    result = _redact_editor(updated)
+    result["config_resync"] = resync
+    return result
+
+
+async def create_project_editor_session(
+    project_id: str,
+    body: CreateSessionReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None or project.get("access_role") not in ("owner", "read_write"):
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    editor = await PostgresClient.get_project_editor(project_id)
+    if not editor:
+        raise HTTPException(status_code=404, detail="项目尚未配置编辑器")
+    return await _create_editor_session_core(editor["id"], body, request, user, editor)
+
+
+@router.get("/{project_id}/tree/blob")
+async def get_tree_blob(
+    project_id: str,
+    path: str = Query(..., description="文件路径"),
+    ref: str = Query("", description="分支/引用"),
+    user: User = Depends(get_current_user),
+) -> dict:
+    blob = await project_service.get_blob(
+        str(user.id), project_id, role=user.role, path=path, ref=ref
+    )
+    if blob is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return blob
+
+
+@router.get("/{project_id}/tree")
+async def get_tree(
+    project_id: str,
+    recursive: bool = Query(False, description="是否递归"),
+    ref: str = Query("", description="分支/引用"),
+    path: str = Query("", description="路径"),
+    user: User = Depends(get_current_user),
+) -> list[dict]:
+    entries = await project_service.get_tree(
+        str(user.id), project_id, role=user.role, ref=ref, path=path, recursive=recursive
+    )
+    if entries is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return entries
 
 
 # ---- Collaborators --------------------------------------------------------
@@ -136,7 +433,7 @@ async def list_collaborators(project_id: str, user: User = Depends(get_current_u
 
 @router.post("/{project_id}/collaborators")
 async def add_collaborator(
-    project_id: str, body: AddCollaboratorReq, user: User = Depends(get_current_user)
+    project_id: str, body: AddCollaboratorReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     try:
         collab = await project_service.add_collaborator(
@@ -146,25 +443,51 @@ async def add_collaborator(
         raise HTTPException(status_code=400, detail="无效的用户 ID") from exc
     if collab is None:
         raise HTTPException(status_code=404, detail="项目不存在或非所有者")
+    await audit_user_action(
+        request, user, "project.add_collaborator",
+        request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
+        response=collab,
+    )
     return collab
 
 
 @router.delete("/{project_id}/collaborators/{target_user_id}")
 async def remove_collaborator(
-    project_id: str, target_user_id: str, user: User = Depends(get_current_user)
+    project_id: str, target_user_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     ok = await project_service.remove_collaborator(
         str(user.id), project_id, target_user_id, role=user.role
     )
     if not ok:
         raise HTTPException(status_code=404, detail="协作者不存在或非所有者")
+    await audit_user_action(
+        request, user, "project.remove_collaborator",
+        request_body={"project_id": project_id, "user_id": target_user_id},
+        response={"deleted": True},
+    )
     return {"deleted": True}
 
 
 # ---- Issues ---------------------------------------------------------------
 @router.get("/{project_id}/issues")
-async def list_issues(project_id: str, user: User = Depends(get_current_user)) -> list[dict]:
-    rows = await project_service.list_issues(str(user.id), project_id, role=user.role)
+async def list_issues(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    type: str | None = Query(None),
+    status: str | None = Query(None),
+    priority: int | None = Query(None),
+) -> list[dict]:
+    try:
+        rows = await project_service.list_issues(
+            str(user.id), project_id, role=user.role,
+            issue_type=type, status=status, priority=priority,
+        )
+    except ValueError as exc:
+        detail = {
+            "invalid_issue_type": "类型必须是 requirement 或 bug",
+            "invalid_priority": "优先级必须是 1、2 或 3",
+        }.get(str(exc), "筛选参数不合法")
+        raise HTTPException(status_code=400, detail=detail) from exc
     if rows is None:
         raise HTTPException(status_code=404, detail="项目不存在或无权访问")
     return rows
@@ -172,7 +495,7 @@ async def list_issues(project_id: str, user: User = Depends(get_current_user)) -
 
 @router.post("/{project_id}/issues")
 async def create_issue(
-    project_id: str, body: CreateIssueReq, user: User = Depends(get_current_user)
+    project_id: str, body: CreateIssueReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     try:
         issue = await project_service.create_issue(
@@ -182,19 +505,100 @@ async def create_issue(
         raise HTTPException(status_code=400, detail="缺少 Issue 标题") from exc
     if issue is None:
         raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.create",
+        request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
+        response=issue,
+    )
     return issue
 
 
 @router.put("/{project_id}/issues/{issue_id}")
 async def update_issue(
-    project_id: str, issue_id: str, body: UpdateIssueReq, user: User = Depends(get_current_user)
+    project_id: str, issue_id: str, body: UpdateIssueReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
-    ok = await project_service.update_issue(
-        str(user.id), project_id, issue_id, body.model_dump(exclude_none=True), role=user.role
-    )
+    try:
+        ok = await project_service.update_issue(
+            str(user.id), project_id, issue_id, body.model_dump(exclude_none=True), role=user.role
+        )
+    except IssueTransitionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Issue 不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.update",
+        request_body={"project_id": project_id, "issue_id": issue_id, **body.model_dump(exclude_none=True)},
+        response={"ok": True},
+    )
     return {"ok": True}
+
+
+@router.post("/{project_id}/issues/{issue_id}/assign")
+async def assign_issue(
+    project_id: str,
+    issue_id: str,
+    body: AssignIssueReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    try:
+        result = await project_service.assign_issue(
+            str(user.id), project_id, issue_id,
+            body.model_dump(exclude_none=True), role=user.role,
+        )
+    except IssueTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        reason = str(exc)
+        detail = {
+            "node_required": "请选择一个执行节点",
+            "node_forbidden": "无权使用该节点",
+            "node_occupied": "该节点已被占用",
+        }.get(reason, "分配失败")
+        raise HTTPException(status_code=409, detail=detail) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Issue 不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.assign",
+        request_body={"project_id": project_id, "issue_id": issue_id,
+                      **body.model_dump(exclude_none=True)},
+        response=result,
+    )
+    return result
+
+
+@router.post("/{project_id}/issues/{issue_id}/confirm")
+async def confirm_issue(
+    project_id: str,
+    issue_id: str,
+    body: ConfirmIssueReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    try:
+        result = await project_service.confirm_issue(
+            str(user.id), project_id, issue_id,
+            body.model_dump(exclude_none=True), role=user.role,
+        )
+    except IssueTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        reason = str(exc)
+        detail = {
+            "node_required": "请选择一个执行节点",
+            "node_forbidden": "无权使用该节点",
+            "node_occupied": "该节点已被占用",
+        }.get(reason, "确认失败")
+        raise HTTPException(status_code=409, detail=detail) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Issue 不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.confirm",
+        request_body={"project_id": project_id, "issue_id": issue_id,
+                      **body.model_dump(exclude_none=True)},
+        response=result,
+    )
+    return result
 
 
 # ---- Issue comments -------------------------------------------------------
@@ -210,7 +614,7 @@ async def list_comments(
 
 @router.post("/{project_id}/issues/{issue_id}/comments")
 async def add_comment(
-    project_id: str, issue_id: str, body: AddCommentReq, user: User = Depends(get_current_user)
+    project_id: str, issue_id: str, body: AddCommentReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     try:
         comment = await project_service.add_comment(
@@ -220,4 +624,9 @@ async def add_comment(
         raise HTTPException(status_code=400, detail="评论内容不能为空") from exc
     if comment is None:
         raise HTTPException(status_code=404, detail="项目/Issue 不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.add_comment",
+        request_body={"project_id": project_id, "issue_id": issue_id, **body.model_dump(exclude_none=True)},
+        response=comment,
+    )
     return comment

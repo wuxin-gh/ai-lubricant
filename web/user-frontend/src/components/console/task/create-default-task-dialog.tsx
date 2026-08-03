@@ -1,14 +1,10 @@
 import {
   ConstsCliName,
   ConstsGitPlatform,
-  ConstsHostStatus,
-  ConstsOwnerType,
   ConstsTaskType,
-  ConstsUserRole,
   type DomainGitIdentity,
   type DomainSkillListItem,
 } from "@/api/Api"
-import Icon from "@/components/common/Icon"
 import { useCommonData } from "@/components/console/data-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -36,25 +32,19 @@ import { Separator } from "@/components/ui/separator"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import { useSettingsDialog } from "@/pages/console/user/settings-dialog-context"
 import { defaultSkills } from "@/utils/config"
-import { IS_OFFLINE_EDITION } from "@/utils/edition"
 import {
   findIdentitiesForRepoUrl,
   getGitPlatformIcon,
-  getHostBadges,
-  getImageShortName,
-  getOSFromImageName,
-  getOwnerTypeBadge,
   getRepoIcon,
   getRepoNameFromUrl,
-  selectHost,
-  selectImage,
+  selectNode,
   selectPreferredTaskModel,
   uploadFileWithPresignedUrl,
 } from "@/utils/common"
+import { NODE_ROLE_LABEL, isNodeUsable } from "@/api/nodes"
 import { apiRequest } from "@/utils/requestUtils"
 import { readStoredTaskDialogParams, writeStoredTaskDialogParams } from "./task-dialog-params-storage"
 import { MAX_TASK_CONTENT_LENGTH } from "./task-content-limit"
@@ -100,7 +90,7 @@ export default function CreateDefaultTaskDialog({
   onOpenChange,
 }: CreateDefaultTaskDialogProps) {
   const navigate = useNavigate()
-  const { projects, unlinkedTasks, identities, models, hosts, images, user, subscription, reloadProjects, reloadUnlinkedTasks } = useCommonData()
+  const { projects, unlinkedTasks, identities, models, nodes, subscription, reloadProjects, reloadUnlinkedTasks } = useCommonData()
   const { setOpen: setSettingsOpen } = useSettingsDialog()
   const { t } = useTranslation()
 
@@ -117,8 +107,7 @@ export default function CreateDefaultTaskDialog({
   const [activeSkillTag, setActiveSkillTag] = useState(ALL_SKILLS_TAG)
   const [advancedOptionsOpen, setAdvancedOptionsOpen] = useState(false)
   const [selectedModelId, setSelectedModelId] = useState("")
-  const [selectedHostId, setSelectedHostId] = useState("")
-  const [selectedImageId, setSelectedImageId] = useState("")
+  const [selectedNodeId, setSelectedNodeId] = useState("")
   const [selectedIdentityId, setSelectedIdentityId] = useState("")
   const [branch, setBranch] = useState("")
   const [creatingTask, setCreatingTask] = useState(false)
@@ -143,28 +132,12 @@ export default function CreateDefaultTaskDialog({
   const setDefaultConfig = useCallback(() => {
     const storedParams = readStoredTaskDialogParams()
     setSelectedModelId(selectPreferredTaskModel(models, subscription))
-    const nextImageId = (
-      storedParams.imageId
-      && images.some((image) => image.id === storedParams.imageId)
-    )
-      ? storedParams.imageId
-      : selectImage(images, true)
-
-    setSelectedImageId(nextImageId)
-
-    if (user.role === ConstsUserRole.UserRoleSubAccount) {
-      const nextHostId = hosts.some((host) => host.id === storedParams.hostId && host.status === ConstsHostStatus.HostStatusOnline)
-        ? (storedParams.hostId || "public_host")
-        : IS_OFFLINE_EDITION
-          ? (hosts.find((host) => host.id && host.status === ConstsHostStatus.HostStatusOnline)?.id || "")
-          : selectHost(hosts, true)
-
-      setSelectedHostId(nextHostId)
-      return
-    }
-
-    setSelectedHostId(selectHost(hosts, false))
-  }, [hosts, images, models, subscription, user.role])
+    // Runtime is a chosen agent-compose node. Prefer the last-used node when it
+    // is still usable, else the first usable node.
+    const storedNodeUsable = storedParams.nodeId
+      && nodes.some((node) => node.node_id === storedParams.nodeId && isNodeUsable(node))
+    setSelectedNodeId(storedNodeUsable ? (storedParams.nodeId as string) : selectNode(nodes, true))
+  }, [nodes, models, subscription])
 
   useEffect(() => {
     if (!open) {
@@ -185,8 +158,7 @@ export default function CreateDefaultTaskDialog({
       setActiveSkillTag(ALL_SKILLS_TAG)
       setAdvancedOptionsOpen(false)
       setSelectedModelId("")
-      setSelectedHostId("")
-      setSelectedImageId("")
+      setSelectedNodeId("")
       setSelectedIdentityId("")
       setBranch("")
       return
@@ -269,7 +241,6 @@ export default function CreateDefaultTaskDialog({
     () => models.find((model) => model.id === selectedModelId),
     [models, selectedModelId]
   )
-  const selectedPublicModel = selectedModel?.owner?.type === ConstsOwnerType.OwnerTypePublic
   const showRepoAdvancedOptions = Boolean(selectedRepo && !selectedRepoDisplayName.endsWith(".zip"))
   const contentLength = content.length
   const contentTooLong = contentLength > MAX_TASK_CONTENT_LENGTH
@@ -287,13 +258,6 @@ export default function CreateDefaultTaskDialog({
 
     return true
   }
-
-  useEffect(() => {
-    if (!IS_OFFLINE_EDITION && selectedPublicModel && selectedHostId && selectedHostId !== "public_host") {
-
-      setSelectedHostId("public_host")
-    }
-  }, [selectedPublicModel, selectedHostId])
 
   const handleConfirmExecute = () => {
     if (!validateTaskContent()) {
@@ -317,16 +281,12 @@ export default function CreateDefaultTaskDialog({
       setSelectedIdentityId("none")
     }
 
-    if (!IS_OFFLINE_EDITION && selectedModel?.owner?.type === ConstsOwnerType.OwnerTypePublic && selectedHostId !== "public_host") {
-      toast.warning(t("taskWorkflow.toast.builtinModelHostOnly"))
+    if (!selectedNodeId) {
+      toast.error(t("taskWorkflow.toast.missingNode", "请选择一个运行节点"))
       return
     }
 
-    const storedParams = readStoredTaskDialogParams()
-    writeStoredTaskDialogParams({
-      hostId: user.role === ConstsUserRole.UserRoleSubAccount ? selectedHostId : storedParams.hostId,
-      imageId: selectedImageId,
-    })
+    writeStoredTaskDialogParams({ nodeId: selectedNodeId })
 
     let zipUrl = selectedRepo
     if (selectedZipFile) {
@@ -347,8 +307,7 @@ export default function CreateDefaultTaskDialog({
       cli_name: ConstsCliName.CliNameOpencode,
       content: content.trim(),
       git_identity_id: (selectedIdentityId && selectedIdentityId !== "none") ? selectedIdentityId : undefined,
-      host_id: selectedHostId,
-      image_id: selectedImageId,
+      node_id: selectedNodeId,
       model_id: selectedModelId,
       task_type: taskType,
       repo: selectedRepoDisplayName.endsWith(".zip") ? {
@@ -662,63 +621,38 @@ export default function CreateDefaultTaskDialog({
                       </>
                     )}
 
-                    {user.role === ConstsUserRole.UserRoleSubAccount && (
-                      <Field>
-                        <FieldLabel>{t("taskWorkflow.dialog.params.host")}</FieldLabel>
-                        <FieldContent>
-                          <Select value={selectedHostId} onValueChange={setSelectedHostId}>
-                            <SelectTrigger className="w-full">
-                              <SelectValue placeholder={t("taskWorkflow.dialog.params.selectHost")} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {!IS_OFFLINE_EDITION && (
-                                <SelectItem value="public_host">
-                                  <div className="flex items-center gap-2">
-                                    <span>MonkeyCode</span>
-                                    <Badge className="!text-primary-foreground">{t("taskWorkflow.dialog.params.free")}</Badge>
-                                  </div>
-                                </SelectItem>
-                              )}
-                              {hosts.map((host) => (
-                                <SelectItem
-                                  key={host.id}
-                                  value={host.id!}
-                                  disabled={host.status !== ConstsHostStatus.HostStatusOnline || (!IS_OFFLINE_EDITION && selectedPublicModel)}
-                                >
-                                  <div className="flex items-center gap-2">
-                                    <span>{host.remark || `${host.name}-${host.external_ip}`}</span>
-                                    {getHostBadges(host)}
-                                  </div>
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </FieldContent>
-                      </Field>
-                    )}
-
                     <Field>
-                      <FieldLabel>{t("taskWorkflow.dialog.params.image")}</FieldLabel>
+                      <FieldLabel>{t("taskWorkflow.dialog.params.node", "运行节点")}</FieldLabel>
                       <FieldContent>
-                        <Select value={selectedImageId} onValueChange={setSelectedImageId}>
+                        <Select value={selectedNodeId} onValueChange={setSelectedNodeId}>
                           <SelectTrigger className="w-full">
-                            <SelectValue placeholder={t("taskWorkflow.dialog.params.selectImage")} />
+                            <SelectValue placeholder={t("taskWorkflow.dialog.params.selectNode", "选择运行节点")} />
                           </SelectTrigger>
                           <SelectContent>
-                            {images.filter((image) => image.id).map((image) => (
-                              <SelectItem key={image.id} value={image.id!}>
-                                <Tooltip>
-                                  <TooltipTrigger asChild>
-                                    <div className="flex items-center gap-2">
-                                      <Icon name={getOSFromImageName(image.name || "")} className="h-4 w-4" />
-                                      <span>{image.remark || getImageShortName(image.name || "")}</span>
-                                      {getOwnerTypeBadge(image.owner)}
-                                    </div>
-                                  </TooltipTrigger>
-                                  <TooltipContent side="right">{image.name}</TooltipContent>
-                                </Tooltip>
+                            {nodes.length === 0 ? (
+                              <SelectItem value="none" disabled>
+                                {t("taskWorkflow.dialog.params.noNode", "暂无可用节点")}
                               </SelectItem>
-                            ))}
+                            ) : (
+                              nodes.map((node) => {
+                                const usable = isNodeUsable(node)
+                                return (
+                                  <SelectItem key={node.node_id} value={node.node_id} disabled={!usable}>
+                                    <div className="flex items-center gap-2">
+                                      <span>{node.node_name || node.node_id}</span>
+                                      <Badge variant="outline">
+                                        {NODE_ROLE_LABEL[node.node_role] || node.node_role || "-"}
+                                      </Badge>
+                                      {!usable ? (
+                                        <span className="text-xs text-muted-foreground">
+                                          {t("taskWorkflow.dialog.params.nodeBusy", "不可用")}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  </SelectItem>
+                                )
+                              })
+                            )}
                           </SelectContent>
                         </Select>
                       </FieldContent>

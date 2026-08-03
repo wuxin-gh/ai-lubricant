@@ -1,7 +1,7 @@
-import { ConstsGitPlatform, ConstsOwnerType, type DomainGitIdentity, type DomainHost, type DomainImage, type DomainModel, type DomainProject, type DomainProjectTask, type DomainSubscriptionResp, type DomainUser, type DomainVirtualMachine } from '@/api/Api';
+import { ConstsGitPlatform, ConstsOwnerType, type DomainGitIdentity, type DomainModel, type DomainProject, type DomainProjectTask, type DomainSubscriptionResp, type DomainUser } from '@/api/Api';
 import { useAppRuntime } from '@/components/app-runtime-provider';
 import { WechatMpBindDialog } from '@/components/console/wechat-mp-bind-dialog';
-import { getImageShortName } from '@/utils/common';
+import type { NodeInfo } from '@/api/nodes';
 import { IS_OFFLINE_EDITION } from '@/utils/edition';
 import { apiRequest } from '@/utils/requestUtils';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,19 +12,16 @@ type CommonData = {
   user: DomainUser;
   reloadUser: () => Promise<DomainUser>;
 
-  hosts: DomainHost[];
-  vms: DomainVirtualMachine[];
-  loadingHosts: boolean;
-  hostsInited: boolean;
-  reloadHosts: () => void;
+  // The task runtime is now a chosen agent-compose node (hosts/images/VMs were
+  // removed). ``nodes`` are the nodes the user's groups were granted, read-only.
+  nodes: NodeInfo[];
+  loadingNodes: boolean;
+  nodesInited: boolean;
+  reloadNodes: () => void;
 
   models: DomainModel[];
   loadingModels: boolean;
   reloadModels: () => void;
-
-  images: DomainImage[];
-  loadingImages: boolean;
-  reloadImages: () => void;
 
   identities: DomainGitIdentity[];
   loadingIdentities: boolean;
@@ -113,15 +110,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const checkedWechatMpBindRef = useRef(false);
   const autoOpenedWechatMpBindDialogRef = useRef(false);
 
-  const [hosts, setHosts] = useState<DomainHost[]>([]);
-  const [hostsInited, setHostsInited] = useState<boolean>(false);
-  const [loadingHosts, setLoadingHosts] = useState(true);
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [nodesInited, setNodesInited] = useState<boolean>(false);
+  const [loadingNodes, setLoadingNodes] = useState(true);
 
   const [models, setModels] = useState<DomainModel[]>([]);
   const [loadingModels, setLoadingModels] = useState(true);
-
-  const [images, setImages] = useState<DomainImage[]>([]);
-  const [loadingImages, setLoadingImages] = useState(true);
 
   const [identities, setIdentities] = useState<DomainGitIdentity[]>([]);
   const [loadingIdentities, setLoadingIdentities] = useState(true);
@@ -175,55 +169,22 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return nextUser;
   }, [maybeOpenWechatMpBindDialog, reloadAuth]);
 
-  const fetchHosts = async () => {
-    setLoadingHosts(true)
-    await apiRequest('v1UsersHostsList', {}, [],(resp) => {
+  const fetchNodes = useCallback(async () => {
+    setLoadingNodes(true)
+    await apiRequest('v1UsersNodesList', {}, [], (resp) => {
       if (resp.code === 0) {
-        setHosts(resp.data?.hosts || [])
+        setNodes(resp.data?.nodes || [])
       } else {
-        toast.error(t("consoleDataProvider.toast.fetchHostsFailed", { message: resp.message }))
+        toast.error(t("consoleDataProvider.toast.fetchNodesFailed", { message: resp.message }))
       }
     })
     setTimeout(() => {
-      setHostsInited(true)
-      setLoadingHosts(false)
+      setNodesInited(true)
+      setLoadingNodes(false)
     }, 500)
-  }
+  }, [t])
 
-  const showHosts = useMemo(() => {
-    return hosts.filter((host: DomainHost) => !host.id?.startsWith("public_host"))
-  }, [hosts])
-
-  const vms = useMemo(() => {
-    const allVms = hosts.flatMap((host) => {
-      const hostVms = host.virtualmachines || []
-      return hostVms.map((vm) => {
-        const vmWithHost = {
-          ...vm,
-          host: vm.host || host,
-        }
-        return vmWithHost
-      })
-    })
-    const sortedVms = allVms.sort((a, b) => {
-      let aRunning = 0 
-      if (a.status === 'offline') {
-        aRunning = 5
-      }
-      let bRunning = 0 
-      if (b.status === 'offline') {
-        bRunning = 5
-      }
-
-      if (aRunning === bRunning) {
-        return (b.created_at as number) - (a.created_at as number)
-      }
-      return aRunning - bRunning
-    })
-    return sortedVms
-  }, [hosts])
-
-  const fetchModels = async () => {
+  const fetchModels = useCallback(async () => {
     setLoadingModels(true)
     await apiRequest('v1UsersModelsList', {}, [], (resp) => {
       if (resp.code === 0) {
@@ -258,45 +219,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTimeout(() => {
       setLoadingModels(false)
     }, 500)
-  }
+  }, [t])
 
-  const fetchImages = async () => {
-    setLoadingImages(true)
-    await apiRequest('v1UsersImagesList', {}, [], (resp) => {
-      if (resp.code === 0) {
-        const imagesList = resp.data?.images || [];
-        
-        const sortedImages = [...imagesList].sort((a, b) => {
-          const getOwnerTypePriority = (type?: ConstsOwnerType): number => {
-            if (type === ConstsOwnerType.OwnerTypePrivate) return 0;
-            if (type === ConstsOwnerType.OwnerTypeTeam) return 1;
-            if (type === ConstsOwnerType.OwnerTypePublic) return 2;
-            return 3;
-          };
-          
-          const priorityA = getOwnerTypePriority(a.owner?.type);
-          const priorityB = getOwnerTypePriority(b.owner?.type);
-          
-          if (priorityA !== priorityB) {
-            return priorityA - priorityB;
-          }
-          
-          const nameA = a.remark || getImageShortName(a.name || '');
-          const nameB = b.remark || getImageShortName(b.name || '');
-          return nameA.localeCompare(nameB);
-        });
-        
-        setImages(sortedImages);
-      } else {
-        toast.error(t("consoleDataProvider.toast.fetchImagesFailed", { message: resp.message }))
-      }
-    })
-    setTimeout(() => {
-      setLoadingImages(false)
-    }, 500)
-  }
-
-  const fetchIdentities = () => {
+  const fetchIdentities = useCallback(() => {
     setLoadingIdentities(true)
     apiRequest('v1UsersGitIdentitiesList', {}, [], (resp) => {
       if (resp.code === 0) {
@@ -309,7 +234,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTimeout(() => {
       setLoadingIdentities(false)
     }, 500)
-  }
+  }, [t])
 
   const fetchWallet = useCallback(() => {
     if (IS_OFFLINE_EDITION) {
@@ -327,7 +252,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     })
   }, [t])
 
-  const fetchCheckinStatus = async (showLoading = true) => {
+  const fetchCheckinStatus = useCallback(async (showLoading = true) => {
     if (IS_OFFLINE_EDITION) {
       setCheckedInToday(null)
       setLoadingCheckinStatus(false)
@@ -355,7 +280,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       },
     )
-  }
+  }, [])
 
   const fetchSubscription = useCallback(async (showLoading = true) => {
     if (showLoading) {
@@ -377,7 +302,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [t])
 
-  const fetchMembers = async () => {
+  const fetchMembers = useCallback(async () => {
     setLoadingMembers(true)
     await apiRequest('v1UsersMembersList', {}, [], (resp) => {
       if (resp.code === 0) {
@@ -387,9 +312,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     })
     setLoadingMembers(false)
-  }
+  }, [t])
 
-  const fetchProjects = async () => {
+  const fetchProjects = useCallback(async () => {
     setLoadingProjects(true)
 
     await apiRequest('v1UsersProjectsList', {}, [], (resp) => {
@@ -401,7 +326,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     })
 
     setLoadingProjects(false)
-  }
+  }, [t])
 
   const UNLINKED_TASKS_LIMIT = 5
   const UNLINKED_TASKS_FETCH_SIZE = 50
@@ -410,7 +335,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const HISTORICAL_TASKS_FETCH_SIZE = 50
   const HISTORICAL_TASKS_STATUS = "error,finished"
 
-  const fetchUnlinkedTasks = async () => {
+  const fetchUnlinkedTasks = useCallback(async () => {
     setLoadingUnlinkedTasks(true)
     await apiRequest('v1UsersTasksList', { page: 1, size: UNLINKED_TASKS_FETCH_SIZE, quick_start: true, status: UNLINKED_TASKS_STATUS }, [], (resp) => {
       if (resp.code === 0) {
@@ -422,9 +347,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       setLoadingUnlinkedTasks(false)
     }, () => setLoadingUnlinkedTasks(false))
-  }
+  }, [])
 
-  const fetchHistoricalTasks = async () => {
+  const fetchHistoricalTasks = useCallback(async () => {
     setLoadingHistoricalTasks(true)
     await apiRequest('v1UsersTasksList', { page: 1, size: HISTORICAL_TASKS_FETCH_SIZE, status: HISTORICAL_TASKS_STATUS }, [], (resp) => {
       if (resp.code === 0) {
@@ -436,21 +361,35 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       setLoadingHistoricalTasks(false)
     }, () => setLoadingHistoricalTasks(false))
-  }
+  }, [])
+
+  const reloadCheckinStatus = useCallback(() => {
+    void fetchCheckinStatus()
+  }, [fetchCheckinStatus])
 
   useEffect(() => {
-    fetchHosts();
+    fetchNodes();
     fetchModels();
-    fetchImages();
     fetchIdentities();
     fetchWallet();
-    fetchCheckinStatus();
-    fetchSubscription();
-    fetchMembers();
-    fetchProjects();
-    fetchUnlinkedTasks();
-    fetchHistoricalTasks();
-  }, []);
+    void fetchCheckinStatus();
+    void fetchSubscription();
+    void fetchMembers();
+    void fetchProjects();
+    void fetchUnlinkedTasks();
+    void fetchHistoricalTasks();
+  }, [
+    fetchCheckinStatus,
+    fetchHistoricalTasks,
+    fetchIdentities,
+    fetchMembers,
+    fetchModels,
+    fetchNodes,
+    fetchProjects,
+    fetchSubscription,
+    fetchUnlinkedTasks,
+    fetchWallet,
+  ]);
 
   useEffect(() => {
     if (auth.status === "authenticated" && auth.user) {
@@ -461,66 +400,98 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     const timer = window.setInterval(() => {
       fetchWallet();
-      fetchCheckinStatus(false);
-      fetchSubscription(false);
+      void fetchCheckinStatus(false);
+      void fetchSubscription(false);
     }, 30 * 1000);
 
     return () => {
       window.clearInterval(timer);
     };
-  }, []);
+  }, [fetchCheckinStatus, fetchSubscription, fetchWallet]);
+
+  const contextValue = useMemo<CommonData>(() => ({
+    user: userInfo,
+    reloadUser: fetchUserInfo,
+
+    nodes: nodes,
+    loadingNodes: loadingNodes,
+    nodesInited: nodesInited,
+    reloadNodes: fetchNodes,
+
+    models: models,
+    loadingModels: loadingModels,
+    reloadModels: fetchModels,
+
+    identities: identities,
+    loadingIdentities: loadingIdentities,
+    reloadIdentities: fetchIdentities,
+
+    balance: balance,
+    dailyTokenBalance: dailyTokenBalance,
+    dailyTokenLimit: dailyTokenLimit,
+    checkedInToday: checkedInToday,
+    loadingCheckinStatus: loadingCheckinStatus,
+    reloadCheckinStatus,
+    reloadWallet: fetchWallet,
+    subscription: subscription,
+    loadingSubscription: loadingSubscription,
+    reloadSubscription: fetchSubscription,
+
+    members: members,
+    loadingMembers: loadingMembers,
+    reloadMembers: fetchMembers,
+
+    projects: projects,
+    loadingProjects: loadingProjects,
+    reloadProjects: fetchProjects,
+
+    unlinkedTasks: unlinkedTasks,
+    loadingUnlinkedTasks: loadingUnlinkedTasks,
+    reloadUnlinkedTasks: fetchUnlinkedTasks,
+
+    historicalTasks: historicalTasks,
+    loadingHistoricalTasks: loadingHistoricalTasks,
+    reloadHistoricalTasks: fetchHistoricalTasks,
+  }), [
+    balance,
+    checkedInToday,
+    dailyTokenBalance,
+    dailyTokenLimit,
+    fetchHistoricalTasks,
+    fetchIdentities,
+    fetchMembers,
+    fetchModels,
+    fetchNodes,
+    fetchProjects,
+    fetchSubscription,
+    fetchUnlinkedTasks,
+    fetchUserInfo,
+    fetchWallet,
+    historicalTasks,
+    identities,
+    loadingCheckinStatus,
+    loadingHistoricalTasks,
+    loadingIdentities,
+    loadingMembers,
+    loadingModels,
+    loadingNodes,
+    loadingProjects,
+    loadingSubscription,
+    loadingUnlinkedTasks,
+    members,
+    models,
+    nodes,
+    nodesInited,
+    projects,
+    reloadCheckinStatus,
+    subscription,
+    unlinkedTasks,
+    userInfo,
+  ])
 
   return (
     <>
-      <DataContext.Provider value={{
-        user: userInfo,
-        reloadUser: fetchUserInfo,
-
-        hosts: showHosts,
-        vms: vms,
-        loadingHosts: loadingHosts,
-        hostsInited: hostsInited,
-        reloadHosts: fetchHosts,
-
-        models: models,
-        loadingModels: loadingModels,
-        reloadModels: fetchModels,
-
-        images: images,
-        loadingImages: loadingImages,
-        reloadImages: fetchImages,
-
-        identities: identities,
-        loadingIdentities: loadingIdentities,
-        reloadIdentities: fetchIdentities,
-
-        balance: balance,
-        dailyTokenBalance: dailyTokenBalance,
-        dailyTokenLimit: dailyTokenLimit,
-        checkedInToday: checkedInToday,
-        loadingCheckinStatus: loadingCheckinStatus,
-        reloadCheckinStatus: () => fetchCheckinStatus(),
-        reloadWallet: fetchWallet,
-        subscription: subscription,
-        loadingSubscription: loadingSubscription,
-        reloadSubscription: fetchSubscription,
-
-        members: members,
-        loadingMembers: loadingMembers,
-        reloadMembers: fetchMembers,
-
-        projects: projects,
-        loadingProjects: loadingProjects,
-        reloadProjects: fetchProjects,
-
-        unlinkedTasks: unlinkedTasks,
-        loadingUnlinkedTasks: loadingUnlinkedTasks,
-        reloadUnlinkedTasks: fetchUnlinkedTasks,
-
-        historicalTasks: historicalTasks,
-        loadingHistoricalTasks: loadingHistoricalTasks,
-        reloadHistoricalTasks: fetchHistoricalTasks,
-      }}>
+      <DataContext.Provider value={contextValue}>
         {children}
       </DataContext.Provider>
       <WechatMpBindDialog

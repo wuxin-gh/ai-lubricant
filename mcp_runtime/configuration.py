@@ -61,37 +61,60 @@ async def build_builtin_snapshot(service: dict) -> BuiltinConfigSnapshot:
         value = await _materialize_shared_resource(service_id, definition)
         if value is not None:
             resources[key] = value
+    # 内置工具（CDP/邮箱）的实例数据现在源自 builtin_tool_* 新表（用户拥有实例 +
+    # 面向使用方的 token），不再走 mcp_runtime_configs。数据源在此收口投影成连接层
+    # 既有的输入形状，连接逻辑（driver / mail 插件）一行不动。
+    import builtin_tool_store
+    auth_enabled = bool(auth["auth_enabled"])
     if service.get("name") == "cdp-bridge":
-        # token → client_id 路由：每个 enabled cdp_client 的 user_ids 里，
-        # 每个 enabled+已授权用户的 token 映射到该 client 的 client_id
-        # （instance_key 优先，回退 id）。方向翻转后会话池按 client 隔离。
-        # 一个用户出现在多个客户端时，确定性取第一个（按 client id 升序，
-        # 快照层无在线态信息）。
-        allowed = auth.get("allowed_user_ids", set())
-        tokens_by_uid = {
-            user["id"]: user["token"]
-            for user in await mcp_plugin_store.list_mcp_users(mask_token=False)
-            if user.get("enabled") and user.get("token") and user["id"] in allowed
-        }
-        client_ids_by_token: dict[str, str] = {}
-        clients = await mcp_plugin_store.list_runtime_configs(service_id, "cdp_client")
-        for client in sorted(clients, key=lambda row: int(row.get("id") or 0)):
-            if not client.get("enabled", True) or not client.get("token_hash"):
-                continue
-            client_id = str(client.get("instance_key") or client.get("id") or "")
-            if not client_id:
-                continue
-            user_ids = client.get("user_ids")
-            if not isinstance(user_ids, list):
-                legacy = client.get("user_id")
-                user_ids = [legacy] if legacy not in (None, "") else []
-            for raw_uid in user_ids:
-                try:
-                    uid = int(raw_uid)
-                except (TypeError, ValueError):
-                    continue
-                token = tokens_by_uid.get(uid)
-                if token and token not in client_ids_by_token:
-                    client_ids_by_token[token] = client_id
-        resources["_cdp_client_ids_by_token"] = client_ids_by_token
-    return BuiltinConfigSnapshot(service_id, service["name"], bool(service.get("enabled", True)), env, bool(auth["auth_enabled"]), set(auth["allowed_tokens"]), resources)
+        # client 行喂给 driver 的 clients_by_hash（token_hash → client 行）。会话池按
+        # client_id=实例 id 隔离；一个 CDP 实例 = 一个浏览器，多 token 共享同一 client_id。
+        # token → client_id 的解析不再预计算（新表只存 hash，明文不落库，映射建不出来）：
+        # 请求时由 driver.authenticate_client(明文 token) 现场 hash 查表解析，与浏览器
+        # 扩展 WS 握手走同一条路径。故这里不再产出 _cdp_client_ids_by_token。
+        resources["clients"] = await builtin_tool_store.cdp_driver_clients()
+        # cdp-bridge 的连接鉴权已收口到「每客户端一个连接 token」（cdp_client 明细行，
+        # 由 driver.clients_by_hash 现场校验），与 mcp_services.auth_enabled + mcp_service_users
+        # 那套 MCP 用户 token 无关。但 WS 握手入口（sse_gateway.ext_session）硬要求
+        # ctx.auth_enabled=True 才放行，否则连 token 都不校验就 4403。CDP 本就没有
+        # 「任何人可连」模式，故这里强制 auth_enabled=True——否则管理员没手动开该 DB
+        # 开关时，所有扩展连接会在校验 token 前就被拒（正是「连不上」的第二个成因）。
+        auth_enabled = True
+    elif service.get("name") == "mail":
+        resources["upstream_accounts"] = await builtin_tool_store.mail_upstream_accounts()
+    return BuiltinConfigSnapshot(service_id, service["name"], bool(service.get("enabled", True)), env, auth_enabled, set(auth["allowed_tokens"]), resources)
+
+
+async def resync_builtin_service(name: str) -> bool:
+    """把某内置服务（cdp-bridge / mail）的最新配置重下发给运行中的 driver。
+
+    用户侧改了内置工具实例数据（新建 CDP 客户端、配邮箱账户等）后，DB 是变了，但
+    运行中的 driver 内存态（``clients_by_hash`` / mail ctx.resources）不会自己更新——
+    admin 侧靠 reload/start 触发这条链，用户侧没有。本 helper 就是那条链的内部入口：
+    同进程直接调 registry 单例（MCP Runtime 已合并进主程序），无需 admin 鉴权，无网络。
+
+    - 服务不存在 / 未注册：返回 False（driver 尚未起，下次 start 会带上最新配置）。
+    - 成功下发：返回 True。
+
+    绝不抛：重下发失败不应让用户的保存操作回滚（DB 已落，下次 reload 兜底）。
+    """
+    from .registry import registry
+
+    try:
+        service = await mcp_plugin_store.get_service_by_name(name)
+        if not service:
+            return False
+        if registry.get(name) is None:
+            return False
+        snapshot = await build_builtin_snapshot(service)
+        await registry.update_builtin_config(
+            name,
+            env=snapshot.env,
+            resources=snapshot.resources,
+            enabled=snapshot.enabled,
+            auth_enabled=snapshot.auth_enabled,
+            allowed_tokens=snapshot.allowed_tokens,
+        )
+        return True
+    except Exception:
+        return False

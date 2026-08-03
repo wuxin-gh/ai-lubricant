@@ -71,11 +71,11 @@ const Header = () => {
                 <DrawerHeader className="border-b border-[#1d2a22] text-left">
                   <DrawerTitle className="flex items-center gap-3 text-sm font-medium tracking-[0.18em] text-[#7cf29c]">
                     <img
-                      src="/logo-light.png"
+                      src="/ai-lubricant.svg"
                       className="size-9 rounded-xl border border-[#243329] bg-[#111814] p-1.5"
-                      alt="MonkeyCode Logo"
+                      alt="Ai Lubricant"
                     />
-                    MONKEYCODE
+                    AI LUBRICANT
                   </DrawerTitle>
                 </DrawerHeader>
                 <div className="space-y-5 px-4 py-5">
@@ -141,11 +141,11 @@ const Header = () => {
 
             <Link to="/" className="flex min-w-0 items-center gap-3">
               <div className="flex size-11 shrink-0 items-center justify-center rounded-2xl border border-[#243329] bg-[#111814] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
-                <img src="/logo-light.png" className="size-7" alt="MonkeyCode Logo" />
+                <img src="/ai-lubricant.svg" className="size-7" alt="Ai Lubricant" />
               </div>
               <div className="min-w-0">
                 <div className="truncate text-[11px] uppercase tracking-[0.26em] text-[#7cf29c]">Terminal Native</div>
-                <div className="truncate text-sm font-medium text-[#e8efe9] sm:text-[15px]">MonkeyCode</div>
+                <div className="truncate text-sm font-medium text-[#e8efe9] sm:text-[15px]">Ai Lubricant</div>
               </div>
             </Link>
           </div>
@@ -248,7 +248,7 @@ const Header = () => {
             </DrawerTrigger>
             <DrawerContent className={cn(isPixelPage && "border-2 border-slate-900 bg-[#fffdf8]")}>
               <DrawerHeader>
-                <DrawerTitle className={cn(isPixelPage && "font-pixel text-xs text-slate-900")}>MonkeyCode</DrawerTitle>
+                <DrawerTitle className={cn(isPixelPage && "font-pixel text-xs text-slate-900")}>Ai Lubricant</DrawerTitle>
               </DrawerHeader>
               <div className="flex flex-col gap-2 my-4">
                 <Button variant="link" className={cn(isPixelPage && "justify-start text-slate-900 no-underline")} asChild>
@@ -264,14 +264,14 @@ const Header = () => {
             </DrawerContent>
           </Drawer>
           <Link to="/" className={cn("mr-6 flex flex-row items-center gap-3 text-base font-semibold cursor-pointer", isPixelPage && "text-slate-950")}>
-            <img src="/logo-light.png" className={cn("size-8", isPixelPage && "border-2 border-slate-900 bg-white p-1")} alt="MonkeyCode Logo" />
-            <span className={cn(isPixelPage ? "font-pixel text-sm tracking-normal sm:text-base" : "text-base")}>MonkeyCode</span>
+            <img src="/ai-lubricant.svg" className={cn("size-8", isPixelPage && "border-2 border-slate-900 bg-white p-1")} alt="Ai Lubricant" />
+            <span className={cn(isPixelPage ? "font-pixel text-sm tracking-normal sm:text-base" : "text-base")}>Ai Lubricant</span>
           </Link>
         </div>
         <div className="hidden md:flex flex-row items-center gap-2">
           <Link to="/" className={cn("mr-6 flex flex-row items-center gap-3 text-base font-semibold cursor-pointer", isPixelPage && "text-slate-950")}>
-            <img src="/logo-light.png" className={cn("size-8", isPixelPage && "border-2 border-slate-900 bg-white p-1")} alt="MonkeyCode Logo" />
-            <span className={cn(isPixelPage ? "font-pixel text-sm tracking-normal sm:text-base" : "text-base")}>MonkeyCode</span>
+            <img src="/ai-lubricant.svg" className={cn("size-8", isPixelPage && "border-2 border-slate-900 bg-white p-1")} alt="Ai Lubricant" />
+            <span className={cn(isPixelPage ? "font-pixel text-sm tracking-normal sm:text-base" : "text-base")}>Ai Lubricant</span>
           </Link>
           <Button variant={"link"} className={cn(
             isPixelPage ? "rounded-none border-2 border-transparent text-slate-900 no-underline hover:bg-amber-50" : "",

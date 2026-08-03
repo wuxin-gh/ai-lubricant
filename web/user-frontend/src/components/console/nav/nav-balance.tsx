@@ -1,5 +1,6 @@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { IconCamera, IconCoin, IconCrown, IconLockCode, IconLogout, IconMail, IconPencil } from "@tabler/icons-react";
+import { ChevronRight } from "lucide-react";
 import { useEffect, useState, useRef, useCallback, type ChangeEvent } from "react";
 import { apiRequest } from "@/utils/requestUtils";
 import { Input } from "@/components/ui/input";
@@ -27,7 +28,7 @@ import {
 } from "@/components/ui/sidebar";
 import { useCommonData } from "../data-provider";
 import { isValidEmail } from "@/utils/common";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import SubscriptionPlanDialog from "./subscription-plan-dialog";
 import { IS_OFFLINE_EDITION } from "@/utils/edition";
 import { useTranslation } from "react-i18next";
@@ -111,6 +112,11 @@ export default function NavBalance({
   const triggerPlanLabel = t(`consoleShell.rewards.plans.${normalizedSubscriptionPlan}`)
   const canRenewSubscription = normalizedSubscriptionPlan === "pro" || normalizedSubscriptionPlan === "ultra"
   const subscriptionExpiry = formatSubscriptionExpiry(subscription?.expires_at)
+
+  // 管理后台入口：role==admin（普通管理员）或存在应急管理员 token（紧急超管，
+  // 无 C 端 session/role）均放行。仅在账号触发（头像栏）时展示于头像旁。
+  const isEmergencyAdmin = typeof window !== "undefined" && !!localStorage.getItem("admin_access_token")
+  const showAdminEntry = user?.role === "admin" || isEmergencyAdmin
 
   const handleLogout = () => {
     apiRequest("v1UsersLogoutCreate", {}, [], (resp) => {
@@ -529,26 +535,43 @@ export default function NavBalance({
     <>
     <Dialog open={dialogOpen} onOpenChange={handleOpenChange}>
       {!hideTrigger && (
-        <DialogTrigger asChild>
-          {variant === "header" ? (
+        variant === "header" ? (
+          <DialogTrigger asChild>
             <Button className="hidden max-w-[260px] lg:flex" variant="ghost" size="sm">
               {triggerContent}
             </Button>
-          ) : (
-            <SidebarMenu>
-              <SidebarMenuItem>
+          </DialogTrigger>
+        ) : (
+          // 账号触发行：头像按钮 + 右侧「进入管理后台」箭头按钮（仅管理员可见）。
+          // 箭头必须是触发按钮的兄弟节点，不能嵌在 DialogTrigger 内，否则点击箭头会误开账户弹框。
+          <SidebarMenu>
+            <SidebarMenuItem className="flex items-center gap-1">
+              <DialogTrigger asChild>
                 <SidebarMenuButton
-                  className="cursor-pointer"
+                  className="flex-1 cursor-pointer"
                   size={triggerMode === "account" ? "lg" : "default"}
                   isActive={triggerMode === "account" && dialogOpen}
                   tooltip={triggerMode === "account" ? t("navBalance.account.tooltipAccount") : t("navBalance.account.tooltipBalance")}
                 >
                   {triggerContent}
                 </SidebarMenuButton>
-              </SidebarMenuItem>
-            </SidebarMenu>
-          )}
-        </DialogTrigger>
+              </DialogTrigger>
+              {triggerMode === "account" && showAdminEntry && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0 group-data-[collapsible=icon]:hidden"
+                  title={t("consoleShell.sidebar.adminConsole", "管理后台")}
+                  asChild
+                >
+                  <Link to="/manager/overview">
+                    <ChevronRight className="size-4" />
+                  </Link>
+                </Button>
+              )}
+            </SidebarMenuItem>
+          </SidebarMenu>
+        )
       )}
       <DialogContent
         className="flex max-h-[90vh] w-[90vw] max-w-3xl flex-col overflow-hidden"

@@ -166,6 +166,36 @@ def test_short_term_latency_failures_only_no_duration_returns_baseline():
     assert ModelClientPool._short_term_latency_factor("custom:acct1") == 1.0
 
 
+def test_short_term_latency_absolute_slow_penalized():
+    """最近一次成功耗时超绝对阈值(30s) -> 降权，堵「一直慢->中位也慢->相对分支不触发」漏洞。"""
+    # 一直慢：中位 35s（>30s）但 last=36s 仅略高于中位，相对分支(36 > 35*1.8?)不触发；
+    # 绝对分支(36s > 30000ms)触发。
+    _record_success_durations("custom:acct1", [34000, 35000, 36000, 35000, 36000])
+    factor = ModelClientPool._short_term_latency_factor("custom:acct1")
+    assert factor == pytest.approx(ModelClientPool.SHORT_TERM_LATENCY_PENALTY)
+
+
+# ── 三之二、绝对慢兜底 _absolute_slow_factor ──────────────────────────
+
+def test_absolute_slow_factor_penalizes_slow_ttft():
+    """渠道 TTFT EWMA 超绝对阈值 -> 重罚 ABSOLUTE_SLOW_PENALTY。"""
+    ModelClientPool._channel_scores["custom"] = {"ttft_ewma_ms": 35000}
+    assert ModelClientPool._absolute_slow_factor("custom", "custom:acct1") == pytest.approx(ModelClientPool.ABSOLUTE_SLOW_PENALTY)
+
+
+def test_absolute_slow_factor_penalizes_slow_duration_median():
+    """账号近期成功中位耗时超绝对阈值 -> 重罚（即使渠道 TTFT 未超标）。"""
+    _record_success_durations("custom:acct1", [34000, 35000, 36000])
+    assert ModelClientPool._absolute_slow_factor("custom", "custom:acct1") == pytest.approx(ModelClientPool.ABSOLUTE_SLOW_PENALTY)
+
+
+def test_absolute_slow_factor_fast_channel_not_penalized():
+    """正常快渠道（TTFT 与耗时都低于阈值）-> 1.0。"""
+    ModelClientPool._channel_scores["custom"] = {"ttft_ewma_ms": 800}
+    _record_success_durations("custom:acct1", [100, 110, 105])
+    assert ModelClientPool._absolute_slow_factor("custom", "custom:acct1") == 1.0
+
+
 # ── 四、全策略候选收缩 _prefer_same_upstream_model_candidates ────────
 
 def _make_candidate(provider_name: str, username: str, upstream_model_id: str | None = None) -> dict:
@@ -345,8 +375,9 @@ def test_reuse_affinity_uses_max_not_product_for_session_and_upstream():
 
     assert boosted["session_score"] == pytest.approx(ModelClientPool.SESSION_AFFINITY_FACTOR)
     assert boosted["upstream_model_score"] == pytest.approx(ModelClientPool.UPSTREAM_MODEL_AFFINITY_FACTOR)
-    assert boosted["reuse_score"] == pytest.approx(ModelClientPool.UPSTREAM_MODEL_AFFINITY_FACTOR)
-    assert boosted["score"] == pytest.approx(baseline["score"] * ModelClientPool.UPSTREAM_MODEL_AFFINITY_FACTOR)
+    # reuse_score 取 session/upstream 亲和最大值（1.3），再被 INTELLIGENT_AFFINITY_CAP 封顶到 1.2
+    assert boosted["reuse_score"] == pytest.approx(ModelClientPool.INTELLIGENT_AFFINITY_CAP)
+    assert boosted["score"] == pytest.approx(baseline["score"] * ModelClientPool.INTELLIGENT_AFFINITY_CAP)
 
 
 def test_success_rotation_factor_decays_after_grace():

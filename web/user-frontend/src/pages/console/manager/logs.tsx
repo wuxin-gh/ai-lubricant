@@ -29,9 +29,13 @@ import {
 } from "@/components/ui/select"
 import { useTranslation } from "react-i18next"
 
-const formatTimestamp = (timestamp: string | undefined, language: string, fallback: string) => {
-  if (!timestamp) return fallback
-  const date = new Date(timestamp)
+// created_at 是 unix 秒（后端 mc_audits / operation_logs 统一口径）。JS Date 需要毫秒，
+// 所以 ×1000。之前直接 new Date(秒) 把它当毫秒，落到了 1970 年。
+const formatTimestamp = (timestamp: number | string | undefined, language: string, fallback: string) => {
+  if (timestamp === undefined || timestamp === null || timestamp === "") return fallback
+  const seconds = typeof timestamp === "string" ? Number(timestamp) : timestamp
+  if (!Number.isFinite(seconds)) return fallback
+  const date = new Date(seconds * 1000)
   const locale = language === "cn" ? "zh-CN" : "en-US"
   return date.toLocaleString(locale, {
     year: 'numeric',
@@ -42,6 +46,14 @@ const formatTimestamp = (timestamp: string | undefined, language: string, fallba
     second: '2-digit',
     hour12: false
   }).replace(/\//g, '-')
+}
+
+// 后端只回稳定的动作码（如 delete_provider / user.create）；中文/英文文案由前端 i18n
+// 负责，避免把中文写进后端让英文用户看到中文。未命中的码回退为码本身。
+const operationLabel = (operation: string | undefined, t: (k: string, o?: Record<string, unknown>) => string) => {
+  if (!operation) return "-"
+  const label = t(`managerLogs.operations.${operation.replace(/\./g, "_")}`, { defaultValue: "" })
+  return label || operation
 }
 
 export default function TeamManagerLogs() {
@@ -108,15 +120,31 @@ export default function TeamManagerLogs() {
     fetchAudits(undefined, size)
   }
 
-  const handleViewRequest = (request: string | undefined) => {
-    setDialogTitle(t("managerLogs.dialog.requestTitle"))
-    setDialogContent(request || t("managerLogs.dialog.noRequest"))
-    setDialogOpen(true)
+  // 操作者显示 name + email（不做强绑定）；管理端单密码体系统一是「管理员」。
+  const operatorLabel = (audit: DomainAudit) => {
+    const name = audit.user?.name
+    const email = audit.user?.email
+    if (name && email) return `${name}（${email}）`
+    return name || email || t("managerLogs.unknown")
   }
 
-  const handleViewResponse = (response: string | undefined) => {
-    setDialogTitle(t("managerLogs.dialog.responseTitle"))
-    setDialogContent(response || t("managerLogs.dialog.noResponse"))
+  // 「具体值」摘要：展示后端算好的 target（操作对象，如邮箱/名称/id）。
+  const targetSummary = (audit: DomainAudit) => audit.target || "-"
+
+  // 详情：把 before(request)/after(response) 合成一个可读对象，供查看与恢复。
+  const handleViewDetails = (audit: DomainAudit) => {
+    setDialogTitle(t("managerLogs.dialog.detailsTitle"))
+    const before = audit.request
+    const after = audit.response
+    const parse = (v: string | undefined) => {
+      if (!v) return null
+      try { return JSON.parse(v) } catch { return v }
+    }
+    const detail = {
+      [t("managerLogs.dialog.before")]: parse(before),
+      [t("managerLogs.dialog.after")]: parse(after),
+    }
+    setDialogContent(JSON.stringify(detail, null, 2))
     setDialogOpen(true)
   }
 
@@ -132,31 +160,25 @@ export default function TeamManagerLogs() {
     )
   }
 
-  const formatJSON = (json: string) => {
-    try {
-      return JSON.stringify(JSON.parse(json || '{}'), null, 2)
-    } catch {
-      return json
-    }
-  }
+  const hasDetails = (audit: DomainAudit) => Boolean(audit.request || audit.response)
 
   return (
-    <div className="flex flex-col flex-1 min-h-0">
-      <div className="flex-1 min-h-0">
-        <Table className="flex-1 overflow-auto min-h-0">
-          <TableHeader className="">
+    <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto">
+        <Table className="table-fixed">
+          <TableHeader>
             <TableRow>
-              <TableHead className="">{t("managerLogs.columns.time")}</TableHead>
-              <TableHead className="">{t("managerLogs.columns.user")}</TableHead>
-              <TableHead className="">{t("managerLogs.columns.operation")}</TableHead>
-              <TableHead className="">{t("managerLogs.columns.sourceIp")}</TableHead>
-              <TableHead className="">{t("managerLogs.columns.actions")}</TableHead>
+              <TableHead className="w-[180px]">{t("managerLogs.columns.time")}</TableHead>
+              <TableHead>{t("managerLogs.columns.user")}</TableHead>
+              <TableHead className="w-[160px]">{t("managerLogs.columns.operation")}</TableHead>
+              <TableHead>{t("managerLogs.columns.target")}</TableHead>
+              <TableHead className="sticky right-0 w-[96px] bg-background text-right">{t("managerLogs.columns.actions")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {loading && audits.length === 0 && (
               <TableRow>
-                <TableCell colSpan={6} className="text-center py-3.5">
+                <TableCell colSpan={5} className="text-center py-3.5">
                   <div className="flex items-center justify-center gap-2">
                     <Spinner className="size-4" />
                     {t("managerLogs.loading")}
@@ -166,36 +188,26 @@ export default function TeamManagerLogs() {
             )}
             {audits.length === 0 && !loading && (
               <TableRow>
-                <TableCell colSpan={6} className="text-center py-3.5">
+                <TableCell colSpan={5} className="text-center py-3.5">
                   {t("managerLogs.empty")}
                 </TableCell>
               </TableRow>
             )}
             {!loading && audits.map((audit) => (
               <TableRow key={audit.id}>
-                <TableCell>{formatTimestamp(audit.created_at, i18n.language, t("managerLogs.unknown"))}</TableCell>
-                <TableCell>{audit.user?.email || audit.user?.name || t("managerLogs.unknown")}</TableCell>
-                <TableCell>{audit.operation || '-'}</TableCell>
-                <TableCell>{audit.source_ip || '-'}</TableCell>
-                <TableCell>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleViewRequest(audit.request)}
-                      disabled={!audit.request}
-                    >
-                      {t("managerLogs.actions.viewRequest")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleViewResponse(audit.response)}
-                      disabled={!audit.response}
-                    >
-                      {t("managerLogs.actions.viewResponse")}
-                    </Button>
-                  </div>
+                <TableCell className="tabular-nums">{formatTimestamp(audit.created_at, i18n.language, t("managerLogs.unknown"))}</TableCell>
+                <TableCell className="truncate" title={operatorLabel(audit)}>{operatorLabel(audit)}</TableCell>
+                <TableCell className="truncate" title={operationLabel(audit.operation, t)}>{operationLabel(audit.operation, t)}</TableCell>
+                <TableCell className="truncate" title={targetSummary(audit)}>{targetSummary(audit)}</TableCell>
+                <TableCell className="sticky right-0 bg-background text-right">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleViewDetails(audit)}
+                    disabled={!hasDetails(audit)}
+                  >
+                    {t("managerLogs.actions.viewDetails")}
+                  </Button>
                 </TableCell>
               </TableRow>
             ))}
@@ -258,12 +270,12 @@ export default function TeamManagerLogs() {
       </div>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-w-3xl max-h-[80vh]">
+        <DialogContent className="max-w-3xl max-h-[80vh] overflow-auto">
           <DialogHeader>
             <DialogTitle>{dialogTitle}</DialogTitle>
           </DialogHeader>
           <pre className="whitespace-pre-wrap bg-muted break-all text-sm p-4 rounded-md">
-            {formatJSON(dialogContent)}
+            {dialogContent}
           </pre>
         </DialogContent>
       </Dialog>

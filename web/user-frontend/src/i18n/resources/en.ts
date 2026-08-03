@@ -1,10 +1,10 @@
 const en = {
   meta: {
     default: {
-      title: "MonkeyCode AI Platform",
+      title: "Ai Lubricant Platform",
       description:
-        "MonkeyCode AI is an intelligent code generation platform that helps developers build applications faster with AI-powered coding assistants, automated workflows, and smart development tools.",
-      keywords: "AI code generation, intelligent programming, developer tools, automated programming, code assistant, AI development platform, MonkeyCode, artificial intelligence programming",
+        "Ai Lubricant is an intelligent code generation platform that helps developers build applications faster with AI-powered coding assistants, automated workflows, and smart development tools.",
+      keywords: "AI code generation, intelligent programming, developer tools, automated programming, code assistant, AI development platform, Ai Lubricant, artificial intelligence programming",
     },
   },
   common: {
@@ -78,7 +78,7 @@ const en = {
       pro: "Pro model",
       ultra: "Ultra model",
     },
-    taskPromptPlaceholder: "Ask MonkeyCode what to do. For example: build a mini game, implement a feature, analyze data, research a topic, or draft a paper.",
+    taskPromptPlaceholder: "Ask Ai Lubricant what to do. For example: build a mini game, implement a feature, analyze data, research a topic, or draft a paper.",
     time: {
       seconds: "{{count}} sec",
       minutes: "{{count}} min",
@@ -147,7 +147,7 @@ const en = {
     },
   },
   login: {
-    title: "MonkeyCode AI Platform",
+    title: "Ai Lubricant Platform",
     tabs: {
       user: "User",
       manager: "Admin",
@@ -456,11 +456,26 @@ const en = {
       loadMoreRepositories: "Load more ({{loaded}}/{{total}})",
       noDescription: "No description",
       refreshRepositoriesAria: "Refresh repository list",
+      modeExisting: "Pick an existing repository",
+      modeNew: "Create a new repository",
+      newRepoUnsupported: "This Git platform does not support remote repo creation yet; create it on the platform first, then pick it here",
+      newRepoName: "Repository name",
+      newRepoNamePlaceholder: "e.g. my-new-project",
+      newRepoDescription: "Description (optional)",
+      newRepoDescriptionPlaceholder: "Briefly describe what this repository is for",
+      newRepoOwner: "Organization / namespace (optional)",
+      newRepoOwnerPlaceholder: "Leave empty to create under the current account",
+      newRepoPrivate: "Private repository",
+      newRepoPrivateHint: "Turn off to create a public repository.",
       toast: {
         nameRequired: "Please enter a project name",
         identityRequired: "Please select an identity",
         repositoryRequired: "Please select a repository to link",
         availableRepositoryRequired: "Please select an available repository",
+        newRepoNameRequired: "Please enter the new repository name",
+        repoCreated: "Remote repository created",
+        repoCreateFailed: "Failed to create the remote repository",
+        repoCreatedButProjectFailed: "The remote repository was created but the project failed. Please retry (the repo already exists, no need to create it again). {{message}}",
         created: "Project created",
         createFailed: "Failed to create project",
       },
@@ -505,7 +520,7 @@ const en = {
       label: "Auto review",
       enabled: "Enabled",
       disabled: "Disabled",
-      description: "When enabled, the corresponding repository webhook is configured automatically. When a new Pull Request or Merge Request is submitted, MonkeyCode starts a review task automatically.",
+      description: "When enabled, the corresponding repository webhook is configured automatically. When a new Pull Request or Merge Request is submitted, Ai Lubricant starts a review task automatically.",
       toast: {
         enabled: "Auto review enabled",
         disabled: "Auto review disabled",
@@ -537,7 +552,7 @@ const en = {
       image: "System image",
       selectImage: "Select system image",
       content: "Task content",
-      contentPlaceholder: "What do you want MonkeyCode to do? For example: build a mini game, implement a new feature, analyze data, research a technical topic, or write a thesis...",
+      contentPlaceholder: "What do you want Ai Lubricant to do? For example: build a mini game, implement a new feature, analyze data, research a technical topic, or write a thesis...",
       contentTooLong: "{{over}} characters over the limit. Maximum {{max}} characters. Cannot send.",
       start: "Start conversation",
       toast: {
@@ -846,6 +861,8 @@ const en = {
       identities: "Git identities",
       "tools-mcp": "MCP and tools",
       models: "AI models",
+      nodes: "Nodes",
+      "project-prompts": "Project prompts",
       images: "System images",
       hosts: "Hosts",
       vms: "Development environments",
@@ -1347,6 +1364,52 @@ const en = {
         removeFailed: "Failed to remove identity: {{message}}",
       },
     },
+    projectPrompts: {
+      title: "Project prompts",
+      description: "Switching in editor config writes CLAUDE.md / AGENTS.md into its workdir. System prompts are managed by admins and read-only here.",
+      refresh: "Refresh",
+      systemTitle: "System prompts",
+      systemEmpty: "No system prompts.",
+      mineTitle: "My prompts",
+      mineEmpty: "You have no prompts yet. Click \"New prompt\" to create one.",
+      create: "New prompt",
+      createTitle: "New prompt",
+      editTitle: "Edit prompt",
+      cancel: "Cancel",
+      save: "Save",
+      delete: "Delete",
+      deleteTitle: "Delete prompt",
+      deleteDescription: "Delete \"{{name}}\"? Editors bound to it keep the written files but can no longer switch to it.",
+      field: {
+        name: "Name",
+        content: "Content (Markdown)",
+        providers: "Applies to editors",
+        enabled: "Enabled",
+        enabledHint: "When disabled it no longer appears in the picker.",
+      },
+      error: {
+        nameRequired: "Name is required",
+        contentRequired: "Content is required",
+      },
+      toast: {
+        loadFailed: "Failed to load project prompts",
+        created: "Prompt created",
+        updated: "Prompt updated",
+        deleted: "Prompt deleted",
+        saveFailed: "Failed to save",
+        deleteFailed: "Failed to delete",
+      },
+    },
+    nodes: {
+      title: "Nodes",
+      description: "Nodes your group is authorized to use. Management nodes group execution nodes; pick a free execution node to run a task.",
+      refresh: "Refresh",
+      colNode: "Node",
+      colVersion: "Version",
+      colEditors: "Editors",
+      colStatus: "Status",
+      empty: "No nodes available. Please contact an admin to assign one.",
+    },
   },
   consoleShell: {
     breadcrumbs: {
@@ -1367,7 +1430,6 @@ const en = {
     sidebar: {
       brandSubtitle: "Chaitin Baizhi Cloud",
       globalBrandSubtitle: "CyberServal",
-      consultPurchase: "Contact sales",
       adminConsole: "Admin console",
       currentVersion: "Current version",
       unknownVersion: "Unknown version",
@@ -1906,8 +1968,8 @@ const en = {
       console: "Console",
     },
     footer: {
-      brandTitle: "MonkeyCode AI Platform",
-      brandDescription: "MonkeyCode is not just an AI coding tool. It changes the traditional development workflow with a new AI coding experience that helps your engineering team move faster.",
+      brandTitle: "Ai Lubricant AI Platform",
+      brandDescription: "Ai Lubricant is not just an AI coding tool. It changes the traditional development workflow with a new AI coding experience that helps your engineering team move faster.",
       description: "Free to use, no installation required, with built-in cloud development environments and broad support for leading models. Whether you are building projects, researching, writing docs, analyzing data, or handling tasks, open a browser and let AI keep the work moving.",
       resources: "Resources",
       about: "About",
@@ -1918,8 +1980,8 @@ const en = {
       baizhi: "Baizhi Cloud",
       cyberserval: "CyberServal",
       safelineWaf: "SafeLine WAF",
-      copyright: "© 2026 MonkeyCode · Copyright: Beijing Chaitin Technology Co., Ltd. · Built with MonkeyCode",
-      globalCopyright: "© 2026 MonkeyCode · Copyright: CyberServal Co., Limited · Built with MonkeyCode",
+      copyright: "© 2026 Ai Lubricant · Copyright: Beijing Chaitin Technology Co., Ltd. · Built with Ai Lubricant",
+      globalCopyright: "© 2026 Ai Lubricant · Copyright: CyberServal Co., Limited · Built with Ai Lubricant",
       icp: "京ICP备2024055124号-12",
     },
     community: {
@@ -1927,7 +1989,7 @@ const en = {
       feishu: "Feishu group",
       dingtalk: "DingTalk group",
       discord: "Discord community",
-      discordDescription: "Join the MonkeyCode Discord for product updates and technical support.",
+      discordDescription: "Join the Ai Lubricant Discord for product updates and technical support.",
       wechatAlt: "WeCom group QR code",
       feishuAlt: "Feishu group QR code",
       dingtalkAlt: "DingTalk group QR code",
@@ -1943,7 +2005,7 @@ const en = {
   },
   welcomeHome: {
     banner: {
-      headlinePrefix: "MonkeyCode is",
+      headlinePrefix: "Ai Lubricant is",
       headlineMain: "an online AI coding platform",
       description: "Use it for free without quota limits. There is no need to connect a local development machine or prepare a complex environment first. Create tasks directly on the platform, let AI code, use the cloud development environment for terminal work, file management, and previews, then bring the result back into your Git collaboration workflow.",
       actions: {
@@ -1968,17 +2030,17 @@ const en = {
         free: "Free use without quota limits",
         noLocalMachine: "No local development machine required",
       },
-      mockAlt: "MonkeyCode task execution interface",
+      mockAlt: "Ai Lubricant task execution interface",
       mockInput: "Start with a requirement. Use it for free without quota limits, without preparing environments, installing tools, or connecting a local development machine first.",
       mockOutput: "AI coding, terminal operations, file changes, and Git collaboration all return to one online workspace instead of being scattered across tools.",
     },
     sdd: {
-      title: "Three keywords that capture what MonkeyCode should highlight most",
+      title: "Three keywords that capture what Ai Lubricant should highlight most",
       description: "The homepage does not need to pile on concepts. Explain what it is, why it is easy to start, and why it is trustworthy; that converts better than vague slogans.",
       modules: {
         online: {
           title: "Online AI coding platform",
-          description: "MonkeyCode is not centered on a chat box or local plugin. It is an online AI coding entry point that can be used for free without quota limits, where you can create tasks directly and keep them moving.",
+          description: "Ai Lubricant is not centered on a chat box or local plugin. It is an online AI coding entry point that can be used for free without quota limits, where you can create tasks directly and keep them moving.",
         },
         cloud: {
           title: "Cloud development environment ready to use",
@@ -1992,11 +2054,11 @@ const en = {
     },
     highlights: {
       title: "Lower the starting barrier first, then let AI truly participate in coding",
-      description: "For developers, many AI tools are not blocked by code generation itself, but by having to buy quota, prepare environments, connect local machines, and switch between tools before starting. MonkeyCode pulls those upfront costs into the platform.",
+      description: "For developers, many AI tools are not blocked by code generation itself, but by having to buy quota, prepare environments, connect local machines, and switch between tools before starting. Ai Lubricant pulls those upfront costs into the platform.",
       items: {
         free: {
           title: "Free use without quota limits, try it before deciding",
-          description: "This is one of the most important points to make visible on the homepage. Users can validate MonkeyCode on real tasks before quotas and trial limits get in the way.",
+          description: "This is one of the most important points to make visible on the homepage. Users can validate Ai Lubricant on real tasks before quotas and trial limits get in the way.",
         },
         cloud: {
           title: "Built-in cloud development environment, ready when opened",
@@ -2004,13 +2066,13 @@ const en = {
         },
         noLocal: {
           title: "Develop online without connecting a local development machine",
-          description: "MonkeyCode feels like an always-available online development entry point. For quick validation, remote collaboration, or demos, you do not need to occupy your own local machine first.",
+          description: "Ai Lubricant feels like an always-available online development entry point. For quick validation, remote collaboration, or demos, you do not need to occupy your own local machine first.",
         },
       },
     },
     gitBot: {
       title: "Not just online coding in a webpage, but a path back to real collaboration",
-      description: "MonkeyCode is valuable not only for generating code online, but also for Git review, open source transparency, remote collaboration, and private deployment paths. These are the parts developers care about over the long term.",
+      description: "Ai Lubricant is valuable not only for generating code online, but also for Git review, open source transparency, remote collaboration, and private deployment paths. These are the parts developers care about over the long term.",
       streamHint: "Bring AI back into the real PR workflow",
       mockPrTitle: "feat: add automatic session refresh",
       mockPrSummary: "xiaomakuaipao wants to merge 3 commits into main from feat/auto-refresh",
@@ -2038,10 +2100,10 @@ const en = {
         },
         private: {
           title: "Private deployment path available",
-          description: "If a team cares more about data boundaries and intranet deployment, MonkeyCode also keeps offline and private deployment paths available.",
+          description: "If a team cares more about data boundaries and intranet deployment, Ai Lubricant also keeps offline and private deployment paths available.",
         },
       },
-      closing: "If what you really care about is repository integration, collaboration, and offline deployment, MonkeyCode offers a concrete product path rather than abstract concepts.",
+      closing: "If what you really care about is repository integration, collaboration, and offline deployment, Ai Lubricant offers a concrete product path rather than abstract concepts.",
       platformTags: {
         github: "GitHub",
         gitlab: "GitLab",
@@ -2066,7 +2128,7 @@ const en = {
       },
     },
     finalCta: {
-      title: "Try it free without quota limits, then decide whether MonkeyCode fits you",
+      title: "Try it free without quota limits, then decide whether Ai Lubricant fits you",
       description: "It is first an online AI coding platform, and only then a bundle of concepts. Run a real task for free, use a cloud development environment once, then decide whether to bring it into daily development.",
       actions: {
         start: "Start for free",
@@ -2078,7 +2140,7 @@ const en = {
   terminalNative: {
     hero: {
       tagline: "Online AI development platform",
-      description: "Use it for free with no installation. MonkeyCode includes a cloud development environment and broad support for leading models. Whether you are building projects, researching, writing docs, analyzing data, or handling tasks, open the browser and let AI keep the work moving.",
+      description: "Use it for free with no installation. Ai Lubricant includes a cloud development environment and broad support for leading models. Whether you are building projects, researching, writing docs, analyzing data, or handling tasks, open the browser and let AI keep the work moving.",
     },
     actions: {
       start: "Get started",
@@ -2086,7 +2148,7 @@ const en = {
     },
     features: {
       title: "Features",
-      subtitle: "You do not need to assemble tools, set up environments, or switch between workflows. Hand the requirement to MonkeyCode and it carries the work from development to validation, turning AI coding into a sustainable workflow.",
+      subtitle: "You do not need to assemble tools, set up environments, or switch between workflows. Hand the requirement to Ai Lubricant and it carries the work from development to validation, turning AI coding into a sustainable workflow.",
     },
     featureItems: {
       free: {
@@ -2111,12 +2173,12 @@ const en = {
       },
       selfHost: {
         title: "Private offline deployment",
-        body: "Teams with strict data privacy requirements can deploy MonkeyCode independently inside their own intranet so data stays local.",
+        body: "Teams with strict data privacy requirements can deploy Ai Lubricant independently inside their own intranet so data stays local.",
       },
     },
     useCases: {
-      title: "What can you do with MonkeyCode?",
-      subtitle: "From serious projects to quick experiments, from daytime work to personal ideas at night, describe the goal clearly and MonkeyCode can help turn it into something real.",
+      title: "What can you do with Ai Lubricant?",
+      subtitle: "From serious projects to quick experiments, from daytime work to personal ideas at night, describe the goal clearly and Ai Lubricant can help turn it into something real.",
     },
     useCaseItems: {
       game: {
@@ -2164,7 +2226,7 @@ const en = {
     },
     selfHosting: {
       title: "Private deployment",
-      subtitle: "When teams need AI development capabilities inside the corporate intranet, MonkeyCode can be deployed independently to manage developers, environments, and model configuration in one place.",
+      subtitle: "When teams need AI development capabilities inside the corporate intranet, Ai Lubricant can be deployed independently to manage developers, environments, and model configuration in one place.",
       action: "View deployment guide",
       cardTitle: "A controllable AI development platform for your team",
       cardBody: "The private deployment edition is built for engineering teams to use inside an intranet. Admins can centrally configure models, environment hosts, and member permissions while developers start tasks in the browser.",
@@ -2177,7 +2239,7 @@ const en = {
     },
     compare: {
       title: "How it differs from other coding tools",
-      subtitle: "Unlike tools that depend on a local IDE, CLI, or development environment, MonkeyCode lets you start in the browser and keep iterating, managing, and collaborating around the same project.",
+      subtitle: "Unlike tools that depend on a local IDE, CLI, or development environment, Ai Lubricant lets you start in the browser and keep iterating, managing, and collaborating around the same project.",
       dimension: "Dimension",
       rows: {
         online: "Online use",
@@ -2205,37 +2267,37 @@ const en = {
           role: "Product management",
         },
         yitao: {
-          quote: "Vibe Coding is a new era. Leave the cramped cubicle and step into a wider space with freer air. Even on a business trip, I only need a light laptop or iPad. With MonkeyCode, complex coding work runs easily in the cloud.",
+          quote: "Vibe Coding is a new era. Leave the cramped cubicle and step into a wider space with freer air. Even on a business trip, I only need a light laptop or iPad. With Ai Lubricant, complex coding work runs easily in the cloud.",
           name: "Yitao",
           role: "Hexu E-commerce · E-commerce operations",
         },
         full: {
-          quote: "MonkeyCode has an excellent cloud development environment. The agent can connect to the terminal, reason, and execute autonomously, making hands-off programming feel real. It offers free MiniMax and Qwen models with fast responses and no call limits, unlike the days of counting tokens near the end of the month.",
+          quote: "Ai Lubricant has an excellent cloud development environment. The agent can connect to the terminal, reason, and execute autonomously, making hands-off programming feel real. It offers free MiniMax and Qwen models with fast responses and no call limits, unlike the days of counting tokens near the end of the month.",
           name: "Full",
           role: "Security engineer",
         },
         liHongxi: {
-          quote: "MonkeyCode is a uniquely positioned AI programming platform. It is not just a code completion tool, but aims to become AI development infrastructure covering the full flow from requirements to design, development, and review. Its core value is using automation and cloud environments to change traditional engineering workflows, which is especially useful for traditional development companies like ours.",
+          quote: "Ai Lubricant is a uniquely positioned AI programming platform. It is not just a code completion tool, but aims to become AI development infrastructure covering the full flow from requirements to design, development, and review. Its core value is using automation and cloud environments to change traditional engineering workflows, which is especially useful for traditional development companies like ours.",
           name: "Li Hongxi",
           role: "Lingshangjie Network Technology · General manager",
         },
         clever: {
-          quote: "I really like MonkeyCode's lightweight cloud development model. Development does not require opening a local IDE, and unfinished tasks can continue on the phone. It supports development anytime and anywhere, while built-in mainstream models, Skills, MCP, and more are available for developers to choose from. This feels like the future.",
+          quote: "I really like Ai Lubricant's lightweight cloud development model. Development does not require opening a local IDE, and unfinished tasks can continue on the phone. It supports development anytime and anywhere, while built-in mainstream models, Skills, MCP, and more are available for developers to choose from. This feels like the future.",
           name: "Clever",
           role: "China Telecom · Full-stack engineer",
         },
         situBei: {
-          quote: "MonkeyCode is my first choice for daily projects and coursework. AI-assisted generation is efficient, environments start in seconds, and I do not need to fight local configuration. It is especially friendly for students; many complex features can be handled with drag-and-drop plus descriptions, saving a lot of documentation lookup time.",
+          quote: "Ai Lubricant is my first choice for daily projects and coursework. AI-assisted generation is efficient, environments start in seconds, and I do not need to fight local configuration. It is especially friendly for students; many complex features can be handled with drag-and-drop plus descriptions, saving a lot of documentation lookup time.",
           name: "Situ Bei",
           role: "Independent developer",
         },
         sinianLiu: {
-          quote: "Previously, I had to keep testing code written by other AI tools myself. Now I can let MonkeyCode connect to my server to write and test code automatically, then feed back based on the test results, saving a lot of manual time.",
+          quote: "Previously, I had to keep testing code written by other AI tools myself. Now I can let Ai Lubricant connect to my server to write and test code automatically, then feed back based on the test results, saving a lot of manual time.",
           name: "sinian-liu",
           role: "37VPS · Founder",
         },
         timeTraveler: {
-          quote: "Setting up environments used to take a lot of time and felt inefficient and tedious. After using MonkeyCode, a lot of wasted effort disappeared. It works out of the box, lets me focus directly on business development, and makes the flow much smoother.",
+          quote: "Setting up environments used to take a lot of time and felt inefficient and tedious. After using Ai Lubricant, a lot of wasted effort disappeared. It works out of the box, lets me focus directly on business development, and makes the flow much smoother.",
           name: "Time Traveler",
           role: "Independent developer",
         },
@@ -2245,12 +2307,12 @@ const en = {
           role: "Technical lead",
         },
         xiaotantan: {
-          quote: "MonkeyCode is an AI-native development tool that provides practical AI + Dev capabilities across the full workflow. It not only helps me write code, but also understands projects, executes tasks, and assists with debugging, leaving more time and energy for creativity.",
+          quote: "Ai Lubricant is an AI-native development tool that provides practical AI + Dev capabilities across the full workflow. It not only helps me write code, but also understands projects, executes tasks, and assists with debugging, leaving more time and energy for creativity.",
           name: "Xiao Tantan",
           role: "OPC entrepreneur",
         },
         nanshan: {
-          quote: "When mentoring newcomers, the first step used to be spending half a day setting up environments. Now we hand the requirement and repository to MonkeyCode and move forward in the same cloud environment, avoiding a lot of meaningless setup and improving collaboration efficiency.",
+          quote: "When mentoring newcomers, the first step used to be spending half a day setting up environments. Now we hand the requirement and repository to Ai Lubricant and move forward in the same cloud environment, avoiding a lot of meaningless setup and improving collaboration efficiency.",
           name: "Nanshan",
           role: "Alibaba · Technical lead",
         },
@@ -2391,7 +2453,7 @@ const en = {
         },
         difference: {
           question: "How is it different from Cursor / Copilot / Codex?",
-          answer: "Those tools lean toward local IDE plugins or CLI workflows, where you still maintain the environment yourself. MonkeyCode is a cloud agent plus cloud runtime, so you only need a browser.",
+          answer: "Those tools lean toward local IDE plugins or CLI workflows, where you still maintain the environment yourself. Ai Lubricant is a cloud agent plus cloud runtime, so you only need a browser.",
         },
         production: {
           question: "Can I use it on production projects?",
@@ -2405,7 +2467,7 @@ const en = {
       description: "No local environment and no complex configuration. Open the browser and you can start your first AI development task immediately.",
     },
     heroTerminal: {
-      title: "MonkeyCode · Build a web Minecraft-style game",
+      title: "Ai Lubricant · Build a web Minecraft-style game",
       planTitle: "The plan has 3 steps:",
       steps: {
         terrain: {
@@ -2436,7 +2498,7 @@ const en = {
     hero: {
       eyebrow: "SELF HOSTING",
       title: "Private deployment",
-      subtitle: "Built for engineering teams that need intranet deployment, clear data boundaries, and centralized governance. MonkeyCode can run on your own infrastructure to manage members, model access, development environments, and AI task workflows.",
+      subtitle: "Built for engineering teams that need intranet deployment, clear data boundaries, and centralized governance. Ai Lubricant can run on your own infrastructure to manage members, model access, development environments, and AI task workflows.",
     },
     actions: {
       docs: "Deploy for free",
@@ -2543,7 +2605,7 @@ const en = {
     privacy: {
       eyebrow: "PRIVACY POLICY",
       title: "Privacy Policy",
-      subtitle: "We value your personal information and data security. This page explains how MonkeyCode collects, uses, stores, shares, and protects information related to you while providing products and services, and how you can manage that information.",
+      subtitle: "We value your personal information and data security. This page explains how Ai Lubricant collects, uses, stores, shares, and protects information related to you while providing products and services, and how you can manage that information.",
       tags: ["Applies to the official website and console services", "We recommend checking for updates regularly"],
       contact: {
         prefix: "Official channels: ",
@@ -2646,7 +2708,7 @@ const en = {
     userAgreement: {
       eyebrow: "USER AGREEMENT",
       title: "User Agreement",
-      subtitle: "This agreement explains the rules you must follow when using MonkeyCode and related services, as well as the rights and obligations between you and the platform. Please read it carefully before using the service.",
+      subtitle: "This agreement explains the rules you must follow when using Ai Lubricant and related services, as well as the rights and obligations between you and the platform. Please read it carefully before using the service.",
       tags: ["Applies to the official website and console services", "Using the service means you agree to this agreement"],
       contact: {
         prefix: "Official channels: ",
@@ -2662,7 +2724,7 @@ const en = {
           id: "scope",
           title: "Scope of Agreement",
           content: [
-            "This agreement applies to all actions in which you access, register for, sign in to, or use the MonkeyCode AI development platform and its related websites, console, tools, and services.",
+            "This agreement applies to all actions in which you access, register for, sign in to, or use the Ai Lubricant AI development platform and its related websites, console, tools, and services.",
             "Before using the platform, you should carefully read and understand this agreement. By starting to use the platform, you are deemed to have read and agreed to be bound by this agreement.",
           ],
         },
@@ -2696,9 +2758,9 @@ const en = {
             "Attack, interfere with, bypass, or disrupt platform systems, interfaces, security mechanisms, or service stability.",
             "Use the platform for unauthorized data scraping, traffic manipulation, malicious calls, or other improper activities.",
             "Infringe others' intellectual property, trade secrets, personal information, or other legitimate rights and interests.",
-            "Use MonkeyCode to create, distribute, or assist in developing software, scripts, or tools with cyberattack, intrusion, sabotage, malicious control, or vulnerability exploitation characteristics.",
-            "Directly use MonkeyCode, or content generated with platform assistance, to launch cyberattacks, penetration damage, malicious scans, bulk vulnerability exploitation, denial-of-service attacks, or other activities that endanger network and information system security.",
-            "Use MonkeyCode API tokens, account capabilities, or platform resources through theft, impersonation, resale, sharing, restriction bypassing, or other unauthorized means, and provide them to other AI tools, scripts, services, or third parties for continued use.",
+            "Use Ai Lubricant to create, distribute, or assist in developing software, scripts, or tools with cyberattack, intrusion, sabotage, malicious control, or vulnerability exploitation characteristics.",
+            "Directly use Ai Lubricant, or content generated with platform assistance, to launch cyberattacks, penetration damage, malicious scans, bulk vulnerability exploitation, denial-of-service attacks, or other activities that endanger network and information system security.",
+            "Use Ai Lubricant API tokens, account capabilities, or platform resources through theft, impersonation, resale, sharing, restriction bypassing, or other unauthorized means, and provide them to other AI tools, scripts, services, or third parties for continued use.",
             "Obtain, steal, or fraudulently claim invitation registration credits, campaign rewards, subsidies, or other platform benefits through bulk registration, identity forgery, invitation abuse, scripts, abnormal devices, or other malicious methods.",
           ],
         },
@@ -2739,7 +2801,7 @@ const en = {
             "If you violate this agreement or related rules, the platform may issue warnings, restrict features, suspend services, or ban accounts depending on the circumstances.",
             "You may stop using related services through paths provided by the platform. After account cancellation, the platform will process related data according to rules.",
             "If the platform determines that you have engaged in violations, abuse, fraud, attacks, resource theft, or other conduct that harms the security or rights and interests of the platform, users, or third parties, the platform may, without prior notice, temporarily restrict or permanently ban related accounts, freeze benefits, clear abnormal rewards, terminate services, and reserve the right to pursue legal responsibility.",
-            "The conduct that may lead to account bans or other measures includes but is not limited to: using MonkeyCode to create software with cyberattack characteristics, directly using MonkeyCode to launch cyberattacks, stealing or impersonating MonkeyCode API tokens for continued use by other AI tools, and maliciously stealing invitation registration credits or other platform benefits through bulk registration, invitation abuse, scripts, or similar methods.",
+            "The conduct that may lead to account bans or other measures includes but is not limited to: using Ai Lubricant to create software with cyberattack characteristics, directly using Ai Lubricant to launch cyberattacks, stealing or impersonating Ai Lubricant API tokens for continued use by other AI tools, and maliciously stealing invitation registration credits or other platform benefits through bulk registration, invitation abuse, scripts, or similar methods.",
           ],
         },
         {
@@ -2765,7 +2827,6 @@ const en = {
       skills: "Skills",
       mcp: "MCP",
       settings: "Settings",
-      license: "License",
       logs: "Audit logs",
     },
     breadcrumb: {
@@ -3200,6 +3261,19 @@ const en = {
       creator: "Creator",
       attachments: "Attachments",
       time: "Time",
+      actions: "Actions",
+    },
+    actions: {
+      viewDetail: "View detail",
+      detailUnavailable: "This conversation has no linked project",
+    },
+    detail: {
+      title: "Conversation detail",
+      model: "Model",
+      status: "Status",
+      owner: "Owner",
+      empty: "This conversation has no messages",
+      fetchFailed: "Failed to load conversation detail",
     },
     empty: {
       title: "No conversations",
@@ -3207,6 +3281,12 @@ const en = {
     },
     fallback: {
       unlinkedTask: "No linked task",
+      untitled: "Untitled conversation",
+    },
+    tabs: {
+      project: "Project",
+      agent: "Agent",
+      chat: "Chat",
     },
     toast: {
       fetchFailed: "Failed to load conversations",
@@ -3424,66 +3504,101 @@ const en = {
       removeFailed: "Failed to remove image",
     },
   },
-  managerLicense: {
-    description: "View the current private deployment license status, copy the machine code, and import license.lic.",
-    states: {
-      missing: "Not imported",
-      active: "Active",
-      expired: "Expired",
-      invalid: "Invalid",
-    },
-    actions: {
-      refresh: "Refresh",
-    },
-    fields: {
-      status: "License status",
-      subject: "Licensed subject",
-      memberSeats: "Member seats",
-      concurrentTasks: "Concurrent tasks",
-      expiresAt: "Expires at",
-    },
-    machineCode: {
-      title: "Machine code",
-      description: "Provide this machine code to the license issuer to generate license.lic bound to the current private deployment.",
-      copy: "Copy machine code",
-      emptyTitle: "No machine code",
-      emptyDescription: "Failed to get the machine code or the API did not return one. Refresh the page and try again.",
-    },
-    import: {
-      title: "Import License",
-      description: "Upload the issued license.lic. The license status refreshes automatically after a successful import.",
-      fileLabel: "License file",
-      action: "Import License",
-      noFile: "No file selected",
-    },
-    toast: {
-      fetchStatusFailed: "Failed to load License status",
-      fetchMachineCodeFailed: "Failed to load machine code",
-      noMachineCode: "No machine code",
-      machineCodeCopied: "Machine code copied",
-      copyFailed: "Copy failed",
-      selectFile: "Select a license.lic file",
-      imported: "License imported",
-      importFailed: "Failed to import License",
-    },
-  },
   managerLogs: {
     columns: {
       time: "Time",
-      user: "User",
-      operation: "Operation",
-      sourceIp: "Source IP",
-      actions: "Actions",
+      user: "Operator",
+      operation: "Action",
+      target: "Target",
+      actions: "Details",
     },
     actions: {
-      viewRequest: "View request",
-      viewResponse: "View response",
+      viewDetails: "View details",
     },
     dialog: {
-      requestTitle: "View request",
-      responseTitle: "View response",
-      noRequest: "No request content",
-      noResponse: "No response content",
+      detailsTitle: "Operation details",
+      before: "Before",
+      after: "After",
+    },
+    operations: {
+      // Team users / groups (mc_audits). NB: the dot in the action code is
+      // replaced with an underscore before lookup, so keys use underscores here
+      // (i18next treats a dot as a nested path, so a dotted key won't resolve).
+      user_create_with_password: "Bulk create users",
+      user_create: "Create user",
+      user_update: "Update user",
+      user_delete: "Delete user",
+      user_set_admin: "Set admin role",
+      user_change_password: "Change password",
+      user_reset_password: "Reset password",
+      group_delete: "Delete group",
+      model_create: "Create model",
+      model_update: "Update model",
+      model_delete: "Delete model",
+      oidc_update: "Update OIDC config",
+      mcp_delete: "Delete MCP upstream",
+      node_unbind: "Unbind node",
+      node_delete: "Delete execution node",
+      // Admin (operation_logs)
+      add_api_key: "Create API key",
+      update_api_key: "Update API key",
+      delete_api_key: "Delete API key",
+      disable_api_key: "Enable/disable API key",
+      toggle_api_keys: "Toggle API keys master switch",
+      create_provider: "Create channel",
+      update_custom_provider: "Update channel",
+      delete_provider: "Delete channel",
+      toggle_provider: "Enable/disable channel",
+      update_clear_conversation: "Update channel conversation cleanup",
+      update_limit_policy: "Update rate-limit policy",
+      replace_provider_models: "Replace channel models",
+      upsert_provider_model: "Upsert channel model",
+      delete_provider_model: "Delete channel model",
+      refresh_provider_models: "Refresh channel models",
+      health_check_provider: "Channel health check",
+      check_provider_accounts: "Check channel accounts",
+      add_account: "Add channel account",
+      update_account: "Update channel account",
+      delete_account: "Delete channel account",
+      toggle_account_switch: "Toggle channel account",
+      init_account: "Initialize channel account",
+      start_account_auth: "Start account auth",
+      cancel_account_auth: "Cancel account auth",
+      refresh_account_auth: "Refresh account auth",
+      account_auth_callback: "Account auth callback",
+      device_code_auth_complete: "Device-code auth complete",
+      clear_cooldown: "Clear account cooldown",
+      clear_all_cooldowns: "Clear all channel cooldowns",
+      batch_switch: "Batch switch accounts",
+      cleanup_account_routes: "Cleanup account model routes",
+      create_model_group: "Create model group",
+      update_model_group: "Update model group",
+      delete_model_group: "Delete model group",
+      update_model_routing: "Update model routing",
+      update_proxies: "Update proxy pool",
+      update_model_metadata: "Update model metadata",
+      update_model_metadata_default: "Update model metadata defaults",
+      delete_model_metadata: "Delete model metadata",
+      sync_model_metadata_openrouter: "Sync OpenRouter metadata",
+      sync_model_metadata_modelsdev: "Sync models.dev metadata",
+      update_header_templates: "Update header templates",
+      update_security_config: "Update security config",
+      update_security_rules: "Update masking rules",
+      update_main_config: "Update main config",
+      update_tokenizer_rules: "Update tokenizer rules",
+      update_thinking_global: "Update global thinking config",
+      update_server_config: "Update server config",
+      update_logging_config: "Update logging config",
+      update_model_refresh: "Update model refresh config",
+      update_message_delete: "Update message cleanup config",
+      update_log_retention: "Update log retention",
+      update_data_retention: "Update data retention",
+      update_retry_config: "Update retry config",
+      update_stream_config: "Update stream config",
+      update_rate_limit_config: "Update rate-limit config",
+      update_system_config: "Update system config",
+      change_admin_password: "Change admin password",
+      update_admin_session: "Update admin session duration",
     },
     loading: "Loading",
     empty: "No data",
@@ -3558,6 +3673,43 @@ const en = {
     createdAt: "Created at {{time}}",
     toast: {
       fetchFailed: "Failed to load projects",
+    },
+  },
+  managerProjectDetail: {
+    title: "Project detail",
+    back: "Back to projects",
+    loading: "Loading project",
+    info: {
+      repo: "Repository",
+      noRepo: "No repository URL",
+      fullName: "Repository full name",
+      createdAt: "Created at",
+    },
+    tabs: {
+      tasks: "Tasks",
+      editors: "Editors",
+    },
+    tasks: {
+      empty: "This project has no tasks",
+      columns: {
+        title: "Task",
+        status: "Status",
+        time: "Created",
+      },
+    },
+    editors: {
+      empty: "This project has no editors",
+      columns: {
+        name: "Editor",
+        provider: "Provider",
+        status: "Status",
+        time: "Updated",
+      },
+    },
+    toast: {
+      fetchProjectFailed: "Failed to load project detail",
+      fetchTasksFailed: "Failed to load tasks",
+      fetchEditorsFailed: "Failed to load editors",
     },
   },
   managerOidc: {
@@ -3758,7 +3910,7 @@ const en = {
     },
   },
   consoleTasks: {
-    title: "MonkeyCode AI Tasks",
+    title: "Ai Lubricant AI Tasks",
     hover: {
       taskName: "Task name",
       taskContent: "Task content",
@@ -3809,7 +3961,7 @@ const en = {
   },
   taskWorkflow: {
     input: {
-      placeholder: "What do you want MonkeyCode to do? For example: build a small game, implement a feature, analyze data, research a technical topic, write a thesis, and more...",
+      placeholder: "What do you want Ai Lubricant to do? For example: build a small game, implement a feature, analyze data, research a technical topic, write a thesis, and more...",
       code: "Code",
       clearSelection: "Clear selection",
       zipFile: "ZIP file",
@@ -4010,7 +4162,7 @@ const en = {
         publishWebsite: {
           button: "Publish",
           title: "Publish web app",
-          description: "This will package the web app from the current task and publish it to the MonkeyCode portfolio. It will be publicly accessible after publishing.",
+          description: "This will package the web app from the current task and publish it to the Ai Lubricant portfolio. It will be publicly accessible after publishing.",
           confirm: "Confirm publish",
         },
       },

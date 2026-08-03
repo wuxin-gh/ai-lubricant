@@ -99,6 +99,80 @@ def _metadata_by_id(raw_metadata: Any) -> dict[str, dict[str, Any]]:
     return by_id
 
 
+# 非激活方案在内存快照里派生的组条目名分隔符。DB 里的组名/别名经 normalize_model_group
+# 清洗不会含此串（admin 校验层再兜底拒绝），因此这些派生条目不会与任何真实组/别名撞名，
+# 也不会被客户端直接请求命中。
+SCHEME_GROUP_SEP = "#scheme:"
+
+
+def _expand_scheme_fallback_groups(
+    groups: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    """把每个组的非激活方案按数组顺序派生成额外的内存组条目，并串进 backup 链。
+
+    DB 里一个组永远只有一行（含 schemes 数组）；这里只在内存快照里展开——非激活方案各成
+    一个组条目，其 models/白名单/黑名单取该方案，其余字段（remark/response_model/
+    metadata_model）继承主组以保证降级后对外身份不变。主组的 backup_group 改写为指向第一个
+    派生条目，派生条目依次相连，链尾接回主组原本的 backup_group（用户配的备用自定义模型）。
+
+    引擎 _run_group_fallback_pipeline 沿 backup_group 链降级即得到「方案降级」，这些派生条目
+    对它就是普通组，无需任何引擎改动。单方案（或只有激活方案）的组零副作用。
+    """
+    result: dict[str, Mapping[str, Any]] = {}
+    derived: dict[str, Mapping[str, Any]] = {}
+    for key, group in groups.items():
+        result[key] = group
+        if not isinstance(group, Mapping):
+            continue
+        if not group.get("enabled", True):
+            continue
+        schemes = group.get("schemes")
+        if not isinstance(schemes, (list, tuple)) or len(schemes) <= 1:
+            continue
+        group_name = str(group.get("name") or key or "").strip()
+        if not group_name:
+            continue
+        active_id = str(group.get("active_scheme") or "").strip()
+        # 方案身份是 id（不是 name）。只有**显式标记 is_backup** 的非激活方案才进降级链，
+        # 按数组顺序降级；激活方案不派生（它就是主组的顶层投影）。未标记 is_backup 的方案
+        # 只是可切换的备选配置，不参与自动降级。
+        fallback_schemes = [
+            s for s in schemes
+            if isinstance(s, Mapping) and str(s.get("id") or "").strip()
+            and str(s.get("id") or "").strip() != active_id
+            and s.get("is_backup")
+            and [m for m in (s.get("models") or []) if isinstance(m, str) and m]
+        ]
+        if not fallback_schemes:
+            continue
+        original_backup = str(group.get("backup_group") or "").strip()
+        derived_names = [
+            f"{group_name}{SCHEME_GROUP_SEP}{i + 1}" for i in range(len(fallback_schemes))
+        ]
+        # 主组 backup 改写为第一个派生条目（原 backup 顺延到链尾）。
+        result[key] = {**group, "backup_group": derived_names[0]}
+        for i, scheme in enumerate(fallback_schemes):
+            next_backup = derived_names[i + 1] if i + 1 < len(derived_names) else original_backup
+            derived[derived_names[i]] = {
+                "name": derived_names[i],
+                "enabled": True,
+                "remark": group.get("remark", ""),
+                "models": list(scheme.get("models") or []),
+                "aliases": [],
+                "provider_whitelist": list(scheme.get("provider_whitelist") or []),
+                "provider_blacklist": list(scheme.get("provider_blacklist") or []),
+                "selection_strategy": group.get("selection_strategy", "intelligent"),
+                "backup_group": next_backup,
+                "response_model": group.get("response_model", ""),
+                "metadata_model": group.get("metadata_model", ""),
+                "schemes": [],
+                "active_scheme": "",
+                "created_at": group.get("created_at", 0),
+            }
+    result.update(derived)
+    return result
+
+
 def _group_index(groups: Mapping[str, Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
     index: dict[str, Mapping[str, Any]] = {}
     for key, group in groups.items():
@@ -163,6 +237,9 @@ def _build_snapshot(source: Mapping[str, Any], generation: int) -> ModelCatalogS
     )
     metadata = _metadata_by_id(source.get("metadata"))
     default = dict(source.get("default") or {}) if isinstance(source.get("default") or {}, Mapping) else {}
+    # 把每个组的非激活方案按数组顺序派生为额外的内存组条目，串进 backup_group 链。
+    # 纯内存派生（不落 DB）；下游 index/metadata/freeze/fingerprint 都看这份完整集合。
+    groups = _expand_scheme_fallback_groups(groups)
     group_index = _group_index(groups)
     group_metadata = _group_metadata(group_index, metadata, default)
     content = {

@@ -94,4 +94,85 @@ async def restore_active_plugins() -> None:
         except Exception as e:
             await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
             logger.error(f"[mcp-runtime] restore plugin unexpected error service={name}: {e}")
-    logger.info(f"[mcp-runtime] restored: builtins={len(registered)} custom={restored}")
+
+    # ── 3) stdio 插件：不在本进程拉起，转发给独立执行器 ──
+    # stdio MCP 是下载到本地跑的第三方进程，污染面（读写文件系统/越权）必须隔离在
+    # 执行器边界内。本进程只做转发点：向执行器发现工具、调用时转发（见
+    # registry.activate_stdio + stdio_executor）。执行器未部署时干净跳过并标错，
+    # 绝不退化为本进程内 create_subprocess_exec。
+    from .stdio_executor import StdioSpec, is_configured as _executor_configured
+    stdio_restored = 0
+    for service in await mcp_plugin_store.list_services():
+        if not service.get("enabled"):
+            continue
+        if (service.get("kind") or "stdio") != "stdio":
+            continue
+        name = service["name"]
+        if not _executor_configured():
+            await mcp_plugin_store.mark_runtime_error(
+                service["id"], "stdio 执行器未部署（MCP_STDIO_EXECUTOR_URL/TOKEN 未配置），已跳过"
+            )
+            logger.warning(f"[mcp-runtime] skip stdio service={name}: executor not configured")
+            continue
+        env = await mcp_plugin_store.get_service_env(service["id"])
+        if not env:
+            env = dict(service.get("env_template") or {})
+        auth = await mcp_plugin_store.get_service_auth(service["id"])
+        spec = StdioSpec.from_service(service, env=env)
+        try:
+            plugin = await registry.activate_stdio(
+                name, spec,
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
+            tools_cache = [
+                {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
+                for t in plugin.tools
+            ]
+            await mcp_plugin_store.mark_runtime_status(service["id"], "loaded", tools_cache=tools_cache)
+            stdio_restored += 1
+        except PluginLoadError as e:
+            await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
+            logger.error(f"[mcp-runtime] restore stdio failed service={name}: {e}")
+        except Exception as e:
+            await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
+            logger.error(f"[mcp-runtime] restore stdio unexpected error service={name}: {e}")
+
+    # ── 4) sse 插件：外部 SSE 服务，注册到本地注册表，调用直连远端 ──
+    sse_restored = 0
+    for service in await mcp_plugin_store.list_services():
+        if not service.get("enabled"):
+            continue
+        if (service.get("kind") or "stdio") != "sse":
+            continue
+        name = service["name"]
+        url = service.get("url")
+        if not url:
+            await mcp_plugin_store.mark_runtime_error(service["id"], "sse 服务缺少 url，已跳过")
+            logger.warning(f"[mcp-runtime] skip sse service={name}: missing url")
+            continue
+        auth = await mcp_plugin_store.get_service_auth(service["id"])
+        try:
+            plugin = await registry.activate_sse(
+                name,
+                url,
+                headers=service.get("headers") or {},
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
+            tools_cache = [
+                {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
+                for t in plugin.tools
+            ]
+            await mcp_plugin_store.mark_runtime_status(service["id"], "loaded", tools_cache=tools_cache)
+            sse_restored += 1
+        except PluginLoadError as e:
+            await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
+            logger.error(f"[mcp-runtime] restore sse failed service={name}: {e}")
+        except Exception as e:
+            await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
+            logger.error(f"[mcp-runtime] restore sse unexpected error service={name}: {e}")
+
+    logger.info(
+        f"[mcp-runtime] restored: builtins={len(registered)} custom={restored} stdio={stdio_restored} sse={sse_restored}"
+    )

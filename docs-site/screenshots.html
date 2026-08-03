@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Ai Lubricant 当前产品实机界面画廊：模型网关、Agent、工作区、节点、工具、治理与移动端。">
+  <title>实机界面 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>实机界面</h1><p class="desc">所有截图预留为当前运行版本的实机界面。图片补入 <code>assets/screenshots/</code> 后自动替换占位、支持点击放大，无需修改页面代码。</p></header>
+<div class="info"><strong>截图状态</strong>当前先预留截图位，不使用旧版 Ant Design QA 截图冒充现状。后续通过已绑定具体 CDP client 的 MCP token 采集当前 shadcn/Tailwind UI，逐张脱敏后补入。</div>
+
+<h2 id="gateway">模型网关与治理</h2>
+<div class="shot-grid">
+<figure class="shot" data-shot="manager-dashboard.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/data-dashboard</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-dashboard.png" alt="Ai Lubricant 数据仪表盘" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求量、成功率、Token 与趋势<br><code>manager-dashboard.png</code></div></div><figcaption><b>数据仪表盘：</b>展示平台模型调用规模、Token 消耗、成功率与趋势，证明整体可观测性。</figcaption></figure>
+<figure class="shot" data-shot="manager-channels.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/channels</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-channels.png" alt="Ai Lubricant 渠道列表" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>多 Provider、多渠道与运行状态<br><code>manager-channels.png</code></div></div><figcaption><b>渠道中心：</b>多 Provider 与自定义兼容渠道在一个页面管理，不再分散维护供应商配置。</figcaption></figure>
+<figure class="shot" data-shot="manager-channel-accounts.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">渠道账号池</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-channel-accounts.png" alt="渠道账号池与能力配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>账号池、健康、模型白名单与能力配置<br><code>manager-channel-accounts.png</code></div></div><figcaption><b>账号池：</b>同一渠道维护多个账号、优先级、权重与模型范围，为路由和故障切换提供候选。</figcaption></figure>
+<figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/model-routing</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>模型组、渠道与账号路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>模型路由：</b>一个外部模型名可关联多个 Provider 与实际模型，由平台统一选择。</figcaption></figure>
+<figure class="shot" data-shot="manager-api-keys.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/api-keys</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-api-keys.png" alt="API Key 管理页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Key、模型/渠道权限、额度与状态<br><code>manager-api-keys.png</code></div></div><figcaption><b>API Key 治理：</b>为应用或团队分配最小权限，限制模型、渠道、速率与累计用量。</figcaption></figure>
+<figure class="shot" data-shot="manager-request-logs.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/request-logs</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-logs.png" alt="模型请求日志列表" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、模型、渠道、状态、耗时与 Token<br><code>manager-request-logs.png</code></div></div><figcaption><b>请求日志：</b>每次请求都记录模型、渠道账号、状态、首 Token、耗时与用量。</figcaption></figure>
+<figure class="shot" data-shot="manager-request-log-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-log-detail.png" alt="模型请求路由与渠道尝试详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>路由尝试、请求路径、错误与用量证据<br><code>manager-request-log-detail.png</code></div></div><figcaption><b>请求级追踪：</b>通过请求 ID 关联渠道尝试，定位一次调用在哪个账号失败、在哪里成功。</figcaption></figure>
+</div>
+
+<h2 id="work">项目、任务与 Agent</h2>
+<div class="shot-grid">
+<figure class="shot" data-shot="console-project.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-project.png" alt="Ai Lubricant 项目详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>项目、任务、编辑器与资源<br><code>console-project.png</code></div></div><figcaption><b>项目容器：</b>把任务、编辑器、提示词和成员协作组织到同一个项目上下文。</figcaption></figure>
+<figure class="shot" data-shot="console-tasks.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/tasks</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-tasks.png" alt="Ai Lubricant 任务列表" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>开发任务、状态与执行入口<br><code>console-tasks.png</code></div></div><figcaption><b>任务中心：</b>用状态化任务承载 AI 开发目标，不让执行过程淹没在零散聊天记录中。</figcaption></figure>
+<figure class="shot" data-shot="console-task-agent-trace.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">任务执行轨迹</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-task-agent-trace.png" alt="任务中的 Agent 执行轨迹" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>计划、消息、工具调用、终端与产物<br><code>console-task-agent-trace.png</code></div></div><figcaption><b>真实执行：</b>展示 Agent 如何推进任务、调用工具、执行命令并返回结果。</figcaption></figure>
+<figure class="shot" data-shot="console-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/chat</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-chat.png" alt="Ai Lubricant 模型聊天" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>授权模型选择与统一聊天<br><code>console-chat.png</code></div></div><figcaption><b>统一模型体验：</b>用户选择被授权的 API Key 和模型，调用走平台统一网关。</figcaption></figure>
+<figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/agent-chat</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-chat.png" alt="Ai Lubricant Agent 对话" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent 选择、对话与持续会话<br><code>console-agent-chat.png</code></div></div><figcaption><b>Agent 对话：</b>围绕 Agent 配置和项目目标持续工作，而不是一次性模型问答。</figcaption></figure>
+<figure class="shot" data-shot="console-agent-config.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 配置</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-config.png" alt="Agent 模型、技能与 MCP 配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>模型、提示词、技能、插件与 MCP<br><code>console-agent-config.png</code></div></div><figcaption><b>能力组合：</b>将模型 Token、技能、插件和 MCP 组合为可复用的 Agent。</figcaption></figure>
+</div>
+
+<h2 id="workspace">编辑器、文件与节点</h2>
+<div class="shot-grid">
+<figure class="shot" data-shot="console-editor.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目编辑器</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-editor.png" alt="Ai Lubricant 项目编辑器" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>代码、文件、会话与终端协同<br><code>console-editor.png</code></div></div><figcaption><b>统一工作区：</b>编辑器归属项目，文件与执行会话围绕同一个工作上下文。</figcaption></figure>
+<figure class="shot" data-shot="console-files.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/files</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-files.png" alt="Ai Lubricant 文件管理" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点/工作区文件浏览与编辑<br><code>console-files.png</code></div></div><figcaption><b>无需 SFTP：</b>通过平台浏览和编辑工作区文件，权限跟随节点/会话。</figcaption></figure>
+<figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/nodes</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-nodes.png" alt="节点列表、拓扑与状态" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点角色、分组、在线与审批状态<br><code>manager-nodes.png</code></div></div><figcaption><b>节点拓扑：</b>execution、management、passive_management 三种角色与状态一目了然。</figcaption></figure>
+<figure class="shot" data-shot="manager-node-status.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-status.png" alt="节点详情、容量与会话状态" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>审批、角色、容量、版本与会话<br><code>manager-node-status.png</code></div></div><figcaption><b>节点治理：</b>管理员掌握节点角色、审批、容量、客户端版本和当前会话。</figcaption></figure>
+<figure class="shot" data-shot="manager-node-terminal.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点终端</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-terminal.png" alt="浏览器节点 PTY 终端" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>浏览器直接使用节点 PTY<br><code>manager-node-terminal.png</code></div></div><figcaption><b>无需 SSH：</b>节点主动连接控制面，浏览器终端通过既有连接操作本机 PTY。</figcaption></figure>
+</div>
+
+<h2 id="tools">工具与扩展</h2>
+<div class="shot-grid">
+<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置工具资源" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP、Mail 与实例作用域<br><code>console-resources.png</code></div></div><figcaption><b>内置工具实例：</b>浏览器与邮箱能力按用户和具体实例隔离。</figcaption></figure>
+<figure class="shot" data-shot="console-mcp.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/mcp</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-mcp.png" alt="用户外部 MCP 服务配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>用户外部 SSE MCP 服务<br><code>console-mcp.png</code></div></div><figcaption><b>用户 MCP：</b>个人可配置获授权的外部工具服务，工具按 scope 和用户隔离。</figcaption></figure>
+<figure class="shot" data-shot="manager-mcp-market.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/mcp-market</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-mcp-market.png" alt="管理员 MCP 市场" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>平台内置与远程 MCP 服务<br><code>manager-mcp-market.png</code></div></div><figcaption><b>平台工具供给：</b>管理员统一管理内置插件和远程 MCP，用户按授权消费。</figcaption></figure>
+</div>
+
+<h2 id="mobile">移动端</h2>
+<div class="shot-grid">
+<figure class="shot device" data-shot="mobile-tasks.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-tasks.png" alt="Ai Lubricant 移动端任务列表" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>任务列表与状态<br><code>mobile-tasks.png</code></div></div><figcaption><b>任务随时可见：</b>移动端查看任务状态、进度与结果。</figcaption></figure>
+<figure class="shot device" data-shot="mobile-new-task.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-new-task.png" alt="Ai Lubricant 移动端新建任务" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>选择项目、模型与节点创建任务<br><code>mobile-new-task.png</code></div></div><figcaption><b>移动发起：</b>选择模型和节点，在手机上创建新的开发任务。</figcaption></figure>
+<figure class="shot device" data-shot="mobile-task-detail.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-task-detail.png" alt="Ai Lubricant 移动端任务详情" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>执行结果、事件与 Token 统计<br><code>mobile-task-detail.png</code></div></div><figcaption><b>移动跟踪：</b>不在电脑前也能查看 Agent 执行和 Token 用量。</figcaption></figure>
+</div>
+
+<h2 id="capture">截图采集与发布规则</h2>
+<ul>
+<li>截图必须来自当前 <code>/manager</code> 与 <code>/console</code> UI；不使用旧版 Ant Design QA 截图。</li>
+<li>桌面统一浅色主题、1440×900 或 1536×960、浏览器缩放 100%。</li>
+<li>必须完全隐藏 API Key、Token、Cookie、TOTP secret、节点安装命令、真实邮箱、IP、仓库地址和客户内容。</li>
+<li>每张截图证明一个具体能力；不允许修改业务状态或伪造数据，仅允许裁切与必要遮挡。</li>
+<li>图片文件名与本页占位一致，直接复制到 <code>assets/screenshots/</code> 即自动生效。</li>
+</ul>
+
+<footer class="footer"><span><a href="solutions.html">← 场景方案</a></span><span><a href="guide-developer.html">下一篇：开发者手册 →</a></span></footer>
+</article></main></div>
+</body></html>

@@ -1,12 +1,13 @@
-import { ConstsProjectIssuePriority, ConstsProjectIssueStatus, type DomainProjectIssue, type DomainProject } from "@/api/Api"
+import { ConstsProjectIssuePriority, type DomainProjectIssue, type DomainProject } from "@/api/Api"
 import { Separator } from "@/components/ui/separator"
 import { cn } from "@/lib/utils"
 import dayjs from "dayjs"
 import IssueMenu from "./issue-menu"
-import { IconChevronDown, IconCircleDot, IconCancel, IconCircleCheck, IconChevronUp, IconChevronsUp, IconAlertTriangle } from "@tabler/icons-react"
+import { IconChevronDown, IconCircleDot, IconCancel, IconCircleCheck, IconChevronUp, IconChevronsUp, IconAlertTriangle, IconBug, IconClockPause, IconSparkles } from "@tabler/icons-react"
 import { useMemo } from "react"
 import { Badge } from "@/components/ui/badge"
 import { useTranslation } from "react-i18next"
+import { issueStatusMeta, issueTypeLabel, isTerminalStatus } from "./issue-meta"
 
 interface IssueCardProps {
   issue: DomainProjectIssue
@@ -20,18 +21,22 @@ interface IssueCardProps {
 export default function IssueCard({ issue, projectId, project, onViewIssue, onTaskCreated, onIssueDeleted }: IssueCardProps) {
   const { t } = useTranslation()
 
-  const statusLabel = useMemo(() => {
-    switch (issue.status) {
-      case ConstsProjectIssueStatus.ProjectIssueStatusOpen:
-        return t("consoleProject.issue.status.open")
-      case ConstsProjectIssueStatus.ProjectIssueStatusCompleted:
-        return t("consoleProject.issue.status.completed")
-      case ConstsProjectIssueStatus.ProjectIssueStatusClosed:
-        return t("consoleProject.issue.status.closed")
+  const meta = useMemo(() => issueStatusMeta(issue.status), [issue.status])
+  const terminal = isTerminalStatus(issue.status)
+  const isBug = issue.type === "bug"
+
+  const statusIcon = useMemo(() => {
+    switch (meta.tone) {
+      case "closed":
+        return <IconCancel />
+      case "done":
+        return <IconCircleCheck />
+      case "pending":
+        return <IconClockPause />
       default:
-        return issue.status || "-"
+        return <IconCircleDot />
     }
-  }, [issue.status, t])
+  }, [meta.tone])
 
   const priority = useMemo(() => {
     switch (issue.priority) {
@@ -56,22 +61,27 @@ export default function IssueCard({ issue, projectId, project, onViewIssue, onTa
   }, [issue.priority, t])
 
   return (
-    <div className={cn("border rounded-md flex flex-col group hover:border-primary/50 p-2 gap-1 cursor-default", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed ? "bg-muted/30" : "", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted ? "bg-muted/30" : "")}>
+    <div className={cn("border rounded-md flex flex-col group hover:border-primary/50 p-2 gap-1 cursor-default", terminal && "bg-muted/30")}>
       <div className="flex flex-row items-center gap-2">
+        <Badge variant={isBug ? "destructive" : "outline"} className="shrink-0">
+          {isBug ? <IconBug /> : <IconSparkles />}
+          {issueTypeLabel(issue.type)}
+        </Badge>
         <Badge
           variant="secondary"
           className={cn(
-            issue.status === ConstsProjectIssueStatus.ProjectIssueStatusOpen ? 'text-primary bg-primary/20' : '',
-            issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed ? 'text-muted-foreground' : '',
-            issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted ? 'text-primary' : '',
+            "shrink-0",
+            meta.tone === "active" && "text-primary bg-primary/15",
+            meta.tone === "pending" && "text-amber-700 bg-amber-500/15 dark:text-amber-300",
+            meta.tone === "confirmed" && "text-emerald-700 bg-emerald-500/15 dark:text-emerald-300",
+            meta.tone === "done" && "text-primary",
+            meta.tone === "closed" && "text-muted-foreground",
           )}>
-          {issue.status === ConstsProjectIssueStatus.ProjectIssueStatusOpen ? <IconCircleDot /> : null}
-          {issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed ? <IconCancel /> : null}
-          {issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted ? <IconCircleCheck /> : null}
-          {statusLabel}
+          {statusIcon}
+          {meta.label}
         </Badge>
-        <div 
-          className={cn("flex-1 text-sm group-hover:text-primary cursor-pointer hover:underline line-clamp-1 break-all", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed && "line-through text-muted-foreground hover:line-through", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted && "text-muted-foreground")}
+        <div
+          className={cn("flex-1 text-sm group-hover:text-primary cursor-pointer hover:underline line-clamp-1 break-all", issue.status === "closed" && "line-through text-muted-foreground hover:line-through", terminal && issue.status !== "closed" && "text-muted-foreground")}
           onClick={() => onViewIssue(issue)}
         >
           {issue.title}
@@ -81,10 +91,10 @@ export default function IssueCard({ issue, projectId, project, onViewIssue, onTa
       <div className="text-xs text-muted-foreground line-clamp-2 break-all">{issue.summary}</div>
       <Separator className="my-2" />
       <div className="flex flex-row gap-2 items-center text-xs text-muted-foreground">
-        <Badge variant="outline" className={cn("flex flex-row gap-1 items-center", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted ? "text-muted-foreground" : "", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed ? "text-muted-foreground" : "")}>
+        <Badge variant="outline" className={cn("flex flex-row gap-1 items-center", terminal && "text-muted-foreground")}>
           {priority}
         </Badge>
-        {!issue.design_document && <Badge variant="outline" className={cn(issue.status === ConstsProjectIssueStatus.ProjectIssueStatusCompleted ? "text-muted-foreground" : "", issue.status === ConstsProjectIssueStatus.ProjectIssueStatusClosed ? "text-muted-foreground" : "")}>
+        {!issue.design_document && !isBug && <Badge variant="outline" className={cn(terminal && "text-muted-foreground")}>
           <IconAlertTriangle />
           {t("consoleProject.issue.missingDesign")}
         </Badge>}

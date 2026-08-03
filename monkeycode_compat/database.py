@@ -17,11 +17,13 @@ MODEL_MODULES = [
     "monkeycode_compat.models_task",
     "monkeycode_compat.models_project",
     "monkeycode_compat.models_git",
-    "monkeycode_compat.models_host",
     "monkeycode_compat.models_mcp",
     "monkeycode_compat.models_skill",
     "monkeycode_compat.models_notify",
     "monkeycode_compat.models_team_admin",
+    # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
+    # separate node control service (``node_server.store``) and is deliberately
+    # NOT registered here: the data process must not create or migrate it.
 ]
 APP_LABEL = "monkeycode_compat"
 
@@ -42,10 +44,124 @@ async def init_database() -> None:
 
     config = dict(_TORTOISE_CONFIG)
     config["connections"] = {"monkeycode_compat": settings.database_url}
-    await Tortoise.init(config=config)
+    # _enable_global_fallback: FastAPI runs lifespan (where init() runs) in a
+    # background task, but request handlers run in a different task with no
+    # ContextVar link. The global fallback lets the compat layers' Tortoise
+    # queries find the connection across that task boundary.
+    # use_tz=False：历史上 mc_* 表的 datetime 列建为朴素 TIMESTAMP（当年 Tortoise
+    # use_tz 默认 False）。新版 Tortoise use_tz 默认 True 会生成带时区 datetime，写进
+    # 朴素列时 asyncpg 报 "can't subtract offset-naive and offset-aware"。显式关掉，
+    # 让 ORM 生成朴素 UTC datetime 与既有列匹配；读出的朴素值各 service 的 _unix()
+    # 已按 UTC 兜底，语义一致。
+    await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
     # Only creates tables that do not yet exist; safe to call repeatedly.
     await Tortoise.generate_schemas(safe=True)
+    # Tortoise's generate_schemas never ALTERs existing tables, so columns added
+    # to a model after the table was first created are missing and 500 at query
+    # time. Patch any such additive columns idempotently.
+    await _ensure_additive_columns()
+    await _migrate_project_issue_workflow()
     logger.debug("[monkeycode-compat] tortoise schemas ready")
+
+
+async def _ensure_additive_columns() -> None:
+    """Reconcile every compat table with its model, adding any missing column.
+
+    Tortoise ``generate_schemas(safe=True)`` only creates missing *tables*; it
+    never ALTERs an existing table to append columns added to the model after
+    the table was first created. That mismatch surfaces as ``OperationalError:
+    column "..." does not exist`` the first time we query the new field
+    (``last_active_at``, ``updated_at`` etc.).
+
+    This walks every model registered in the compat app, compares its declared
+    DB columns against ``information_schema.columns`` for that table, and runs a
+    plain ``ALTER TABLE ... ADD COLUMN`` for each absent column. It is:
+
+    * Generic — no hardcoded column list, so newly added model fields are
+      picked up automatically on the next startup.
+    * Additive only — never drops, renames, or retypes an existing column.
+    * Safe on populated tables — every added column is made NULLable regardless
+      of the model's ``null`` flag, because ``ADD COLUMN ... NOT NULL`` without a
+      default fails when rows already exist. Tortoise still supplies values on
+      insert; reads simply stop 500-ing. Idempotent across restarts.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    # Tortoise.apps is an ``Apps`` object (not a plain dict); iterate via
+    # ``.items()`` and pick our compat app's model map.
+    app_models: dict = {}
+    for label, model_map in Tortoise.apps.items():
+        if label == APP_LABEL:
+            app_models = model_map
+            break
+    for model in app_models.values():
+        meta = model._meta
+        table = meta.db_table
+        # Skip if the table itself does not exist yet (generate_schemas will
+        # have created it; a missing table here means a transient race — leave
+        # it to the next startup rather than ALTERing a non-existent table).
+        table_rows = await conn.execute_query_dict(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = $1",
+            [table],
+        )
+        if not table_rows:
+            continue
+        existing = {row["column_name"] for row in table_rows}
+        # fields_db_projection maps model field name -> actual DB column name;
+        # this excludes reverse relations and other non-column pseudo-fields.
+        for field_name, column in meta.fields_db_projection.items():
+            if column in existing:
+                continue
+            field = meta.fields_map[field_name]
+            sql_type = getattr(field, "SQL_TYPE", None)
+            if not sql_type:
+                # Unknown/relational field with no direct column type — skip.
+                continue
+            await conn.execute_script(
+                f'ALTER TABLE "{table}" ADD COLUMN "{column}" {sql_type} NULL;'
+            )
+            logger.info(
+                "[monkeycode-compat] added missing column {}.{} ({})",
+                table,
+                column,
+                sql_type,
+            )
+
+
+async def _migrate_project_issue_workflow() -> None:
+    """Migrate legacy issue rows to the requirement/bug state machine.
+
+    The table used to store ``open | completed | closed`` and had no type. New
+    rows always start ``unassigned``; existing rows are requirements because no
+    discriminator existed when they were created. The statements are idempotent
+    and run after additive columns are present.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'mc_project_issues'"
+    )
+    columns = {row["column_name"] for row in rows}
+    required = {"type", "status", "pending_items"}
+    if not required.issubset(columns):
+        return
+    # Additive reconciliation creates missing columns nullable, regardless of
+    # model defaults, so materialize defaults for existing rows explicitly.
+    await conn.execute_script(
+        """
+        UPDATE mc_project_issues
+           SET type = 'requirement'
+         WHERE type IS NULL OR BTRIM(type) = '';
+        UPDATE mc_project_issues
+           SET pending_items = '[]'::jsonb
+         WHERE pending_items IS NULL;
+        UPDATE mc_project_issues SET status = 'unassigned' WHERE status = 'open';
+        """
+    )
+    logger.debug("[monkeycode-compat] project issue workflow migration ready")
 
 
 async def close_database() -> None:

@@ -1,10 +1,7 @@
-"""共享服务初始化（主系统与 agent 服务进程都调用）。
+"""共享服务初始化（主服务与可选独立 MCP Runtime 进程调用）。
 
 把 main.py lifespan 里的 DB / redis / config_store 初始化提取为可复用函数，
-避免 agent 服务进程重复实现导致漂移。
-
-注意：agent 服务进程**不**注册 providers、不初始化 model_metadata——
-它通过 agent_llm_configs 配置直连上游，不依赖主系统渠道体系。
+避免各入口重复实现导致漂移。
 """
 from __future__ import annotations
 
@@ -14,11 +11,11 @@ from loguru import logger
 async def init_shared_services(lightweight: bool = False) -> None:
     """初始化 Postgres 连接池 + redis + config_store。
 
-    供主系统 lifespan 与 agent_server lifespan 共用。
+    供主服务 lifespan 与可选独立 MCP Runtime 进程共用。
 
     lightweight=True（MCP Runtime）：DB 只建表、跳过回填/规范化/主服务迁移
     （见 PostgresClient.init）。连接池、config_store、redis 仍照常初始化，因为
-    MCP Runtime 需要插件存储、配置与鉴权依赖。主系统与 agent_server 用默认完整模式。
+    MCP Runtime 需要插件存储、配置与鉴权依赖。主服务用默认完整模式。
     """
     from db import PostgresClient
     import config
@@ -38,9 +35,9 @@ async def init_shared_services(lightweight: bool = False) -> None:
             await PostgresClient.close()
         raise
 
-    # 内部服务密钥：mcp_runtime 代理网页对话面板调 agent_server 的 /agent/client/* 时用。
-    # 三个进程（主服务 / agent_server / mcp_runtime）共享同一 DB config store，
-    # 这里统一自动置备，避免要求手动设置环境变量导致 token 未配置而对话报错。
+    # 内部服务密钥：sse_gateway 代理网页对话面板回环调 /agent/client/* 时用。
+    # 主服务与可选独立 MCP Runtime 共享同一 DB config store，这里统一自动置备，
+    # 避免要求手动设置环境变量导致 token 未配置而对话报错。
     try:
         await _ensure_agent_internal_token(config)
     except Exception:
@@ -60,7 +57,7 @@ async def _ensure_agent_internal_token(config) -> None:
     """确保 AGENT_INTERNAL_TOKEN 在本进程 env 中就绪，并与共享配置一致。
 
     优先级：已有环境变量 > 共享配置已存值 > 新生成。生成/采用后写回共享配置，
-    使主服务、agent_server、mcp_runtime 三个进程收敛到同一个 token。
+    使主服务与可选独立 MCP Runtime 进程收敛到同一个 token。
     """
     import os
     import secrets

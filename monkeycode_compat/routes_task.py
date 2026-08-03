@@ -12,10 +12,12 @@ are layered on later without blocking this core.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .deps import get_current_user
+from .deps import audit_user_action, get_current_user
 from .models import User
 from .task_service import task_service
 
@@ -32,6 +34,7 @@ class TaskExtraConfig(BaseModel):
     issue_id: str | None = None
     skill_ids: list[str] | None = None
     plugin_ids: list[str] | None = None
+    editor_id: str | None = None
 
 
 class VMResource(BaseModel):
@@ -42,8 +45,10 @@ class VMResource(BaseModel):
 
 class CreateTaskReq(BaseModel):
     content: str
-    host_id: str | None = None
-    image_id: str | None = None
+    # The runtime is now a chosen agent-compose node (not a server-defined
+    # image/host). ``node_id`` must be one the user's groups were granted; it is
+    # occupied exclusively for the task's lifetime.
+    node_id: str | None = None
     model_id: str | None = None
     git_identity_id: str | None = None
     repo: TaskRepoReq | None = None
@@ -53,6 +58,11 @@ class CreateTaskReq(BaseModel):
     system_prompt: str | None = None
     task_type: str | None = None
     sub_type: str | None = None
+    # Provider/editor-defined mode id; empty means the editor's default.
+    mode: str | None = None
+    mode_label: str | None = None
+    mode_capability_snapshot: dict | None = None
+    task_role: str | None = None
 
 
 class UpdateTaskReq(BaseModel):
@@ -65,9 +75,26 @@ async def list_tasks(
     user: User = Depends(get_current_user),
     page: int = Query(1, ge=1),
     page_size: int = Query(24, ge=1, le=200),
+    # The frontend project tab sends ``size``; keep it as an alias for
+    # ``page_size`` so both spellings work (``size`` wins when provided).
+    size: int | None = Query(None, ge=1, le=200),
+    project_id: str | None = Query(None),
 ) -> dict:
+    if project_id is not None:
+        project_id = project_id.strip()
+        if not project_id:
+            project_id = None
+        else:
+            try:
+                uuid.UUID(project_id)
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=400, detail="project_id 格式不正确")
     result = await task_service.list_tasks(
-        str(user.id), role=user.role, page=page, page_size=page_size
+        str(user.id),
+        role=user.role,
+        page=page,
+        page_size=size or page_size,
+        project_id=project_id,
     )
     return {
         "total": result.total,
@@ -86,42 +113,70 @@ async def get_task(task_id: str, user: User = Depends(get_current_user)) -> dict
 
 
 @router.post("")
-async def create_task(body: CreateTaskReq, user: User = Depends(get_current_user)) -> dict:
+async def create_task(
+    body: CreateTaskReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
     try:
-        return await task_service.create_task(str(user.id), body.model_dump(exclude_none=True))
+        result = await task_service.create_task(str(user.id), body.model_dump(exclude_none=True))
     except ValueError as exc:
-        if str(exc) == "content_required":
-            raise HTTPException(status_code=400, detail="缺少任务内容") from exc
-        raise HTTPException(status_code=400, detail="创建任务失败") from exc
+        reason = str(exc)
+        detail = {
+            "content_required": "缺少任务内容",
+            "node_required": "请选择一个执行节点",
+            "node_forbidden": "无权使用该节点（不在你所属分组的授权范围内）",
+            "node_occupied": "该节点已被占用，请选择其它空闲节点",
+        }.get(reason, "创建任务失败")
+        status_code = 409 if reason == "node_occupied" else 403 if reason == "node_forbidden" else 400
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    await audit_user_action(
+        request, user, "task.create",
+        request_body=body.model_dump(exclude_none=True), response=result,
+    )
+    return result
 
 
 # NOTE: ``PUT /stop`` MUST be declared before ``PUT /{task_id}``; otherwise the
 # path param route captures "stop" as a task id.
 @router.put("/stop")
-async def stop_task(task_id: str = Query(...), user: User = Depends(get_current_user)) -> dict:
+async def stop_task(
+    request: Request, task_id: str = Query(...), user: User = Depends(get_current_user)
+) -> dict:
     ok = await task_service.stop_task(str(user.id), task_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await audit_user_action(
+        request, user, "task.stop", request_body={"task_id": task_id}, response={"ok": True},
+    )
     return {"ok": True}
 
 
 @router.put("/{task_id}")
 async def update_task(
-    task_id: str, body: UpdateTaskReq, user: User = Depends(get_current_user)
+    task_id: str, body: UpdateTaskReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     ok = await task_service.update_task(
         str(user.id), task_id, body.model_dump(exclude_none=True), role=user.role
     )
     if not ok:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await audit_user_action(
+        request, user, "task.update",
+        request_body={"task_id": task_id, **body.model_dump(exclude_none=True)},
+        response={"ok": True},
+    )
     return {"ok": True}
 
 
 @router.delete("/{task_id}")
-async def delete_task(task_id: str, user: User = Depends(get_current_user)) -> dict:
+async def delete_task(
+    task_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
     ok = await task_service.delete_task(str(user.id), task_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await audit_user_action(
+        request, user, "task.delete", request_body={"task_id": task_id}, response={"deleted": True},
+    )
     return {"deleted": True}
 
 

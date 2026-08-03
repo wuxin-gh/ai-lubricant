@@ -86,28 +86,30 @@ class Audit(Model):
 
 
 # ── Resource ↔ group link tables ────────────────────────────────────────────
-# Hosts / images / models are scoped to team groups via these additive link
-# tables (the MonkeyCode ent schema uses M2M edges; we model them explicitly).
+# Models are scoped to team groups via this additive link table (the MonkeyCode
+# ent schema uses M2M edges; we model them explicitly). Host/image link tables
+# were removed — the task runtime is now a chosen agent-compose node (GroupNode).
 
 
-class HostGroup(Model):
-    host_id = fields.CharField(max_length=64)
-    group_id = fields.UUIDField()
+class TeamSkill(Model):
+    """Team skill metadata used by the group-permission binding surface."""
+
+    id = fields.UUIDField(pk=True)
+    team_id = fields.UUIDField()
+    name = fields.CharField(max_length=255)
+    description = fields.TextField(null=True)
+    tags = fields.JSONField(default=list)
+    content = fields.TextField(default="")
+    source_type = fields.CharField(max_length=16, default="text")
+    source_label = fields.CharField(max_length=255, null=True)
+    skill_md_path = fields.CharField(max_length=512, null=True)
+    group_ids = fields.JSONField(default=list)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
-        table = "mc_host_groups"
-        unique_together = (("host_id", "group_id"),)
-        indexes = (("host_id",), ("group_id",))
-
-
-class ImageGroup(Model):
-    image_id = fields.UUIDField()
-    group_id = fields.UUIDField()
-
-    class Meta:
-        table = "mc_image_groups"
-        unique_together = (("image_id", "group_id"),)
-        indexes = (("image_id",), ("group_id",))
+        table = "mc_team_skills"
+        indexes = (("team_id",),)
 
 
 class TeamModelGroup(Model):
@@ -118,3 +120,25 @@ class TeamModelGroup(Model):
         table = "mc_team_model_groups"
         unique_together = (("model_id", "group_id"),)
         indexes = (("model_id",), ("group_id",))
+
+
+class GroupNode(Model):
+    """Bind an agent-compose node to a team group.
+
+    ``node_role`` is a snapshot of the role returned by agent-compose at bind
+    time (``execution`` or ``management``). The daemon remains authoritative
+    for live node status and ownership; this local row only grants the group's
+    members access to the selected node.
+    """
+
+    id = fields.UUIDField(pk=True)
+    group_id = fields.UUIDField()
+    node_id = fields.CharField(max_length=128)
+    node_role = fields.CharField(max_length=16)
+    node_name = fields.CharField(max_length=255, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_group_nodes"
+        unique_together = (("group_id", "node_id"),)
+        indexes = (("group_id",), ("node_id",))

@@ -194,3 +194,22 @@
 .scrollbar-gutter-stable {
   scrollbar-gutter: stable both-edges;
 }
+
+/* 强制显示滚动条：覆盖组件默认的 no-scrollbar（隐藏滚动条），
+   用于下拉列表这类需要让用户看到"还能往下滚"的长列表。 */
+.show-scrollbar {
+  scrollbar-width: thin !important;
+  scrollbar-color: var(--border) transparent;
+}
+.show-scrollbar::-webkit-scrollbar {
+  display: block !important;
+  width: 8px !important;
+  height: 8px !important;
+}
+.show-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border-radius: 4px;
+}
+.show-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}

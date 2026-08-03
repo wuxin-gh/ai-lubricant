@@ -145,11 +145,7 @@ def test_refresh_access_token_updates_state(monkeypatch):
         "msg": "OK",
         "data": {"data": {"accessToken": "atk-new", "refreshToken": "rtk-same", "expiresIn": 7200}},
     }
-    monkeypatch.setattr(
-        codebuddy_module.aiohttp,
-        "ClientSession",
-        lambda: _FakeCodeBuddySession(payload),
-    )
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: _FakeCodeBuddySession(payload))
 
     provider = CodeBuddyProvider("alice", "rtk-same")
     import asyncio
@@ -167,11 +163,7 @@ def test_refresh_access_token_rotates_refresh_token_and_persists(monkeypatch):
         "msg": "OK",
         "data": {"data": {"accessToken": "atk-new", "refreshToken": "rtk-rotated", "expiresIn": 3600}},
     }
-    monkeypatch.setattr(
-        codebuddy_module.aiohttp,
-        "ClientSession",
-        lambda: _FakeCodeBuddySession(payload),
-    )
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: _FakeCodeBuddySession(payload))
 
     provider = CodeBuddyProvider("alice", "rtk-old")
     persisted = {"called": False}
@@ -193,7 +185,7 @@ def test_refresh_sends_correct_headers(monkeypatch):
     """刷新请求应带 X-Refresh-Token + X-Auth-Refresh-Source: plugin。"""
     payload = {"data": {"data": {"accessToken": "atk", "refreshToken": "rtk", "expiresIn": 3600}}}
     session = _FakeCodeBuddySession(payload)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "rtk-secret")
     import asyncio
@@ -216,7 +208,7 @@ def test_fetch_models_personal_uses_v3_config(monkeypatch):
         ]}},
     }
     session = _FakeCodeBuddySession(get_payload=config_payload)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "rtk", access_token="atk")
     provider._ensure_access_token = lambda: _async_noop()
@@ -248,7 +240,7 @@ def test_begin_device_flow_reads_authUrl_and_state(monkeypatch):
         "data": {"data": {"state": "st-123", "authUrl": "https://www.codebuddy.ai/login?platform=codebuddy&state=st-123"}},
     }
     session = _FakeCodeBuddySession(post_payload=payload)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "")
     import asyncio
@@ -268,7 +260,7 @@ def test_poll_device_flow_pending_when_no_token(monkeypatch):
     """未完成授权（code=11217 无 data）应返回 pending。"""
     payload = {"code": 11217, "msg": "11217:login ing...", "requestId": "x"}
     session = _FakeCodeBuddySession(get_payload=payload)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "")
     import asyncio
@@ -284,7 +276,7 @@ def test_poll_device_flow_authorized_returns_tokens(monkeypatch):
         "data": {"data": {"accessToken": "atk-xyz", "refreshToken": "rtk-xyz", "expiresIn": 3600}},
     }
     session = _FakeCodeBuddySession(get_payload=token_payload)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "")
     # 跳过 _fetch_login_account 的网络调用
@@ -323,7 +315,7 @@ def test_fetch_models_calls_enterprise_config_endpoint(monkeypatch):
         get_payload=config_payload,
         get_payload_map={"console/enterprises": enterprise_payload},
     )
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "rtk", access_token="atk", enterprise_id="ent-123")
     provider._ensure_access_token = lambda: _async_noop()
@@ -346,7 +338,7 @@ def test_fetch_models_calls_enterprise_config_endpoint(monkeypatch):
 def test_fetch_models_returns_empty_when_upstream_fails(monkeypatch):
     """/v3/config 不可达且无企业接口时返回空并写 error，不退硬编码表。"""
     session = _FakeCodeBuddySession(get_payload=None, get_status=500)
-    monkeypatch.setattr(codebuddy_module.aiohttp, "ClientSession", lambda: session)
+    monkeypatch.setattr(CodeBuddyProvider, "_make_session", lambda self: session)
 
     provider = CodeBuddyProvider("alice", "rtk", access_token="atk")
     provider._ensure_access_token = lambda: _async_noop()

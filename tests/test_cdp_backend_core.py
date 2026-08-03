@@ -170,15 +170,21 @@ def test_plugin_driver_config_keeps_enabled_clients_with_token_hash():
 
 
 def test_tool_wrapper_routes_token_to_client_id(monkeypatch):
+    # _wrap 现在用 driver 自带的 authenticate_client（纯内存 hash 查找）把请求 token
+    # 解析成 client_id，与浏览器扩展 WS 握手走同一条路径；不再用预计算的明文映射表。
     async def tool():
         return json.dumps({"ok": True, "client_id": cdp_server.current_token.get()})
 
-    context = PluginContext("cdp-bridge", resources={"_cdp_client_ids_by_token": {"mcp-token": "7"}})
+    driver = TMWebDriver(clients=[client_row("mcp-token")], external_ws=True)
+    monkeypatch.setattr(cdp_server, "driver", driver)
+
+    context = PluginContext("cdp-bridge")
     request_token = current_request_token.set("mcp-token")
     try:
         result = asyncio.run(cdp_bridge_plugin._wrap(tool)({}, context))
     finally:
         current_request_token.reset(request_token)
+    # client_row 默认 instance_key="7" → 解析出的 client_id 为 "7"。
     assert result == {"ok": True, "client_id": "7"}
 
 

@@ -87,7 +87,7 @@ def _patch_pool(monkeypatch, clients, *, channel=None, provider="p1"):
     monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: set(routes)))
     # _model_tpm_available / _route_supports_operation 是 async
     monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
-    monkeypatch.setattr(ModelClientPool, "_route_supports_operation", classmethod(lambda cls, route, model, op: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_route_supports_operation", classmethod(lambda cls, route, model, op, snapshot=None: _async_true()))
     # 这两个是同步
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     monkeypatch.setattr(ModelClientPool, "_provider_supports_operation", classmethod(lambda cls, provider, name, op: True))
@@ -199,3 +199,46 @@ def test_provider_whitelist_match_passes(monkeypatch):
     names, skip = _candidates(key_whitelist={"p1"})
     assert names == ["u1"]
     assert "api_key_provider_filtered" not in skip
+
+
+def _make_candidate(username):
+    return {
+        "provider_name": "p1",
+        "account_client": _StubAccountClient(username),
+        "routed_model": "m1",
+        "route_info": {"score": 0},
+    }
+
+
+def test_select_reserve_test_mode_forces_first_when_strategy_returns_none(monkeypatch):
+    """评分全 0（冻结/冷却/余额不足）导致策略返回 None 时：
+    - 正常模式：返回 None，记 selection_returned_none；
+    - 测试模式：回退取当前有效集第一个强制预占，让请求真的打到目标账号。"""
+    from rate_limiter import ModelClientPool
+
+    async def zero_score_strategy(remaining, messages, session_id):
+        # 模拟 _select_intelligent 在评分全 0 时的返回
+        return None
+
+    # 预占直接放行（测试关注的是"策略返回 None 后是否还能进入预占"）
+    async def fake_try_reserve(candidate, messages, *, is_test=False):
+        from limits.rules import LimitDecision
+        return (object(), "p1", candidate["account_client"]), LimitDecision(True, "")
+
+    monkeypatch.setattr(ModelClientPool, "_try_reserve", classmethod(
+        lambda cls, candidate, messages, *, is_test=False: fake_try_reserve(candidate, messages, is_test=is_test)))
+
+    # 正常模式：策略返回 None → 直接放弃
+    reasons = {}
+    result = asyncio.run(ModelClientPool._select_and_reserve_candidates(
+        [_make_candidate("u1")], zero_score_strategy, None, None, reasons, is_test=False))
+    assert result is None
+    assert reasons.get("selection_returned_none") == 1
+
+    # 测试模式：策略返回 None → 回退取第一个强制预占
+    reasons = {}
+    result = asyncio.run(ModelClientPool._select_and_reserve_candidates(
+        [_make_candidate("u1")], zero_score_strategy, None, None, reasons, is_test=True))
+    assert result is not None
+    assert result[2].username == "u1"
+    assert "selection_returned_none" not in reasons

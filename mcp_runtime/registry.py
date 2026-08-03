@@ -22,11 +22,12 @@ from .plugin_loader import (
 # enable/start/stop gating (that lifecycle belongs to stdio/custom plugins).
 # The adapter module's top level only depends on plugin_loader; heavy/optional
 # deps are imported lazily inside register(), so importing it here is safe.
-from mcp_runtime.builtin_plugins import cdp_bridge_plugin, mail_plugin
+from mcp_runtime.builtin_plugins import cdp_bridge_plugin, issue_workflow_plugin, mail_plugin
 
 _BUILTIN_ADAPTERS: dict[str, Any] = {
     "cdp-bridge": cdp_bridge_plugin,
     "mail": mail_plugin,
+    "issue-workflow": issue_workflow_plugin,
 }
 
 
@@ -103,13 +104,127 @@ class MCPRegistry:
             logger.info(f"[mcp-registry] activated custom plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
 
+    async def activate_stdio(self, name: str, spec: Any, *, auth_enabled: bool = False, allowed_tokens: set[str] | None = None) -> LoadedPlugin:
+        """加载 stdio 插件——不在本进程拉起子进程，转发给独立执行器。
+
+        本进程只做转发点：向执行器发现工具列表，为每个工具建一个 handler，调用时
+        经 ``stdio_executor.call_tool`` 转发。stdio 子进程在执行器的隔离沙箱内运行，
+        污染面（文件系统/越权）被隔离在执行器边界内（执行器本身是下一阶段实现）。
+
+        执行器未部署/不可达时抛 PluginLoadError，调用方标记 runtime_status=error，
+        绝不退化为本进程内拉起子进程。
+        """
+        from . import stdio_executor
+
+        try:
+            discovered = await stdio_executor.list_tools(spec)
+        except stdio_executor.ExecutorUnavailable as exc:
+            raise PluginLoadError(f"stdio '{name}' 执行器不可用: {exc}") from exc
+
+        ctx = PluginContext(
+            plugin_name=name,
+            auth_enabled=auth_enabled,
+            allowed_tokens=set(allowed_tokens or set()),
+        )
+
+        def _make_handler(tool_name: str):
+            async def handler(args: dict, _ctx: PluginContext) -> Any:
+                return await stdio_executor.call_tool(spec, tool_name, args or {})
+            return handler
+
+        tools: list[ToolDef] = []
+        for item in discovered:
+            if not isinstance(item, dict):
+                continue
+            tname = item.get("name") or ""
+            if not tname:
+                continue
+            tools.append(ToolDef(
+                name=tname,
+                description=item.get("description") or "",
+                params=item.get("input_schema") or item.get("inputSchema") or {"type": "object", "properties": {}},
+                handler=_make_handler(tname),
+            ))
+        if not tools:
+            raise PluginLoadError(f"stdio '{name}' 执行器未返回任何工具")
+
+        async with self._lock:
+            new_plugin = LoadedPlugin(name=name, tools=tools, namespace={"__stdio_spec__": spec}, ctx=ctx)
+            self._plugins[name] = new_plugin
+            self._notify(name, "activated")
+            logger.info(f"[mcp-registry] activated stdio plugin '{name}' via executor tools={new_plugin.tool_names()}")
+            return new_plugin
+
+    async def activate_sse(
+        self,
+        name: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        auth_enabled: bool = False,
+        allowed_tokens: set[str] | None = None,
+    ) -> LoadedPlugin:
+        """Register a remote SSE MCP service in the local registry.
+
+        The remote endpoint remains the source of execution; the registry only
+        exposes its discovered tools through the same gateway contract as local
+        plugins.
+        """
+        from .sse_client import SSEClient, SSEClientError
+
+        client = SSEClient(url, headers)
+        try:
+            discovered = await client.list_tools()
+        except SSEClientError as exc:
+            raise PluginLoadError(f"sse '{name}' 工具发现失败: {exc}") from exc
+
+        ctx = PluginContext(
+            plugin_name=name,
+            auth_enabled=auth_enabled,
+            allowed_tokens=set(allowed_tokens or set()),
+        )
+
+        def _make_handler(tool_name: str):
+            async def handler(args: dict, _ctx: PluginContext) -> Any:
+                try:
+                    return await client.call_tool(tool_name, args or {})
+                except SSEClientError as exc:
+                    raise RuntimeError(str(exc)) from exc
+            return handler
+
+        tools: list[ToolDef] = []
+        for item in discovered:
+            if not isinstance(item, dict):
+                continue
+            tool_name = str(item.get("name") or "").strip()
+            if not tool_name:
+                continue
+            tools.append(ToolDef(
+                name=tool_name,
+                description=item.get("description") or "",
+                params=item.get("inputSchema") or item.get("input_schema") or {"type": "object", "properties": {}},
+                handler=_make_handler(tool_name),
+            ))
+        if not tools:
+            raise PluginLoadError(f"sse '{name}' 未返回任何工具")
+
+        async with self._lock:
+            new_plugin = LoadedPlugin(
+                name,
+                tools,
+                namespace={"__sse_client__": client},
+                ctx=ctx,
+            )
+            self._plugins[name] = new_plugin
+            self._notify(name, "activated")
+            logger.info(f"[mcp-registry] activated sse plugin '{name}' tools={new_plugin.tool_names()}")
+            return new_plugin
+
     async def activate_builtin(self, name: str, env: dict | None = None, *, resources: dict[str, Any] | None = None, enabled: bool = True, auth_enabled: bool = False, allowed_tokens: set[str] | None = None) -> LoadedPlugin:
         """加载内置插件（vendored in-tree）。失败抛 PluginLoadError，旧版本保留。
-
         与 activate_custom 不同：不走 exec，直接 import adapter 的 register(reg)。
         env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register；CDP
         客户端身份仅由 runtime materialized client hashes 配置。
-
         内置服务由 register_builtins() 在 boot 时注册一次；配置变更走
         update_builtin_config()（原地下发，不重建）。本方法仅作首次注册的实现体。
         """

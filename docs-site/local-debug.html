@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地调试启动 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>本地调试与启动</h1><p class="desc">从零在开发机上启动数据服务、节点控制服务和 Web 前端，并学会用日志与接口探针定位问题。</p></header>
+
+<div class="toc"><strong>本页目录</strong><a href="#prereq">环境准备</a><a href="#db">启动 PostgreSQL/Redis</a><a href="#init">初始化数据库</a><a href="#backend">启动数据服务</a><a href="#node">启动节点控制服务</a><a href="#frontend">启动 Web 前端</a><a href="#probe">接口探针</a><a href="#logs">日志</a><a href="#troubleshoot">故障排查</a></div>
+
+<h2 id="prereq">1. 环境准备</h2>
+<ul>
+  <li>Python 3.11（推荐 venv）+ <code>requirements.txt</code> 依赖</li>
+  <li>PostgreSQL 与 Redis（本机、Docker 或远程均可）</li>
+  <li>前端：Node.js 18+ 与 npm</li>
+  <li>（可选）Go 工具链用于重新构建节点二进制；调试后端通常不需要</li>
+</ul>
+<pre><code>python -m venv .venv
+# Linux/macOS
+source .venv/bin/activate
+# Windows Git Bash
+# source .venv/Scripts/activate
+pip install -r requirements.txt
+
+cp env.ini.example env.ini</code></pre>
+
+<h2 id="db">2. 启动 PostgreSQL 与 Redis</h2>
+<p>最简单的方式是只启动 Compose 中的依赖，不启动应用：</p>
+<pre><code>docker compose up -d postgres redis
+docker compose ps</code></pre>
+<p>这将把 PostgreSQL 映射到宿主 <code>127.0.0.1:15432</code>，Redis 映射到 <code>127.0.0.1:6479</code>。此时需要把 <code>env.ini</code> 指到这些端口：</p>
+<pre><code>[postgres]
+host = 127.0.0.1
+port = 15432
+user = model_api
+password = model_api
+database = model-api
+
+[redis]
+host = 127.0.0.1
+port = 6479
+prefix_key = marsview
+db = 0
+decode_responses = true
+max_connections = 500
+stream_timeout = 30
+pool_timeout = 30</code></pre>
+<div class="note"><strong>也可以直接用系统安装的服务</strong>例如 macOS/Windows 上手动安装 PostgreSQL/Redis，然后把 <code>env.ini</code> 的 host/port 指过去。Docker Compose 只负责依赖，不负责前端和节点控制服务。</div>
+
+<h2 id="init">3. 初始化数据库</h2>
+<pre><code>python init_db.py</code></pre>
+<p>脚本连接到默认 postgres 库，若不存在则创建 <code>model-api</code> 数据库，然后执行 <code>sql/init.sql</code> 建表。重复运行是安全的（存在则跳过）。</p>
+<div class="warn"><strong>主配置与引导</strong>建表和写业务配置是两回事。若数据服务启动时提示缺少 <code>app_config['main']</code> 主配置，需要从既有环境导入配置，或在管理端完成初始化引导（取决于部署流程）。不要用“反复重启”解决配置缺失。</div>
+
+<h2 id="backend">4. 启动数据服务</h2>
+<pre><code># 常规
+python main.py
+
+# 调试开发模式：自动重载
+uvicorn main:app --host 0.0.0.0 --port 8001 --reload
+
+# 只监听本机
+uvicorn main:app --host 127.0.0.1 --port 8001</code></pre>
+<p>启动成功后监听 <code>0.0.0.0:8001</code>（当前源码固定端口，见部署文档说明）。<code>python main.py</code> 没有热重载；日常改代码调试用 <code>uvicorn ... --reload</code>。</p>
+<div class="note"><strong>DEBUG 环境变量</strong><code>config.py</code> 中 <code>DEBUG</code> 默认视为 true（除非显式设 false）。调试行为默认开启，生产部署常设 <code>DEBUG=false</code>（Compose 已设置）。</div>
+
+<h2 id="node">5. 启动节点控制服务</h2>
+<pre><code>python -m node_server</code></pre>
+<p>默认监听 <code>0.0.0.0:8003</code>（可用 <code>NODE_CONTROL_PORT</code> 调整）。该服务与数据服务共享同一份 <code>env.ini</code> 和 PostgreSQL。若缺少 token/主密钥会自动生成并回写 env.ini，因此 <code>env.ini</code> 必须是可写文件。</p>
+<p>仅调试 API/前端/MCP 时，可以暂时不启动节点控制服务；数据服务内部调用节点功能（任务、终端、编辑器、文件、节点出口）时才会用到它。compat 层已设计为在未配置/不可用时可降级。</p>
+<div class="warn"><strong>控制面切换铁律</strong>先停旧控制进程再启新进程，绝不让两个 Registry 对同一批节点下发命令。本地调试多次重启无妨，但不要在两台机器上同时运行控制服务管理同一节点集。</div>
+
+<h2 id="frontend">6. 启动 Web 前端</h2>
+<pre><code>cd web/user-frontend
+npm install
+
+# 离线/私有化版（默认首页跳到登录），开发端口 11180
+npm run dev:offline
+
+# 在线版
+# npm run dev:online</code></pre>
+<p>Vite 默认监听 <code>0.0.0.0:11180</code>。开发服务器把 <code>/api</code>、<code>/admin</code>、<code>/v1</code>、<code>/agent</code>、<code>/mcp</code> 转发到 <code>TARGET</code>（<code>.env.offline</code> 指向 <code>http://localhost:8001</code>；<code>.env.online</code> 使用 <code>VITE_APP_EDITION=online</code> 并默认不设 TARGET）。如果数据服务不在本机 8001，用环境变量或对应 env 文件覆盖 TARGET。</p>
+<div class="note"><strong>/admin 双用途</strong>Vite 对 <code>/admin</code> 做了按 Accept 头分流：浏览器 HTML 导航回到 SPA 的 index.html，XHR/fetch 才转发后端。调试管理页面登录时若只见 HTML 不见接口响应，先确认数据服务是否在 TARGET 上运行。</div>
+<p>管理端在 <code>http://localhost:11180/manager</code>，用户门户在 <code>http://localhost:11180/console</code>。</p>
+
+<h2 id="probe">7. 接口探针</h2>
+<h3>数据服务</h3>
+<pre><code># 存活
+curl -s http://127.0.0.1:8001/ | head -20
+
+# MCP 运行时健康
+curl -s http://127.0.0.1:8001/mcp/health
+
+# 模型列表（无需鉴权）
+curl -s http://127.0.0.1:8001/v1/models | head -c 400; echo</code></pre>
+<h3>节点控制服务</h3>
+<pre><code># 健康：包含已连接节点数
+curl -s http://127.0.0.1:8003/health</code></pre>
+<h3>前端开发代理</h3>
+<pre><code># 经 Vite 代理访问后端，验证 /api 与 /admin 转发
+curl -s http://127.0.0.1:11180/v1/models | head -c 200; echo
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:11180/manager</code></pre>
+<div class="ok"><strong>期望结果</strong><code>GET /</code> 返回 HTML 首页；<code>GET /v1/models</code> 返回包含 <code>data</code> 的 JSON；<code>/mcp/health</code> 返回 <code>{"ok": true, ...}</code>；<code>/manager</code> 返回 200（SPA 页面）。</div>
+
+<h2 id="logs">8. 日志</h2>
+<ul>
+  <li>数据服务文件日志：项目根 <code>logs/model-api-YYYY-MM-DD.log</code>，按天轮转、保留 30 天并压缩。首次启动时自动创建。</li>
+  <li>标准输出：启动时 loguru 也会输出到控制台。</li>
+  <li>日志级别：文件 sink 固定 DEBUG；<code>system.debug</code> 与 <code>logging.level</code> 影响业务日志细节。可在管理端主配置页面调整。</li>
+  <li>敏感字段：文件 sink 使用 <code>diagnose=False</code>，异常堆栈不打印变量值，避免把请求密钥写进日志。</li>
+</ul>
+<pre><code># 跟随日志
+tail -f logs/model-api-$(date +%F).log
+
+# 只看最近错误
+grep -iE 'error|traceback|exception' logs/model-api-$(date +%F).log | tail -30</code></pre>
+
+<h2 id="troubleshoot">9. 常见故障排查</h2>
+<div class="table-wrap"><table><thead><tr><th>现象</th><th>原因</th><th>排查/解决</th></tr></thead><tbody>
+<tr><td>启动即失败，提示连接 PostgreSQL 失败</td><td>host/port/凭据错误或服务未启动</td><td>核对 env.ini 或环境变量；确认 Compose 依赖已 up；从应用容器或宿主机测试端口连通。</td></tr>
+<tr><td>启动失败，提示 Redis ping 失败</td><td>Redis 未启动/地址错误/前缀错误</td><td><code>redis-cli ping</code> 验证；检查 prefix_key、db 和 max_connections。</td></tr>
+<tr><td>“缺少必填主配置 app_config['main']”</td><td>空库只有表结构，没有业务主配置</td><td>补齐/导入主配置，或完成初始化引导；不要反复重启。</td></tr>
+<tr><td>前端页面能打开，但 API 请求 404/502</td><td>Vite TARGET 指向不对或后端没起</td><td>确认 <code>curl http://127.0.0.1:8001/v1/models</code>；检查 .env 的 TARGET；看 Vite 控制台代理日志。</td></tr>
+<tr><td>/manager 打开空白或一直加载</td><td>管理会话过期或后端 /admin 不可达</td><td>先访问 <code>/manager/login</code> 应急登录；确认后端 <code>curl http://127.0.0.1:8001/admin/...</code>。</td></tr>
+<tr><td>节点控制服务拒绝启动，提示无法回写 env.ini</td><td>env.ini 只读或目录不可写</td><td>授予进程写权限；检查属主；容器场景确保卷可写。</td></tr>
+<tr><td>节点连不上 / 校验失败</td><td>public_url、token 或主密钥不一致，TOTP 时钟偏差</td><td>核对节点拨号 URL 与 <code>node_server_public_url</code>；确认节点时间与服务器时间偏差在 TOTP 窗口内；核对共享 token 和主密钥。</td></tr>
+<tr><td>ClickHouse 相关对话/统计不可用</td><td>未启用 ClickHouse 或地址错误</td><td>主模型代理链路仍可用；确认是否真的需要该特性，再按部署文档启用。</td></tr>
+<tr><td>请求日志出现但响应体为空</td><td>payload 双写未启用或保留策略</td><td>若需要 payload，开启 ClickHouse capture 并完成隐私/保留评估；普通日志与主链路不依赖它。</td></tr>
+</tbody></table></div>
+
+<footer class="footer"><span><a href="deploy.html">← 部署文档</a></span><span><a href="users-admin.html">下一篇：管理员使用 →</a></span></footer>
+</article></main></div>
+</body></html>

@@ -27,9 +27,7 @@ import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import AddProjectDialog from "../project/add-project"
 import StartDevelopTaskDialog from "../project/start-develop-task-dialog"
-import CreateDefaultTaskDialog from "../task/create-default-task-dialog"
 import { TaskActionsDropdown } from "../task/task-actions-dropdown"
-import { isProjectRepoUnbound } from "@/utils/project"
 import { type DomainProjectTask } from "@/api/Api"
 import { getTaskDisplayName } from "@/utils/common"
 import { cn } from "@/lib/utils"
@@ -98,13 +96,14 @@ export default function NavProject() {
   const navigate = useNavigate()
   const { isMobile, setOpen, state } = useSidebar()
   const [addDialogOpen, setAddDialogOpen] = useState(false)
-  const [defaultTaskDialogOpen, setDefaultTaskDialogOpen] = useState(false)
   const [startTaskProject, setStartTaskProject] = useState<{ id: string; name?: string } | null>(null)
   const [taskToDelete, setTaskToDelete] = useState<DomainProjectTask | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [taskToStop, setTaskToStop] = useState<DomainProjectTask | null>(null)
   const [stopping, setStopping] = useState(false)
   const [historyExpanded, setHistoryExpanded] = useState(false)
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
+  const [expandedEditors, setExpandedEditors] = useState<Record<string, boolean>>({})
 
   const { projects, reloadProjects, unlinkedTasks, reloadUnlinkedTasks, historicalTasks, reloadHistoricalTasks } = useCommonData()
 
@@ -204,10 +203,6 @@ export default function NavProject() {
 
   return (
     <SidebarGroup className="mt-4 p-0">
-      <CreateDefaultTaskDialog
-        open={defaultTaskDialogOpen}
-        onOpenChange={setDefaultTaskDialogOpen}
-      />
       <AddProjectDialog
         open={addDialogOpen}
         onOpenChange={setAddDialogOpen}
@@ -263,20 +258,6 @@ export default function NavProject() {
               </SidebarMenuSub>
               <SidebarMenuSub className="border-none px-0 mx-0">
                 <SidebarMenuSubItem className="flex flex-col gap-0.5">
-                  <SidebarMenuSubButton
-                    asChild
-                    size="md"
-                    className="group/task-row py-4 text-sidebar-foreground/70 [&>svg]:size-3.5 [&>svg]:text-sidebar-foreground/70 hover:text-sidebar-accent-foreground hover:[&>svg]:text-sidebar-accent-foreground"
-                  >
-                    <button
-                      type="button"
-                      className="flex w-full min-w-0 items-center gap-2 truncate"
-                      onClick={() => setDefaultTaskDialogOpen(true)}
-                    >
-                      <IconPlus className="size-3.5 shrink-0" />
-                      <span className="truncate">{t("navProject.actions.startTask")}</span>
-                    </button>
-                  </SidebarMenuSubButton>
                   <button
                     type="button"
                     className="group/history-row flex h-8 min-w-0 -translate-x-px items-center gap-2 overflow-hidden rounded-md px-2 text-sm text-sidebar-foreground/70 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
@@ -326,26 +307,48 @@ export default function NavProject() {
             {projects.length > 0 && <Separator className="my-2" />}
             {projects.length > 0 ? projects.map((project) => {
               const projectId = project.id ?? ""
+              const projectEditors = ((project as typeof project & { editors?: Array<{ id: string; name?: string; provider?: string; sessions?: Array<{ id: string; status?: string; model?: string }> }> }).editors || [])
               const isProjectActive =
                 location.pathname === `/console/project/${projectId}` ||
                 location.pathname.startsWith(`/console/project/${projectId}/`) ||
                 (project.tasks || []).some((task) => location.pathname === `/console/task/${task.id}`)
+              const projectExpanded = expandedProjects[projectId] ?? isProjectActive
+              const hasChildren = projectEditors.length > 0 || (project.tasks || []).length > 0
               return (
                 <SidebarMenuItem key={projectId}>
                   <div
                     className={cn(
-                      "group/project-row flex w-full items-center gap-1 overflow-hidden rounded-md pl-2 text-left text-sm outline-hidden ring-sidebar-ring transition-[width,height,padding] focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 my-1",
+                      "group/project-row flex w-full items-center gap-1 overflow-hidden rounded-md pl-1 text-left text-sm outline-hidden ring-sidebar-ring transition-[width,height,padding] focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 my-1",
                       isProjectActive && "font-medium text-primary"
                     )}
                   >
+                    {hasChildren && (
+                      <button
+                        type="button"
+                        aria-label={projectExpanded ? "收起" : "展开"}
+                        onClick={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setExpandedProjects((current) => ({ ...current, [projectId]: !projectExpanded }))
+                        }}
+                        className="flex size-5 shrink-0 items-center justify-center text-muted-foreground/60 hover:text-primary"
+                      >
+                        {projectExpanded ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}
+                      </button>
+                    )}
                     <Link
                       to={`/console/project/${projectId}`}
                       className={cn(
                         "min-w-0 flex-1 flex items-center gap-2 truncate text-sidebar-foreground/70 group-hover/project-row:text-primary",
-                        isProjectActive && "text-primary"
+                        isProjectActive && "text-primary",
+                        !hasChildren && "pl-1"
                       )}
                     >
-                      <IconFolderOpen className="size-3.5 shrink-0 opacity-50" />
+                      {projectExpanded ? (
+                        <IconFolderOpen className="size-3.5 shrink-0 opacity-50" />
+                      ) : (
+                        <IconFolder className="size-3.5 shrink-0 opacity-50" />
+                      )}
                       <span className="truncate">{project.name}</span>
                     </Link>
                     <Tooltip>
@@ -354,40 +357,119 @@ export default function NavProject() {
                           variant="ghost"
                           size="icon"
                           className="size-5 shrink-0 text-muted-foreground/50 group-hover/project-row:text-primary hover:text-primary"
-                          disabled={isProjectRepoUnbound(project)}
                           onClick={(e) => {
                             e.preventDefault()
                             e.stopPropagation()
-                            setStartTaskProject({ id: projectId, name: project.name })
+                            navigate(`/console/project/${projectId}?tab=editors&new=editor`)
                           }}
                         >
                           <IconPlus className="size-3.5" />
                         </Button>
                       </TooltipTrigger>
-                      <TooltipContent side="right">{t("navProject.actions.startTask")}</TooltipContent>
+                      <TooltipContent side="right">添加编辑器</TooltipContent>
                     </Tooltip>
                   </div>
-                  {(project.tasks || []).length > 0 && (
-                      <SidebarMenuSub className="border-none px-0 mx-0">
-                        <SidebarMenuSubItem className="flex flex-col gap-0.5">
-                          {(project.tasks || []).map((task: DomainProjectTask, index) => {
-                            return (
-                              <SidebarTaskItem
-                                key={`${projectId}-${task.id ?? index}-${index}`}
-                                task={task}
-                                isActive={location.pathname === `/console/task/${task.id}`}
-                                onStop={setTaskToStop}
-                                onDelete={setTaskToDelete}
-                                onRenameSuccess={() => {
-                                  reloadProjects()
-                                  reloadUnlinkedTasks()
-                                  reloadHistoricalTasks()
-                                }}
-                              />
-                            )
-                          })}
-                        </SidebarMenuSubItem>
-                      </SidebarMenuSub>
+                  {projectExpanded && hasChildren && (
+                    <SidebarMenuSub className="mr-0 gap-0.5 pl-1">
+                      <SidebarMenuSubItem className="flex flex-col gap-0.5">
+                        {projectEditors.map((editor) => {
+                          const editorSessions = Array.isArray(editor.sessions) ? editor.sessions : []
+                          const editorActive = location.pathname.startsWith(`/console/editor/${editor.id}`)
+                          const expanded = expandedEditors[editor.id] ?? editorActive
+                          return (
+                            <div key={editor.id} className="flex flex-col gap-0.5">
+                              <div
+                                className={cn(
+                                  "group/editor-row flex w-full items-center gap-1 overflow-hidden rounded-md pl-1 text-left text-sm",
+                                  editorActive && "font-medium text-primary"
+                                )}
+                              >
+                                {editorSessions.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    aria-label={expanded ? "收起" : "展开"}
+                                    onClick={(e) => {
+                                      e.preventDefault()
+                                      e.stopPropagation()
+                                      setExpandedEditors((current) => ({ ...current, [editor.id]: !expanded }))
+                                    }}
+                                    className="flex size-5 shrink-0 items-center justify-center text-muted-foreground/60 hover:text-primary"
+                                  >
+                                    {expanded ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}
+                                  </button>
+                                ) : (
+                                  <span className="size-5 shrink-0" />
+                                )}
+                                <Link
+                                  to={`/console/editor/${editor.id}`}
+                                  className={cn(
+                                    "min-w-0 flex-1 flex items-center gap-2 truncate text-sidebar-foreground/70 group-hover/editor-row:text-primary",
+                                    editorActive && "text-primary"
+                                  )}
+                                >
+                                  {expanded && editorSessions.length > 0 ? (
+                                    <IconFolderOpen className="size-3.5 shrink-0 opacity-50" />
+                                  ) : (
+                                    <IconFolder className="size-3.5 shrink-0 opacity-50" />
+                                  )}
+                                  <span className="truncate">{editor.name || editor.provider || editor.id}</span>
+                                </Link>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      className="size-5 shrink-0 text-muted-foreground/50 group-hover/editor-row:text-primary hover:text-primary"
+                                      onClick={(e) => {
+                                        e.preventDefault()
+                                        e.stopPropagation()
+                                        navigate(`/console/editor/${editor.id}?new=session`)
+                                      }}
+                                    >
+                                      <IconPlus className="size-3.5" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent side="right">添加会话</TooltipContent>
+                                </Tooltip>
+                              </div>
+                              {expanded && editorSessions.length > 0 && (
+                                <SidebarMenuSub className="mr-0 gap-0.5 pl-1">
+                                  <SidebarMenuSubItem className="flex flex-col gap-0.5">
+                                    {editorSessions.map((session) => (
+                                      <SidebarMenuSubButton
+                                        key={session.id}
+                                        asChild
+                                        size="md"
+                                        isActive={location.pathname === `/console/editor/${editor.id}/session/${session.id}`}
+                                      >
+                                        <Link to={`/console/editor/${editor.id}/session/${session.id}`} className="flex w-full min-w-0 items-center gap-2 truncate">
+                                          <IconPointFilled className={cn("size-3 shrink-0", session.status === "active" ? "text-success" : "opacity-40")} />
+                                          <span className="truncate">{session.model || session.id}</span>
+                                        </Link>
+                                      </SidebarMenuSubButton>
+                                    ))}
+                                  </SidebarMenuSubItem>
+                                </SidebarMenuSub>
+                              )}
+                            </div>
+                          )
+                        })}
+                        {(project.tasks || []).map((task: DomainProjectTask, index) => (
+                          <SidebarTaskItem
+                            key={`${projectId}-${task.id ?? index}-${index}`}
+                            task={task}
+                            isActive={location.pathname === `/console/task/${task.id}`}
+                            onStop={setTaskToStop}
+                            onDelete={setTaskToDelete}
+                            onRenameSuccess={() => {
+                              reloadProjects()
+                              reloadUnlinkedTasks()
+                              reloadHistoricalTasks()
+                            }}
+                          />
+                        ))}
+                      </SidebarMenuSubItem>
+                    </SidebarMenuSub>
                   )}
                 </SidebarMenuItem>
               )

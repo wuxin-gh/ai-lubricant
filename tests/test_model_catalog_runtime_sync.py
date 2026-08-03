@@ -108,6 +108,76 @@ async def test_channel_event_deletion_cleans_runtime_pool_and_cache(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_account_event_refreshes_main_before_resolving_proxy(monkeypatch):
+    """账号的 proxy_id → proxy_config_id 依赖 main 配置里的代理池。接收方必须先刷
+    main 缓存再解析，否则本机还没收到 EVENT_PROXY 时新代理条目查不到，账号会被
+    误解析成直连（出站绕过代理）。断言顺序：read_main_async 先于账号入池。"""
+    import config
+    import admin
+
+    calls: list = []
+    store = config.CONFIG_STORE
+
+    async def fake_read_main():
+        calls.append("read_main")
+        return {}
+
+    async def fake_read_provider(_name):
+        calls.append("read_provider")
+        return {"accounts": [{"username": "u1", "proxy_id": "p9"}]}
+
+    monkeypatch.setattr(store, "read_main_async", fake_read_main)
+    monkeypatch.setattr(store, "read_provider_async", fake_read_provider)
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", lambda name: object())
+    monkeypatch.setattr(admin, "_provider_rpm", lambda cfg: 0)
+    monkeypatch.setattr(admin, "_provider_extra", lambda name, cfg: {})
+    monkeypatch.setattr(
+        admin, "_reload_account_into_pool",
+        lambda *a, **k: calls.append("reload_account"),
+    )
+
+    await runtime_handlers._on_account_event(
+        "demo:u1", {"extra": {"provider": "demo", "username": "u1"}}
+    )
+
+    assert calls.index("read_main") < calls.index("reload_account")
+
+
+@pytest.mark.asyncio
+async def test_reconcile_providers_resolves_proxies_once_for_all_accounts(monkeypatch):
+    """60s 对账遍历账号时只规范化一次代理池并透传，避免 O(账号数 × 代理数) 重复解析。"""
+    import config
+    import admin
+
+    monkeypatch.setattr(config.Config, "reload_from_db", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        config.Config, "get_providers",
+        AsyncMock(return_value={"demo": {"accounts": [
+            {"username": "u1"}, {"username": "u2"}, {"username": "u3"},
+        ]}}),
+    )
+    monkeypatch.setattr(config.CONFIG_STORE, "read_main_async", AsyncMock(return_value={}))
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", lambda name: object())
+    monkeypatch.setattr(admin, "_provider_rpm", lambda cfg: 0)
+    monkeypatch.setattr(admin, "_provider_extra", lambda name, cfg: {})
+    monkeypatch.setattr(runtime_handlers, "_refresh_proxy_runtime", AsyncMock())
+
+    read_proxies = Mock(return_value=[{"id": "p1", "url": "http://p1.example:8080"}])
+    monkeypatch.setattr(admin, "_read_proxies", read_proxies)
+    passed: list = []
+    monkeypatch.setattr(
+        admin, "_reload_account_into_pool",
+        lambda *a, proxies=None, **k: passed.append(proxies),
+    )
+
+    await runtime_handlers._reconcile_providers()
+
+    read_proxies.assert_called_once_with()
+    assert len(passed) == 3
+    assert all(p is read_proxies.return_value for p in passed)
+
+
+@pytest.mark.asyncio
 async def test_account_event_for_deleted_provider_returns_silently(monkeypatch):
     """账号事件落到已删渠道：read_provider_async 抛 FileNotFoundError 应静默返回，
     不应打成“处理失败”WARNING（渠道级清理由 channel 事件负责）。"""

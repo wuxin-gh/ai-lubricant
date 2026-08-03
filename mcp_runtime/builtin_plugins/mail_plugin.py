@@ -9,14 +9,125 @@ from mcp_runtime.plugin_loader import PluginContext, PluginRegistrar
 
 MAX_LIMIT = 100
 
+# Agent/LLM 返回预算。邮件正文可能是整封 MIME + HTML，原样回给模型既浪费上下文，
+# 也会让下一轮请求变成一大坨原始邮件文本。这里只在 MCP 工具边界做投影与截断，
+# 管理端 action 仍拿完整数据。
+MAIL_TEXT_BUDGET = 4000        # 单封正文最大字符数
+MAIL_TOTAL_TEXT_BUDGET = 24000  # 单次响应所有正文合计最大字符数
 
-def _accounts(ctx: PluginContext) -> list[dict]:
-    return list(ctx.resources.get("upstream_accounts") or [])
+# 只暴露模型确实需要的字段；raw / raw_content / html_content 等完整 MIME 与重复
+# 正文一律不出现在工具结果里。
+_MAIL_FIELDS = (
+    "id",
+    "message_id",
+    "subject",
+    "from",
+    "sender",
+    "to",
+    "date",
+    "created_at",
+    "is_read",
+    "received_address",
+    "requested_address",
+)
 
 
-def _configured_address(ctx: PluginContext, address: str) -> dict | None:
+def _attachment_meta(message: dict) -> list[dict]:
+    """附件只回元信息（名字/类型/大小），绝不回内容字节。"""
+    items = message.get("attachments")
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        out.append({
+            "filename": item.get("filename") or item.get("name") or "",
+            "content_type": item.get("content_type") or item.get("type") or "",
+            "size": item.get("size"),
+        })
+    return out
+
+
+def _project_message(message: dict, *, text_budget: int) -> tuple[dict, int]:
+    """把一封归一化邮件投影成给模型看的安全字段集。
+
+    返回 (投影结果, 本封正文实际占用字符数)。正文优先用纯文本；只有 HTML 的邮件
+    在 normalize_mail 里已折算成 text_content，因此这里不再单独回 HTML。
+    截断时显式标注，不静默丢内容。
+    """
+    projected = {key: message[key] for key in _MAIL_FIELDS if message.get(key) not in (None, "")}
+
+    body = message.get("text_content") or ""
+    if not isinstance(body, str):
+        body = str(body)
+    original_length = len(body)
+    if text_budget <= 0:
+        projected["text_content"] = ""
+        projected["content_truncated"] = True
+        projected["content_length"] = original_length
+        used = 0
+    elif original_length > text_budget:
+        projected["text_content"] = body[:text_budget]
+        projected["content_truncated"] = True
+        projected["content_length"] = original_length
+        used = text_budget
+    else:
+        projected["text_content"] = body
+        used = original_length
+
+    attachments = _attachment_meta(message)
+    if attachments:
+        projected["attachments"] = attachments
+    return projected, used
+
+
+def _project_result(result: dict) -> dict:
+    """给 MCP 工具（LLM）用的投影结果，带预算与分页元信息。"""
+    messages = result.get("messages") or []
+    projected: list[dict] = []
+    remaining = MAIL_TOTAL_TEXT_BUDGET
+    truncated_count = 0
+
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        item, used = _project_message(message, text_budget=min(MAIL_TEXT_BUDGET, remaining))
+        remaining -= used
+        if item.get("content_truncated"):
+            truncated_count += 1
+        projected.append(item)
+
+    limit = result.get("limit") or 0
+    offset = result.get("offset") or 0
+    count = result.get("count") or 0
+    return {
+        "requested_address": result.get("requested_address"),
+        "received_address": result.get("received_address"),
+        "messages": projected,
+        "returned_count": len(projected),
+        "count": count,
+        "limit": limit,
+        "offset": offset,
+        "has_more": bool(limit) and count >= limit,
+        "next_offset": offset + count if limit and count >= limit else None,
+        "truncated_count": truncated_count,
+        "body_budget_exhausted": remaining <= 0,
+    }
+
+
+
+def _accounts(ctx: PluginContext, *, instance_key: str | None = None) -> list[dict]:
+    accounts = list(ctx.resources.get("upstream_accounts") or [])
+    if instance_key is not None:
+        # 外部 MCP token 绑定单个邮箱实例：只暴露该实例的账户，杜绝跨实例读取。
+        accounts = [a for a in accounts if str(a.get("instance_key") or "") == instance_key]
+    return accounts
+
+
+def _configured_address(ctx: PluginContext, address: str, *, instance_key: str | None = None) -> dict | None:
     normalized = (address or "").strip().lower()
-    for config in _accounts(ctx):
+    for config in _accounts(ctx, instance_key=instance_key):
         if not config.get("enabled", True):
             continue
         for mapping in config.get("addresses") or []:
@@ -37,33 +148,61 @@ def _bounded_int(value: Any, *, default: int, low: int, high: int, name: str) ->
     return number
 
 
-def _configured_account(ctx: PluginContext, config_id: Any) -> dict | None:
+def _configured_account(ctx: PluginContext, config_id: Any, *, instance_key: str | None = None) -> dict | None:
     try:
         wanted = int(config_id)
     except (TypeError, ValueError):
         return None
     return next(
-        (item for item in _accounts(ctx)
+        (item for item in _accounts(ctx, instance_key=instance_key)
          if item.get("enabled", True) and int(item.get("id") or -1) == wanted),
         None,
     )
 
 
-async def _query_messages(args: dict, ctx: PluginContext, *, require_address: bool) -> dict:
+async def _resolve_instance_key(token: str) -> str | None:
+    """外部 MCP token（绑定单个邮箱实例）→ instance_key，用于隔离账户范围。
+
+    仅当 token 解析为内置工具实例（kind='instance'）时返回该实例 id 字符串；
+    其它情形（管理 action 无 token、身份 token 等）返回 None，表示不做实例过滤。
+    """
+    if not token:
+        return None
+    try:
+        import builtin_tool_store
+        resolved = await builtin_tool_store.resolve_token(token)
+    except Exception:
+        return None
+    if not resolved or resolved.get("kind") != "instance":
+        return None
+    target = resolved.get("target") or {}
+    inst_id = target.get("id")
+    return str(inst_id) if inst_id is not None else None
+
+
+async def _query_messages(
+    args: dict, ctx: PluginContext, *, require_address: bool, instance_key: str | None = None,
+) -> dict:
     args = args or {}
     address = str(args.get("address") or "").strip().lower()
     config_id = args.get("config_id")
-    resolved = _configured_address(ctx, address) if address else None
+    resolved = _configured_address(ctx, address, instance_key=instance_key) if address else None
     if require_address and not address:
         raise ValueError("address 为必填项")
     if config_id is not None:
-        config = _configured_account(ctx, config_id)
+        config = _configured_account(ctx, config_id, instance_key=instance_key)
         if not config:
             raise ValueError(f"邮件配置 {config_id} 不存在或已禁用")
         if address and (not resolved or resolved["config"] is not config):
             raise ValueError(f"该邮箱地址不属于所选邮箱配置: {address}")
     elif resolved:
         config = resolved["config"]
+    elif not address:
+        # 无地址、无 config_id：取本实例（或全部）已启用的第一个账户，查全部邮件。
+        accounts = [a for a in _accounts(ctx, instance_key=instance_key) if a.get("enabled", True)]
+        if not accounts:
+            raise ValueError("未找到已启用的邮箱配置")
+        config = accounts[0]
     else:
         raise ValueError(f"未找到已启用的邮箱配置: {address}")
 
@@ -99,10 +238,16 @@ async def _query_messages(args: dict, ctx: PluginContext, *, require_address: bo
 
 
 async def _mail_list(args: dict, ctx: PluginContext) -> dict:
-    return await _query_messages(args, ctx, require_address=True)
+    # MCP 工具调用：从每请求 token 解析绑定的邮箱实例，只允许查该实例的账户/别名。
+    from mcp_runtime.plugin_loader import current_request_token
+
+    instance_key = await _resolve_instance_key(current_request_token.get(""))
+    result = await _query_messages(args, ctx, require_address=True, instance_key=instance_key)
+    return _project_result(result)
 
 
 async def _query_messages_action(args: dict, ctx: PluginContext) -> dict:
+    # 管理端 action：显式 config_id 选账户，不按实例隔离（admin 全量视角）。
     return await _query_messages(args, ctx, require_address=False)
 
 

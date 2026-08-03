@@ -277,10 +277,11 @@ const DirNode = forwardRef<DirNodeRef, {
 
   const handleToggle = useCallback((open: boolean) => {
     setExpanded(open)
-    if (open && !loaded) fetchChildren(true)
-  }, [loaded, fetchChildren])
+  }, [])
 
   useEffect(() => {
+    // 展开未加载目录时拉子节点；统一在 effect 里发请求，不要在 handleToggle 里再发一次，
+    // 否则点击展开会触发两次 getFileList（handleToggle 里一次 + 本 effect 又看到 loaded=false 再一次）。
     if (expanded && !loaded) {
       void fetchChildren(true)
     }

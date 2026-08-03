@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
-  ConstsProjectIssueStatus,
   type DomainProject,
   type DomainProjectIssue,
 } from "@/api/Api"
@@ -26,6 +25,7 @@ const PRIORITY_ALL = "__all__"
 export default function ProjectOverviewIssuesTab({ projectId, project, onTaskCreated }: ProjectOverviewIssuesTabProps) {
   const { t } = useTranslation()
   const [issues, setIssues] = useState<DomainProjectIssue[]>([])
+  const [typeFilter, setTypeFilter] = useState<string>("__all__")
   const [statusFilter, setStatusFilter] = useState<string>(STATUS_ALL)
   const [priorityFilter, setPriorityFilter] = useState<string>(PRIORITY_ALL)
   const [isCreateIssueDialogOpen, setIsCreateIssueDialogOpen] = useState(false)
@@ -33,9 +33,18 @@ export default function ProjectOverviewIssuesTab({ projectId, project, onTaskCre
   const [viewIssueDialogOpen, setViewIssueDialogOpen] = useState(false)
   const statusOptions = [
     { value: STATUS_ALL, label: t("projectOverview.issues.allStatuses") },
-    { value: ConstsProjectIssueStatus.ProjectIssueStatusOpen, label: t("projectOverview.issues.status.open") },
-    { value: ConstsProjectIssueStatus.ProjectIssueStatusCompleted, label: t("projectOverview.issues.status.completed") },
-    { value: ConstsProjectIssueStatus.ProjectIssueStatusClosed, label: t("projectOverview.issues.status.closed") },
+    { value: "unassigned", label: "待分配" },
+    { value: "designing", label: "设计中" },
+    { value: "design_pending_confirmation", label: "设计待确认" },
+    { value: "design_confirmed", label: "设计已确认" },
+    { value: "developing", label: "开发中" },
+    { value: "diagnosing", label: "定位中" },
+    { value: "reason_pending_confirmation", label: "原因待确认" },
+    { value: "reason_confirmed", label: "原因已确认" },
+    { value: "fixing", label: "修复中" },
+    { value: "completed", label: "已完成" },
+    { value: "fixed", label: "已修复" },
+    { value: "closed", label: "已关闭" },
   ]
   const priorityOptions = [
     { value: PRIORITY_ALL, label: t("projectOverview.issues.allPriorities") },
@@ -46,11 +55,12 @@ export default function ProjectOverviewIssuesTab({ projectId, project, onTaskCre
 
   const filteredIssues = useMemo(() => {
     return issues.filter((issue) => {
+      if (typeFilter !== "__all__" && issue.type !== typeFilter) return false
       if (statusFilter !== STATUS_ALL && issue.status !== statusFilter) return false
       if (priorityFilter !== PRIORITY_ALL && issue.priority?.toString() !== priorityFilter) return false
       return true
     })
-  }, [issues, statusFilter, priorityFilter])
+  }, [issues, typeFilter, statusFilter, priorityFilter])
 
   const fetchProjectIssues = useCallback(async () => {
     if (!projectId) return
@@ -58,7 +68,9 @@ export default function ProjectOverviewIssuesTab({ projectId, project, onTaskCre
       if (resp.code === 0) {
         const rawIssues = resp.data?.issues || []
         const sorted = [...rawIssues].sort((a, b) => {
-          const getStatusOrder = (s?: string) => (s === "open" ? 1 : s === "completed" ? 2 : s === "closed" ? 3 : 4)
+          // Closed/terminal issues sink to the bottom; active ones float up.
+          const getStatusOrder = (s?: string) =>
+            s === "closed" ? 3 : s === "completed" || s === "fixed" ? 2 : 1
           const d = getStatusOrder(a.status) - getStatusOrder(b.status)
           if (d !== 0) return d
           const pA = a.priority ?? 999
@@ -100,8 +112,18 @@ export default function ProjectOverviewIssuesTab({ projectId, project, onTaskCre
   return (
     <div className="flex flex-col gap-3 flex-1 min-h-0 overflow-hidden">
       <div className="flex flex-row gap-2 items-center shrink-0">
+        <Select value={typeFilter} onValueChange={setTypeFilter}>
+          <SelectTrigger className="w-[110px] h-8 text-sm">
+            <SelectValue placeholder="全部类型" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="__all__">全部类型</SelectItem>
+            <SelectItem value="requirement">需求</SelectItem>
+            <SelectItem value="bug">Bug</SelectItem>
+          </SelectContent>
+        </Select>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[120px] h-8 text-sm">
+          <SelectTrigger className="w-[130px] h-8 text-sm">
             <SelectValue placeholder={t("projectOverview.issues.allStatuses")} />
           </SelectTrigger>
           <SelectContent>

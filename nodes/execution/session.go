@@ -488,19 +488,26 @@ func (m *sessionManager) applyInitialConfig(session *nodeSession, spec *agentcom
 }
 
 // configureLLM writes the session's LLM config to point the editor DIRECTLY at
-// the given service (no server-side proxy) and records the revision.
+// the given service (no server-side proxy), records the revision, and tries to
+// apply it to a live editor process. Interactive sessions switch via the
+// provider's stdio control; only when unavailable or refused is restart-required.
 func (m *sessionManager) configureLLM(sessionID string, revision uint64, llm *agentcomposev2.NodeLLMConfig) (configResult, error) {
 	session, err := m.lookupSession(sessionID)
 	if err != nil {
 		return configResult{}, err
 	}
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	session.llm = llm
 	if err := m.writeLLMConfig(session, llm); err != nil {
+		session.mu.Unlock()
 		return configResult{}, err
 	}
-	return session.recordRevisionLocked(revision), nil
+	result := session.recordRevisionLocked(revision)
+	model := strings.TrimSpace(llm.GetModel())
+	session.mu.Unlock()
+	// Try hot-switch of the model knob; the LLM config's other fields (endpoint/key)
+	// are env vars the process inherited at start and cannot be switched in place.
+	return m.tryHotConfigure(session, "model", model, result), nil
 }
 
 // applyMCPs rewrites the session's editor MCP config to exactly the given set.
@@ -545,17 +552,65 @@ func (m *sessionManager) applyPlugins(sessionID string, revision uint64, plugins
 	return session.recordRevisionLocked(revision), nil
 }
 
-// configureMode records the editor mode for a session. The mode is applied at
-// (re)start time via the executor, so a running session needs a restart.
+// configureMode records the editor mode for a session and tries to apply it to
+// the live editor process. A running interactive session switches in place via
+// the provider's own stdio control protocol; only when that is unavailable or
+// fails does the ack report restart-required.
 func (m *sessionManager) configureMode(sessionID string, revision uint64, mode string) (configResult, error) {
 	session, err := m.lookupSession(sessionID)
 	if err != nil {
 		return configResult{}, err
 	}
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	session.mode = strings.TrimSpace(mode)
-	return session.recordRevisionLocked(revision), nil
+	result := session.recordRevisionLocked(revision)
+	value := session.mode
+	session.mu.Unlock()
+	return m.tryHotConfigure(session, "mode", value, result), nil
+}
+
+// tryHotConfigure attempts a live switch of one knob on a running session. On a
+// confirmed immediate apply it marks the revision effective (clearing
+// restart-required); otherwise it leaves the restart-required verdict untouched.
+//
+// It must be called WITHOUT session.mu held: hotConfigure blocks waiting for the
+// runtime's configure_ack, and that ack is routed back by pumpParsedStdout, which
+// itself takes session.mu to read the executor. Holding the lock across the wait
+// would deadlock the two against each other.
+func (m *sessionManager) tryHotConfigure(session *nodeSession, kind, value string, result configResult) configResult {
+	if !result.restartRequired || value == "" {
+		return result
+	}
+	session.mu.Lock()
+	exectr := session.executor
+	session.mu.Unlock()
+	configurer, ok := exectr.(hotConfigurer)
+	if !ok {
+		return result
+	}
+	outcome, err := configurer.hotConfigure(kind, value)
+	if err != nil {
+		m.logger.Info("live config switch unavailable; restart required",
+			"session_id", session.id, "knob", kind, "error", err)
+		return result
+	}
+	if !outcome.appliedImmediately {
+		m.logger.Info("provider could not switch in place; restart required",
+			"session_id", session.id, "knob", kind)
+		return result
+	}
+	// The running editor now reflects the on-disk revision.
+	session.mu.Lock()
+	session.effectiveRevision = session.appliedRevision
+	applied := session.appliedRevision
+	session.mu.Unlock()
+	m.logger.Info("live config switch applied",
+		"session_id", session.id, "knob", kind, "model", outcome.model, "mode", outcome.mode)
+	return configResult{
+		appliedRevision:   applied,
+		effectiveRevision: applied,
+		restartRequired:   false,
+	}
 }
 
 // markArtifactsCollectable confirms the session exists and its file service (the

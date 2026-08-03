@@ -2,6 +2,7 @@
 import json
 import time
 import uuid
+from datetime import datetime, timezone
 from copy import deepcopy
 from typing import AsyncGenerator
 from urllib.parse import urljoin
@@ -25,7 +26,7 @@ from message_utils import (
     coerce_anthropic_system,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError, is_degraded_function_error, normalize_upstream_error_message
-from usage_utils import merge_usage
+from usage_utils import estimate_usage, merge_usage
 from providers.gemini_proto import (
     gemini_stream_url,
     gemini_nonstream_url,
@@ -53,6 +54,23 @@ def _resolve_header_template_sync(template_id: str) -> dict | None:
     if not isinstance(cache, dict):
         return None
     return dict(cache.get(template_id) or {}) or None
+
+
+def _render_header_template_value(value: object, kwargs: dict | None = None) -> str:
+    text = "" if value is None else str(value)
+    kwargs = kwargs or {}
+    now = time.time()
+    variables = {
+        "uuid": str(uuid.uuid4()),
+        "time": datetime.fromtimestamp(now, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "timestamp": str(int(now)),
+        "timestamp_ms": str(int(now * 1000)),
+        "client_session_id": str(kwargs.get("client_session_id") or ""),
+        "client_request_id": str(kwargs.get("client_request_id") or ""),
+    }
+    for name, rendered in variables.items():
+        text = text.replace("{{" + name + "}}", rendered)
+    return text
 
 
 class CustomProvider(BaseProvider):
@@ -109,9 +127,19 @@ class CustomProvider(BaseProvider):
             "x-cursor-client-version": "0.42.3",
         },
         "cline": {
-            "User-Agent": "Cline/3.1.0 (vscode 1.95.0)",
-            "x-client-name": "cline",
-            "x-client-version": "3.1.0",
+            "accept": "application/json",
+            "connection": "keep-alive",
+            "User-Agent": "Cline/4.0.12",
+            "sec-fetch-mode": "cors",
+            "x-stainless-os": "Windows",
+            "accept-encoding": "gzip, deflate",
+            "accept-language": "*",
+            "x-stainless-arch": "x64",
+            "x-stainless-lang": "js",
+            "x-stainless-runtime": "node",
+            "x-stainless-retry-count": "0",
+            "x-stainless-package-version": "6.21.0",
+            "x-stainless-runtime-version": "v22.22.1",
         },
         "roo-code": {
             "User-Agent": "Roo-Code/3.5.0 (vscode 1.95.0)",
@@ -121,6 +149,30 @@ class CustomProvider(BaseProvider):
         "gemini-cli": {
             "User-Agent": "GeminiCLI/0.1.5 (linux x64) node/v22.9.0",
             "x-goog-api-client": "gl-node/22.9.0",
+        },
+        # WorkBuddy（腾讯 CodeBuddy 桌面客户端，OpenAI 协议）。
+        # 仅放结构性、每请求恒定的头；authorization/x-api-key/x-user-id 走账号运行态，
+        # trace/会话类头（b3/traceparent/x-b3-*/x-trace-id/x-request-id/x-conversation-*/
+        # acp-connection-id）由 _workbuddy_headers 每请求用 uuid4 现场生成，不在此硬编码。
+        "workbuddy": {
+            "accept": "application/json",
+            "User-Agent": "WorkBuddy/5.2.5 WorkBuddy/5.2.5 CLI/2.106.4",
+            "x-domain": "www.codebuddy.cn",
+            "x-product": "SaaS",
+            "x-ide-name": "WorkBuddy",
+            "x-ide-type": "WorkBuddy",
+            "x-ide-version": "5.2.5",
+            "x-agent-intent": "craft",
+            "x-agent-purpose": "conversation",
+            "x-requested-with": "XMLHttpRequest",
+            "x-codebuddy-request": "1",
+            "x-stainless-os": "Windows",
+            "x-stainless-arch": "x64",
+            "x-stainless-lang": "js",
+            "x-stainless-runtime": "node",
+            "x-stainless-runtime-version": "v22.21.1",
+            "x-stainless-package-version": "6.25.0",
+            "x-stainless-retry-count": "0",
         },
     }
 
@@ -151,6 +203,8 @@ class CustomProvider(BaseProvider):
         "cline": "openai",
         "roo-code": "openai",
         "gemini-cli": "gemini",
+        # WorkBuddy 走 OpenAI chat（/v2/chat/completions），不跨协议。
+        "workbuddy": "openai",
     }
 
     # Codex CLI 默认 instructions（与 Codex Desktop 客户端发出的系统提示一致）。
@@ -279,6 +333,14 @@ class CustomProvider(BaseProvider):
         # 池内账号会由 ProviderPool 注入共享 Channel；池外临时实例用 kwargs 构造兜底 Channel。
         if self._channel is None:
             self.attach_channel(Channel(self.PROVIDER_NAME, kwargs))
+
+    @property
+    def proxy_account_key(self) -> str:
+        """自定义渠道（含所有继承 CustomProvider 的渠道）是 OpenAI 兼容透传，无登录/
+        账号级会话态，故账号隔离键返回空串：同代理的账号按 (proxy_config_id, host)
+        共用出网实例，连接复用率最高。做登录/OAuth 的专用渠道直接继承 BaseProvider，
+        用其默认实现（账号独占连接）。"""
+        return ""
 
     def _channel_get(self, name: str, default=None):
         channel = getattr(self, "_channel", None)
@@ -410,50 +472,19 @@ class CustomProvider(BaseProvider):
         return self.is_init()
 
     async def health_check(self) -> bool:
-        model_id = self.test_model
-        if not model_id:
-            return await self._probe_models_endpoint()
+        """自定义渠道无法探测存活，恒定视为存活（写死 True）。
 
-        payload = {
-            "model": model_id,
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 1,
-            "stream": self.upstream_stream,
-        }
-        if self.protocol == "anthropic":
-            payload = self._openai_request_to_anthropic(payload)
-            request_headers = self._anthropic_headers(payload)
-        elif self.protocol == "responses":
-            payload = self._build_protocol_payload("responses", model_id, [{"role": "user", "content": "hi"}], False, max_tokens=1)
-            request_headers = self._headers("responses")
-        elif self.protocol == "gemini":
-            gemini_body = build_gemini_payload(
-                model_id,
-                [{"role": "user", "content": "hi"}],
-                max_tokens=1,
-            )
-            payload = gemini_body
-            request_headers = self._headers("gemini", apply_preset=False)
-        else:
-            request_headers = self._headers("openai")
+        自定义渠道用的是静态凭据 + 用户自填 base_url，我们既没有可靠的存活探针，
+        也不该去猜——发聊天请求要花钱、GET 模型列表和 refresh_models_loop 重复，
+        且违背“不做恢复性主动探测、由真实流量驱动渠道状态”的选路原则。
+        真正的失效（凭据被吊销/欠费）会在真实请求里暴露并触发冻结/冷却机制。
 
-        if self.protocol == "gemini":
-            url = self._gemini_chat_url(model_id, stream=False)
-        else:
-            url = self._chat_url()
-
-        async with self._make_session() as session:
-            async with session.post(url, headers=request_headers, json=payload, proxy=self.proxy) as response:
-                if response.status != 200:
-                    return False
-                text = await response.text()
-                try:
-                    body = json.loads(text)
-                except (json.JSONDecodeError, ValueError):
-                    return True
-                if isinstance(body, dict) and body.get("error"):
-                    return False
-                return True
+        注意：check_account 走到这里的前提是 is_init() 已为真（凭据配齐），
+        所以这里直接返回 True。需要真实探测的渠道（如 cookie 会静默失效的抓取型渠道）
+        应各自覆写 check_auth；可自动刷新 token 的渠道由 check_account 走
+        init_auth(True)，不经过这里。
+        """
+        return True
 
     async def fetch_upstream_model_list(self) -> list[dict]:
         return await self._fetch_models_from_api()
@@ -529,21 +560,6 @@ class CustomProvider(BaseProvider):
             return normalize_gemini_models(data, owner=self.PROVIDER_NAME or "custom")
         raw_models = data.get("data") if isinstance(data, dict) else data
         return self._normalize_models(raw_models or [])
-
-    async def _probe_models_endpoint(self) -> bool:
-        if not self.base_url:
-            return False
-        try:
-            async with self._make_session() as session:
-                async with session.get(self._url(self.models_path), headers=self._headers(), proxy=self.proxy) as response:
-                    if response.status in (401, 403):
-                        return False
-                    if response.status >= 500:
-                        return False
-                    return response.status < 500
-        except Exception as e:
-            logger.debug(f"[Custom] probe models endpoint failed provider={self.PROVIDER_NAME} username={self.username}: {e}")
-            return False
 
     def _normalize_models(self, raw_models: list) -> list[dict]:
         models = []
@@ -640,6 +656,13 @@ class CustomProvider(BaseProvider):
 
         async for event in self.send_sse_request("POST", self._chat_url(kwargs), self._headers("openai", kwargs=kwargs), json=data, on_headers=_on_headers, response_headers_callback=kwargs.get("response_headers_callback"), router_request_headers_callback=kwargs.get("router_request_headers_callback"), router_request_path_callback=kwargs.get("router_request_path_callback"), router_response_body_callback=kwargs.get("router_response_body_callback")):
             if self.is_sse_comment_only(event):
+                # 纯注释事件（keep-alive/ping）通常无 token 信息，但部分上游（如 MiniMax）
+                # 把真实 token 统计放在独立的注释事件里（": {...}"），而非与 data: 同帧。
+                # 直接 continue 会让 parse_sse_usage 的注释兜底永远拿不到这类事件，
+                # 导致 pending_usage 恒为空 → 误判 zero completion 空响应或漏记 token。
+                comment_usage = self.parse_sse_usage(event)
+                if comment_usage:
+                    pending_usage = merge_usage(pending_usage, comment_usage)
                 continue
             self._check_openai_sse_error(event)
             reason = _finish_reason(event)
@@ -659,16 +682,24 @@ class CustomProvider(BaseProvider):
             if content or thinking or tool_calls or usage or reason or done:
                 if content or thinking or tool_calls:
                     has_output = True
+                yielded_usage = usage
+                if done and not yielded_usage and pending_usage:
+                    # 上游把 token 放在独立注释事件里时，pending_usage 已累计但从未随
+                    # data 帧下发。在终止帧（done）补挂一次，确保 base/main 统计能收到。
+                    yielded_usage = pending_usage
                 yield {
                     "content": content,
                     "thinking": thinking,
                     "tool_calls": tool_calls,
-                    "usage": usage,
+                    "usage": yielded_usage,
                     "finish_reason": reason,
                     "done": done,
                 }
         if kwargs.get("stream_incomplete_error_enabled", True):
-            if not completed:
+            # 有真实输出（content / thinking / tool_calls）时绝不判不完整流：上游把
+            # 内容全发完、只是收尾缺 [DONE]/finish_reason（连接自然关闭等），不能误判
+            # 成空响应异常。语义对齐 base.py chat 的 `not has_output` 守卫。
+            if not has_output and not completed:
                 raise IncompleteStreamError("upstream stream ended before [DONE] or finish_reason")
             if not has_output and finish_reason == "stop" and _completion_tokens(pending_usage) <= 0:
                 raise IncompleteStreamError("upstream stream completed with empty output and zero completion tokens")
@@ -693,7 +724,7 @@ class CustomProvider(BaseProvider):
             if chunk.get("tool_calls"):
                 stream_tool_calls.extend(chunk.get("tool_calls") or [])
             if chunk.get("usage"):
-                full_usage = chunk.get("usage")
+                full_usage = merge_usage(full_usage, chunk.get("usage"))
         response = self.build_openai_response(
             generate_completion_id(),
             model_id,
@@ -726,13 +757,26 @@ class CustomProvider(BaseProvider):
         chat_url = self._chat_url(kwargs)
         await self.record_router_request_path(chat_url, kwargs)
         session = self._get_session()
-        async with session.post(
-            chat_url,
-            headers=request_headers,
-            json=data,
-            proxy=self.proxy,
-            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
-        ) as response:
+        try:
+            request_context = session.post(
+                chat_url,
+                headers=request_headers,
+                json=data,
+                proxy=self.proxy,
+                timeout=aiohttp.ClientTimeout(total=self.timeout_seconds or None),
+            )
+        except TypeError as exc:
+            # Preserve compatibility with older test/provider session facades
+            # that do not accept a per-request timeout keyword.
+            if "unexpected keyword argument 'timeout'" not in str(exc):
+                raise
+            request_context = session.post(
+                chat_url,
+                headers=request_headers,
+                json=data,
+                proxy=self.proxy,
+            )
+        async with request_context as response:
             headers_with_status = dict(response.headers)
             headers_with_status[":status"] = str(response.status)
             await self.record_response_headers(headers_with_status, kwargs)
@@ -893,6 +937,8 @@ class CustomProvider(BaseProvider):
         cumulative_usage: dict = {}
         message_id: str | None = None
         started = False
+        response_events: list[str] = []
+        has_real_output = False
 
         async def _on_headers(headers):
             try:
@@ -916,6 +962,7 @@ class CustomProvider(BaseProvider):
                 started = True
                 yield {}
             event_type, payload = self.parse_sse_type(event)
+            response_events.append(event)
             if event_type == "error":
                 err = payload.get("error") if isinstance(payload, dict) else None
                 self._raise_upstream_error(err or payload)
@@ -932,6 +979,18 @@ class CustomProvider(BaseProvider):
                     upstream_usage = msg.get("usage")
                     if isinstance(upstream_usage, dict):
                         cumulative_usage.update({k: v for k, v in upstream_usage.items() if v is not None})
+            elif event_type == "content_block_start":
+                block = payload.get("content_block") if isinstance(payload, dict) else None
+                if isinstance(block, dict) and block.get("type") in {"text", "thinking", "tool_use"}:
+                    has_real_output = True
+            elif event_type == "content_block_delta":
+                delta = payload.get("delta") if isinstance(payload, dict) else None
+                if isinstance(delta, dict):
+                    delta_type = delta.get("type")
+                    if delta_type in {"text_delta", "thinking_delta", "input_json_delta"}:
+                        value = delta.get("text") or delta.get("thinking") or delta.get("partial_json")
+                        if value:
+                            has_real_output = True
             elif event_type == "message_delta":
                 upstream_usage = payload.get("usage") if isinstance(payload, dict) else None
                 if isinstance(upstream_usage, dict):
@@ -942,6 +1001,23 @@ class CustomProvider(BaseProvider):
                 yield normalize_anthropic_sse_event(event)
             else:
                 yield event
+
+        output_tokens = cumulative_usage.get("output_tokens") if isinstance(cumulative_usage, dict) else None
+        try:
+            has_usage_output = int(output_tokens or 0) > 0
+        except (TypeError, ValueError):
+            has_usage_output = False
+        if not has_usage_output and has_real_output:
+            estimated_usage = estimate_usage(
+                {"messages": data.get("messages"), "system": data.get("system"), "tools": data.get("tools")},
+                {"events": response_events},
+            )
+            cumulative_usage = merge_usage(cumulative_usage, {
+                "input_tokens": estimated_usage.get("prompt_tokens", 0),
+                "output_tokens": estimated_usage.get("completion_tokens", 0),
+            })
+        elif not has_real_output and not has_usage_output:
+            raise IncompleteStreamError("upstream stream completed with empty output")
 
         yield {
             "_passthrough_done": True,
@@ -1354,6 +1430,28 @@ class CustomProvider(BaseProvider):
         started = False
         cumulative_usage = {}
         tool_index_map = {}
+        # 出站按 Responses 协议发起，但部分上游（codex 模拟路由向 chat-completions 端点）
+        # 实际回传 OpenAI Chat Completions chunk：`object: "chat.completion.chunk"`、
+        # choices[].delta.content、末帧顶层 usage.completion_tokens。Responses 事件名
+        # 一个都不会出现，按 event_type 分支会整路漏掉内容与 usage → 外层误判零
+        # completion 空响应。这里不扩大字段名表，而是在帧级检测到 chat.completions
+        # 形态时统一复用 OpenAI 解析路径，Responses 事件路径保持原样不受影响。
+        saw_chat_completion_chunk = False
+
+        def _is_chat_completions_chunk(payload: dict) -> bool:
+            if not isinstance(payload, dict):
+                return False
+            obj = payload.get("object")
+            if isinstance(obj, str) and obj.startswith("chat.completion"):
+                return True
+            # chat.completions 流的可靠特征：choices 列表 + 每项 finish_reason/delta，
+            # 或末帧 choices 为空但顶层带 usage。Responses 流不会出现 choices[].delta。
+            choices = payload.get("choices")
+            if isinstance(choices, list) and choices:
+                first = choices[0]
+                if isinstance(first, dict) and isinstance(first.get("delta"), (dict, list)):
+                    return True
+            return False
 
         async def _on_headers(headers):
             try:
@@ -1380,6 +1478,30 @@ class CustomProvider(BaseProvider):
                 continue
             if payload.get("error"):
                 self._raise_upstream_error(payload.get("error"))
+            # 上游可能以 Chat Completions 形态回传（object=chat.completion.chunk、
+            # choices[].delta.content、顶层 usage），而我们按 Responses 协议发起。
+            # 这种混合形态按 Responses 事件名什么都认不到，内容和 usage 会整路
+            # 丢失，外层因此误判零 completion 空响应。检测到这种帧后，改走
+            # OpenAI SSE 解析路径，复用 parse_sse_data / parse_sse_usage。
+            if _is_chat_completions_chunk(payload) or (
+                saw_chat_completion_chunk
+                and (isinstance(payload.get("choices"), list) or isinstance(payload.get("usage"), dict))
+            ):
+                saw_chat_completion_chunk = True
+                content, thinking, tool_calls = self.parse_sse_data(event)
+                usage = self.parse_sse_usage(event)
+                if usage:
+                    cumulative_usage = usage
+                done = any(p == "[DONE]" for p in iter_sse_payloads(event))
+                if content or thinking or tool_calls or usage or done:
+                    yield {
+                        "content": content,
+                        "thinking": thinking,
+                        "tool_calls": tool_calls,
+                        "usage": usage,
+                        "done": done,
+                    }
+                continue
             if event_type == "response.output_text.delta":
                 delta = payload.get("delta") or ""
                 if delta:
@@ -1412,7 +1534,15 @@ class CustomProvider(BaseProvider):
                 if isinstance(usage, dict):
                     cumulative_usage = usage
         if cumulative_usage:
-            yield {"content": "", "thinking": "", "tool_calls": [], "usage": responses_usage_to_openai_usage(cumulative_usage)}
+            # usage 归一必须跟随上游实际响应协议：混合形态里 cumulative_usage 已经是
+            # OpenAI 口径（prompt_tokens/completion_tokens），再过一次 Responses 转换
+            # 会因取不到 input_tokens/output_tokens 而重新归零。
+            usage_out = (
+                cumulative_usage
+                if saw_chat_completion_chunk
+                else responses_usage_to_openai_usage(cumulative_usage)
+            )
+            yield {"content": "", "thinking": "", "tool_calls": [], "usage": usage_out}
 
     async def _responses_non_stream_chat(self, model_id: str, messages: list[dict], **kwargs) -> dict:
         data = self._build_protocol_payload("responses", model_id, messages, False, **kwargs)
@@ -1480,6 +1610,8 @@ class CustomProvider(BaseProvider):
             "cline": "You are Cline",
             "roo-code": "You are Roo",
             "gemini-cli": "You are Gemini CLI",
+            # WorkBuddy 无固定身份 system prompt（其特殊头都在 header 层），不注入标记。
+            "workbuddy": "",
         }
         return markers.get(client_preset) or ""
 
@@ -1957,6 +2089,41 @@ class CustomProvider(BaseProvider):
         return tool_choice
 
     @staticmethod
+    def _workbuddy_headers(headers: dict, kwargs: dict | None = None) -> dict:
+        """为 WorkBuddy 伪装请求每请求现场生成 trace/会话类头。
+
+        authorization / x-api-key / x-user-id 不在此处生成（走账号运行态）。
+        trace_id/span_id/parent_span_id 用 uuid4 现场取，保证每次请求唯一——
+        硬编码样本值会被上游 dedup/校验，不符真实客户端行为。
+        会话类头（x-conversation-* / acp-connection-id）同样每请求新生成；
+        若入站透传了 client_session_id / client_request_id（同协议直通场景，
+        呼应 protocol_passthrough 策略），则覆盖对应 conversation id，不另造新值。
+        """
+        kwargs = kwargs or {}
+        trace_id = uuid.uuid4().hex
+        span_id = uuid.uuid4().hex[:16]
+        parent_span_id = uuid.uuid4().hex[:16]
+        # 会话/请求 id：优先透传入站值，否则新生成。
+        conversation_id = str(kwargs.get("client_session_id") or uuid.uuid4())
+        conversation_request_id = str(kwargs.get("client_request_id") or uuid.uuid4())
+        next_headers = dict(headers)
+        next_headers.update({
+            "x-trace-id": trace_id,
+            "x-request-id": trace_id,
+            "x-b3-traceid": trace_id,
+            "x-b3-spanid": span_id,
+            "x-b3-parentspanid": parent_span_id,
+            "x-b3-sampled": "1",
+            "b3": f"{trace_id}-{span_id}-1-{parent_span_id}",
+            "traceparent": f"00-{trace_id}-{span_id}-01",
+            "x-conversation-id": conversation_id,
+            "x-conversation-request-id": conversation_request_id,
+            "x-conversation-message-id": str(uuid.uuid4()),
+            "acp-connection-id": str(uuid.uuid4()),
+        })
+        return next_headers
+
+    @staticmethod
     def _codex_headers(headers: dict) -> dict:
         session_id = headers.get("session-id") or headers.get("x-client-request-id") or "019ea213-658d-78a1-97bb-cf61a69729d8"
         thread_id = headers.get("thread-id") or session_id
@@ -1984,13 +2151,28 @@ class CustomProvider(BaseProvider):
             kwargs = endpoint
             endpoint = None
         kwargs = kwargs or {}
+        # 认证头按「真实上游协议」决定，与出站 URL（_chat_url）同源：活跃协议行 protocol > 渠道主协议。
+        # 关键：不能用传入的 endpoint 参数，也不能用 client_preset 的模拟目标协议——
+        #   各 chat 方法传给 _headers 的 endpoint 是「payload 构造 / 伪装客户端」协议
+        #   （_resolve_build_endpoint 会把 protocol=openai + client_preset=claude-code
+        #   解析成 anthropic 去构造 payload），但真实上游仍是 OpenAI 中转，只认
+        #   Authorization: Bearer。认证方式是真实上游的属性，client_preset 只改 payload
+        #   形态与伪装头，绝不改上游鉴权。
+        # 反向的多协议场景（主协议 anthropic 的渠道路由到 responses 协议行出站，URL 为
+        #   /v1/responses）：活跃协议行 protocol=responses，认证随之走 Bearer，与 URL 一致，
+        #   不会把 x-api-key 发给只认 Bearer 的 responses 端点。
+        active = self._active_chat_protocol(kwargs)
+        if active and active.get("protocol"):
+            auth_protocol = str(active.get("protocol")).lower()
+        else:
+            auth_protocol = self.protocol
         headers = {
             "Content-Type": "application/json",
         }
-        if self.protocol == "anthropic":
+        if auth_protocol == "anthropic":
             headers["x-api-key"] = self.api_key
             headers["anthropic-version"] = "2023-06-01"
-        elif self.protocol == "gemini":
+        elif auth_protocol == "gemini":
             if self.auth_header_style in ("bearer", "authorization", "qoder"):
                 headers["Authorization"] = f"Bearer {self.api_key}"
             else:
@@ -2006,6 +2188,8 @@ class CustomProvider(BaseProvider):
         preset = dict(self.CLIENT_PRESETS.get(preset_name) or {})
         if preset_name == "codex-cli" or preset_name == "codex-openai":
             preset = self._codex_headers(preset)
+        elif preset_name == "workbuddy":
+            preset = self._workbuddy_headers(preset, kwargs)
         for k, v in preset.items():
             if k.lower() == "anthropic-beta" and headers.get("anthropic-beta"):
                 merged = headers["anthropic-beta"] + "," + v
@@ -2043,7 +2227,7 @@ class CustomProvider(BaseProvider):
                 for k, v in template_headers.items():
                     if v is None:
                         continue
-                    headers[str(k)] = v
+                    headers[str(k)] = _render_header_template_value(v, kwargs)
         return headers
 
     @staticmethod
@@ -2076,10 +2260,11 @@ class CustomProvider(BaseProvider):
             headers["anthropic-beta"] = ",".join(parts)
         return headers
 
-    def _make_session(self) -> aiohttp.ClientSession:
-        return aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
-            connector=make_insecure_connector(),
+    def _make_session(self, timeout: aiohttp.ClientTimeout | None = None) -> aiohttp.ClientSession:
+        # 非流式请求（fetch_models/generate_image 等）沿用渠道 timeout_seconds 作 total 上限，
+        # 与历史行为一致；再经基类工厂装 url_prefix 前缀转发拦截。
+        return super()._make_session(
+            timeout=timeout if timeout is not None else aiohttp.ClientTimeout(total=self.timeout_seconds),
         )
 
     async def generate_image(self, model_id: str, prompt: str, **kwargs) -> dict:

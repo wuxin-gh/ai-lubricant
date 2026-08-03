@@ -63,7 +63,6 @@ def test_configured_status_code_makes_non_retryable():
 # ── canonicalize_upstream_error ─────────────────────────────────
 
 def test_canonicalize_context_overflow_by_generic_message():
-    # 上游把语义丢进通用包装（bad_response_status_code），仅靠 message 也要归类。
     detail = {
         "error": {
             "message": "This model's maximum context length is 202752 tokens. However, your messages resulted in 312644 tokens. Please reduce the length of the messages.",
@@ -74,31 +73,96 @@ def test_canonicalize_context_overflow_by_generic_message():
     result = rp.canonicalize_upstream_error(400, detail)
     assert result is not None
     assert result.category == "context_length_exceeded"
-    assert result.openai_type == "invalid_request_error"
-    assert result.openai_code == "context_length_exceeded"
-    assert result.anthropic_type == "invalid_request_error"
+    assert result.type == "invalid_request_error"
+    assert result.code == "context_length_exceeded"
     assert result.status_code == 400
+    assert result.message == "The context length exceeds the model's maximum limit"
 
 
 def test_canonicalize_context_overflow_by_code():
     detail = {"error": {"message": "too big", "type": "invalid_request_error", "code": "context_too_large"}}
     result = rp.canonicalize_upstream_error(413, detail)
     assert result is not None
-    assert result.openai_code == "context_length_exceeded"
+    assert result.code == "context_length_exceeded"
+    assert result.message == "The context length exceeds the model's maximum limit"
 
 
 def test_canonicalize_context_overflow_from_plain_string():
     result = rp.canonicalize_upstream_error(502, "Request too large for this model")
     assert result is not None
     assert result.category == "context_length_exceeded"
+    assert result.status_code == 400
+
+
+def test_canonicalize_context_overflow_by_status_413():
+    # 413 本身是兜底识别条件；下游统一封装为 400。
+    result = rp.canonicalize_upstream_error(413, "")
+    assert result is not None
+    assert result.category == "context_length_exceeded"
+    assert result.code == "context_length_exceeded"
+    assert result.status_code == 400
+
+
+def test_canonicalize_input_token_limit_as_input_too_long():
+    detail = {"error": {"message": "输入太长", "type": "invalid_request_error", "code": "input_token_limit_exceeded"}}
+    result = rp.canonicalize_upstream_error(400, detail)
+    assert result is not None
+    assert result.category == "input_too_long"
+    assert result.code == "input_too_long"
+    assert result.message == "Input tokens exceed the maximum allowed limit"
+
+
+def test_canonicalize_chinese_input_message_when_status_downgraded():
+    result = rp.canonicalize_upstream_error(502, "输入太长（估算 327107，上限 256000），请删减后重试。")
+    assert result is not None
+    assert result.category == "input_too_long"
+    assert result.code == "input_too_long"
+
+
+def test_canonicalize_max_tokens_exceeded():
+    result = rp.canonicalize_upstream_error(
+        400,
+        {"error": {"message": "The requested max_tokens exceeds the model's context window.", "code": "invalid_request_error"}},
+    )
+    assert result is not None
+    assert result.category == "max_tokens_exceeded"
+    assert result.code == "max_tokens_exceeded"
+    assert result.message == "max_tokens exceeds remaining context window"
+
+
+def test_canonicalize_prompt_too_long():
+    result = rp.canonicalize_upstream_error(400, "prompt is too long")
+    assert result is not None
+    assert result.category == "prompt_too_long"
+    assert result.code == "prompt_too_long"
+    assert result.message == "Prompt is too long"
+
+
+def test_canonicalize_model_context_limit():
+    result = rp.canonicalize_upstream_error(400, "The model context window was exceeded")
+    assert result is not None
+    assert result.category == "model_context_limit"
+    assert result.code == "model_context_limit"
+    assert result.message == "Model context window exceeded"
+
+
+def test_canonicalize_specific_category_wins_over_413_fallback():
+    result = rp.canonicalize_upstream_error(
+        413,
+        {"error": {"message": "prompt is too long", "code": "prompt_too_long"}},
+    )
+    assert result is not None
+    assert result.category == "prompt_too_long"
+    assert result.code == "prompt_too_long"
+    assert result.status_code == 400
 
 
 def test_canonicalize_returns_none_for_unrelated_errors():
-    # 鉴权/限流/普通参数错误都不属于可归一类别 → None → 原样透传。
     assert rp.canonicalize_upstream_error(401, "invalid api key") is None
     assert rp.canonicalize_upstream_error(429, {"error": {"message": "rate limited", "code": "rate_limit"}}) is None
     assert rp.canonicalize_upstream_error(400, {"error": {"message": "bad metadata", "param": "metadata"}}) is None
     assert rp.canonicalize_upstream_error(500, "internal server error") is None
+
 
 
 # ── classify_failure ────────────────────────────────────────────
@@ -140,26 +204,27 @@ def test_non_retryable_client_error_passthrough():
     assert d.client_detail == detail
 
 
-def test_param_error_without_rules_retries():
-    # 参数类错误但无规则命中 → 按可重试处理（与旧默认行为一致，差异仅由配置决定）
+def test_business_parameter_error_without_rules_retries():
+    # 未配置任何 non_retryable 规则、也不是 canonical 归一的超限错误时，参数类 4xx
+    # 不再被无条件透传：切候选重试，耗尽后统一 429。要让某类参数错直接透传，
+    # 需通过 config 的 non_retryable_parameter_errors 或 canonical 归一（override）显式声明。
     detail = {"error": {"type": "invalid_request_error", "param": "metadata", "message": "bad"}}
     d = classify_failure(_mk(status_code=400, detail=detail))
     assert d.action == FailureAction.RETRY
 
 
-def test_non_retryable_override_respects_compatibility_wrapper():
-    detail = {"error": {"type": "invalid_request_error", "param": "metadata", "message": "bad"}}
-    # 即使 rules 本身会命中，调用方显式覆盖 False 时仍重试（兼容 monkeypatch/特殊 rate code）。
-    d = classify_failure(_mk(
-        status_code=400,
-        detail=detail,
-        non_retryable_override=False,
-        non_retryable_rules={"params": ["metadata"]},
-    ))
+def test_unknown_client_4xx_retries_when_candidates_remain():
+    # 普通 4xx（如 404 provider rejected）不是客户端请求本身不可继续，
+    # 应切候选重试，耗尽后由主编排器统一封装 429。
+    d = classify_failure(_mk(status_code=404, detail="provider rejected request"))
     assert d.action == FailureAction.RETRY
-    # 显式覆盖 True 时无需规则即可透传。
-    d = classify_failure(_mk(status_code=400, detail=detail, non_retryable_override=True))
-    assert d.action == FailureAction.RETURN_CLIENT_ERROR
+
+
+def test_rate_limit_429_retries_when_candidates_remain():
+    # 429 不是限流状态码（rate_limit_status_codes 为空），按普通 4xx 处理：
+    # 切候选重试，耗尽后统一 429；真正的限流由 upstream rate-limit 逻辑处理。
+    d = classify_failure(_mk(status_code=429, candidates_remaining=True))
+    assert d.action == FailureAction.RETRY
 
 
 def test_upstream_5xx_retries_when_candidates_remain():
@@ -168,20 +233,86 @@ def test_upstream_5xx_retries_when_candidates_remain():
     assert d.exclusion_scope == "candidate"
 
 
-def test_rate_limit_excludes_account():
-    d = classify_failure(_mk(status_code=429, candidates_remaining=True))
+def test_non_retryable_override_disabled_allows_retry():
+    # 出口层若注入 non_retryable_override=False（明确判为可重试），即使 4xx 也应重试，
+    # 不再被「4xx 一律透传」吞掉。这是新联动模型：override 比 status_code 范围更权威。
+    detail = {"error": {"type": "invalid_request_error", "param": "metadata", "message": "bad"}}
+    d = classify_failure(_mk(
+        status_code=400,
+        detail=detail,
+        non_retryable_override=False,
+        non_retryable_rules={"params": ["metadata"]},
+    ))
     assert d.action == FailureAction.RETRY
-    assert d.exclusion_scope == "account"
-    assert d.details["is_rate_limit"] is True
 
 
-def test_configured_rate_code_excludes_account():
+def test_non_retryable_override_true_still_passthrough():
+    # 显式判定不可重试（如上下文超限归一）仍原样透传，不重试。
+    detail = {"error": {"message": "too long", "type": "invalid_request_error"}}
+    d = classify_failure(_mk(status_code=400, detail=detail, non_retryable_override=True))
+    assert d.action == FailureAction.RETURN_CLIENT_ERROR
+
+
+def test_configured_rate_code_does_not_change_5xx_business_boundary():
+    # 529 is a 5xx; the legacy status-code list is ignored by retry classification.
     d = classify_failure(_mk(status_code=529, rate_limit_status_codes={529}, candidates_remaining=True))
-    assert d.exclusion_scope == "account"
+    assert d.action == FailureAction.RETRY
 
 
 def test_exhausted_candidates_final_429():
     d = classify_failure(_mk(status_code=500, candidates_remaining=False))
+    assert d.action == FailureAction.NO_RESOURCE_429
+
+
+def test_incomplete_stream_retries_before_any_downstream_output():
+    # 空流/零 completion 属于候选渠道响应质量问题：未向客户端输出前应切候选重试，
+    # 不能直接 429，否则上游"没吐内容"这种可恢复故障会变成客户端硬失败。
+    d = classify_failure(_mk(
+        is_http_exception=False,
+        status_code=None,
+        detail="upstream response usage reports zero completion tokens",
+        stream=True,
+        transient_exception=False,
+        retryable_incomplete_response=True,
+    ))
+    assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
+
+
+def test_incomplete_stream_after_downstream_started_still_stops():
+    # 已经向客户端发过字节：不能再切渠道（会拼接两个渠道的输出损坏响应），只能收尾。
+    d = classify_failure(_mk(
+        is_http_exception=False,
+        status_code=None,
+        detail="upstream response usage reports zero completion tokens",
+        stream=True,
+        downstream_started=True,
+        retryable_incomplete_response=True,
+    ))
+    assert d.action == FailureAction.STREAM_ERROR_AND_STOP
+
+
+def test_incomplete_stream_exhausted_candidates_final_429():
+    d = classify_failure(_mk(
+        is_http_exception=False,
+        status_code=None,
+        detail="upstream response usage reports zero completion tokens",
+        stream=True,
+        candidates_remaining=False,
+        retryable_incomplete_response=True,
+    ))
+    assert d.action == FailureAction.NO_RESOURCE_429
+
+
+def test_non_incomplete_non_http_exception_still_does_not_retry():
+    # 普通业务/编程异常仍不重试，避免把非瞬态 bug 放大成多次上游请求。
+    d = classify_failure(_mk(
+        is_http_exception=False,
+        status_code=None,
+        detail="some internal bug",
+        transient_exception=False,
+        retryable_incomplete_response=False,
+    ))
     assert d.action == FailureAction.NO_RESOURCE_429
 
 

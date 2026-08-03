@@ -72,7 +72,7 @@ def validate_upstream_context_budget(model: str, payload: dict, model_info: dict
 def make_insecure_connector(
     limit: int = 100,
     limit_per_host: int = 32,
-    keepalive_timeout: float = 60.0,
+    keepalive_timeout: float = 8.0,
 ) -> aiohttp.TCPConnector:
     ssl_context = ssl.create_default_context()
     ssl_context.check_hostname = False
@@ -83,13 +83,75 @@ def make_insecure_connector(
     except ssl.SSLError:
         pass
     # limit_per_host 防止单个热点账号/上游把连接吃爆；keepalive_timeout 让空闲连接
-    # 在 60s 后自然回收（连接级空闲回收，不需要后台定时器强关 session）。
+    # 在 8s 后自然回收（连接级空闲回收，不需要后台定时器强关 session）。取值刻意远短于
+    # 典型上游/代理的 idle timeout（常见 30-60s），保证【我们这侧永远先超时、主动 FIN
+    # 干净关闭】——而不是把空闲连接留到被对端 RST。后者一来在 Windows Proactor 上会冒出
+    # _call_connection_lost 的 WinError 10054 清理噪声，二来从上游视角看是一批被异常重置
+    # 的复用连接，容易被风控当异常流量。不取更小值是避免走向反面：太短则每请求重建连接 +
+    # TLS 握手，握手风暴同样像扫描。
+    # enable_cleanup_closed：上游/代理常在自己那侧先关掉 keepalive 空闲连接，池里会残留
+    # 被对端 reset 的 socket；开启后 aiohttp 主动清理这类半关闭连接，减少 Windows
+    # Proactor 在 _call_connection_lost 里 shutdown 时抛 WinError 10054 的清理噪声。
     return aiohttp.TCPConnector(
         ssl=ssl_context,
         limit=limit,
         limit_per_host=limit_per_host,
         keepalive_timeout=keepalive_timeout,
+        enable_cleanup_closed=True,
     )
+
+
+def apply_url_prefix(url: str, url_prefix: str | None) -> str:
+    """URL 前缀转发：把上游完整绝对 URL 拼到前缀基址后面（CF Workers 反代等）。
+
+    - url_prefix 为空 → 原样返回（默认场景零行为变化）；
+    - 仅改写绝对 http(s) URL，其它 scheme 原样返回（相对路径由调用方先拼成绝对）；
+    - 已带该前缀的 URL 不二次前缀（重试 / 嵌套调用防御）；
+    - 原始 URL 的 path/query/编码整体保留，不解析重组。
+    """
+    prefix = (url_prefix or "").strip().rstrip("/")
+    if not prefix:
+        return url
+    text = str(url or "")
+    if not (text.startswith("http://") or text.startswith("https://")):
+        return url
+    if text.startswith(prefix + "/"):
+        return url
+    return f"{prefix}/{text}"
+
+
+def install_url_prefix_interceptor(session: aiohttp.ClientSession, owner) -> aiohttp.ClientSession:
+    """在 session 实例上安装 URL 前缀改写拦截：url_prefix 模式下每个出站请求 URL
+    被改写为 {prefix}/{原始绝对URL}（CF Workers 反代等）。
+
+    - session.get/post/request 内部都归到私有 _request(method, str_or_url, ...)，
+      故只需包裹 _request 一处即覆盖 chat/models/auth/OAuth 全部出站，无需改调用点；
+    - owner 为 provider 实例，改写时实时读 owner.url_prefix，使代理池热更新
+      （改 provider.url_prefix）对已建的复用 session 立即生效；
+    - url_prefix 为空时 apply_url_prefix 恒等，默认场景零行为变化；
+    - 不子类化 ClientSession（子类化在类定义期即绑定真实基类，会绕过测试对
+      aiohttp.ClientSession 的 patch，且 3.11 起该继承被官方标注 discouraged）。
+    """
+    # 真实 aiohttp：get/post/request 都归到私有 _request，包它一处即覆盖全部出站。
+    # 测试用的假 session 常只实现 get/post（或 public request），无 _request：
+    # 有 _request 则包 _request；否则若有 public request 则包它；两者都无（假 session
+    # 只暴露 get/post）则不包裹——这类 session 只在测试中出现且 url_prefix 恒为空。
+    if hasattr(session, "_request"):
+        attr = "_request"
+    elif hasattr(session, "request"):
+        attr = "request"
+    else:
+        return session
+    orig = getattr(session, attr)
+
+    def _wrapped(method, str_or_url, **kwargs):
+        prefix = getattr(owner, "url_prefix", None) if owner is not None else None
+        if prefix:
+            str_or_url = apply_url_prefix(str(str_or_url), prefix)
+        return orig(method, str_or_url, **kwargs)
+
+    setattr(session, attr, _wrapped)
+    return session
 
 
 UPSTREAM_DEGRADED_FUNCTION_MESSAGE = "上游函数临时不可用，已按上游异常处理"
@@ -262,10 +324,17 @@ class BaseProvider(ABC):
             return bool(default)
         return bool(getattr(channel, "auto_update_models", default))
 
-    def __init__(self, username: str, password: str, proxy: str = None, **kwargs):
+    def __init__(self, username: str, password: str, proxy: str = None, url_prefix: str = None, **kwargs):
         self.username = username
         self.password = password
         self.proxy = proxy
+        # url_prefix：URL 前缀转发型代理（与 proxy 互斥，一账号绑一条代理池条目）。
+        # 非空时所有出站请求 URL 被改写为 {prefix}/{原始绝对URL}，且不走 aiohttp proxy=。
+        self.url_prefix = url_prefix
+        # proxy_config_id：账号绑定的代理池条目 id（ProxyManager 路由依据）。
+        # 空 -> 隐式直连。network/url_prefix/direct/node 四模式统一由 ProxyManager
+        # 按此 id 查配置分叉；self.proxy / self.url_prefix 仅为兼容保留的历史字段。
+        self.proxy_config_id = kwargs.get("proxy_config_id") or ""
         self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
         self._session: aiohttp.ClientSession | None = None
         try:
@@ -292,14 +361,51 @@ class BaseProvider(ABC):
         t = self._stream_request_timeout()
         return t if t is not None else aiohttp.ClientTimeout(total=None)
 
-    def _get_session(self) -> aiohttp.ClientSession:
-        """返回账号级复用 session；空闲连接由 connector keepalive_timeout 自动回收。"""
+    def _outbound_url(self, url: str) -> str:
+        """按当前 url_prefix 改写出站 URL（前缀为空时恒等）。供不经 session 子类的场景显式调用。"""
+        return apply_url_prefix(str(url), getattr(self, "url_prefix", None))
+
+    @property
+    def proxy_account_key(self) -> str:
+        """出站资源池的账号隔离键。ProxyManager 用 (account_key, proxy_config_id, host)
+        做实例池 key：非空 -> 该账号独占出网连接（做登录/OAuth 的专用渠道，避免多账号
+        共用一条连接被上游当同源检测）；空串 -> 按 (proxy_config_id, host) 与同代理账号
+        共用（无登录态的渠道，连接复用率最高）。
+
+        默认返回账号身份；CustomProvider 覆盖为空串（继承自定义渠道的都无登录态）。"""
+        return f"{self.PROVIDER_NAME}:{self.username}"
+
+    def _make_session(self, timeout: aiohttp.ClientTimeout | None = None):
+        """统一的出站 session 工厂：交出 ProxyManager facade，出站按本账号绑定的
+        proxy_config_id 路由四种模式（network/url_prefix/direct/node）。
+
+        facade 的 get/post/request 委托给共享 ProxyManager，故各 provider 的调用点
+        （session.get(url, proxy=self.proxy) 等）一行不用改：proxy= 被 facade 吞掉，
+        url_prefix / network / node 全在 ProxyManager 内按配置分叉；连接池、复用、
+        清理由 ProxyManager 的实例池统一管理。
+
+        timeout 承载原 session 级默认超时（不带 timeout 的调用点靠它兜底）。
+        测试普遍 monkeypatch 本方法整体替换成假 session，故 facade 在测试中被绕过。"""
+        # 局部导入避开循环：proxy_manager 在模块顶层从 base 导入若干工具函数。
+        from providers.proxy_manager import get_proxy_manager
+        return get_proxy_manager().session(
+            account_id=self.proxy_account_key,
+            proxy_config_id=getattr(self, "proxy_config_id", "") or "",
+            default_timeout=timeout,
+        )
+
+    def _get_session(self):
+        """返回账号级复用 facade；底层连接复用由 ProxyManager 实例池负责。"""
         session = self._session
-        if session is None or session.closed:
-            session = aiohttp.ClientSession(
-                timeout=self._stream_client_timeout(),
-                connector=make_insecure_connector(),
-            )
+        if session is None or getattr(session, "closed", False):
+            try:
+                session = self._make_session(timeout=self._stream_client_timeout())
+            except TypeError as exc:
+                # Preserve compatibility with older provider/test overrides that
+                # implemented _make_session() without the timeout keyword.
+                if "unexpected keyword argument 'timeout'" not in str(exc):
+                    raise
+                session = self._make_session()
             self._session = session
         return session
 
@@ -668,12 +774,14 @@ class BaseProvider(ABC):
                                     if isinstance(delta, dict) and (
                                         delta.get("content")
                                         or delta.get("reasoning_content")
+                                        or delta.get("reasoning")
                                         or delta.get("tool_calls")
                                     ):
                                         if delta.get("content"):
                                             full_content += str(delta.get("content") or "")
-                                        if delta.get("reasoning_content"):
-                                            full_thinking += str(delta.get("reasoning_content") or "")
+                                        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                                        if reasoning_delta:
+                                            full_thinking += str(reasoning_delta)
                                         if delta.get("tool_calls"):
                                             full_tool_calls.extend(delta.get("tool_calls") or [])
                                         has_real_output = True
@@ -965,11 +1073,13 @@ class BaseProvider(ABC):
                                 if not line_data or line_data == "[DONE]":
                                     continue
                                 obj = json.loads(line_data)
-                                if isinstance(obj, dict):
-                                    if obj.get("usage"):
-                                        usage_capture["value"] = merge_usage(usage_capture["value"], obj["usage"])
-                                    if obj.get("id") and not message_id_capture["value"]:
-                                        message_id_capture["value"] = obj["id"]
+                                if not isinstance(obj, dict):
+                                    # data: null 等非对象帧跳过，避免后续 .get 调用抛错
+                                    continue
+                                if obj.get("usage"):
+                                    usage_capture["value"] = merge_usage(usage_capture["value"], obj["usage"])
+                                if obj.get("id") and not message_id_capture["value"]:
+                                    message_id_capture["value"] = obj["id"]
                         except Exception:
                             pass
                     yield chunk

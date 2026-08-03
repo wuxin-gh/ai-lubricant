@@ -1,6 +1,6 @@
 /**
  * 使用指南（平台管理页）。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/*`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/*`（纯 axios）。
  */
 import { useEffect, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
@@ -12,8 +12,8 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
-import { getProviders } from '@admin/api/providers'
-import type { ProviderLite } from '@admin/types/admin'
+import { getProviders } from '@/@admin-port/api/providers'
+import type { ProviderLite } from '@/@admin-port/types/admin'
 
 interface ModelInfo {
   name: string
@@ -132,6 +132,18 @@ function EndpointTable({ rows }: { rows: EndpointRow[] }) {
 }
 
 export function UsageGuide() {
+  return (
+    <AdminPage title="使用指南" description="API 接口文档和调用示例，帮助客户端快速接入服务">
+      <UsageGuideBody />
+    </AdminPage>
+  )
+}
+
+/**
+ * 使用指南正文（不含 AdminPage 页壳）。
+ * 供独立页 UsageGuide 与 API Keys 页的「使用方法」弹框共用。
+ */
+export function UsageGuideBody() {
   const [models, setModels] = useState<ModelInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -172,7 +184,7 @@ export function UsageGuide() {
   }, [])
 
   return (
-    <AdminPage title="使用指南" description="API 接口文档和调用示例，帮助客户端快速接入服务">
+    <div className="flex w-full flex-col gap-4">
       <SectionCard title="API 端点">
         <Alert className="mb-3">
           <AlertDescription>
@@ -266,6 +278,6 @@ for chunk in response:
           </div>
         )}
       </SectionCard>
-    </AdminPage>
+    </div>
   )
 }

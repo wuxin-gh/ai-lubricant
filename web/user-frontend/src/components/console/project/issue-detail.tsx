@@ -1,11 +1,11 @@
-import { ConstsProjectIssuePriority, ConstsProjectIssueStatus, type DomainProjectIssue, type DomainProject } from "@/api/Api"
+import { ConstsProjectIssuePriority, type DomainProjectIssue, type DomainProject } from "@/api/Api"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { apiRequest } from "@/utils/requestUtils"
-import { IconCancel, IconCircleCheck, IconCircleChevronDown, IconCircleChevronsUp, IconCircleChevronUp, IconCircleDot, IconLoader } from "@tabler/icons-react"
+import { IconCircleChevronDown, IconCircleChevronsUp, IconCircleChevronUp, IconLoader, IconBug, IconSparkles } from "@tabler/icons-react"
 import dayjs from "dayjs"
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
@@ -13,7 +13,9 @@ import MarkdownEditor from "@/components/common/markdown-editor"
 import { Input } from "@/components/ui/input"
 import IssueMenu from "./issue-menu"
 import { Markdown } from "@/components/common/markdown"
+import { Badge } from "@/components/ui/badge"
 import { useTranslation } from "react-i18next"
+import { issueStatusMeta, issueTypeLabel, statusOptionsForType, isPendingConfirmation } from "./issue-meta"
 
 interface ViewIssueDialogProps {
   open: boolean
@@ -44,18 +46,7 @@ export default function ViewIssueDialog({
   const [editingDesignDocument, setEditingDesignDocument] = useState("")
   const { t } = useTranslation()
 
-  const getIssueStatusName = (status?: ConstsProjectIssueStatus) => {
-    switch (status) {
-      case ConstsProjectIssueStatus.ProjectIssueStatusOpen:
-        return t("consoleProject.issue.status.open")
-      case ConstsProjectIssueStatus.ProjectIssueStatusCompleted:
-        return t("consoleProject.issue.status.completed")
-      case ConstsProjectIssueStatus.ProjectIssueStatusClosed:
-        return t("consoleProject.issue.status.closed")
-      default:
-        return status || "-"
-    }
-  }
+  const getIssueStatusName = (status?: string) => issueStatusMeta(status).label
 
 
   useEffect(() => {
@@ -139,13 +130,28 @@ export default function ViewIssueDialog({
     setLoading(false)
   }
 
-  const handleStatusChange = async (status: ConstsProjectIssueStatus) => {
+  const handleStatusChange = async (status: string) => {
     if (!issueData?.id || loading) return
-    
+
     setLoading(true)
     await apiRequest('v1UsersProjectsIssuesUpdate', { status }, [projectId, issueData?.id], (resp) => {
       if (resp.code === 0) {
         toast.success(t("consoleProject.issue.detail.toast.statusUpdated"))
+        setIssueData({ ...issueData, status })
+        onSuccess?.()
+      } else {
+        toast.error(resp.message || t("consoleProject.issue.detail.toast.updateFailed"))
+      }
+    })
+    setLoading(false)
+  }
+
+  const handleConfirm = async (approve: boolean) => {
+    if (!issueData?.id || loading) return
+    setLoading(true)
+    await apiRequest('v1UsersProjectsIssuesConfirm', { approve }, [projectId, issueData.id], (resp) => {
+      if (resp.code === 0) {
+        toast.success(approve ? "已确认" : "已退回修改")
         onSuccess?.()
       } else {
         toast.error(resp.message || t("consoleProject.issue.detail.toast.updateFailed"))
@@ -173,6 +179,13 @@ export default function ViewIssueDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[90vw] sm:max-w-[80vw] max-h-[90vh]">
         <DialogHeader>
+          <div className="flex items-center gap-2 pr-8">
+            <Badge variant={issueData?.type === "bug" ? "destructive" : "outline"}>
+              {issueData?.type === "bug" ? <IconBug /> : <IconSparkles />}
+              {issueTypeLabel(issueData?.type)}
+            </Badge>
+            <Badge variant="secondary">{getIssueStatusName(issueData?.status)}</Badge>
+          </div>
           <DialogTitle className="text-xl break-all pr-6">
             {isEditingTitle ? (
               <Input
@@ -199,7 +212,7 @@ export default function ViewIssueDialog({
           <div className="flex flex-col gap-6 flex-4 overflow-x-auto p-1 -m-1">
             <div className="flex flex-col gap-2">
               <div className="flex flex-row gap-2 items-center">
-                <Label className="flex-1">{t("consoleProject.issue.detail.requirement")}</Label>
+                <Label className="flex-1">{issueData?.type === "bug" ? "问题描述 / 复现方式" : t("consoleProject.issue.detail.requirement")}</Label>
                 {isEditingRequirementDocument ? (
                   <>
                     <Button variant="outline" className="text-xs h-6" size="sm" onClick={() => { 
@@ -235,24 +248,24 @@ export default function ViewIssueDialog({
                 <Label className="flex-1">{t("consoleProject.issue.detail.design")}</Label>
                 {isEditingDesignDocument ? (
                   <>
-                    <Button variant="outline" className="text-xs h-6" size="sm" onClick={() => { 
-                      setIsEditingDesignDocument(false) 
+                    <Button variant="outline" className="text-xs h-6" size="sm" onClick={() => {
+                      setIsEditingDesignDocument(false)
                       setEditingDesignDocument("")
                     }}>{t("consoleProject.common.cancel")}</Button>
                     <Button variant="default" className="text-xs h-6" size="sm" onClick={() => { saveIssueData() }}>{t("consoleProject.common.save")}</Button>
                   </>
                 ) : (
-                  <Button variant="outline" className="text-xs h-6" size="sm" onClick={() => { 
-                    setEditingDesignDocument(issueData?.design_document || ""); 
-                    setIsEditingDesignDocument(true) 
+                  <Button variant="outline" className="text-xs h-6" size="sm" onClick={() => {
+                    setEditingDesignDocument(issueData?.design_document || "");
+                    setIsEditingDesignDocument(true)
                   }}>{t("consoleProject.issue.detail.edit")}</Button>
                 )}
               </div>
               {isEditingDesignDocument ? (
                 <div className="min-h-100">
-                  <MarkdownEditor 
-                    value={editingDesignDocument} 
-                    onChange={(value) => { 
+                  <MarkdownEditor
+                    value={editingDesignDocument}
+                    onChange={(value) => {
                       setEditingDesignDocument(value)
                     }} />
                 </div>
@@ -262,27 +275,63 @@ export default function ViewIssueDialog({
                 </div>
               )}
             </div>
+
+            {isPendingConfirmation(issueData?.status) && (
+              <div className="flex flex-row gap-2">
+                <Button variant="outline" size="sm" className="flex-1" disabled={loading} onClick={() => handleConfirm(false)}>
+                  退回修改
+                </Button>
+                <Button variant="default" size="sm" className="flex-1" disabled={loading} onClick={() => handleConfirm(true)}>
+                  确认通过
+                </Button>
+              </div>
+            )}
+
+            {issueData?.type === "bug" && issueData.bug_reason && (
+              <div className="flex flex-col gap-2">
+                <Label>Bug 根因</Label>
+                <div className="border rounded-md p-2 min-h-10 bg-muted/40 text-sm">
+                  <Markdown>{issueData.bug_reason}</Markdown>
+                </div>
+              </div>
+            )}
+
+            {issueData?.resolution_note && (
+              <div className="flex flex-col gap-2">
+                <Label>完成说明</Label>
+                <div className="border rounded-md p-2 min-h-10 bg-muted/40 text-sm">
+                  <Markdown>{issueData.resolution_note}</Markdown>
+                </div>
+              </div>
+            )}
+
+            {issueData?.pending_items && issueData.pending_items.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <Label>待确认项</Label>
+                <div className="flex flex-col gap-1">
+                  {issueData.pending_items.map((item, i) => (
+                    <div key={item.id || i} className="flex flex-row gap-2 items-start text-sm border rounded px-2 py-1">
+                      <span className={item.status === "resolved" ? "line-through text-muted-foreground flex-1" : "flex-1"}>{item.content}</span>
+                      <Badge variant={item.status === "resolved" ? "secondary" : "outline"} className="text-xs shrink-0">
+                        {item.status === "resolved" ? "已解决" : "待确认"}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
           <div className="flex flex-col gap-6 flex-1 overflow-y-auto pr-2">
             <div className="flex flex-col gap-2">
               <Label>{t("consoleProject.issue.detail.status")}</Label>
-              <Select value={issueData?.status} onValueChange={(value) => { handleStatusChange(value as ConstsProjectIssueStatus)}} disabled={loading}>
+              <Select value={issueData?.status} onValueChange={handleStatusChange} disabled={loading}>
                 <SelectTrigger className="w-full">
                   {loading ? <IconLoader className="size-4 animate-spin" /> : <SelectValue placeholder={t("consoleProject.issue.detail.selectStatus")} />}
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={ConstsProjectIssueStatus.ProjectIssueStatusOpen}>
-                    <IconCircleDot className="text-primary" />
-                    {getIssueStatusName(ConstsProjectIssueStatus.ProjectIssueStatusOpen)}
-                  </SelectItem>
-                  <SelectItem value={ConstsProjectIssueStatus.ProjectIssueStatusCompleted}>
-                    <IconCircleCheck className="" />
-                    {getIssueStatusName(ConstsProjectIssueStatus.ProjectIssueStatusCompleted)}
-                  </SelectItem>
-                  <SelectItem value={ConstsProjectIssueStatus.ProjectIssueStatusClosed}>
-                    <IconCancel className="" />
-                    {getIssueStatusName(ConstsProjectIssueStatus.ProjectIssueStatusClosed)}
-                  </SelectItem>
+                  {statusOptionsForType(issueData?.type).map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

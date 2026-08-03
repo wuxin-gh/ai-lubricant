@@ -82,7 +82,7 @@ def test_endpoint_config_carried_only_when_set():
 
 def test_no_client_preset_override_in_extra_kwargs_for_any_branch():
     """与真实链路一致：从不下发 client_preset。模拟与否由渠道 client_preset 配置决定。"""
-    for client_type in ("none", "claude-code", "codex-cli", "codex-openai", "opencode"):
+    for client_type in ("none", "claude-code", "codex-cli", "codex-openai", "opencode", "workbuddy"):
         built = _build(client_type=client_type, selected_endpoint_config={"protocol": "openai"})
         assert "client_preset" not in built["extra_kwargs"], client_type
 
@@ -107,6 +107,7 @@ def test_sim_client_carries_real_client_headers():
         ("codex-cli", "codex-cli"),
         ("codex-openai", "codex-openai"),
         ("opencode", "opencode"),
+        ("workbuddy", "workbuddy"),
     ):
         built = _build(client_type=client_type)
         preset_headers = CustomProvider.CLIENT_PRESETS[preset_key]
@@ -198,6 +199,20 @@ def test_sim_codex_openai_body_is_openai_chat_shape():
     assert body["parallel_tool_calls"] is True
 
 
+def test_sim_workbuddy_body_is_openai_chat_shape():
+    built = _build(client_type="workbuddy")
+    assert built["request_protocol"] == "openai"
+    assert built["chat_method"] == "chat"
+    body = built["body"]
+    assert body["model"] == "m1"
+    assert body["stream"] is False
+    assert body["messages"] == [{"role": "user", "content": "hi"}]
+    # WorkBuddy 不应误带 Codex OpenAI 的 Responses/推理扩展字段。
+    assert "store" not in body
+    assert "reasoning" not in body
+    assert "client_metadata" not in body
+
+
 def test_data_prompt_overrides_default_sim_text():
     built = _build(client_type="opencode", data={"prompt": "hello world"})
     # opencode: messages[0]=system, messages[1]=user；user 文本应取 data.prompt。
@@ -208,6 +223,79 @@ def test_data_prompt_overrides_default_sim_text():
     codex = _build(client_type="codex-cli", data={"prompt": "hello world"})
     user_input = codex["body"]["input"][1]["content"][0]
     assert user_input["text"] == "hello world"
+
+
+def test_default_test_type_keeps_protocol_aware_tool_shape(monkeypatch):
+    """未改动的默认 tool 类型仍走 _build_test_body 协议感知逻辑：anthropic 用 input_schema。"""
+    import config as config_module
+
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: [dict(t) for t in config_module.DEFAULT_TEST_TYPES]))
+    built = _build(test_type="tool", protocol="anthropic", channel_protocol="anthropic")
+    tools = built["body"]["tools"]
+    # anthropic 形态：工具用 input_schema（协议感知回退，而非扁平 openai function 形态）。
+    assert tools and "input_schema" in tools[0]
+    assert "tool_choice" not in built["body"]
+
+
+def test_customized_conversational_type_goes_flat(monkeypatch):
+    """管理员改动某对话类型后走扁平 messages+body，不再按协议改写。"""
+    import config as config_module
+
+    custom = [{
+        "key": "tool", "label": "工具", "operation": None,
+        "messages": [{"role": "user", "content": "custom prompt"}],
+        "body": {"tools": [{"type": "function", "function": {"name": "x"}}], "tool_choice": "required"},
+    }]
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: custom))
+    built = _build(test_type="tool", protocol="anthropic", channel_protocol="anthropic")
+    body = built["body"]
+    assert body["messages"] == [{"role": "user", "content": "custom prompt"}]
+    # 扁平下发：body 原样带配置字段，不做 anthropic input_schema 改写。
+    assert body["tool_choice"] == "required"
+    assert body["tools"][0]["type"] == "function"
+
+
+def test_customized_media_type_uses_config_body(monkeypatch):
+    """自定义媒体类型用配置 operation + body（model 恒在，data 同名字段可覆盖）。"""
+    import config as config_module
+
+    custom = [{
+        "key": "myimg", "label": "自定义图", "operation": "image",
+        "messages": [], "body": {"prompt": "cfg prompt", "size": "512x512"},
+    }]
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: custom))
+    built = _build(test_type="myimg")
+    assert built["operation"] == "image"
+    assert built["body"]["model"] == "m1"
+    assert built["body"]["prompt"] == "cfg prompt"
+    assert built["body"]["size"] == "512x512"
+    # data 同名字段覆盖配置默认。
+    built2 = _build(test_type="myimg", data={"prompt": "override"})
+    assert built2["body"]["prompt"] == "override"
+
+
+def test_unknown_test_type_falls_back_to_chat(monkeypatch):
+    """配置里没有的 key 回退默认聊天构造（协议感知回退路径）。"""
+    import config as config_module
+
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: [dict(t) for t in config_module.DEFAULT_TEST_TYPES]))
+    built = _build(test_type="does-not-exist")
+    assert built["operation"] is None
+    assert built["body"]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_get_test_types_defaults_when_empty(monkeypatch):
+    """配置缺失/非法时 get_test_types 回退 DEFAULT_TEST_TYPES。"""
+    import config as config_module
+
+    monkeypatch.setattr(config_module.Config, "_load", classmethod(lambda cls: {}))
+    types = config_module.Config.get_test_types()
+    keys = [t["key"] for t in types]
+    assert keys == [t["key"] for t in config_module.DEFAULT_TEST_TYPES]
 
 
 if __name__ == "__main__":

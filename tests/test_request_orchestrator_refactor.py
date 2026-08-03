@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import aiohttp
 from fastapi import HTTPException
 
 import main
@@ -95,7 +96,7 @@ def test_attempt_defaults_use_selected_routed_model_and_fresh_snapshot(monkeypat
         async def chat(self, model, messages, **kwargs):
             acquired.append((model, kwargs.get("temperature")))
             if len(acquired) == 1:
-                raise RuntimeError("retry")
+                raise aiohttp.ClientConnectionError("retry")
             yield {"choices": [{"message": {"content": "ok"}}]}
 
     accounts = []
@@ -113,6 +114,36 @@ def test_attempt_defaults_use_selected_routed_model_and_fresh_snapshot(monkeypat
     assert seen_defaults == [("routed", 1), ("routed", 1)]
     assert acquired == [("routed", 0.7), ("routed", 0.7)]
     assert [a.release_calls for a in accounts] == [1, 1]
+
+
+def test_empty_non_stream_response_does_not_retry(monkeypatch):
+    _patch_common(monkeypatch, retries=2)
+    acquire_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal acquire_calls
+            acquire_calls += 1
+            raise main.EmptyNonStreamResponseError("empty")
+            yield
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+
+    async def acquire(**kwargs):
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [chunk async for chunk in main._chat_with_retry_for_model("m", [], False)]
+
+    try:
+        asyncio.run(collect())
+    except main.HTTPException as exc:
+        assert exc.status_code == 429
+    assert acquire_calls == 1
 
 
 def test_response_model_reloads_with_attempt_snapshot(monkeypatch):
@@ -149,7 +180,7 @@ def test_response_model_reloads_with_attempt_snapshot(monkeypatch):
             nonlocal calls
             calls += 1
             if calls == 1:
-                raise RuntimeError("retry")
+                raise aiohttp.ClientConnectionError("retry")
             yield {"choices": [{"message": {"content": "ok"}}]}
 
     async def acquire(**kwargs):
@@ -205,8 +236,87 @@ def test_stream_error_after_downstream_started_does_not_retry(monkeypatch):
     chunks, exc = asyncio.run(collect())
     assert acquire_calls == 1
     assert any(isinstance(c, str) and "hi" in c for c in chunks)
-    assert "broken after output" in str(exc)
+    # 流已开始输出后上游报错：无法重试只能收尾，但绝不透传上游原始错误文案，
+    # 与非流式最终 429 口径一致——统一 rate_limit + 标准 RETRYABLE_CLIENT_MESSAGE。
+    assert "broken after output" not in str(exc)
+    assert str(exc) == main.RETRYABLE_CLIENT_MESSAGE
+    assert exc.status_code == 429
+    assert exc.error_type == "rate_limit_error"
     assert account.release_calls == 1
+
+
+def test_incomplete_stream_before_output_retries_next_candidate(monkeypatch):
+    """空流/零 completion 在未向客户端输出前应切下一个候选重试，而不是直接 429。"""
+    _patch_common(monkeypatch, retries=2)
+    acquire_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal acquire_calls
+            if acquire_calls == 1:
+                raise main.IncompleteStreamError(
+                    main.UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage"
+                )
+                yield
+            else:
+                yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [chunk async for chunk in main._chat_with_retry_for_model("m", [], True)]
+
+    chunks = asyncio.run(collect())
+
+    assert acquire_calls == 2, "不完整流应换下一个候选重试"
+    assert any(isinstance(c, str) and "ok" in c for c in chunks)
+
+
+def test_incomplete_stream_after_downstream_started_does_not_retry(monkeypatch):
+    """已经向客户端发过字节后再判不完整：只能收尾，绝不能换渠道拼接输出。"""
+    _patch_common(monkeypatch, retries=2)
+    acquire_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            raise main.IncompleteStreamError(
+                main.UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage"
+            )
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        chunks = []
+        try:
+            async for chunk in main._chat_with_retry_for_model("m", [], True):
+                chunks.append(chunk)
+        except main.StreamStartedChannelError as exc:
+            return chunks, exc
+        raise AssertionError("expected StreamStartedChannelError")
+
+    chunks, exc = asyncio.run(collect())
+    assert acquire_calls == 1
+    assert any(isinstance(c, str) and "hi" in c for c in chunks)
+    assert exc.status_code == 429
 
 
 def test_non_retryable_4xx_passthrough_without_retry(monkeypatch):

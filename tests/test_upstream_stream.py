@@ -168,6 +168,7 @@ def test_stream_client_simulates_stream_when_upstream_stream_disabled():
 # ---------------------------------------------------------------------------
 from main import (  # noqa: E402
     _chunk_has_stream_content,
+    _response_has_content,
     _validate_stream_completion,
     _validate_upstream_usage_payload,
     EmptyNonStreamResponseError,
@@ -194,6 +195,13 @@ def test_stream_content_detection_accepts_reasoning_dict_chunks():
         {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
         had_content=True,
     )
+
+    # delta.reasoning（OpenRouter/gateway 形态）也属于真实模型输出。
+    assert _chunk_has_stream_content({
+        "choices": [{"delta": {"content": "", "reasoning": " thinking"}}],
+        "usage": None,
+    })
+    assert _response_has_content({"choices": [{"message": {"reasoning": " thinking"}}]})
 
 
 def test_stream_content_detection_keeps_empty_dict_chunk_invalid():
@@ -853,3 +861,73 @@ def test_minimax_comment_usage_flows_to_final_usage_chunk():
     assert usage["completion_tokens"] == 7, usage
     assert usage["total_tokens"] == 18937, usage
 
+
+# ---------------------------------------------------------------------------
+# 回归：convert_stream_to_anthropic 遇到 data:null 帧不能崩溃或中断内容输出。
+# json.loads("null") 返回 None，原来代码直接 None.get("choices") 抛 AttributeError，
+# 导致流中断、内容丢失、被误判为 zero completion 空响应。
+# ---------------------------------------------------------------------------
+
+def test_convert_stream_to_anthropic_tolerates_data_null_frames():
+    """data: null 与真实内容帧混合时，转换不崩溃、内容正常输出、output_tokens > 0。"""
+    import asyncio as _asyncio
+    from message_utils import convert_stream_to_anthropic as _csa
+
+    def _chunk(delta=None, finish_reason=None):
+        return json.dumps({
+            "id": "msg_test",
+            "object": "chat.completion.chunk",
+            "created": 1784701667,
+            "model": "test-model",
+            "choices": [{"delta": delta or {}, "finish_reason": finish_reason, "index": 0}],
+            "usage": None,
+        })
+
+    async def gen():
+        yield f"data: {_chunk({'content': 'Hello', 'role': 'assistant'})}\n\n"
+        yield "data: null\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'id': 'tc1', 'type': 'function', 'function': {'name': 'my_tool', 'arguments': ''}}]})}\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'type': 'function', 'function': {'arguments': '{"key": "val"}'}}]})}\n\n"
+        yield "data: null\n\n"
+        yield f"data: {_chunk({}, finish_reason='tool_calls')}\n\n"
+        yield "data: [DONE]\n\n"
+
+    events: list[str] = []
+
+    async def collect():
+        async for ev in _csa(gen(), "test-model", request_messages=[{"role": "user", "content": "hi"}]):
+            events.append(ev)
+
+    _asyncio.run(collect())
+
+    assert any("text_delta" in ev for ev in events), "文本内容应该输出到 Anthropic 事件"
+    assert any("input_json_delta" in ev for ev in events), "tool_calls 应该转为 Anthropic input_json_delta"
+    assert any('"type": "message_stop"' in ev for ev in events), "流应正常结束"
+
+    message_delta_line = next(
+        line for ev in events for line in ev.splitlines()
+        if line.startswith("data:") and '"message_delta"' in line
+    )
+    delta_obj = json.loads(message_delta_line[5:].strip())
+    assert delta_obj["usage"]["output_tokens"] > 0, "有内容时 output_tokens 应 > 0（估算兜底）"
+
+
+def test_chunk_has_stream_content_on_user_reported_trace_frames():
+    """用户 trace 的 content/tool_calls 帧应识别为有内容；data:null 和 [DONE] 不算内容。"""
+
+    def _frame(delta=None, finish_reason=None):
+        return f"data: {json.dumps({'id': 'x', 'object': 'chat.completion.chunk', 'choices': [{'delta': delta or {}, 'finish_reason': finish_reason, 'index': 0}], 'usage': None})}\n\n"
+
+    assert _chunk_has_stream_content(_frame({"content": "This"}))
+    assert _chunk_has_stream_content(_frame({
+        "tool_calls": [{"index": 0, "id": "tc1", "type": "function", "function": {"name": "my_func", "arguments": ""}}]
+    }))
+    assert _chunk_has_stream_content(_frame({
+        "tool_calls": [{"index": 0, "type": "function", "function": {"arguments": '{"key": "val"}'}}]
+    }))
+    # 空 delta + role 帧不算内容
+    assert not _chunk_has_stream_content(_frame({"content": "", "role": "assistant"}))
+    # data: null 不算内容
+    assert not _chunk_has_stream_content("data: null\n\n")
+    # [DONE] 不算内容
+    assert not _chunk_has_stream_content("data: [DONE]\n\n")

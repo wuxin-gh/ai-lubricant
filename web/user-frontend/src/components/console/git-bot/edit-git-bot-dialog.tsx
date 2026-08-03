@@ -19,13 +19,12 @@ import { useState, useEffect } from "react"
 import { apiRequest } from "@/utils/requestUtils"
 import { toast } from "sonner"
 import type { DomainGitBot } from "@/api/Api"
-import { ConstsGitPlatform, ConstsHostStatus } from "@/api/Api"
+import { ConstsGitPlatform } from "@/api/Api"
 import Icon from "@/components/common/Icon"
-import { Badge } from "@/components/ui/badge"
-import { useCommonData } from "../data-provider"
-import { getHostBadges } from "@/utils/common"
 import { useTranslation } from "react-i18next"
 
+// 宿主机/开发环境已下线（运行时改为 agent-compose 节点）。git-bot 仍需一个
+// host_id 落库，编辑时沿用原值、缺省走内置 "public_host"，不再提供宿主机选择。
 interface EditGitBotDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -37,11 +36,8 @@ export function EditGitBotDialog({ open, onOpenChange, bot, onSuccess }: EditGit
   const { t } = useTranslation()
   const [name, setName] = useState("")
   const [token, setToken] = useState("")
-  const [selectedHostId, setSelectedHostId] = useState<string>("")
   const [platform, setPlatform] = useState<ConstsGitPlatform>(ConstsGitPlatform.GitPlatformGitLab)
   const [loading, setLoading] = useState(false)
-
-  const { hosts } = useCommonData()
 
   useEffect(() => {
     if (open && bot) {
@@ -49,7 +45,6 @@ export function EditGitBotDialog({ open, onOpenChange, bot, onSuccess }: EditGit
         setName(bot.name || "")
         setToken(bot.token || "")
         setPlatform(bot.platform || ConstsGitPlatform.GitPlatformGitLab)
-        setSelectedHostId(bot.host?.id || "public_host")
       })
     }
   }, [open, bot])
@@ -63,7 +58,7 @@ export function EditGitBotDialog({ open, onOpenChange, bot, onSuccess }: EditGit
     setLoading(true)
     await apiRequest('v1UsersGitBotsUpdate', {
       id: bot.id,
-      host_id: selectedHostId,
+      host_id: bot.host?.id || "public_host",
       platform: platform,
       name: name || undefined,
       token: token || undefined,
@@ -82,7 +77,6 @@ export function EditGitBotDialog({ open, onOpenChange, bot, onSuccess }: EditGit
   const handleCancel = () => {
     setName("")
     setToken("")
-    setSelectedHostId("")
     setPlatform(ConstsGitPlatform.GitPlatformGitLab)
     onOpenChange(false)
   }
@@ -101,34 +95,6 @@ export function EditGitBotDialog({ open, onOpenChange, bot, onSuccess }: EditGit
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
-          </FieldContent>
-        </Field>
-        <Field>
-          <FieldLabel>{t("consoleGitBot.fields.host")}</FieldLabel>
-          <FieldContent>
-            <Select value={selectedHostId} onValueChange={setSelectedHostId}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder={t("consoleGitBot.placeholders.host")} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={"public_host"}>
-                  <div className="flex items-center gap-2">
-                    <span>MonkeyCode</span>
-                    <Badge variant="outline">{t("consoleGitBot.fields.builtin")}</Badge>
-                  </div>
-                </SelectItem>
-                {hosts.map((host) => {
-                  return (
-                    <SelectItem key={host.id} value={host.id!} disabled={host.status !== ConstsHostStatus.HostStatusOnline}>
-                      <div className="flex items-center gap-2">
-                        <span>{host.remark || `${host.name}-${host.external_ip}`}</span>
-                        {getHostBadges(host)}
-                      </div>
-                    </SelectItem>
-                  )
-                })}
-              </SelectContent>
-            </Select>
           </FieldContent>
         </Field>
         <Field>

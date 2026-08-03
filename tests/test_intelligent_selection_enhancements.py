@@ -164,6 +164,35 @@ def test_record_account_failure_triggers_cooldown_at_threshold(monkeypatch):
     assert client._failure_cooldown_until <= time.time() + 120
 
 
+@pytest.mark.asyncio
+async def test_record_account_failure_mirrors_window_circuit_to_freeze_path(monkeypatch):
+    """窗口熔断在真实事件循环中应走账号冻结路径，使 Redis 冷却索引可被管理端统计。"""
+    monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
+    client = _make_client()
+    freezes = []
+
+    def _freeze_account(frozen_client, seconds, reason):
+        freezes.append((frozen_client, seconds, reason))
+        frozen_client.set_cooldown(seconds, reason)
+
+    pool = SimpleNamespace(
+        client_class=SimpleNamespace(__name__="CustomProvider"),
+        clients=[client],
+        _freeze_account=_freeze_account,
+    )
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": pool})
+
+    for _ in range(5):
+        ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
+
+    assert freezes
+    frozen_client, seconds, reason = freezes[-1]
+    assert frozen_client is client
+    assert seconds > 0
+    assert reason == "windowed_failures=5"
+    assert client._cooldown_until > time.time()
+
+
 def test_record_account_success_resets_consecutive_failures(monkeypatch):
     """成功清零连续失败计数。"""
     monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
@@ -498,21 +527,130 @@ def test_exploration_epsilon_keeps_second_choice_alive():
 # ── 七、record_account_* 异步写 Redis 日级计数 ──────────────────────
 
 def test_record_failure_increments_daily_count(monkeypatch):
-    """record_account_failure 异步 incr Redis 日失败计数；Redis 不可用时静默降级。"""
+    """record_account_failure 合并累加日失败计数，由批量 flush 落 Redis；不可用时静默降级。"""
     calls = []
-    async def fake_incr(key, cal, amount=1):
-        calls.append((key, cal, amount))
-    monkeypatch.setattr("limits.backend.RedisLimitBackend.incr_calendar_count", classmethod(lambda cls, *a, **k: fake_incr(*a, **k)))
+    async def fake_batch_incr(increments, cal):
+        calls.append((dict(increments), cal))
+    monkeypatch.setattr(
+        "limits.backend.RedisLimitBackend.batch_incr_calendar_counts",
+        classmethod(lambda cls, *a, **k: fake_batch_incr(*a, **k)),
+    )
     monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
     client = _make_client()
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": _pool_with(client)})
+    monkeypatch.setattr(ModelClientPool, "_reliability_pending", {})
+    monkeypatch.setattr(ModelClientPool, "_reliability_flush_task", None)
 
     asyncio = __import__("asyncio")
     async def run():
         ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
-        # 异步任务排空
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        # 事件先进内存缓冲，flush 后才落 Redis
+        assert ModelClientPool._reliability_pending.get("routing:daily:custom:acct1:failure") == 1
+        await ModelClientPool._flush_reliability_counts()
     asyncio.run(run())
-    assert any(c[0] == "routing:daily:custom:acct1:failure" for c in calls)
+    assert any("routing:daily:custom:acct1:failure" in batch for batch, _cal in calls)
+
+
+def test_reliability_queue_drops_when_full(monkeypatch):
+    """缓冲达上限后丢弃新 key 的增量，不无限增长（Redis 故障时不反压主链路）。"""
+    monkeypatch.setattr(ModelClientPool, "_score_enabled", classmethod(lambda cls, name: True))
+    monkeypatch.setattr(ModelClientPool, "RELIABILITY_QUEUE_MAX", 2)
+    monkeypatch.setattr(ModelClientPool, "_reliability_pending", {})
+    monkeypatch.setattr(ModelClientPool, "_reliability_dropped", 0)
+    monkeypatch.setattr(ModelClientPool, "_reliability_flush_task", None)
+    monkeypatch.setattr(ModelClientPool, "_ensure_reliability_flush_task", classmethod(lambda cls: None))
+
+    asyncio = __import__("asyncio")
+    async def run():
+        for i in range(5):
+            ModelClientPool._incr_daily_outcome("custom", f"acct{i}", success=True)
+        # 已满后仍能对已存在 key 继续合并
+        ModelClientPool._incr_daily_outcome("custom", "acct0", success=True)
+    asyncio.run(run())
+
+    assert len(ModelClientPool._reliability_pending) == 2
+    assert ModelClientPool._reliability_dropped == 3
+    assert ModelClientPool._reliability_pending["routing:daily:custom:acct0:success"] == 2
+
+
+# ── 八、fast_intelligent 间歇性探索轮 ────────────────────────────────
+
+def test_explore_round_picks_low_score_providers_uniformly():
+    """explore=True 时忽略速度权重，池内 provider 均匀随机——低分渠道也能被选中。
+
+    构造一个明显高分渠道 + 两个明显低分渠道；正常轮次几乎只选高分渠道，
+    探索轮里三者应大致均匀（每个都拿到可观份额），证明"锁死"被打破。
+    """
+    fast = _make_client()
+    slow1 = _make_client()
+    slow2 = _make_client()
+    fast.provider.PROVIDER_NAME = "fast"
+    slow1.provider.PROVIDER_NAME = "slow1"
+    slow2.provider.PROVIDER_NAME = "slow2"
+    candidates = [
+        {"provider_name": "fast", "account_client": fast, "routed_model": "m1", "route_info": {"score": 0.9}},
+        {"provider_name": "slow1", "account_client": slow1, "routed_model": "m1", "route_info": {"score": 0.1}},
+        {"provider_name": "slow2", "account_client": slow2, "routed_model": "m1", "route_info": {"score": 0.1}},
+    ]
+    hits = {"fast": 0, "slow1": 0, "slow2": 0}
+    for _ in range(600):
+        picked = ModelClientPool._provider_first_weighted_pick(candidates, explore=True)
+        hits[picked["provider_name"]] += 1
+    # 均匀随机：每个 provider 都拿到明显份额（远离 0），且不再被高分碾压
+    assert hits["slow1"] > 100
+    assert hits["slow2"] > 100
+    assert hits["fast"] > 100
+
+
+def test_normal_round_still_prefers_high_score():
+    """非探索轮（explore 默认 False）仍速度优先：高分渠道占绝对多数。"""
+    fast = _make_client()
+    slow = _make_client()
+    fast.provider.PROVIDER_NAME = "fast"
+    slow.provider.PROVIDER_NAME = "slow"
+    candidates = [
+        {"provider_name": "fast", "account_client": fast, "routed_model": "m1", "route_info": {"score": 0.9}},
+        {"provider_name": "slow", "account_client": slow, "routed_model": "m1", "route_info": {"score": 0.1}},
+    ]
+    fast_hits = 0
+    for _ in range(400):
+        picked = ModelClientPool._provider_first_weighted_pick(candidates)
+        if picked["provider_name"] == "fast":
+            fast_hits += 1
+    # 高分渠道应拿到绝大多数（探索下限只给 slow 极小概率）
+    assert fast_hits > 300
+
+def test_fast_intelligent_normal_round_avoids_last_provider():
+    """fast_intelligent 正常轮避让上一轮命中的渠道：构造两渠道，记录上次命中 fast，
+    断言本轮（非探索）pick 不再落到 fast。验证 _avoid_last_provider 接入正常轮。"""
+    fast = _make_client()
+    slow = _make_client()
+    fast.provider.PROVIDER_NAME = "fast"
+    slow.provider.PROVIDER_NAME = "slow"
+    ModelClientPool._provider_pick_history.append((time.time(), "fast"))
+    candidates = [
+        {"provider_name": "fast", "account_client": fast, "routed_model": "m1", "route_info": {"score": 0.9}},
+        {"provider_name": "slow", "account_client": slow, "routed_model": "m1", "route_info": {"score": 0.1}},
+    ]
+    fast_hits = 0
+    for _ in range(50):
+        avoided = ModelClientPool._avoid_last_provider(candidates)
+        picked = ModelClientPool._provider_first_weighted_pick(avoided)
+        if picked["provider_name"] == "fast":
+            fast_hits += 1
+    assert fast_hits == 0
+
+
+def test_avoid_last_provider_falls_back_when_single_provider():
+    """仅剩单渠道时 _avoid_last_provider 回退原候选，不饿死。"""
+    only = _make_client()
+    only.provider.PROVIDER_NAME = "only"
+    ModelClientPool._provider_pick_history.append((time.time(), "only"))
+    candidates = [
+        {"provider_name": "only", "account_client": only, "routed_model": "m1", "route_info": {"score": 0.9}},
+    ]
+    avoided = ModelClientPool._avoid_last_provider(candidates)
+    assert len(avoided) == 1
+    assert avoided[0]["provider_name"] == "only"
+
 

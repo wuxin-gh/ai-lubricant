@@ -1,7 +1,16 @@
 __pycache__/
 *.pyc
 config.json
+deleted_backups/
 env.ini
 .superpowers/
 .worktrees/
 .omo/
+# node binaries built by nodes/build.sh (commit the source, not the builds)
+nodes/dist/
+
+# local scratch / runtime artifacts
+.chrome-tmp/
+_cr_profile/
+logs/
+_real_shot.png

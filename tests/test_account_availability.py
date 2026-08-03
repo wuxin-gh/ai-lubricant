@@ -29,7 +29,7 @@ class _FakePool:
 
 def _install_pool(monkeypatch, name, usernames, models):
     clients = [_FakeClient(u) for u in usernames]
-    channel = _FakeChannel({m: {"provider": name} for m in models})
+    channel = _FakeChannel([{"provider": name, "model_id": m, "upstream_model_id": m} for m in models])
     pool = _FakePool(clients, channel)
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", classmethod(lambda cls, n: pool if n == name else None))
     return clients

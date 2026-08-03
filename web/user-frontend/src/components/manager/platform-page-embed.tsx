@@ -1,6 +1,6 @@
 // 在统一 /manager 控制台内嵌入 model-api 平台管理页的包装器。
 //
-// 平台页当前仍是 antd 实现（源码在 admin-frontend，经 @admin alias 引用）。
+// 平台页当前仍是 antd 实现（源码已迁移到 @admin-port）。
 // 这里提供 antd 的 ConfigProvider + App 上下文，并用 .admin-scope 把 antd 的
 // 基础样式限定在容器内，避免污染外层 shadcn/Tailwind 的 manager 壳。
 //
@@ -11,8 +11,8 @@ import '@/styles/admin-scoped.css'
 import { App as AntApp, ConfigProvider } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import type { ReactNode } from 'react'
-import { useThemeStore } from '@admin/store/themeStore'
-import { buildAntdTheme } from '@admin/styles/antdTheme'
+import { useThemeStore } from '@/@admin-port/store/themeStore'
+import { buildAntdTheme } from '@/@admin-port/styles/antdTheme'
 
 export default function PlatformPageEmbed({ children }: { children: ReactNode }) {
   const theme = useThemeStore((state) => state.theme)

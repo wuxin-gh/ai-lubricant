@@ -32,9 +32,14 @@ from providers.cloudflare import CloudflareProvider
 from providers.mimocode_free import default_mimocode_free_config, MimoCodeFreeProvider
 from proxy_utils import (
     canonical_proxy,
+    canonical_url_prefix,
     find_proxy as _find_proxy,
     proxy_effective_url as _proxy_effective_url,
+    proxy_mode,
+    proxy_prefix_base,
     resolve_account_proxy,
+    resolve_account_proxy_config_id,
+    resolve_account_url_prefix,
     runtime_accounts,
 )
 from rate_limiter import ModelClientPool, AccountClient, ProviderPool
@@ -42,12 +47,15 @@ from limits.backend import RedisLimitBackend
 from db import PostgresClient
 from rd import JdbcClient
 from usage_utils import merge_usage, normalize_usage
-from relay_admin import RelayAccountClient, build_relay_client
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
+
+# 非激活方案在内存快照里派生组条目时用的名字分隔符（与 model_catalog.SCHEME_GROUP_SEP 一致）。
+# 组名/别名/方案名不得含此串，否则会与派生条目撞名——校验层直接拒绝。
+_SCHEME_GROUP_SEP = "#scheme:"
 
 # admin 登录 session 使用 Redis 缓存，key: admin:session:{token}
 ADMIN_SESSION_PREFIX = "admin:session"
@@ -177,33 +185,58 @@ def _mask_auth_dict(data: dict) -> dict:
 # 重启后从 Redis 恢复 pending 任务继续轮询；TTL 过期 = 自动取消。
 
 _auth_scanner_task: "asyncio.Task | None" = None
+# SCAN 是后台可降级操作：单轮最多处理固定数量 key，并设硬截止；失败后指数退避，
+# 避免 Redis/事件循环已拥塞时每秒重新发起全库扫描、继续争抢核心连接。
+_AUTH_SCAN_MAX_KEYS = 500
+_AUTH_SCAN_TIMEOUT_SECONDS = 0.5
+_AUTH_SCAN_BACKOFF_MAX_SECONDS = 30.0
+_auth_scan_backoff_seconds = 1.0
 # 扫描器复用的 provider 实例（按渠道名缓存，poll_device_flow 只读 proxy/user_agent）
 _auth_scanner_instances: dict[str, Any] = {}
 
 
 async def _list_pending_device_code_tasks() -> list[tuple[str, dict]]:
-    """枚举所有 status=pending 的 device_code 授权任务 → [(state, record)]。
+    """枚举 pending 的 device_code 授权任务 → ``[(state, record)]``。
 
-    Redis 模式：SCAN admin:account-auth:* 逐个 GET。
-    内存回退：遍历 _account_auth_states_mem。
+    Redis 模式的 SCAN 设单轮 key 预算和硬截止。任务 TTL 最长 15 分钟、扫描器每秒运行，
+    因此超预算时下一轮继续从头 SCAN 也可接受；目标是宁可晚一轮发现任务，也不让后台
+    扫描在拥塞时长期占用共享 Redis 池。内存任务始终作为兜底合并。
     """
+    global _auth_scan_backoff_seconds
     now = time.time()
     out: list[tuple[str, dict]] = []
     seen: set[str] = set()
     redis = _get_redis()
     if redis is not None:
-        try:
+        async def _scan_budgeted() -> None:
+            scanned = 0
             async for raw_key in redis.scan_iter(match=f"{ACCOUNT_AUTH_STATE_PREFIX}:*", count=200):
                 key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
                 state = key.rsplit(":", 1)[-1]
                 if state in seen:
                     continue
                 seen.add(state)
+                scanned += 1
                 record = await _get_account_auth_state(state)
                 if record and record.get("task_type") == "device_code" and record.get("status") == "pending":
                     out.append((state, record))
+                if scanned >= _AUTH_SCAN_MAX_KEYS:
+                    break
+
+        try:
+            from limits.manager import aux_redis_call
+            completed = await aux_redis_call(
+                _scan_budgeted(), stage="device_auth_scan",
+                timeout=_AUTH_SCAN_TIMEOUT_SECONDS, default=False,
+            )
+            # coroutine 无返回值时成功结果为 None；False 专指 bulkhead/超时降级。
+            if completed is not False:
+                _auth_scan_backoff_seconds = 1.0
         except Exception as e:
             logger.error(f"[auth-scanner] scan redis failed: {e}")
+            _auth_scan_backoff_seconds = min(
+                _AUTH_SCAN_BACKOFF_MAX_SECONDS, _auth_scan_backoff_seconds * 2
+            )
     # 内存兜底（Redis 不可用，或部分只在内存里）
     for state, record in list(_account_auth_states_mem.items()):
         if state in seen:
@@ -229,12 +262,14 @@ def _build_scanner_instance(provider_name: str, cfg: dict, account: dict | None 
     if not runtime_acc.get("username"):
         runtime_acc["username"] = f"{provider_name}-auth"
     runtime_acc["proxy"] = _resolve_account_proxy(runtime_acc)
+    runtime_acc["url_prefix"] = _resolve_account_url_prefix(runtime_acc)
     extra = _provider_extra(provider_name, cfg)
-    extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+    extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
     inst = provider_class(
         username=runtime_acc.get("username"),
         password=runtime_acc.get("password", ""),
         proxy=runtime_acc.get("proxy"),
+        url_prefix=runtime_acc.get("url_prefix"),
         **extra,
     )
     _auth_scanner_instances[key] = inst
@@ -391,12 +426,14 @@ async def _refresh_one_atomcode_account(name: str, cfg: dict, account: dict, ind
         if provider is None:
             runtime_acc = dict(account)
             runtime_acc["proxy"] = _resolve_account_proxy(account)
+            runtime_acc["url_prefix"] = _resolve_account_url_prefix(account)
             extra = _provider_extra(name, cfg)
-            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
             provider = provider_class(
                 username=runtime_acc.get("username", username),
                 password=runtime_acc.get("password", ""),
                 proxy=runtime_acc.get("proxy"),
+                url_prefix=runtime_acc.get("url_prefix"),
                 **extra,
             )
         updates = await provider.refresh_account_auth(dict(account), cfg)
@@ -509,8 +546,13 @@ def _admin_extract_usage_payload(data: dict) -> dict | None:
     if isinstance(message, dict) and isinstance(message.get("usage"), dict):
         return message["usage"]
     for choice in data.get("choices") or []:
-        if isinstance(choice, dict) and isinstance(choice.get("usage"), dict):
+        if not isinstance(choice, dict):
+            continue
+        if isinstance(choice.get("usage"), dict):
             return choice["usage"]
+        msg = choice.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            return msg["usage"]
     return None
 
 
@@ -641,7 +683,12 @@ def _write_json(path: Path, data: dict):
 
 async def _log_operation(token: str, action: str, target_type: str = None, target_name: str = None, old_data: dict = None, new_data: dict = None):
     try:
-        operator = (token or "")[:16]
+        # Single-password admin channel: there is no per-user identity, only a
+        # session token. Storing a token prefix as the operator leaks a
+        # credential fragment into a queryable table and reads as gibberish in
+        # the audit UI, so persist a stable "admin" marker instead. The audit
+        # page shows this as「管理员」regardless of which token was used.
+        operator = "admin" if token else "system"
         await PostgresClient.insert_operation_log(operator, action, target_type, target_name, old_data, new_data)
     except Exception:
         pass
@@ -890,7 +937,10 @@ def _proxy_id(item: dict) -> str:
     raw = (item.get("id") or "").strip()
     if raw:
         return raw
-    seed = f"{item.get('name', '')}|{item.get('url', '')}"
+    mode = str(item.get("mode") or "network").strip().lower()
+    # node 模式 url 为空，改以 node_id 入 seed，避免同名不同节点的条目撞 id。
+    disc = item.get("node_id", "") if mode == "node" else item.get("url", "")
+    seed = f"{item.get('name', '')}|{mode}|{disc}"
     return "proxy_" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
 
 
@@ -899,15 +949,49 @@ def _normalize_proxy_item(item: dict) -> dict:
         raise HTTPException(status_code=400, detail="代理配置必须是对象")
     name = (item.get("name") or "").strip()
     url = (item.get("url") or "").strip()
-    if not name or not url:
+    mode = str(item.get("mode") or "network").strip().lower()
+    if mode not in ("network", "url_prefix", "direct", "node"):
+        raise HTTPException(status_code=400, detail=f"代理 mode 非法: {mode}")
+    node_id = ""
+    # direct=强制直连，无需 URL；network/url_prefix 必须有 name 和 url。
+    if mode == "direct":
+        if not name:
+            raise HTTPException(status_code=400, detail="代理配置必须包含 name")
+        url, username, password = "", "", ""
+    elif mode == "node":
+        # node=通过执行节点转发出站：无 URL，靠 node_id 选节点。
+        if not name:
+            raise HTTPException(status_code=400, detail="代理配置必须包含 name")
+        node_id = (item.get("node_id") or "").strip()
+        if not node_id:
+            raise HTTPException(status_code=400, detail="node 模式必须选择转发节点")
+        url, username, password = "", "", ""
+    elif not name or not url:
         raise HTTPException(status_code=400, detail="代理配置必须包含 name 和 url")
-    return {
-        "id": _proxy_id({**item, "name": name, "url": url}),
+    elif mode == "url_prefix":
+        # 前缀基址必须是绝对 http(s) URL，去尾 /；拒绝 query/fragment 以免拼接语义含糊。
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise HTTPException(status_code=400, detail="url_prefix 模式要求绝对 http/https 前缀地址")
+        if parts.query or parts.fragment:
+            raise HTTPException(status_code=400, detail="url_prefix 前缀地址不允许带 query/fragment")
+        url = url.rstrip("/")
+        username, password = "", ""
+    else:
+        username = (item.get("username") or "").strip()
+        password = item.get("password") or ""
+    result = {
+        "id": _proxy_id({**item, "name": name, "url": url, "mode": mode}),
         "name": name,
+        "mode": mode,
         "url": url,
-        "username": (item.get("username") or "").strip(),
-        "password": item.get("password") or "",
+        "username": username,
+        "password": password,
     }
+    # node_id 仅 node 模式携带，避免污染其余模式的条目结构。
+    if mode == "node":
+        result["node_id"] = node_id
+    return result
 
 
 def _normalize_proxies(items) -> list[dict]:
@@ -930,6 +1014,16 @@ def _read_proxies() -> list[dict]:
 def _resolve_account_proxy(acc: dict, proxies: list[dict] | None = None) -> str | None:
     proxies = proxies if proxies is not None else _read_proxies()
     return resolve_account_proxy(acc, proxies)
+
+
+def _resolve_account_url_prefix(acc: dict, proxies: list[dict] | None = None) -> str | None:
+    proxies = proxies if proxies is not None else _read_proxies()
+    return resolve_account_url_prefix(acc, proxies)
+
+
+def _resolve_account_proxy_config_id(acc: dict, proxies: list[dict] | None = None) -> str:
+    proxies = proxies if proxies is not None else _read_proxies()
+    return resolve_account_proxy_config_id(acc, proxies)
 
 
 def _runtime_accounts(accounts: list[dict], proxies: list[dict] | None = None) -> list[dict]:
@@ -964,12 +1058,12 @@ def _sanitize_proxy_for_log(proxy: dict) -> dict:
 
 
 def _hot_update_proxy_pool(proxies: list[dict] | None = None) -> dict:
-    """代理池变更后原地刷新运行中账号的传输代理，不重建账号池。
+    """代理池变更后原地刷新运行中账号的代理状态，不重建账号池。
 
     - 以最新规范化代理列表为准，遍历各 ProviderPool 的账号；
     - 从渠道持久化配置按 (provider, username) 找回账号的 proxy_id 引用，
-      复用 _resolve_account_proxy 重新生成有效代理 URL（含认证、正确编码）；
-    - 仅原地赋值 client.provider.proxy，保留限流窗口/认证/冷却/路由等运行态；
+      复用 _resolve_account_proxy / _resolve_account_url_prefix 重新生成有效值；
+    - 仅原地赋值 client.provider.proxy / client.provider.url_prefix，保留限流窗口/认证/冷却/路由等运行态；
     - 代理被删除但账号仍保留 proxy_id 时清空运行时代理（与全新加载语义一致）；
     - 未受代理池管理的旧式字面量代理保持不变（resolve 返回原值，前后一致不改）。
 
@@ -999,9 +1093,17 @@ def _hot_update_proxy_pool(proxies: list[dict] | None = None) -> dict:
                 # 无持久化账号配置（例如未落库的兜底渠道）无法确定 proxy_id，跳过。
                 continue
             new_proxy = _resolve_account_proxy(account, proxies)
+            new_prefix = _resolve_account_url_prefix(account, proxies)
+            new_proxy_config_id = _resolve_account_proxy_config_id(account, proxies)
             provider = client.provider
-            if canonical_proxy(getattr(provider, "proxy", None)) != new_proxy:
+            old_proxy = canonical_proxy(getattr(provider, "proxy", None))
+            old_prefix = canonical_url_prefix(getattr(provider, "url_prefix", None))
+            old_proxy_config_id = getattr(provider, "proxy_config_id", "") or ""
+            if (old_proxy != new_proxy or old_prefix != new_prefix
+                    or old_proxy_config_id != new_proxy_config_id):
                 provider.proxy = new_proxy
+                provider.url_prefix = new_prefix
+                provider.proxy_config_id = new_proxy_config_id
                 changed.append(f"{provider_name}:{client.username}")
 
     if changed:
@@ -1493,6 +1595,7 @@ async def _load_provider_runtime(name: str, cfg: dict):
     provider_extra["rate_limit"] = cfg.get("rate_limit", {})
     provider_extra["limit_policy"] = await get_effective_provider_policy(name)
     provider_extra["provider_name"] = name
+    await ModelClientPool._ensure_header_templates_loaded()
     pool.add_accounts(_runtime_accounts(cfg.get("accounts", [])), rpm, provider_extra)
     asyncio.create_task(_init_pool_and_refresh_models(pool))
 
@@ -1557,6 +1660,7 @@ _ACCOUNT_CREDENTIAL_KEYS = {
     "token", "access_token", "refresh_token", "id_token",
     "github_token", "api_key", "authorization", "cookie",
     "cookies", "session", "access_token_expires_at_ms",
+    "secure_1psid", "secure_1psidts",
 }
 
 
@@ -1572,6 +1676,9 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
     仅当凭据（password/proxy/token 等）确有变化时才触发重新认证。
     """
     provider = client.provider
+    # CustomProvider 系渠道运行时凭据只认 _api_key（headers 只读它）；下面裁决时要用「更新前」
+    # 的值，才能判断前端回传的 api_key 是真的换了、还是陈旧回显。
+    orig_api_key = getattr(provider, "api_key", "") if isinstance(provider, CustomProvider) else None
 
     # ---- 凭据就地写回 + 变更检测 ----
     creds_changed = False
@@ -1579,16 +1686,24 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
     if new_proxy != getattr(provider, "proxy", None):
         provider.proxy = new_proxy
         creds_changed = True
+    # proxy_config_id 是 ProxyManager 出站路由的唯一真相字段（self.proxy 仅历史兼容）。
+    # 账号换绑/解绑代理时必须就地改它，否则出站仍按旧配置路由——「改了代理不生效」。
+    # 用 != 直接比较（含空串），才能覆盖「从有到无」的清空场景。
+    if "proxy_config_id" in runtime_acc:
+        new_proxy_config_id = runtime_acc.get("proxy_config_id") or ""
+        if new_proxy_config_id != (getattr(provider, "proxy_config_id", "") or ""):
+            provider.proxy_config_id = new_proxy_config_id
+            creds_changed = True
+    if "url_prefix" in runtime_acc:
+        new_prefix = runtime_acc.get("url_prefix")
+        if new_prefix != getattr(provider, "url_prefix", None):
+            provider.url_prefix = new_prefix
+            creds_changed = True
     if "password" in runtime_acc:
         new_pw = runtime_acc.get("password") or ""
         if new_pw and new_pw != getattr(provider, "password", ""):
             provider.password = new_pw
             creds_changed = True
-            # CustomProvider 系渠道（如自定义/jiekou）api_key 来自 api_key/key/password
-            # 兜底，且缓存在 _api_key。前端只回传 password 时若不同步 _api_key，
-            # 运行时仍用旧凭据 → 改了 DB 内存却没变。这里按基类同样优先级重算。
-            if isinstance(provider, CustomProvider) and not (runtime_acc.get("api_key") or runtime_acc.get("key")):
-                provider.api_key = new_pw
     for key in _ACCOUNT_CREDENTIAL_KEYS:
         if key not in runtime_acc or not hasattr(provider, key):
             continue
@@ -1596,6 +1711,30 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
         if new_val not in (None, "") and new_val != getattr(provider, key, None):
             setattr(provider, key, new_val)
             creds_changed = True
+
+    # CustomProvider 系渠道（自定义/jiekou 等）运行时凭据是 _api_key，但前端「密钥」输入框实际
+    # 绑定的是 password 字段，提交时又会连带回传旧 api_key/key（或被 update_account 的 secret
+    # 保留逻辑补回）。api_key 在初始化里优先级最高，陈旧 api_key 会遮蔽用户新填的 password，
+    # 导致「改了密钥/密码却不生效」。这里在所有字段写回后统一裁决：显式且确有变化的 api_key/key
+    # 优先，否则用（变化的）password 作为运行时凭据。判断基准是更新前的 orig_api_key。
+    if isinstance(provider, CustomProvider):
+        explicit = runtime_acc.get("api_key") or runtime_acc.get("key")
+        new_pw = runtime_acc.get("password")
+        if explicit and explicit != orig_api_key:
+            resolved = explicit
+        elif new_pw and new_pw != orig_api_key:
+            resolved = new_pw
+        else:
+            resolved = None
+        if resolved and resolved != getattr(provider, "api_key", ""):
+            provider.api_key = resolved
+            creds_changed = True
+
+    # Gemini 把凭据（secure_1psid/secure_1psidts）派生成缓存的 GeminiClient 实例（gemini.py:_get_client），
+    # 只 setattr 新凭据不会重建 client，旧 client 会继续用旧凭据。凭据变化时清掉缓存，
+    # 下次请求 _get_client 用新凭据重建。字段值本身已由上面的 _ACCOUNT_CREDENTIAL_KEYS 循环写回。
+    if creds_changed and provider.__class__.__name__ == "GeminiProvider" and hasattr(provider, "_client"):
+        provider._client = None
 
     # ---- 账号级限额：改阈值，不动运行态窗口 ----
     client.rpm_limit = rpm
@@ -1618,7 +1757,8 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
         asyncio.create_task(_refresh_models_after_account_init(provider, client))
 
 
-def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict):
+def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict,
+                              proxies: list[dict] | None = None):
     """将单个账号热加载到运行中的 ProviderPool。
 
     账号已存在则**就地更新字段**（保留 in_flight/冷却/统计/auth 缓存），
@@ -1626,6 +1766,9 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
 
     注意：switch=False 的账号仍会加载入池（用 disabled=True 软跳过发送路由），
     以便手动测试、拉模型列表、认证等 Path A/B 操作依然可用。
+
+    proxies：调用方已解析好的代理池（省掉本函数重读+规范化）。批量遍历账号的调用方
+    （如 60s 对账）应传入，避免 O(账号数 × 代理数) 的重复解析。
     """
     pool = ModelClientPool.get_provider_pool(provider_name)
     if not pool:
@@ -1633,7 +1776,10 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
 
     username = acc.get("username", "")
     runtime_acc = dict(acc)
-    runtime_acc["proxy"] = _resolve_account_proxy(acc)
+    proxies = proxies if proxies is not None else _read_proxies()
+    runtime_acc["proxy"] = _resolve_account_proxy(acc, proxies)
+    runtime_acc["url_prefix"] = _resolve_account_url_prefix(acc, proxies)
+    runtime_acc["proxy_config_id"] = _resolve_account_proxy_config_id(acc, proxies)
     is_disabled = acc.get("switch") is False
     rate_limit_extra = extra.get("rate_limit", {}) if isinstance(extra.get("rate_limit"), dict) else {}
 
@@ -1646,12 +1792,13 @@ def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: di
     # 新账号：构建 provider + AccountClient 入池。
     extra_copy = {k: v for k, v in extra.items() if k != "proxies"}
     extra_copy.setdefault("provider_name", provider_name)
-    extra_copy.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+    extra_copy.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
 
     provider = pool.client_class(
         username=runtime_acc["username"],
         password=runtime_acc.get("password", ""),
         proxy=runtime_acc.get("proxy"),
+        url_prefix=runtime_acc.get("url_prefix"),
         **extra_copy
     )
     if pool.channel is not None:
@@ -1859,9 +2006,10 @@ _MAIN_CONFIG_PATCH_FIELDS = {
     "model_refresh": {"interval_minutes": None},
     "message_delete": {"enabled": None, "interval_minutes": None},
     "log_retention": {"max_entries": None},
-    "data_retention": {"log_days": None, "archive_keep_entries": None, "cleanup_hour": None},
+    "data_retention": {"log_days": None, "cleanup_hour": None},
     "retry": {
         "max_retries": None,
+        "context_overflow_not_retryable_enabled": None,
         "non_retryable_parameter_errors": {
             "status_codes": None,
             "types": None,
@@ -1872,6 +2020,7 @@ _MAIN_CONFIG_PATCH_FIELDS = {
     },
     "stream": {"incomplete_error_enabled": None},
     "rate_limit": {"status_codes": None, "cooldown_seconds": None, "exception_cooldown_seconds": None},
+    "account_test": {"types": None},
 }
 
 
@@ -1913,9 +2062,20 @@ async def get_main_config(token: str = Header(None, alias="Authorization")):
     # 合并不可重试规则默认值：配置未设置时返回后端默认值
     # （兼容旧 key non_retryable_upstream_errors）
     retry = dict(data.get("retry") or {})
+    changed = False
     if "non_retryable_parameter_errors" not in retry and "non_retryable_upstream_errors" not in retry:
         retry["non_retryable_parameter_errors"] = dict(config.DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS)
+        changed = True
+    if "context_overflow_not_retryable_enabled" not in retry:
+        retry["context_overflow_not_retryable_enabled"] = config.DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED
+        changed = True
+    if changed:
         data["retry"] = retry
+    # 账号测试类型默认回填：配置未设置时返回后端默认值，让弹框首次打开即看到默认可编辑项。
+    account_test = dict(data.get("account_test") or {})
+    if not isinstance(account_test.get("types"), list) or not account_test.get("types"):
+        account_test["types"] = [dict(t) for t in config.DEFAULT_TEST_TYPES]
+        data["account_test"] = account_test
     return data
 
 
@@ -2097,6 +2257,7 @@ async def update_log_retention(max_entries: int = 200, token: str = Header(None,
 @router.put("/config/main/data-retention")
 async def update_data_retention_config(
     log_days: int = 30,
+    cleanup_hour: int | None = None,
     token: str = Header(None, alias="Authorization"),
 ):
     await _require_admin(token)
@@ -2105,95 +2266,22 @@ async def update_data_retention_config(
     cfg = _read_json(CONFIG_FILE)
     retention = cfg.setdefault("data_retention", {})
     retention["log_days"] = log_days
-    # 响应体保留已下线，移除旧键避免残留策略生效
+    # cleanup_hour 可选：省略时保留原值；传入时限定 0-23（每日清理触发的本地整点）。
+    if cleanup_hour is not None:
+        if cleanup_hour < 0 or cleanup_hour > 23:
+            raise HTTPException(status_code=400, detail="cleanup_hour 范围: 0-23")
+        retention["cleanup_hour"] = cleanup_hour
+    # 归档与响应体保留已下线，移除旧键避免残留策略生效
     retention.pop("keep_response_hours", None)
+    retention.pop("archive_keep_entries", None)
+    retention.pop("keep_full_entries_per_provider", None)
     _write_json(CONFIG_FILE, cfg)
-    await _log_operation(token, "update_data_retention", "main_config", "data_retention", None, {"log_days": log_days})
+    await _log_operation(token, "update_data_retention", "main_config", "data_retention", None, {"log_days": log_days, "cleanup_hour": retention.get("cleanup_hour")})
     return {
         "ok": True,
         "log_days": log_days,
+        "cleanup_hour": retention.get("cleanup_hour"),
     }
-
-
-# 进程内归档任务运行标志，防止连点「立即归档」启动多个后台任务
-# （跨实例/进程的并发另由 db 层 pg_try_advisory_lock 兜底）
-_archive_task_running = False
-
-
-async def _run_archive_logs(keep_entries: int):
-    """后台执行日志归档：全局保留最新 N 条完整日志，超出的元数据搬入归档表 + 主表删整行。
-
-    全表扫描可能耗时，放后台跑，完成后写 loguru 日志 + 通知中心。
-    由 archive_logs_now 端点用 asyncio.create_task 触发，不阻塞 HTTP 响应。
-    """
-    global _archive_task_running
-    try:
-        archived = await PostgresClient.archive_request_logs(keep_entries)
-        logger.info(f"手动日志归档完成: 全局保留最新 {keep_entries} 条完整日志，归档 {archived} 行到归档表并删主表整行")
-        # 写通知中心（点顶部铃铛可见），让手动归档有可追溯的执行记录
-        try:
-            await PostgresClient.upsert_notification({
-                "severity": "info",
-                "kind": "maintenance",
-                "source": "log_archive",
-                "title": "手动日志归档完成",
-                "message": f"全局保留最新 {keep_entries} 条完整日志，本次归档 {archived} 行元数据并从主表删除整行",
-                "metadata": {"keep_entries": keep_entries, "archived": archived, "trigger": "manual"},
-            })
-        except Exception as e:
-            logger.warning(f"手动归档通知写入失败: {e}")
-    except Exception as e:
-        logger.error(f"手动日志归档失败: {e}")
-    finally:
-        _archive_task_running = False
-
-
-async def _trigger_archive_logs(token: str) -> dict:
-    """鉴权 + 读配置 + 重复任务检查 + 后台触发归档，立即返回状态。绝不 await 全表 SQL。"""
-    global _archive_task_running
-    await _require_admin(token)
-    keep_entries = config.Config.get_archive_keep_entries()
-    if keep_entries <= 0:
-        return {
-            "ok": False,
-            "keep_entries": keep_entries,
-            "started": False,
-            "detail": "未启用：请先设置「归档保留条数」为大于 0 的条数并保存",
-        }
-    if _archive_task_running:
-        return {
-            "ok": True,
-            "keep_entries": keep_entries,
-            "started": False,
-            "detail": "已有归档任务在后台运行，请稍后在通知中心查看结果",
-        }
-    _archive_task_running = True
-    # 后台执行，不阻塞响应；完成情况见控制台日志与通知中心
-    asyncio.create_task(_run_archive_logs(keep_entries))
-    await _log_operation(token, "archive_logs", "main_config", "archive_logs", None, {"keep_entries": keep_entries, "started": True})
-    return {
-        "ok": True,
-        "keep_entries": keep_entries,
-        "started": True,
-        "detail": "归档任务已在后台启动，完成后可在通知中心查看结果",
-    }
-
-
-@router.post("/config/main/archive-logs")
-async def archive_logs_now(token: str = Header(None, alias="Authorization")):
-    """触发日志归档：全局保留最新 N 条完整日志，超出的元数据搬入归档表、主表删整行。
-
-    N 取 data_retention.archive_keep_entries；<=0（未配置/关闭）时直接返回。
-    归档可能全表扫描、耗时较长，故用后台任务执行、立即返回，避免 HTTP 超时。
-    执行结果通过控制台 loguru 日志 + 通知中心（顶部铃铛）追溯。
-    """
-    return await _trigger_archive_logs(token)
-
-
-@router.post("/config/main/trim-logs")
-async def trim_logs_now(token: str = Header(None, alias="Authorization")):
-    """兼容别名：转发到日志归档（旧「瘦身」入口）。返回结构与 /archive-logs 一致。"""
-    return await _trigger_archive_logs(token)
 
 
 def _clean_non_retryable_rules(raw) -> dict:
@@ -2250,11 +2338,13 @@ async def update_retry_config(data: dict | None = None, max_retries: int = 3, to
     cfg = _read_json(CONFIG_FILE)
     retry = cfg.setdefault("retry", {})
     retry["max_retries"] = max_retries
+    if isinstance(data, dict) and "context_overflow_not_retryable_enabled" in data:
+        retry["context_overflow_not_retryable_enabled"] = data.get("context_overflow_not_retryable_enabled") is not False
     if isinstance(data, dict) and "non_retryable_parameter_errors" in data:
         retry["non_retryable_parameter_errors"] = _clean_non_retryable_rules(data.get("non_retryable_parameter_errors"))
     _write_json(CONFIG_FILE, cfg)
-    await _log_operation(token, "update_retry_config", "main_config", "retry", None, {"max_retries": max_retries, "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")})
-    return {"ok": True, "max_retries": max_retries, "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")}
+    await _log_operation(token, "update_retry_config", "main_config", "retry", None, {"max_retries": max_retries, "context_overflow_not_retryable_enabled": retry.get("context_overflow_not_retryable_enabled"), "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")})
+    return {"ok": True, "max_retries": max_retries, "context_overflow_not_retryable_enabled": retry.get("context_overflow_not_retryable_enabled"), "non_retryable_parameter_errors": retry.get("non_retryable_parameter_errors")}
 
 
 @router.put("/config/main/stream")
@@ -2314,6 +2404,67 @@ async def update_system_config(debug: bool = False, token: str = Header(None, al
     return {"ok": True, "debug": debug}
 
 
+def _clean_test_types(raw) -> list[dict]:
+    """校验并归一账号测试类型列表。非法结构直接 400，避免脏配置写入。
+
+    每项：key（非空、唯一）、label、operation（None 或 image/video/tts_generation）、
+    messages（数组）、body（对象）。空列表回退后端默认类型。
+    """
+    if raw is None:
+        return [dict(t) for t in config.DEFAULT_TEST_TYPES]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="account_test.types 必须是数组")
+    allowed_ops = {"image", "video", "tts_generation"}
+    seen: set[str] = set()
+    cleaned: list[dict] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 个测试类型必须是对象")
+        key = str(item.get("key") or "").strip()
+        if not key:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 个测试类型缺少 key")
+        if key in seen:
+            raise HTTPException(status_code=400, detail=f"测试类型 key 重复: {key}")
+        seen.add(key)
+        operation = item.get("operation")
+        if operation is not None:
+            operation = str(operation).strip() or None
+        if operation is not None and operation not in allowed_ops:
+            raise HTTPException(status_code=400, detail=f"「{key}」的 operation 非法: {operation}")
+        messages = item.get("messages")
+        if messages is None:
+            messages = []
+        if not isinstance(messages, list):
+            raise HTTPException(status_code=400, detail=f"「{key}」的 messages 必须是数组")
+        body = item.get("body")
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail=f"「{key}」的 body 必须是对象")
+        cleaned.append({
+            "key": key,
+            "label": str(item.get("label") or key),
+            "operation": operation,
+            "messages": messages,
+            "body": body,
+        })
+    return cleaned or [dict(t) for t in config.DEFAULT_TEST_TYPES]
+
+
+@router.put("/config/main/account-test")
+async def update_account_test_config(data: dict, token: str = Header(None, alias="Authorization")):
+    """账号测试类型列表。只改 account_test 段，与其它主配置段互不覆盖。"""
+    await _require_admin(token)
+    types = _clean_test_types(data.get("types"))
+    cfg = _read_json(CONFIG_FILE)
+    cfg.setdefault("account_test", {})["types"] = types
+    _write_json(CONFIG_FILE, cfg)
+    from config import Config
+    Config.reload()
+    await _log_operation(token, "update_account_test_config", "main_config", "account_test", None, {"types_count": len(types)})
+    return {"ok": True, "types": types}
+
+
 # ==================== API Keys ====================
 
 @router.get("/config/api-keys")
@@ -2349,12 +2500,36 @@ async def add_api_key(data: dict, token: str = Header(None, alias="Authorization
 async def update_api_key(key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     old_row = next((k for k in await PostgresClient.list_api_keys() if k.get("id") == key_id), None)
-    row = await PostgresClient.update_api_key(key_id, data)
+    try:
+        row = await PostgresClient.update_api_key(key_id, data)
+    except ValueError as exc:
+        # 子 Key 编辑越权（白/黑名单/配额/过期超出父范围）→ 400 并带具体原因。
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not row:
         raise HTTPException(status_code=404, detail="key 不存在")
     await config.Config.refresh_api_keys_cache()
     row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
     await _log_operation(token, "update_api_key", "api_key", str(key_id), _scrub_relay_secret(old_row) if old_row else None, _scrub_relay_secret(row))
+    return {"ok": True, "key": row}
+
+
+@router.put("/config/api-keys/{key_id}/copy")
+async def copy_api_key(key_id: int, data: dict | None = None, token: str = Header(None, alias="Authorization")):
+    """按父子关系复制一枚 Key（副本）。
+
+    副本继承父 Key 的限流/渠道/模型/策略/归属，`parent_id` 指向根 Key；用量按
+    `api_key_id OR api_key_parent_id` 汇总回父 Key。仅签发新的明文，不复制父 Key 密文。
+    """
+    await _require_admin(token)
+    try:
+        row = await PostgresClient.copy_api_key(key_id, data or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not row:
+        raise HTTPException(status_code=404, detail="key 不存在")
+    await config.Config.refresh_api_keys_cache()
+    row["rate_limit"] = json.loads(row["rate_limit"]) if isinstance(row["rate_limit"], str) else (row["rate_limit"] or {})
+    await _log_operation(token, "copy_api_key", "api_key", str(key_id), None, {"new_key_id": row.get("id"), "parent_id": row.get("parent_id")})
     return {"ok": True, "key": row}
 
 
@@ -2380,8 +2555,9 @@ async def get_api_keys_usage(token: str = Header(None, alias="Authorization")):
     result = []
     for k in keys:
         usage = await RateLimiter.get_usage(k.get("key", ""))
+        ledger_usage = await PostgresClient.api_key_usage_totals(k["id"], include_children=bool(k.get("parent_id") is None))
         k["rate_limit"] = json.loads(k["rate_limit"]) if isinstance(k["rate_limit"], str) else (k["rate_limit"] or {})
-        result.append({**k, "usage": usage})
+        result.append({**k, "usage": usage, "ledger_usage": ledger_usage})
     return result
 
 
@@ -2435,6 +2611,47 @@ def _sanitize_model_group_provider_filters(group: dict, provider_names: set[str]
         group[fld] = values
 
 
+def _validate_model_group_schemes(group: dict, provider_names: set[str], group_name: str):
+    """校验并清洗自定义模型的多套方案（schemes）。
+
+    方案的**身份是 id**（不是 name）：id 必填、组内唯一——重复直接拒绝。name 只是展示标签，
+    允许为空、允许重复、允许改名，都不影响 active_scheme 指向。每套方案 models 至少一个；
+    白/黑名单走与顶层一致的 provider 存在性清洗。active_scheme 若给出必须命中某方案 id。
+    schemes 缺省（旧组）时不处理，由 normalize_model_group 用顶层字段合成。
+    """
+    raw = group.get("schemes")
+    if raw is None:
+        return
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' schemes 必须是数组")
+    seen_ids: set[str] = set()
+    for scheme in raw:
+        if not isinstance(scheme, dict):
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案必须是对象")
+        scheme_id = str(scheme.get("id") or "").strip()
+        if not scheme_id:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案缺少 id")
+        if scheme_id in seen_ids:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案 id 重复: {scheme_id}")
+        seen_ids.add(scheme_id)
+        scheme_label = str(scheme.get("name") or "").strip() or scheme_id
+        if _SCHEME_GROUP_SEP in scheme_label:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案名不能包含保留串 '{_SCHEME_GROUP_SEP}'")
+        models = scheme.get("models", [])
+        if not isinstance(models, list) or not [m for m in models if isinstance(m, str) and m.strip()]:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案 '{scheme_label}' 至少需要一个模型")
+        scheme["id"] = scheme_id
+        _sanitize_model_group_provider_filters(scheme, provider_names, f"{group_name}/{scheme_label}")
+    active_scheme = group.get("active_scheme")
+    if active_scheme is not None:
+        if not isinstance(active_scheme, str):
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' active_scheme 必须是字符串")
+        active_scheme = active_scheme.strip()
+        if active_scheme and active_scheme not in seen_ids:
+            raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' active_scheme '{active_scheme}' 不是已定义的方案 id")
+        group["active_scheme"] = active_scheme
+
+
 async def _validate_model_groups(groups: dict):
     """校验自定义模型（model_groups）。
 
@@ -2456,17 +2673,31 @@ async def _validate_model_groups(groups: dict):
         normalized_group_name = group_name.strip()
         if not normalized_group_name:
             raise HTTPException(status_code=400, detail="模型组名称不能为空")
+        if _SCHEME_GROUP_SEP in normalized_group_name:
+            raise HTTPException(status_code=400, detail=f"模型组名称不能包含保留串 '{_SCHEME_GROUP_SEP}'")
         if normalized_group_name in normalized_group_names:
             raise HTTPException(status_code=400, detail=f"模型组名称重复: {normalized_group_name}")
         normalized_group_names.add(normalized_group_name)
         if not isinstance(group, dict):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 配置必须是对象")
         members = group.get("models", [])
-        if not isinstance(members, list) or not [m for m in members if isinstance(m, str) and m.strip()]:
+        has_top_models = isinstance(members, list) and [m for m in members if isinstance(m, str) and m.strip()]
+        # 允许仅提供 schemes（不带顶层 models）：顶层字段由 normalize_model_group 从激活方案投影。
+        schemes_raw = group.get("schemes")
+        has_scheme_models = isinstance(schemes_raw, list) and any(
+            isinstance(s, dict) and isinstance(s.get("models"), list)
+            and [m for m in s.get("models") if isinstance(m, str) and m.strip()]
+            for s in schemes_raw
+        )
+        if not has_top_models and not has_scheme_models:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 至少需要一个模型")
         aliases_raw = group.get("aliases", [])
         if aliases_raw is not None and not isinstance(aliases_raw, list):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' aliases 必须是数组")
+        if isinstance(aliases_raw, list):
+            for alias in aliases_raw:
+                if isinstance(alias, str) and _SCHEME_GROUP_SEP in alias:
+                    raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 别名不能包含保留串 '{_SCHEME_GROUP_SEP}'")
         backup_raw = group.get("backup_model_group")
         if backup_raw is None:
             backup_raw = group.get("backup_group")
@@ -2508,6 +2739,7 @@ async def _validate_model_groups(groups: dict):
                     raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_model '{metadata_model}' 不是有效的真实模型")
             group["metadata_model"] = metadata_model
         _sanitize_model_group_provider_filters(group, provider_names, group_name)
+        _validate_model_group_schemes(group, provider_names, group_name)
 
 
 @router.get("/model-routing")
@@ -2539,6 +2771,29 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         "models": models,
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
+
+
+@router.get("/model-routing/preview")
+async def preview_model_routing(
+    model: str = "",
+    strategy: str = "",
+    token: str = Header(None, alias="Authorization"),
+):
+    """只读「路由预演」：按模型（真实模型或模型组）+ 所选策略预演选路排名。
+
+    跑真实的候选收集 + 评分但**不 reserve**（零副作用），返回候选排名 +
+    评分依据 + 被淘汰原因，方便定位"接下来会走哪个渠道+账号、为什么、怎么调"。
+
+    预演口径：不绑定具体 API Key（volume/session 亲和不参与），结果 preview_context 里注明。
+    """
+    await _require_admin(token)
+    model_id = (model or "").strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model 参数必填（真实模型名或模型组名）")
+    strategy = (strategy or "").strip() or config.DEFAULT_SELECTION_STRATEGY
+    if strategy not in config.SELECTION_STRATEGIES:
+        strategy = config.DEFAULT_SELECTION_STRATEGY
+    return await ModelClientPool.preview_routing(model_id, strategy)
 
 
 async def _after_metadata_write(name: str):
@@ -2627,6 +2882,12 @@ async def update_model_group(name: str, data: dict, token: str = Header(None, al
         raise HTTPException(status_code=409, detail="model group already exists")
     payload = dict(data or {})
     payload["name"] = new_name
+    # 整组 PUT 是覆盖写。若调用方没带 schemes/active_scheme（例如只想改 enabled），
+    # 回源现有值，避免用空 schemes 把 DB 里已有的多套方案整体覆盖成默认方案。
+    if payload.get("schemes", None) is None:
+        payload["schemes"] = old_group.get("schemes", [])
+    if not str(payload.get("active_scheme") or "").strip():
+        payload["active_scheme"] = old_group.get("active_scheme", "")
     try:
         payload = await _validate_model_group_write(name, payload)
         group = await PostgresClient.upsert_model_group(name, payload)
@@ -2682,6 +2943,8 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "backup_model_group": backup_name,
             "response_model": (str(group.get("response_model")) if group.get("response_model") is not None else existing_group.get("response_model", "")).strip(),
             "metadata_model": (str(group.get("metadata_model")) if group.get("metadata_model") is not None else existing_group.get("metadata_model", "")).strip(),
+            "schemes": group.get("schemes") if group.get("schemes") is not None else existing_group.get("schemes", []),
+            "active_scheme": group.get("active_scheme") if group.get("active_scheme") is not None else existing_group.get("active_scheme", ""),
         }
 
     replace_groups = getattr(PostgresClient, "replace_model_groups", None)
@@ -2759,10 +3022,10 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "account_weight": cfg.get("account_weight", 0),
         "auto_update_models": cfg.get("auto_update_models", False),
         "timeout": cfg.get("timeout", 600),
+        "retry_count": cfg.get("retry_count"),
         "health_check": cfg.get("health_check", {}),
-        "billing_mode": cfg.get("billing_mode", "token"),
-        "balance": cfg.get("balance", {}),
         "models": _provider_models(name),
+        "model_rows": ModelClientPool.get_provider_routes(name),
     }
     return response
 
@@ -2789,12 +3052,15 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
     seen_usernames: set[str] = set()
     proxies = _read_proxies()
     proxy_url_by_ref: dict[str, str] = {}
+    proxy_mode_by_ref: dict[str, str] = {}
     for proxy in proxies:
         proxy_url = (proxy.get("url") or "").strip()
+        mode = proxy_mode(proxy)
         for ref in (proxy.get("id"), proxy.get("name"), proxy.get("url")):
             ref_value = (ref or "").strip()
             if ref_value:
                 proxy_url_by_ref[ref_value] = proxy_url
+                proxy_mode_by_ref[ref_value] = mode
     for acc in cfg.get("accounts", []):
         if not isinstance(acc, dict):
             continue
@@ -2806,6 +3072,7 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
         account_info = dict(acc)
         proxy_ref = (account_info.get("proxy_id") or account_info.get("proxy") or "").strip()
         account_info["proxy_url"] = proxy_url_by_ref.get(proxy_ref, (account_info.get("proxy") or "").strip())
+        account_info["proxy_mode"] = proxy_mode_by_ref.get(proxy_ref, "network")
         client = client_by_username.get(username)
         if client is None:
             account_info.update({
@@ -3045,7 +3312,9 @@ async def _provider_accounts_availability(name: str, cfg: dict, model_id: str) -
         provider_reason = "模型组黑名单已排除该 provider"
     else:
         # 成员模型是否在该渠道注册了路由（channel.models 命中）
-        registered = bool(channel) and any(channel.models.get(m) for m in member_models)
+        registered = bool(channel) and any(
+            row.get("model_id") in member_models for row in channel.models
+        )
         if not registered:
             provider_status = "no_model_route"
             provider_reason = "该模型未在此渠道注册路由"
@@ -3153,6 +3422,7 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
         "requesting_account_count": sum(1 for c in clients if getattr(c, "_in_flight", 0) > 0),
         "cooldown_account_count": cooldown_account_count,
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
+        "retry_count": cfg.get("retry_count"),
         "updated_at_ts": _provider_updated_at_ts(cfg),
         "models": models if models is not None else _provider_models(name),
     }
@@ -3385,12 +3655,14 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
             if not runtime_acc.get("username"):
                 runtime_acc["username"] = account.get("username") or f"{name}-auth"
             runtime_acc["proxy"] = _resolve_account_proxy(runtime_acc)
+            runtime_acc["url_prefix"] = _resolve_account_url_prefix(runtime_acc)
             extra = _provider_extra(name, cfg)
-            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
             provider = provider_class(
                 username=runtime_acc.get("username"),
                 password=runtime_acc.get("password", ""),
                 proxy=runtime_acc.get("proxy"),
+                url_prefix=runtime_acc.get("url_prefix"),
                 **extra,
             )
             result = await begin_device_flow.__func__(provider) if isinstance(begin_device_flow, classmethod) else await provider.begin_device_flow()
@@ -3611,12 +3883,14 @@ async def refresh_provider_account_auth(name: str, username: str, token: str = H
         provider_class = _get_provider_class(name, cfg)
         runtime_acc = dict(target)
         runtime_acc["proxy"] = _resolve_account_proxy(target)
+        runtime_acc["url_prefix"] = _resolve_account_url_prefix(target)
         extra = _provider_extra(name, cfg)
-        extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "proxy_id", "switch")})
+        extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
         provider = provider_class(
             username=runtime_acc.get("username", username),
             password=runtime_acc.get("password", ""),
             proxy=runtime_acc.get("proxy"),
+            url_prefix=runtime_acc.get("url_prefix"),
             **extra,
         )
 
@@ -3823,8 +4097,9 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "supports_image_generation": bool(data.get("supports_image_generation", False)),
         "supports_video_generation": bool(data.get("supports_video_generation", False)),
         "supports_tts": bool(data.get("supports_tts", False)),
-        "auto_update_models": data.get("auto_update_models", True),
+        "auto_update_models": data.get("auto_update_models", False),
         "timeout": data.get("timeout", 600),
+        "retry_count": data.get("retry_count"),
         "account_priority": data.get("account_priority", 0),
         "account_weight": data.get("account_weight", 0),
         "health_check": data.get("health_check", {"enabled": False, "interval_minutes": 30, "test_model": ""}),
@@ -3997,632 +4272,6 @@ def _scrub_relay_secret(value):
     return value
 
 
-def _relay_secret_keep_value(value):
-    if value is None:
-        return "__KEEP__"
-    if isinstance(value, str) and value.strip() in {"", "********"}:
-        return "__KEEP__"
-    return value
-
-
-
-def _normalize_relay_site_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
-    data = dict(payload or {})
-    if keep_blank_secrets:
-        for key in ("password", "access_token", "user_id"):
-            if key in data:
-                data[key] = _relay_secret_keep_value(data.get(key))
-    return data
-
-
-def _mask_relay_site(site: dict) -> dict:
-    data = dict(site or {})
-    # Credentials are account-scoped now; keep legacy columns scrubbed for backward compatibility only.
-    for key in ("password", "access_token", "user_id"):
-        if data.get(key):
-            data[key] = "********"
-    data["session"] = _scrub_relay_secret(data.get("session") or {})
-    return data
-
-
-def _mask_relay_account(account: dict) -> dict:
-    data = dict(account or {})
-    if data.get("access_token"):
-        data["access_token"] = "********"
-    if data.get("user_id"):
-        data["user_id"] = "********"
-    for key in ("balance", "checkin_status", "metadata"):
-        data[key] = _scrub_relay_secret(data.get(key) or {})
-    return data
-
-
-def _mask_relay_api_key(item: dict) -> dict:
-    data = dict(item or {})
-    if data.get("api_key"):
-        data["api_key"] = "********"
-    data["metadata"] = _scrub_relay_secret(data.get("metadata") or {})
-    return data
-
-
-def _normalize_relay_account_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
-    data = dict(payload or {})
-    if keep_blank_secrets and "access_token" in data:
-        data["access_token"] = _relay_secret_keep_value(data.get("access_token"))
-    data.pop("username", None)
-    data.pop("password", None)
-    return data
-
-
-def _normalize_relay_site_only_payload(payload: dict, keep_blank_secrets: bool = False) -> dict:
-    data = _normalize_relay_site_payload(payload, keep_blank_secrets=keep_blank_secrets)
-    # Relay station credentials are account-scoped going forward.
-    data.pop("username", None)
-    data.pop("password", None)
-    data.pop("access_token", None)
-    data.pop("user_id", None)
-    return data
-
-
-async def _get_relay_account_or_404(account_id: int) -> dict:
-    account = await PostgresClient.get_relay_site_account(account_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="中转站账号不存在")
-    return account
-
-
-async def _get_relay_api_key_or_404(key_id: int) -> dict:
-    key = await PostgresClient.get_relay_site_api_key(key_id)
-    if not key:
-        raise HTTPException(status_code=404, detail="中转站 API Key 不存在")
-    return key
-
-
-def _relay_provider_config(site: dict, provider_name: str, api_key: str, payload: dict, old_cfg: dict | None = None) -> dict:
-    cfg = old_cfg or {
-        "enabled": True,
-        "type": "custom",
-        "custom_channel": True,
-        "protocol": "openai",
-        "chat_path": "",
-        "models_path": payload.get("models_path") or "/v1/models",
-        "supports_stream": True,
-        "auto_update_models": True,
-        "timeout": 600,
-        "account_priority": 0,
-        "account_weight": 1,
-        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": payload.get("test_model") or ""},
-        "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
-        "client_preset": "none",
-        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0},
-        "accounts": [],
-    }
-    account = {"username": payload.get("account_username") or payload.get("api_key_name") or provider_name, "password": api_key, "switch": True}
-    cfg.update({
-        "remark": payload.get("remark") or f"中转站 {site.get('name')}",
-        "base_url": payload.get("channel_base_url") or payload.get("base_url") or build_relay_client(site).channel_base_url(),
-        "models_path": payload.get("models_path") or cfg.get("models_path") or "/v1/models",
-        "relay_site_id": site.get("id"),
-        "relay_framework": site.get("framework"),
-        "relay_binding_source": "api_key",
-    })
-    accounts = [a for a in (cfg.get("accounts") or []) if a.get("username") != account["username"]]
-    accounts.append(account)
-    cfg["accounts"] = accounts
-    return cfg
-
-
-async def _get_relay_site_or_404(site_id: int) -> dict:
-    site = await PostgresClient.get_relay_site(site_id)
-    if not site:
-        raise HTTPException(status_code=404, detail="中转站不存在")
-    return site
-
-
-async def _run_relay_action(site_id: int, action: str) -> dict:
-    site = await _get_relay_site_or_404(site_id)
-    client = build_relay_client(site)
-    if action == "login":
-        result = await client.login()
-    elif action == "checkin":
-        result = await client.checkin()
-        await PostgresClient.update_relay_site_result(site_id, "checkin", result.to_dict())
-        await PostgresClient.update_relay_task_result(site_id, "checkin", result.to_dict())
-    elif action == "balance":
-        result = await client.get_balance()
-        await PostgresClient.update_relay_site_result(site_id, "balance", result.to_dict())
-        await PostgresClient.update_relay_task_result(site_id, "balance", result.to_dict())
-    else:
-        raise HTTPException(status_code=400, detail="未知操作")
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.get("/relay-sites")
-async def list_relay_sites(token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    return [_mask_relay_site(s) for s in await PostgresClient.list_relay_sites()]
-
-
-@router.post("/relay-sites")
-async def create_relay_site(data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    payload = _normalize_relay_site_only_payload(data)
-    if not (payload.get("name") or "").strip():
-        raise HTTPException(status_code=400, detail="名称必填")
-    if not (payload.get("base_url") or "").strip():
-        raise HTTPException(status_code=400, detail="Base URL 必填")
-    site = await PostgresClient.upsert_relay_site(payload)
-    await _log_operation(token, "create_relay_site", "relay_site", site.get("name"), None, _mask_relay_site(site))
-    return {"ok": True, "site": _mask_relay_site(site)}
-
-
-@router.put("/relay-sites/{site_id}")
-async def update_relay_site(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    old_site = await _get_relay_site_or_404(site_id)
-    payload = _normalize_relay_site_only_payload(data, keep_blank_secrets=True)
-    payload["id"] = site_id
-    site = await PostgresClient.upsert_relay_site(payload)
-    await _log_operation(token, "update_relay_site", "relay_site", site.get("name"), _mask_relay_site(old_site), _mask_relay_site(site))
-    return {"ok": True, "site": _mask_relay_site(site)}
-
-
-@router.delete("/relay-sites/{site_id}")
-async def delete_relay_site(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    old_site = await _get_relay_site_or_404(site_id)
-    ok = await PostgresClient.delete_relay_site(site_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="中转站不存在")
-    await _log_operation(token, "delete_relay_site", "relay_site", old_site.get("name"), _mask_relay_site(old_site), None)
-    return {"ok": True}
-
-
-@router.post("/relay-sites/{site_id}/accounts/{account_id}/create-api-key")
-async def create_api_key_for_relay_account(site_id: int, account_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    """用账号级 access_token/user_id 在中转站上游创建 API Key，并保存到本地。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    account = await _get_relay_account_or_404(account_id)
-    result = await RelayAccountClient(site, account).create_api_key(data or {})
-    if not result.ok:
-        return {"ok": False, "result": _scrub_relay_secret(result.to_dict())}
-    api_key = ((result.data or {}).get("api_key") or "").strip()
-    if not api_key:
-        return {"ok": False, "result": _scrub_relay_secret(result.to_dict()), "error": "中转站未返回明文 API Key"}
-    key = await PostgresClient.upsert_relay_site_api_key(site_id, {
-        "account_id": account_id,
-        "relay_token_id": str((result.data or {}).get("id") or (result.data or {}).get("token_id") or ""),
-        "name": (data or {}).get("name") or "model-api",
-        "api_key": api_key,
-        "metadata": {"request": data or {}, "raw": result.data or {}},
-    })
-    await _log_operation(token, "relay_account_create_api_key", "relay_site", str(site_id), None, _mask_relay_api_key(key))
-    return {"ok": True, "key": _mask_relay_api_key(key), "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.post("/relay-sites/{site_id}/login-test")
-async def relay_login_test(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    result = await _run_relay_action(site_id, "login")
-    await _log_operation(token, "relay_login_test", "relay_site", str(site_id), None, {"ok": result.get("ok")})
-    return result
-
-
-@router.post("/relay-sites/{site_id}/checkin")
-async def relay_checkin(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    result = await _run_relay_action(site_id, "checkin")
-    await _log_operation(token, "relay_checkin", "relay_site", str(site_id), None, {"ok": result.get("ok")})
-    return result
-
-
-@router.post("/relay-sites/{site_id}/check-balance")
-async def relay_check_balance(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    result = await _run_relay_action(site_id, "balance")
-    await _log_operation(token, "relay_check_balance", "relay_site", str(site_id), None, {"ok": result.get("ok")})
-    return result
-
-
-@router.get("/relay-sites/{site_id}/groups")
-async def relay_groups(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    result = await build_relay_client(site).list_groups()
-    return {"ok": result.ok, "groups": result.data if result.ok else [], "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.post("/relay-sites/{site_id}/api-keys")
-async def relay_create_api_key(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    result = await build_relay_client(site).create_api_key(data or {})
-    await _log_operation(token, "relay_create_api_key", "relay_site", site.get("name"), None, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.get("/relay-sites/{site_id}/api-keys")
-async def relay_list_api_keys(site_id: int, page: int = 1, size: int = 10, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    result = await build_relay_client(site).list_api_keys(page=max(1, page), size=max(1, min(size, 100)))
-    data = _scrub_relay_secret(result.data) if result.ok else {}
-    return {"ok": result.ok, "tokens": (data or {}).get("items", []) if isinstance(data, dict) else [], "data": data, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.put("/relay-sites/{site_id}/api-keys/{relay_token_id}")
-async def relay_update_api_key(site_id: int, relay_token_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    result = await build_relay_client(site).update_api_key(relay_token_id, data or {})
-    await _log_operation(token, "relay_update_api_key", "relay_site", site.get("name"), {"relay_token_id": relay_token_id}, _scrub_relay_secret({"ok": result.ok, "data": result.data}))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.delete("/relay-sites/{site_id}/api-keys/{relay_token_id}")
-async def relay_delete_api_key(site_id: int, relay_token_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    result = await build_relay_client(site).delete_api_key(relay_token_id)
-    await _log_operation(token, "relay_delete_api_key", "relay_site", site.get("name"), {"relay_token_id": relay_token_id}, {"ok": result.ok, "error": result.error})
-    return {"ok": result.ok, "result": result.to_dict()}
-
-
-@router.post("/relay-sites/{site_id}/link-channel")
-async def relay_link_channel(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    payload = data or {}
-    provider_name = (payload.get("provider_name") or site.get("linked_provider_name") or f"relay-{site_id}").strip()
-    _validate_provider_name(provider_name)
-    api_key = (payload.get("api_key") or payload.get("key") or "").strip()
-    if not api_key:
-        create_result = await build_relay_client(site).create_api_key({"name": payload.get("key_name") or provider_name, "group": payload.get("group") or "", "quota": payload.get("quota") or ""})
-        if not create_result.ok:
-            return {"ok": False, "result": _scrub_relay_secret(create_result.to_dict())}
-        api_key = ((create_result.data or {}).get("api_key") or "").strip()
-        if not api_key:
-            message = (create_result.data or {}).get("message") if isinstance(create_result.data, dict) else ""
-            raise HTTPException(status_code=400, detail=message or "中转站未返回明文 API Key，请先在中转站令牌页面复制完整 Key，再粘贴到此处关联渠道")
-    if not api_key:
-        raise HTTPException(status_code=400, detail="未获得可用于渠道的 API Key")
-
-    exists = await _provider_config_exists(provider_name)
-    old_cfg = await _read_provider_config(provider_name) if exists else None
-    account = {"username": payload.get("account_username") or site.get("username") or "relay", "password": api_key, "switch": True}
-    cfg = old_cfg or {
-        "enabled": True,
-        "type": "custom",
-        "custom_channel": True,
-        "protocol": "openai",
-        "chat_path": "",
-        "models_path": payload.get("models_path") or "/v1/models",
-        "supports_stream": True,
-        "auto_update_models": True,
-        "timeout": 600,
-        "account_priority": 0,
-        "account_weight": 1,
-        "health_check": {"enabled": True, "interval_minutes": 30, "test_model": payload.get("test_model") or ""},
-        "balance": {"enabled": False, "url": "", "method": "GET", "response_path": "balance", "min_balance": 0, "check_interval_minutes": 30},
-        "client_preset": "none",
-        "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0},
-        "accounts": [],
-    }
-    cfg.update({
-        "remark": payload.get("remark") or f"中转站 {site.get('name')}",
-        "base_url": payload.get("base_url") or build_relay_client(site).channel_base_url(),
-        "relay_site_id": site_id,
-        "relay_framework": site.get("framework"),
-        "relay_group": payload.get("group") or "",
-    })
-    accounts = [a for a in (cfg.get("accounts") or []) if a.get("username") != account["username"]]
-    accounts.append(account)
-    cfg["accounts"] = accounts
-    await _write_provider_config(provider_name, cfg)
-    await _load_provider_runtime(provider_name, cfg)
-    site["linked_provider_name"] = provider_name
-    await PostgresClient.upsert_relay_site(site)
-    await _log_operation(token, "relay_link_channel", "provider", provider_name, _scrub_relay_secret(old_cfg), _scrub_relay_secret(cfg))
-    return {"ok": True, "provider_name": provider_name, "created": not exists}
-
-
-# ==================== Relay 账号管理 ====================
-
-
-@router.get("/relay-sites/{site_id}/accounts")
-async def list_relay_site_accounts(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    accounts = await PostgresClient.list_relay_site_accounts(site_id)
-    return [_mask_relay_account(a) for a in accounts]
-
-
-@router.post("/relay-sites/{site_id}/accounts")
-async def create_relay_site_account(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    payload = _normalize_relay_account_payload(data)
-    if not (payload.get("user_id") or "").strip():
-        raise HTTPException(status_code=400, detail="user_id 必填")
-    if not (payload.get("access_token") or "").strip():
-        raise HTTPException(status_code=400, detail="access_token 必填")
-    account = await PostgresClient.upsert_relay_site_account(site_id, payload)
-    await _log_operation(token, "create_relay_site_account", "relay_site", str(site_id), None, _mask_relay_account(account))
-    return {"ok": True, "account": _mask_relay_account(account)}
-
-
-@router.put("/relay-sites/{site_id}/accounts/{account_id}")
-async def update_relay_site_account(site_id: int, account_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    old = await _get_relay_account_or_404(account_id)
-    payload = _normalize_relay_account_payload(data, keep_blank_secrets=True)
-    payload["id"] = account_id
-    account = await PostgresClient.upsert_relay_site_account(site_id, payload)
-    await _log_operation(token, "update_relay_site_account", "relay_site", str(site_id), _mask_relay_account(old), _mask_relay_account(account))
-    return {"ok": True, "account": _mask_relay_account(account)}
-
-
-@router.delete("/relay-sites/{site_id}/accounts/{account_id}")
-async def delete_relay_site_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    old = await _get_relay_account_or_404(account_id)
-    ok = await PostgresClient.delete_relay_site_account(account_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="中转站账号不存在")
-    await _log_operation(token, "delete_relay_site_account", "relay_site", str(site_id), _mask_relay_account(old), None)
-    return {"ok": True}
-
-
-@router.post("/relay-sites/{site_id}/accounts/{account_id}/validate")
-async def validate_relay_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
-    """验证账号 access_token/user_id，更新账号状态和余额信息。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    account = await _get_relay_account_or_404(account_id)
-    client = RelayAccountClient(site, account)
-    result = await client.validate()
-    await PostgresClient.update_relay_site_account_result(account_id, "validate", result.to_dict())
-    balance_payload = None
-    if result.ok:
-        try:
-            balance_result = await client.get_balance()
-            await PostgresClient.update_relay_site_account_result(account_id, "balance", balance_result.to_dict())
-            balance_payload = _scrub_relay_secret(balance_result.to_dict())
-        except Exception as balance_exc:
-            logger.warning("relay account %s balance fetch failed during validate: %s", account_id, balance_exc)
-            balance_payload = {"ok": False, "error": _scrub_relay_secret({"error": str(balance_exc)})}
-    await _log_operation(token, "validate_relay_account", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict()), "balance": balance_payload}
-
-
-@router.post("/relay-sites/{site_id}/accounts/{account_id}/checkin")
-async def checkin_relay_account(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
-    """对账号执行签到，更新账号签到状态和时间。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    account = await _get_relay_account_or_404(account_id)
-    client = RelayAccountClient(site, account)
-    result = await client.checkin()
-    await PostgresClient.update_relay_site_account_result(account_id, "checkin", result.to_dict())
-    await _log_operation(token, "checkin_relay_account", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.post("/relay-sites/{site_id}/accounts/{account_id}/balance")
-async def check_relay_account_balance(site_id: int, account_id: int, token: str = Header(None, alias="Authorization")):
-    """查询账号余额，更新账号余额信息。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    account = await _get_relay_account_or_404(account_id)
-    client = RelayAccountClient(site, account)
-    result = await client.get_balance()
-    await PostgresClient.update_relay_site_account_result(account_id, "balance", result.to_dict())
-    await _log_operation(token, "check_relay_account_balance", "relay_site", str(site_id), {"account_id": account_id}, _scrub_relay_secret(result.to_dict()))
-    return {"ok": result.ok, "result": _scrub_relay_secret(result.to_dict())}
-
-
-@router.post("/relay-sites/{site_id}/accounts-checkin-all")
-async def checkin_all_relay_accounts(site_id: int, token: str = Header(None, alias="Authorization")):
-    """对站点下所有账号执行签到。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    accounts = await PostgresClient.list_relay_site_accounts(site_id)
-    results = []
-    for acc in accounts:
-        if not acc.get("enabled"):
-            continue
-        client = RelayAccountClient(site, acc)
-        result = await client.checkin()
-        await PostgresClient.update_relay_site_account_result(acc["id"], "checkin", result.to_dict())
-        results.append({"account_id": acc["id"], "ok": result.ok, "error": result.error})
-    await _log_operation(token, "checkin_all_relay_accounts", "relay_site", str(site_id), None, {"checked": len(results), "results": results})
-    return {"ok": True, "results": results}
-
-
-# ==================== Relay API Key 管理 ====================
-
-
-@router.get("/relay-sites/{site_id}/relay-api-keys")
-async def list_relay_site_api_keys(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    keys = await PostgresClient.list_relay_site_api_keys(site_id)
-    return [_mask_relay_api_key(k) for k in keys]
-
-
-@router.post("/relay-sites/{site_id}/relay-api-keys")
-async def create_relay_site_api_key(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    """在站点或指定账号下新建 API Key 记录（本地元数据），不上游创建。"""
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    payload = dict(data or {})
-    if payload.get("account_id"):
-        await _get_relay_account_or_404(payload["account_id"])
-    api_key = str(payload.get("api_key") or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="api_key 必填")
-    key = await PostgresClient.upsert_relay_site_api_key(site_id, payload)
-    await _log_operation(token, "create_relay_site_api_key", "relay_site", str(site_id), None, _mask_relay_api_key(key))
-    return {"ok": True, "key": _mask_relay_api_key(key)}
-
-
-@router.put("/relay-sites/{site_id}/relay-api-keys/{key_id}")
-async def update_relay_site_api_key(site_id: int, key_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    old = await _get_relay_api_key_or_404(key_id)
-    payload = dict(data or {})
-    payload["id"] = key_id
-    if payload.get("account_id"):
-        await _get_relay_account_or_404(payload["account_id"])
-    key = await PostgresClient.upsert_relay_site_api_key(site_id, payload)
-    await _log_operation(token, "update_relay_site_api_key", "relay_site", str(site_id), _mask_relay_api_key(old), _mask_relay_api_key(key))
-    return {"ok": True, "key": _mask_relay_api_key(key)}
-
-
-@router.post("/relay-sites/{site_id}/sync-api-keys")
-async def sync_relay_api_keys(site_id: int, token: str = Header(None, alias="Authorization")):
-    """从远端拉取所有 API Key 并 upsert 到本地 DB，保留本地 api_key 明文。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    client = build_relay_client(site)
-    all_items = []
-    page, size = 1, 100
-    while True:
-        res = await client.list_api_keys(page=page, size=size)
-        if not getattr(res, "ok", False):
-            break
-        items = res.data.get("items", []) if isinstance(res.data, dict) else []
-        if not items:
-            break
-        all_items.extend(items)
-        if len(items) < size:
-            break
-        page += 1
-    synced = 0
-    for item in all_items:
-        relay_token_id = str(item.get("id") or item.get("relay_token_id") or "")
-        if not relay_token_id:
-            continue
-        api_key = str(item.get("key") or item.get("api_key") or "").strip()
-        payload = {
-            "relay_token_id": relay_token_id,
-            "name": item.get("name", ""),
-            "key_preview": api_key[:20] if api_key else (item.get("key_preview") or ""),
-            "api_key": api_key,
-            "account_id": None,
-            "metadata": item,
-        }
-        await PostgresClient.upsert_relay_site_api_key(site_id, payload)
-        synced += 1
-    await _log_operation(token, "sync_relay_api_keys", "relay_site", str(site_id), {"synced": synced}, None)
-    return {"ok": True, "synced_count": synced}
-
-
-@router.delete("/relay-sites/{site_id}/relay-api-keys/{key_id}")
-async def delete_relay_site_api_key(site_id: int, key_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    old = await _get_relay_api_key_or_404(key_id)
-    relay_token_id = old.get("relay_token_id") or (old.get("metadata") or {}).get("id")
-    if relay_token_id:
-        try:
-            client = build_relay_client(site)
-            remote_result = await client.delete_api_key(int(relay_token_id))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"远端删除失败: {exc}") from exc
-        if not getattr(remote_result, "ok", False):
-            msg = getattr(remote_result, "error", None) or getattr(remote_result, "message", None) or "unknown error"
-            raise HTTPException(status_code=400, detail=f"远端删除失败: {msg}")
-    ok = await PostgresClient.delete_relay_site_api_key(key_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="中转站 API Key 不存在")
-    await _log_operation(token, "delete_relay_site_api_key", "relay_site", str(site_id), _mask_relay_api_key(old), None)
-    return {"ok": True, "deleted_remote": bool(relay_token_id)}
-
-
-# ==================== Relay API Key 渠道绑定 ====================
-
-
-@router.get("/relay-sites/{site_id}/channel-bindings")
-async def list_relay_channel_bindings(site_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    bindings = await PostgresClient.list_relay_site_channel_bindings(site_id)
-    return [_scrub_relay_secret(b) for b in bindings]
-
-
-@router.post("/relay-sites/{site_id}/channel-bindings")
-async def create_relay_channel_binding(site_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    """基于 API Key 创建渠道绑定：API Key -> provider/channel。驱动渠道配置写入。"""
-    await _require_admin(token)
-    site = await _get_relay_site_or_404(site_id)
-    payload = data or {}
-    api_key_id = payload.get("api_key_id")
-    if not api_key_id:
-        raise HTTPException(status_code=400, detail="api_key_id 必填")
-    api_key_record = await _get_relay_api_key_or_404(api_key_id)
-    provider_name = (payload.get("provider_name") or "").strip()
-    if not provider_name:
-        raise HTTPException(status_code=400, detail="provider_name 必填")
-    _validate_provider_name(provider_name)
-    api_key_value = api_key_record.get("api_key") or ""
-    if not api_key_value or api_key_value == "********":
-        raise HTTPException(status_code=400, detail="API Key 明文值缺失，请重新录入完整 Key")
-    binding = await PostgresClient.upsert_relay_site_channel_binding(site_id, {
-        "api_key_id": api_key_id,
-        "provider_name": provider_name,
-        "channel_base_url": payload.get("channel_base_url") or "",
-        "models_path": payload.get("models_path") or "/v1/models",
-        "remark": payload.get("remark") or "",
-        "metadata": payload.get("metadata") or {},
-    })
-    exists = await _provider_config_exists(provider_name)
-    old_cfg = await _read_provider_config(provider_name) if exists else None
-    cfg = _relay_provider_config(site, provider_name, api_key_value, payload, old_cfg)
-    await _write_provider_config(provider_name, cfg)
-    await _load_provider_runtime(provider_name, cfg)
-    await _log_operation(token, "create_relay_channel_binding", "provider", provider_name, _scrub_relay_secret(old_cfg), _scrub_relay_secret(cfg))
-    return {"ok": True, "binding": _scrub_relay_secret(binding), "provider_name": provider_name, "created": not exists}
-
-
-@router.put("/relay-sites/{site_id}/channel-bindings/{binding_id}")
-async def update_relay_channel_binding(site_id: int, binding_id: int, data: dict, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    old_binding = await PostgresClient.get_relay_site_channel_binding(binding_id)
-    if not old_binding:
-        raise HTTPException(status_code=404, detail="渠道绑定不存在")
-    payload = dict(data or {})
-    if payload.get("api_key_id"):
-        await _get_relay_api_key_or_404(payload["api_key_id"])
-    provider_name = (payload.get("provider_name") or old_binding.get("provider_name") or "").strip()
-    if not provider_name:
-        raise HTTPException(status_code=400, detail="provider_name 必填")
-    _validate_provider_name(provider_name)
-    payload["id"] = binding_id
-    binding = await PostgresClient.upsert_relay_site_channel_binding(site_id, payload)
-    if provider_name != old_binding.get("provider_name"):
-        await _log_operation(token, "update_relay_channel_binding", "provider", provider_name, None, _scrub_relay_secret(binding))
-    return {"ok": True, "binding": _scrub_relay_secret(binding)}
-
-
-@router.delete("/relay-sites/{site_id}/channel-bindings/{binding_id}")
-async def delete_relay_channel_binding(site_id: int, binding_id: int, token: str = Header(None, alias="Authorization")):
-    await _require_admin(token)
-    await _get_relay_site_or_404(site_id)
-    old = await PostgresClient.get_relay_site_channel_binding(binding_id)
-    if not old:
-        raise HTTPException(status_code=404, detail="渠道绑定不存在")
-    ok = await PostgresClient.delete_relay_site_channel_binding(binding_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="渠道绑定不存在")
-    await _log_operation(token, "delete_relay_channel_binding", "relay_site", str(site_id), _scrub_relay_secret(old), None)
-    return {"ok": True}
-
-
 # ==================== Provider 操作 (热更新) ====================
 
 
@@ -4679,9 +4328,15 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
 
     body: {"models": [{"upstream_model_id": str, "model_id": str}, ...]}
     覆盖后立即触发 refresh_models() 重建内存表（不打上游）。
+
+    models 字段缺失时跳过模型表更新（前端模型列表未加载完成时用此语义，
+    避免用空 state 误清表）；models 为数组（含空数组）时正常整覆盖。
     """
     await _require_admin(authorization)
-    payload = data.get("models")
+    if "models" not in data:
+        # 前端未拿到权威模型数据，本次只算配置保存，不动 provider_models 表。
+        return {"ok": True, "count": None, "skipped": True}
+    payload = data["models"]
     if not isinstance(payload, list):
         raise HTTPException(status_code=400, detail="models 必须是数组")
     rows: list[dict] = []
@@ -4707,6 +4362,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
     await _reload_provider_models_local(name)
     await _log_operation(authorization, "replace_provider_models", "provider", name, None, {"count": len(rows), "model_ids": [r["model_id"] for r in rows]})
     return {"ok": True, "count": len(rows)}
+
 
 
 @router.post("/providers/{name}/models")
@@ -4828,11 +4484,22 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         if "supports_stream" in data and "upstream_stream" not in data:
             data["upstream_stream"] = data["supports_stream"]
         changed_keys: set[str] = set()
+        if "retry_count" in data:
+            if data.get("retry_count") is None:
+                data.pop("retry_count", None)
+            else:
+                try:
+                    v = int(data["retry_count"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="retry_count 必须为整数")
+                if v < 0 or v > 10:
+                    raise HTTPException(status_code=400, detail="retry_count 需在 0-10 之间")
+                data["retry_count"] = v
         for key in (
             "remark", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
             "supports_image_generation", "supports_video_generation", "supports_tts",
             "account_priority", "account_weight", "auto_update_models",
-            "timeout", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
+            "timeout", "retry_count", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
         ):
             if key in data:
                 cfg[key] = data[key]
@@ -4890,6 +4557,27 @@ async def add_account(name: str, data: dict, token: str = Header(None, alias="Au
     return {"ok": True, "username": data.get("username")}
 
 
+def _demask_custom_account_credentials(provider_cls, acc: dict, data: dict, merged: dict) -> None:
+    """消解 CustomProvider 系渠道 DB 行里的陈旧 api_key/key 遮蔽。
+
+    CustomProvider init 取值优先级 api_key > key > password（providers/custom.py:275）。
+    前端编辑账号时新凭据写入 password 字段，但旧 api_key/key 会作为陈旧回显被连带回传，
+    或被 update_account 的 secret 保留逻辑补回，于是 DB 行同时留有新 password 和旧 api_key。
+    重启初始化取 api_key → 新 password 被永久遮蔽（表现为「改了密钥、重启仍不生效」）。
+    这里在持久化前：password 确有变化、且没有真正新填的 api_key/key 时，清掉陈旧的
+    api_key/key，让 password 成为运行时凭据。OAuth 系（password=refresh_token）无 api_key，
+    pop 为空操作，安全。"""
+    if not issubclass(provider_cls, CustomProvider):
+        return
+    new_pw = (data.get("password") or "").strip()
+    old_pw = acc.get("password") or ""
+    explicit_key = (data.get("api_key") or data.get("key") or "").strip()
+    old_key = acc.get("api_key") or acc.get("key") or ""
+    if new_pw and new_pw != old_pw and (not explicit_key or explicit_key == old_key):
+        merged.pop("api_key", None)
+        merged.pop("key", None)
+
+
 @router.put("/providers/{name}/accounts/{username}")
 async def update_account(name: str, username: str, data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -4912,6 +4600,8 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
         "cookies",
         "session",
         "access_token_expires_at_ms",
+        "secure_1psid",
+        "secure_1psidts",
     }
     for i, acc in enumerate(cfg.get("accounts", [])):
         if acc.get("username") == username:
@@ -4925,6 +4615,8 @@ async def update_account(name: str, username: str, data: dict, token: str = Head
             if proxy_was_explicitly_cleared:
                 merged.pop("proxy_id", None)
                 merged.pop("proxy", None)
+            # 自定义系渠道：消解 DB 里的陈旧 api_key/key 遮蔽，避免重启后 password 被覆盖。
+            _demask_custom_account_credentials(_get_provider_class(name, cfg), acc, data, merged)
             # 改名：先删旧账号行（DB + 内存 + 广播），再写新账号行。
             if merged.get("username") != username:
                 await _remove_account_row(name, username)
@@ -5007,10 +4699,15 @@ def _format_admin_error(error) -> str:
 
 
 def _redact_test_diagnostics(value):
+    from security import sanitize_header_value
+
     sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential", "password")
     if isinstance(value, dict):
         return {
-            str(key): "***" if any(part in str(key).lower() for part in sensitive_parts)
+            str(key): sanitize_header_value(key, item)
+            if "authorization" in str(key).lower()
+            else "***"
+            if any(part in str(key).lower() for part in sensitive_parts)
             else _redact_test_diagnostics(item)
             for key, item in value.items()
         }
@@ -5180,11 +4877,12 @@ async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallbac
             fb_upstream_headers.update(headers)
 
     def _fb_req_headers(headers):
+        from security import sanitize_header_value
+
         fb_router_request_headers.clear()
         if isinstance(headers, dict):
-            sensitive = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
             fb_router_request_headers.update({
-                str(k): "***" if any(p in str(k).lower() for p in sensitive) else str(v)
+                str(k): sanitize_header_value(k, v)
                 for k, v in headers.items()
             })
 
@@ -5387,7 +5085,37 @@ _TEST_CLIENT_TYPES = {
     "codex-cli": "codex-cli",
     "codex-openai": "codex-openai",
     "opencode": "opencode",
+    "workbuddy": "workbuddy",
 }
+
+
+def _find_test_type(test_type: str) -> dict | None:
+    """在可配置测试类型列表里按 key 查条目；找不到返回 None。"""
+    key = (test_type or "").strip().lower()
+    for item in config.Config.get_test_types():
+        if str(item.get("key") or "").strip().lower() == key:
+            return item
+    return None
+
+
+def _is_default_test_type(entry: dict | None) -> bool:
+    """该测试类型条目是否与后端默认值完全一致（未被管理员改动）。
+
+    默认条目仍走 _build_test_body 的协议感知逻辑（保留 anthropic/gemini/responses
+    的 tools/thinking 原生形态改写）；被改动的条目才走扁平 messages+body。
+    """
+    if not isinstance(entry, dict):
+        return False
+    key = str(entry.get("key") or "").strip().lower()
+    for default in config.DEFAULT_TEST_TYPES:
+        if str(default.get("key") or "").strip().lower() != key:
+            continue
+        return (
+            entry.get("operation") == default.get("operation")
+            and entry.get("messages") == default.get("messages")
+            and entry.get("body") == default.get("body")
+        )
+    return False
 
 
 def _build_test_dispatch_input(
@@ -5425,48 +5153,46 @@ def _build_test_dispatch_input(
     if selected_endpoint_config:
         extra_kwargs["_endpoint_config"] = selected_endpoint_config
 
-    # ── 媒体分支：image / video / tts（无客户端模拟，维持现状）──
-    if test_type in ("image", "image_generation"):
-        return {
-            "operation": "image",
-            "body": {
-                "model": model,
+    # 可配置测试类型：按 key 查配置条目。命中且被管理员自定义（≠默认值）则走
+    # 「扁平 messages+body」；默认未改动或未命中的 key 仍回退协议感知逻辑，
+    # 保留 anthropic/gemini/responses 测试线对 tools/thinking 的原生形态改写。
+    entry = _find_test_type(test_type)
+    entry_customized = bool(entry) and not _is_default_test_type(entry)
+
+    # ── 媒体分支：operation 非空的测试类型（无客户端模拟）──
+    media_operation = None
+    if entry and entry.get("operation"):
+        media_operation = entry["operation"]
+    elif test_type in ("image", "image_generation"):
+        media_operation = "image"
+    elif test_type in ("video", "video_generation"):
+        media_operation = "video"
+    elif test_type in ("tts", "tts_generation", "speech"):
+        media_operation = "tts_generation"
+
+    if media_operation:
+        media_body: dict = {"model": model}
+        if entry_customized:
+            # 自定义媒体类型：用配置 body；同名字段允许 data 覆盖（交互覆盖优先）。
+            for k, v in (entry.get("body") or {}).items():
+                media_body[k] = data.get(k, v)
+        elif media_operation == "image":
+            media_body.update({
                 "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
                 "n": data.get("n") or 1,
                 "size": data.get("size") or "1024x1024",
-            },
-            "headers": headers,
-            "stream": False,
-            "request_protocol": proto,
-            "chat_method": _test_chat_method_for_protocol(proto),
-            "provider_whitelist": {provider_name},
-            "account_whitelist": {username},
-            "extra_kwargs": extra_kwargs,
-        }
-    if test_type in ("video", "video_generation"):
-        return {
-            "operation": "video",
-            "body": {
-                "model": model,
-                "prompt": data.get("prompt") or "A short test video of ocean waves.",
-            },
-            "headers": headers,
-            "stream": False,
-            "request_protocol": proto,
-            "chat_method": _test_chat_method_for_protocol(proto),
-            "provider_whitelist": {provider_name},
-            "account_whitelist": {username},
-            "extra_kwargs": extra_kwargs,
-        }
-    if test_type in ("tts", "tts_generation", "speech"):
-        return {
-            "operation": "tts_generation",
-            "body": {
-                "model": model,
+            })
+        elif media_operation == "video":
+            media_body["prompt"] = data.get("prompt") or "A short test video of ocean waves."
+        else:  # tts_generation
+            media_body.update({
                 "input": data.get("input") or data.get("text") or "Hello, this is an account test.",
                 "voice": data.get("voice") or "alloy",
                 "response_format": data.get("response_format") or "mp3",
-            },
+            })
+        return {
+            "operation": media_operation,
+            "body": media_body,
             "headers": headers,
             "stream": False,
             "request_protocol": proto,
@@ -5477,14 +5203,25 @@ def _build_test_dispatch_input(
         }
 
     # ── 对话分支 ──
-    stream = test_type == "stream" or bool(data.get("stream", False))
+    entry_body = entry.get("body") if isinstance(entry, dict) and isinstance(entry.get("body"), dict) else {}
+    stream = test_type == "stream" or bool(data.get("stream", False)) or bool(entry_body.get("stream"))
 
     if preset_key:
         # 模拟客户端：body 按该客户端目标协议的真实形态构造。
         body, body_proto = _build_client_sim_body(preset_key, model, stream, data)
         proto = body_proto
+    elif entry_customized:
+        # 自定义/覆盖的测试类型：扁平 messages + body，不做目标协议改写。
+        messages = entry.get("messages") or [{"role": "user", "content": "hi"}]
+        body = {"model": model, "messages": messages, "stream": stream}
+        for k, v in entry_body.items():
+            if k == "stream":
+                continue
+            body[k] = v
+        if protocol:
+            body["protocol"] = protocol
     else:
-        # 通用测试：按所选协议构造通用 body。
+        # 默认/未知类型：按所选协议构造通用 body（协议感知回退）。
         messages, body_extra = _build_test_body(test_type, proto, model)
         body = {"model": model, "messages": messages, "stream": stream}
         body.update(body_extra)
@@ -5629,7 +5366,7 @@ def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict
         }
         return body, "anthropic"
 
-    # openai 形态：opencode 与 codex-openai 各自的字段集合。
+    # openai 形态：opencode / workbuddy / codex-openai 各自的字段集合。
     if preset_key == "opencode":
         # OpenCode：openai chat，按真实样本带 system（agent-identity）+ user + tools/stream_options。
         opencode_tool = {
@@ -5665,6 +5402,18 @@ def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict
             "stream_options": {"include_usage": True},
             "tool_choice": "auto",
             "max_tokens": 32000,
+        }
+        return body, "openai"
+
+    # workbuddy：WorkBuddy（腾讯 CodeBuddy 桌面客户端）走标准 OpenAI chat 形态。
+    # 其特殊识别特征都在 header 层（user-agent / x-codebuddy-request / x-ide-name，
+    # 由 _TEST_CLIENT_TYPES → CLIENT_PRESETS 静态 preset 带上），请求体就是普通 chat
+    # messages，不带 codex 那套 store/include/reasoning/client_metadata。
+    if preset_key == "workbuddy":
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": user_text}],
+            "stream": stream,
         }
         return body, "openai"
 
@@ -5800,6 +5549,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
 
             if operation:
                 result_payload = dispatch.get("result")
+                # 测试成功即证明账号可达：自动解除该账号的运行时冻结（不动 is_frozen / 账号开关）。
+                pool.clear_runtime_freeze_on_success(c.username, model)
                 results.append({
                     "username": c.username,
                     "ok": True,
@@ -5850,6 +5601,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
                 normalized_acc = normalize_usage(accumulated_usage)
                 if normalized_acc["completion_tokens"] <= 0:
                     raise HTTPException(status_code=502, detail=UPSTREAM_ZERO_COMPLETION_MESSAGE)
+            # 测试成功即证明账号可达：自动解除该账号的运行时冻结（不动 is_frozen / 账号开关）。
+            pool.clear_runtime_freeze_on_success(c.username, model)
             result = {
                 "username": c.username,
                 "ok": True,
@@ -5967,11 +5720,12 @@ async def detect_provider_model(name: str, data: dict, token: str = Header(None,
                 log_data["upstream_status"] = str(status)
 
         def _router_request_headers_callback(headers):
+            from security import sanitize_header_value
+
             upstream_request_headers.clear()
             if isinstance(headers, dict):
-                sensitive_parts = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
                 upstream_request_headers.update({
-                    str(k): "***" if any(part in str(k).lower() for part in sensitive_parts) else str(v)
+                    str(k): sanitize_header_value(k, v)
                     for k, v in headers.items()
                 })
 
@@ -6347,6 +6101,78 @@ async def mark_notification_read(notification_id: int, token: str = Header(None,
     return {"ok": True}
 
 
+# ==================== Agent / 聊天 对话列表（管理端） ====================
+# 数据存 ClickHouse（agent/conversation_store），与项目对话（SQLite mc_*）并列。
+# 前端管理端对话页通过 tab 切换查看三类对话。游标分页口径与 monkeycode audit 一致。
+
+@router.get("/agent/conversations")
+async def admin_list_agent_conversations(
+    cursor: str | None = None,
+    limit: int = 20,
+    token: str = Header(None, alias="Authorization"),
+):
+    await _require_admin(token)
+    from agent import conversation_store
+    if not conversation_store.is_ready():
+        raise HTTPException(status_code=503, detail="ClickHouse 未启用，Agent 对话不可用")
+    return await conversation_store.list_conversations_admin(
+        kind="agent", limit=min(max(limit, 1), 100), cursor=cursor
+    )
+
+
+@router.get("/chat/conversations")
+async def admin_list_chat_conversations(
+    cursor: str | None = None,
+    limit: int = 20,
+    token: str = Header(None, alias="Authorization"),
+):
+    await _require_admin(token)
+    from agent import conversation_store
+    if not conversation_store.is_ready():
+        raise HTTPException(status_code=503, detail="ClickHouse 未启用，聊天对话不可用")
+    return await conversation_store.list_conversations_admin(
+        kind="chat", limit=min(max(limit, 1), 100), cursor=cursor
+    )
+
+
+@router.get("/agent/conversations/{conv_id}")
+async def admin_get_agent_conversation(
+    conv_id: str,
+    token: str = Header(None, alias="Authorization"),
+):
+    """管理端跨用户读取单条 Agent 对话 + 消息（admin token 鉴权）。
+
+    用户侧 /agent/conversations/{id} 走 session cookie，管理员用 session 登录时
+    会被按 user_id 过滤，读别人的对话会 404；这里用 admin token 直接读，不过滤。
+    """
+    await _require_admin(token)
+    from agent import conversation_store
+    if not conversation_store.is_ready():
+        raise HTTPException(status_code=503, detail="ClickHouse 未启用，Agent 对话不可用")
+    conv = await conversation_store.get_conversation(conv_id)
+    if conv is None or conv.get("status") == "deleted":
+        raise HTTPException(status_code=404, detail="对话不存在")
+    messages = await conversation_store.get_messages(conv_id)
+    return {"conversation": conv, "messages": messages}
+
+
+@router.get("/chat/conversations/{conv_id}")
+async def admin_get_chat_conversation(
+    conv_id: str,
+    token: str = Header(None, alias="Authorization"),
+):
+    """管理端跨用户读取单条聊天对话 + 消息（admin token 鉴权）。"""
+    await _require_admin(token)
+    from agent import conversation_store
+    if not conversation_store.is_ready():
+        raise HTTPException(status_code=503, detail="ClickHouse 未启用，聊天对话不可用")
+    conv = await conversation_store.get_conversation(conv_id)
+    if conv is None or conv.get("status") == "deleted":
+        raise HTTPException(status_code=404, detail="对话不存在")
+    messages = await conversation_store.get_messages(conv_id)
+    return {"conversation": conv, "messages": messages}
+
+
 # ==================== 最近请求日志 ====================
 
 @router.get("/recent-logs")
@@ -6367,6 +6193,8 @@ async def query_request_logs(
     stream: Optional[bool] = None,
     client_type: str = "",
     session_id: str = "",
+    editor_id: str = "",
+    editor_session_id: str = "",
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
     source: str = "live",
@@ -6385,10 +6213,12 @@ async def query_request_logs(
         "stream": stream,
         "client_type": client_type,
         "session_id": session_id,
+        "editor_id": editor_id,
+        "editor_session_id": editor_session_id,
         "start_time": start_time,
         "end_time": end_time,
-        # 数据源：live=实时日志(带 body) / archive=归档日志(无 body) / all=两表合并
-        "source": source if source in ("live", "archive", "all") else "live",
+        # 日志归档已下线，source 只查实时主表；保留字段向后兼容前端默认值。
+        "source": "live",
     }
     return await PostgresClient.query_request_logs(filters, min(limit, 500), offset)
 
@@ -6579,7 +6409,8 @@ async def update_header_templates(payload: dict, token: str = Header(None, alias
     await _require_admin(token)
     templates = _normalize_header_templates(payload.get("templates") if isinstance(payload, dict) else payload)
     saved = await PostgresClient.set_header_templates(templates)
-    await ModelClientPool.invalidate_header_template_cache()
+    ModelClientPool.set_header_template_cache(saved)
+    await runtime_sync.publish(runtime_sync.EVENT_HEADER_TEMPLATES, "__default__")
     await _log_operation(token, "update_header_templates", "header_templates", "default", None, {"templates": saved})
     return {"ok": True, "templates": saved}
 

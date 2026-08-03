@@ -56,6 +56,12 @@ function UserConsoleContent() {
     "/console/ide": [
       { label: t("consoleShell.breadcrumbs.ide"), href: "/console/ide" },
     ],
+    "/console/resources": [
+      { label: "我的工具", href: "/console/resources" },
+    ],
+    "/console/mcp": [
+      { label: "MCP 服务", href: "/console/mcp" },
+    ],
   }
 
   const normalizedPath =
@@ -92,7 +98,7 @@ function UserConsoleContent() {
                       href="/console"
                       className="whitespace-nowrap"
                     >
-                      MonkeyCode AI
+                      Ai Lubricant
                     </BreadcrumbLink>
                   </BreadcrumbItem>
                   {breadcrumbSegments.map((segment, index) => {

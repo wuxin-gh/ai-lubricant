@@ -1,13 +1,13 @@
 /**
  * MCP 市场（平台管理页）。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/mcp`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/mcp`（纯 axios）。
  * 交互、状态、API 调用、修订冲突处理、一次性 token 流程、热重载语义、manifest 驱动面板逻辑均与原版保持一致。
  */
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import type { CSSProperties, ReactNode } from 'react'
+import { type CSSProperties, type ReactNode } from 'react'
 import { ArrowLeft, Check, ChevronsUpDown, Copy, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { AdminPage, StatGrid, StatCard } from '@/components/manager/platform-page'
+import { AdminPage } from '@/components/manager/platform-page'
 import {
   Accordion,
   AccordionContent,
@@ -79,7 +79,7 @@ import {
   getServiceUsers, setServiceUsers,
   getMcpMarketSettings,
   listMcpServiceManifests, reloadMcpService,
-  getMcpRuntimeSettings, updateMcpRuntimeSettings, restartMcpRuntime,
+  getMcpRuntimeSettings, updateMcpRuntimeSettings,
   getMcpServiceConfiguration, listMcpResource, createMcpResource, updateMcpResource, deleteMcpResource,
   rotateMcpResourceToken, revokeMcpResourceToken,
   queryMcpView, executeMcpAction,
@@ -92,7 +92,7 @@ import {
   type McpMarketSettings,
   type McpRuntimeSettings, type McpConfigurationContract, type McpResourceDefinition, type McpApplyResult,
   type McpViewDefinition, type McpActionDefinition, type McpReferenceOptions,
-} from '@admin/api/mcp'
+} from '@/@admin-port/api/mcp'
 
 const CATEGORIES = ['全部', 'browser', 'search', 'file', 'code', 'media', 'custom'] as const
 
@@ -348,8 +348,11 @@ export function McpMarket() {
         listMcpCatalog().catch(() => []),
         listMcpServiceManifests().catch(() => [] as McpServiceManifestEntry[]),
       ])
-      setServices(svc)
-      setCatalog(cat)
+      // 内置工具（CDP / 邮箱等）不在「MCP 市场」展示，改为用户侧「内置工具」独立管理
+      //（用户拥有实例 + token 分享，见 /console 内置工具页）。市场只留外部第三方 MCP。
+      setServices(svc.filter((s) => !s.builtin && !BUILTIN_TOOLS_MOVED_OUT.has(s.name || "")))
+      // 系统内置模板（source='system'，如 CDP / 邮箱）不在「市场可安装」展示，只留外部第三方 MCP。
+      setCatalog(cat.filter((s) => s.source !== 'system' && !BUILTIN_TOOLS_MOVED_OUT.has(s.name || "")))
       const map: Record<string, McpServiceManifest> = {}
       mans.forEach((m) => { if (m?.service?.name && m?.manifest) map[m.service.name] = m.manifest })
       setManifests(map)
@@ -387,9 +390,9 @@ export function McpMarket() {
 
   const handleSave = async (payload: CreateMcpPayload | UpdateMcpPayload, isEdit: boolean) => {
     if (isEdit && editing) {
-      await (await import('@admin/api/mcp')).updateMcpService(editing.id, payload as UpdateMcpPayload)
+      await (await import('@/@admin-port/api/mcp')).updateMcpService(editing.id, payload as UpdateMcpPayload)
     } else {
-      await (await import('@admin/api/mcp')).createMcpService({ ...(payload as CreateMcpPayload), template: false })
+      await (await import('@/@admin-port/api/mcp')).createMcpService({ ...(payload as CreateMcpPayload), template: false })
     }
     await load()
     if (!isEdit) setTab('installed')
@@ -405,27 +408,6 @@ export function McpMarket() {
       toast.error(`测试失败: ${e?.message}`)
     }
     setTesting(null)
-  }
-
-  const handleRestartRuntime = (onDone?: () => void) => {
-    confirm({
-      title: '重启整个 MCP 服务（127.0.0.1:8003）？',
-      description: '将终止当前 MCP Runtime 子进程并重新拉起，期间所有 MCP 工具短暂不可用。若刚修改了端口，重启后以新端口生效。',
-      confirmText: '重启',
-      destructive: true,
-      onConfirm: async () => {
-        try {
-          const result = await restartMcpRuntime()
-          if (result.ok) toast.success(`MCP 服务已重启 · ${result.display_host}:${result.port}`)
-          else toast.error(`重启失败: ${result.error}`)
-        } catch (e: any) {
-          toast.error(`重启失败: ${e?.message}`)
-        } finally {
-          await load()
-          onDone?.()
-        }
-      },
-    })
   }
 
   const handleManage = (svc: McpService, panel: string = '') => {
@@ -444,10 +426,6 @@ export function McpMarket() {
     })
   }
 
-  const enabledCount = services.filter(s => s.enabled).length
-  const builtinCount = services.filter(s => s.builtin && !s.template).length
-  const installedCount = services.length - builtinCount
-
   const categorySegs = CATEGORIES.map(c => ({ label: categoryLabel(c), value: c }))
   const sourceSegs = sourceOptions.map(src => ({ label: src === '全部' ? '全部来源' : (SOURCE_LABELS[src]?.label || src), value: src }))
 
@@ -462,14 +440,6 @@ export function McpMarket() {
         </div>
       }
     >
-      {/* 统计 */}
-      <StatGrid columns={4}>
-        <StatCard label="内置已部署" value={builtinCount} tone="blue" />
-        <StatCard label="我的自定义" value={installedCount} tone="yellow" />
-        <StatCard label="已启用" value={enabledCount} tone="green" />
-        <StatCard label="市场可安装" value={catalog.length} tone="default" />
-      </StatGrid>
-
       {/* Tab 切换 */}
       <Tabs value={tab} onValueChange={(k) => setTab(k as TopTab)} className="mt-1">
         <TabsList>
@@ -519,14 +489,16 @@ export function McpMarket() {
           onManage={handleManage}
           onDelete={handleDelete}
         />
-      ) : filteredCatalog.length === 0 ? (
-        <Empty>该来源/分类下没有可选模板</Empty>
       ) : (
-        <CatalogGrid
-          items={filteredCatalog}
-          installedNames={installedNames}
-          onInstall={handleInstallFromCatalog}
-        />
+        filteredCatalog.length === 0 ? (
+          <Empty>该来源/分类下没有可选模板</Empty>
+        ) : (
+          <CatalogGrid
+            items={filteredCatalog}
+            installedNames={installedNames}
+            onInstall={handleInstallFromCatalog}
+          />
+        )
       )}
 
       {/* 注册/编辑/安装 dialog */}
@@ -538,7 +510,7 @@ export function McpMarket() {
         onSave={handleSave}
       />
 
-      <McpMarketSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} onChanged={load} onRestartRuntime={handleRestartRuntime} />
+      <McpMarketSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} onChanged={load} />
 
       {/* MCP 管理 dialog（manifest 驱动） */}
       <McpManageDialog
@@ -558,17 +530,16 @@ export function McpMarket() {
 // 子组件：MCP 设置弹层（Runtime 设置 + MCP 用户管理）
 // =============================================================================
 
-function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
+function McpMarketSettings({ open, onClose, onChanged }: {
   open: boolean
   onClose: () => void
   onChanged: () => void
-  onRestartRuntime: (onDone?: () => void) => void
 }) {
   const [settings, setSettings] = useState<McpMarketSettings | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<McpUser | null | undefined>(undefined)
-  const [runtimeSettings, setRuntimeSettings] = useState<McpRuntimeSettings>({ port: 8003, display_host: '127.0.0.1' })
+  const [runtimeSettings, setRuntimeSettings] = useState<McpRuntimeSettings>({ port: 8001, display_host: '127.0.0.1' })
   const [runtimeBusy, setRuntimeBusy] = useState(false)
   const [userForm, setUserForm] = useState<{ name: string; description: string; enabled: boolean }>({ name: '', description: '', enabled: true })
   const { confirm, confirmNode } = useConfirm()
@@ -596,7 +567,7 @@ function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
     try {
       const saved = await updateMcpRuntimeSettings({ port: runtimeSettings.port, display_host: runtimeSettings.display_host })
       setRuntimeSettings(saved)
-      toast.success('MCP Runtime 设置已保存；端口修改需重启后生效')
+      toast.success('连接设置已保存；即时用于拼接对外连接地址')
     } catch (e: any) {
       toast.error(e?.message || '保存 MCP Runtime 设置失败')
     } finally { setRuntimeBusy(false) }
@@ -633,7 +604,7 @@ function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
     onConfirm: async () => { await deleteMcpUser(user.id); await load(); await onChanged() },
   })
 
-  const connectionBase = runtimeSettings.connection_base || `http://${runtimeSettings.display_host || '127.0.0.1'}:${runtimeSettings.port || 8003}`
+  const connectionBase = runtimeSettings.connection_base || `http://${runtimeSettings.display_host || '127.0.0.1'}:${runtimeSettings.port || 8001}`
 
   return (
     <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
@@ -644,21 +615,20 @@ function McpMarketSettings({ open, onClose, onChanged, onRestartRuntime }: {
 
         <Card size="sm" className="shadow-none">
           <CardHeader>
-            <CardTitle className="text-sm">MCP Runtime 服务</CardTitle>
+            <CardTitle className="text-sm">MCP 对外连接地址</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
-            <p className="text-sm text-muted-foreground">配置整个 MCP Runtime 服务。默认监听 127.0.0.1:8003；“连接显示 IP”仅用于连接配置中的 SSE / WebSocket 地址。</p>
+            <p className="text-sm text-muted-foreground">MCP Runtime 已合并进主程序，随主服务启动、配置变更即时生效，无需单独重启。下面两项仅用于拼接连接配置里展示给外部 MCP 客户端的 SSE / WebSocket 地址（外部经反向代理接入时的对外端口与 IP，可与内部监听端口不同）。</p>
             <div className="flex flex-wrap items-end gap-3">
               <div>
-                <span className="mb-1 block text-xs text-muted-foreground">运行端口</span>
-                <Input type="number" min={1} max={65535} value={runtimeSettings.port} onChange={e => setRuntimeSettings(v => ({ ...v, port: Number(e.target.value) || 8003 }))} className="w-[140px]" />
+                <span className="mb-1 block text-xs text-muted-foreground">对外连接端口</span>
+                <Input type="number" min={1} max={65535} value={runtimeSettings.port} onChange={e => setRuntimeSettings(v => ({ ...v, port: Number(e.target.value) || 8001 }))} className="w-[140px]" />
               </div>
               <div>
                 <span className="mb-1 block text-xs text-muted-foreground">连接显示 IP</span>
                 <Input value={runtimeSettings.display_host} onChange={e => setRuntimeSettings(v => ({ ...v, display_host: e.target.value }))} placeholder="127.0.0.1" className="w-[240px]" />
               </div>
-              <Button disabled={runtimeBusy} onClick={saveRuntimeSettings}>保存 Runtime 设置</Button>
-              <Button variant="destructive" onClick={() => onRestartRuntime(load)}>↻ 重启整个 MCP 服务</Button>
+              <Button disabled={runtimeBusy} onClick={saveRuntimeSettings}>保存连接设置</Button>
             </div>
             <code className="mt-1 block text-xs" style={{ fontFamily: 'var(--fontM)' }}>{connectionBase}</code>
           </CardContent>
@@ -2649,6 +2619,10 @@ const DEFAULT_PANELS: NonNullable<McpServiceManifest['panels']> = {
   config: { kind: 'config', read_only: true, copyable: true },
   tools: { kind: 'tools', read_only: true },
 }
+
+// CDP / 邮箱已从「MCP 市场」摘出，改为用户侧「内置工具」独立管理（用户拥有实例 +
+// token 分享）。市场只保留外部第三方 MCP，故在服务列表加载时按名过滤掉这两个。
+const BUILTIN_TOOLS_MOVED_OUT = new Set<string>(['cdp-bridge', 'mail'])
 
 // 内置服务里拥有 sop/ 目录的名单（前端据此决定是否显示 SOP tab）。
 // 与后端 _BUILTIN_MANIFEST_DIRS + sop 目录保持一致。

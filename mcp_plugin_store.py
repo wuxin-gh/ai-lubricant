@@ -33,9 +33,11 @@ def service_row_to_dict(row) -> dict:
     for key in _SERVICE_TIME_KEYS:
         if d.get(key) is not None:
             d[key] = d[key].isoformat()
-    for key, default in (("args", []), ("env_template", {}), ("tools_cache", None)):
+    for key, default in (("args", []), ("env_template", {}), ("headers", {}), ("tools_cache", None), ("group_ids", [])):
         if key in d:
             d[key] = _json_value(d.get(key), default)
+    if isinstance(d.get("group_ids"), list):
+        d["group_ids"] = [str(value) for value in d["group_ids"]]
     return d
 
 
@@ -59,6 +61,74 @@ async def list_services(include_templates: bool = False) -> list[dict]:
         rows = await conn.fetch(
             f"SELECT * FROM mcp_services {where} ORDER BY builtin DESC, id ASC"
         )
+    return [service_row_to_dict(row) for row in rows]
+
+
+async def list_services_for_group(group_id: str) -> list[dict]:
+    """List internal MCP services with binding state for one group."""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    gid = str(group_id).strip()
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM mcp_services WHERE template=FALSE ORDER BY builtin DESC, id ASC"
+        )
+    result = []
+    for row in rows:
+        item = service_row_to_dict(row)
+        group_ids = [str(value) for value in (item.get("group_ids") or [])]
+        item["bound"] = gid in group_ids
+        item["group_ids"] = group_ids
+        result.append(item)
+    return result
+
+
+async def set_group_services(group_id: str, service_ids: list[int]) -> None:
+    """Grant exactly ``service_ids`` to one group without touching other groups."""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return
+    gid = str(group_id).strip()
+    selected = sorted({int(value) for value in (service_ids or [])})
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            if selected:
+                await conn.execute(
+                    "UPDATE mcp_services SET group_ids = group_ids - $1, updated_at=now() "
+                    "WHERE group_ids ? $1 AND NOT (id = ANY($2::int[]))",
+                    gid, selected,
+                )
+                await conn.execute(
+                    "UPDATE mcp_services SET group_ids = group_ids || to_jsonb($1::text), updated_at=now() "
+                    "WHERE id = ANY($2::int[]) AND NOT (group_ids ? $1)",
+                    gid, selected,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE mcp_services SET group_ids = group_ids - $1, updated_at=now() WHERE group_ids ? $1",
+                    gid,
+                )
+
+
+async def list_services_by_user(user_id: str | None) -> list[dict]:
+    """列出某 owner 的 MCP 服务（user_id IS NULL → 平台/管理端；指定 user_id → 个人）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        if user_id is None:
+            rows = await conn.fetch(
+                "SELECT * FROM mcp_services WHERE user_id IS NULL AND template=FALSE ORDER BY builtin DESC, id ASC"
+            )
+        else:
+            rows = await conn.fetch(
+                "SELECT * FROM mcp_services WHERE user_id=$1 AND template=FALSE ORDER BY id ASC",
+                user_id,
+            )
     return [service_row_to_dict(row) for row in rows]
 
 
@@ -723,7 +793,7 @@ async def update_mcp_user(
                 await _strip_user_from_instances(conn, user_id)
             row = await conn.fetchrow(
                 f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
-                "RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at",
+                "RETURNING id, name, token, enabled, chat_enabled, description, group_ids, created_at, updated_at",
                 *params,
             )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
@@ -825,7 +895,12 @@ async def list_all_agents_brief() -> list[dict]:
 
 
 async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
-    """按 client_id（cdp_client 的 instance_key，回退主键 id）取其可操作 agent_ids。
+    """按 client_id 取其可操作 agent_ids。client_id = cdp_client 明细行 id。
+
+    用户侧 CDP 客户端现在存在 ``builtin_tool_details``（detail_type='cdp_client'，
+    client_id = 明细行 id，见 ``builtin_tool_store.cdp_client_present``）。旧
+    ``mcp_runtime_configs`` 的 cdp_client 已随迁移废弃，故这里直接读新表——否则
+    用户页存的 agent_ids 网页对话网关读不到（表错位）。
 
     返回 None 表示该 client 不存在或已停用；返回列表（可能为空）表示存在。
     空列表 ⇒ 该客户端不允许操作任何 agent（网页对话面板不列出任何 agent）。
@@ -835,12 +910,15 @@ async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
     cid = (client_id or "").strip()
     if not cid or not PostgresClient.pool:
         return None
+    try:
+        detail_id = int(cid)
+    except (TypeError, ValueError):
+        return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT data FROM mcp_runtime_configs "
-            "WHERE config_type='cdp_client' AND (instance_key=$1 OR id::text=$1) "
-            "LIMIT 1",
-            cid,
+            "SELECT data FROM builtin_tool_details "
+            "WHERE detail_type='cdp_client' AND id=$1 LIMIT 1",
+            detail_id,
         )
     if not row:
         return None

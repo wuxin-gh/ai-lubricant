@@ -139,7 +139,7 @@ class AtomcodeProvider(CustomProvider):
         headers = {"User-Agent": self.user_agent}
         params = {"provider": "atomgit"}
 
-        async with aiohttp.ClientSession() as session:
+        async with self._make_session() as session:
             async with session.get(ATOMCODE_AUTH_LOGIN_URL, headers=headers, params=params, proxy=self.proxy) as resp:
                 if resp.status != 200:
                     text = await resp.text()
@@ -182,7 +182,7 @@ class AtomcodeProvider(CustomProvider):
         params = {"state": state}
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(ATOMCODE_AUTH_CHECK_URL, headers=headers, params=params, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()
@@ -226,7 +226,7 @@ class AtomcodeProvider(CustomProvider):
         headers = {"User-Agent": self.user_agent}
         params = {"state": state}
 
-        async with aiohttp.ClientSession() as session:
+        async with self._make_session() as session:
             async with session.get(ATOMCODE_AUTH_TOKEN_URL, headers=headers, params=params, proxy=self.proxy) as resp:
                 if resp.status != 200:
                     text = await resp.text()
@@ -265,7 +265,7 @@ class AtomcodeProvider(CustomProvider):
         }
         body = {"refresh_token": self.refresh_token}
 
-        async with aiohttp.ClientSession() as session:
+        async with self._make_session() as session:
             async with session.post(ATOMCODE_AUTH_REFRESH_URL, headers=headers, json=body, proxy=self.proxy) as resp:
                 if resp.status in (400, 401, 403):
                     text = await resp.text()
@@ -321,7 +321,7 @@ class AtomcodeProvider(CustomProvider):
         headers = self._anthropic_api_headers()
         url = self._url(self.models_path or "/v1/models")
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(
                     url,
                     headers=headers,

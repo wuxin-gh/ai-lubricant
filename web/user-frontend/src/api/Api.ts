@@ -330,6 +330,8 @@ export interface DomainAudit {
   created_at?: string;
   id?: string;
   operation?: string;
+  /** 操作对象摘要（后端从 request 提取的邮箱/名称/id），供表格「具体值」列直接展示 */
+  target?: string;
   request?: string;
   response?: string;
   source_ip?: string;
@@ -1105,16 +1107,26 @@ export interface DomainProjectIssue {
   design_document?: string;
   /** 问题ID */
   id?: string;
+  /** 类型：需求或 bug */
+  type?: "requirement" | "bug";
   /** 问题优先级 */
   priority?: ConstsProjectIssuePriority;
   /** 问题描述 */
   requirement_document?: string;
-  /** 问题状态 */
-  status?: ConstsProjectIssueStatus;
+  /** 问题状态（需求/bug 使用各自状态流） */
+  status?: ConstsProjectIssueStatus | string;
   /** 问题摘要 */
   summary?: string;
   /** 问题标题 */
   title?: string;
+  /** bug 根因 */
+  bug_reason?: string;
+  /** 待确认项 */
+  pending_items?: Array<{ id?: string; content?: string; status?: "pending" | "resolved" }>;
+  /** 完成/修复说明 */
+  resolution_note?: string;
+  /** 关闭时间 */
+  closed_at?: number;
   /** 用户信息 */
   user?: DomainUser;
 }

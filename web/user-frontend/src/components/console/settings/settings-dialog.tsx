@@ -3,12 +3,9 @@
 import * as React from "react"
 import {
   Bell,
-  Bot,
-  Blocks,
-  Box,
-  HardDrive,
-  MonitorCloud,
+  Server,
   Settings,
+  FileText,
 } from "lucide-react"
 import { IconPasswordFingerprint } from "@tabler/icons-react"
 
@@ -42,23 +39,23 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 
-import Images from "./images"
-import Models from "./models"
-import Hosts from "./hosts"
+import Nodes from "./nodes"
 import Identities from "./identities"
-import VmsPage from "./vms"
 import Notifications from "./notifications"
-import ToolsAndMcp from "./tools-mcp"
+import ProjectPromptsSettings from "./project-prompts"
 import { useTranslation } from "react-i18next"
 
+// 系统镜像 / 宿主机 / 开发环境三个分区已合并为只读「节点」分区：任务运行时改为
+// 选择 agent-compose 节点，节点由管理端入驻/审批/分配，C 端用户只查看。
+// MCP 与工具 tab 已移除：MCP 服务提到侧栏顶级页面（/console/mcp）单独管理。
+// 「AI 大模型」用户私有模型配置已下线：模型现在由编辑器/会话配置决定，平台模型
+// 治理保留在管理端（ModelRouting / ModelMetadata / API Key 名单）。
+// 「项目提示词」tab：复用 /api/v1/users/project-prompts，系统启用项只读 + 私有项 CRUD。
 const SETTINGS_NAV = [
-  { id: "identities", icon: IconPasswordFingerprint },
-  { id: "tools-mcp", icon: Blocks },
-  { id: "models", icon: Bot },
-  { id: "images", icon: Box },
-  { id: "hosts", icon: HardDrive },
-  { id: "vms", icon: MonitorCloud },
-  { id: "notifications", icon: Bell },
+  { id: "identities", icon: IconPasswordFingerprint, fallback: "Git 身份" },
+  { id: "nodes", icon: Server, fallback: "节点" },
+  { id: "project-prompts", icon: FileText, fallback: "项目提示词" },
+  { id: "notifications", icon: Bell, fallback: "通知" },
 ] as const
 
 type SettingsSectionId = (typeof SETTINGS_NAV)[number]["id"]
@@ -67,16 +64,10 @@ function SettingsContent({ section }: { section: SettingsSectionId }) {
   switch (section) {
     case "identities":
       return <Identities />
-    case "tools-mcp":
-      return <ToolsAndMcp />
-    case "models":
-      return <Models />
-    case "images":
-      return <Images />
-    case "hosts":
-      return <Hosts />
-    case "vms":
-      return <VmsPage />
+    case "nodes":
+      return <Nodes />
+    case "project-prompts":
+      return <ProjectPromptsSettings />
     case "notifications":
       return <Notifications />
     default:
@@ -112,7 +103,7 @@ function SettingsNavContent({
                     onClick={() => onSectionChange(item.id)}
                   >
                     <item.icon className="size-4 shrink-0" />
-                    <span className="hidden sm:inline">{t(`consoleSettings.nav.${item.id}`)}</span>
+                    <span className="hidden sm:inline">{t(`consoleSettings.nav.${item.id}`, item.fallback)}</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               ))}

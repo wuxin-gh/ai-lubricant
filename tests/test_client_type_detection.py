@@ -58,3 +58,32 @@ def test_body_client_type_overrides_message_fallback():
 def test_generic_anthropic_header_does_not_become_claude_code():
     headers = {"user-agent": "anthropic-python/1.0.0", "anthropic-beta": "claude-code-20250219"}
     assert main._detect_client_type({}, headers, "/v1/messages") == "anthropic"
+
+
+WORKBUDDY_HEADERS = {
+    "user-agent": "WorkBuddy/5.2.5 WorkBuddy/5.2.5 CLI/2.106.4",
+    "x-ide-name": "WorkBuddy",
+    "x-ide-type": "WorkBuddy",
+    "x-codebuddy-request": "1",
+    "x-domain": "www.codebuddy.cn",
+}
+
+
+def test_detects_workbuddy_from_user_agent():
+    assert main._detect_client_type({}, WORKBUDDY_HEADERS, "/v1/chat/completions") == "workbuddy"
+
+
+def test_detects_workbuddy_from_x_ide_name_when_user_agent_unknown():
+    headers = {"user-agent": "unknown-client/1.0", "x-ide-name": "WorkBuddy"}
+    assert main._detect_client_type({}, headers, "/v1/chat/completions") == "workbuddy"
+
+
+def test_detects_workbuddy_from_x_codebuddy_request_marker():
+    # CLI 版 CodeBuddy user-agent 不含 workbuddy/，但带 x-codebuddy-request=1 兜底命中。
+    headers = {"user-agent": "CLI/2.116.0 WorkBuddy/2.116.0", "x-codebuddy-request": "1"}
+    assert main._detect_client_type({}, headers, "/v1/chat/completions") == "workbuddy"
+
+
+def test_generic_openai_client_does_not_become_workbuddy():
+    headers = {"user-agent": "openai-python/1.0.0"}
+    assert main._detect_client_type({}, headers, "/v1/chat/completions") == "openai"

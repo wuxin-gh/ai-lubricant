@@ -53,9 +53,9 @@ button:active{transform:translateY(1px);box-shadow:none}
       <label>启用连接</label>
       <label class="switch"><input type="checkbox" id="bridgeEnabled"><span class="slider"></span></label>
     </div>
-    <div class="full"><label>Bridge WebSocket 地址</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8003/mcp/cdp-bridge/session"></div>
+    <div class="full"><label>Bridge WebSocket 地址</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8001/mcp/cdp-bridge/session"></div>
     <div class="full"><label>客户端 Token（由管理端 CDP 客户端创建或轮换后一次性显示）</label><input id="clientToken" placeholder="粘贴客户端 Token" style="width:100%"></div>
-    <div id="wsPreview" class="preview">ws://127.0.0.1:8003/mcp/cdp-bridge/session</div>
+    <div id="wsPreview" class="preview">ws://127.0.0.1:8001/mcp/cdp-bridge/session</div>
     <button id="saveBridge" class="full">保存连接配置</button>
   </div>
   <div class="status">

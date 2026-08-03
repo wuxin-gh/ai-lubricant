@@ -7,7 +7,14 @@
 """
 
 from security.event_log import log_security_event, log_security_events
-from security.masking import mask_credentials, restore_credentials
+from security.masking import (
+    mask_authorization_header,
+    mask_credentials,
+    mask_secret_value,
+    restore_credentials,
+    restore_response_body,
+    sanitize_header_value,
+)
 from security.pipeline import scan_request, scan_request_sync
 from security.types import MaskResult, MaskingRule, RiskTag, ScanRequest, ScanResult
 
@@ -19,8 +26,12 @@ __all__ = [
     "ScanResult",
     "log_security_event",
     "log_security_events",
+    "mask_authorization_header",
     "mask_credentials",
+    "mask_secret_value",
     "restore_credentials",
+    "restore_response_body",
+    "sanitize_header_value",
     "scan_request",
     "scan_request_sync",
 ]

@@ -56,6 +56,16 @@ async def _on_account_event(name: str | None, payload: dict) -> None:
         import admin
         from rate_limiter import ModelClientPool
 
+        # 账号的 proxy_id 要靠 main 配置里的代理池才能解析成 proxy_config_id（出站路由
+        # 真相字段）。read_provider_async 只刷渠道快照，不碰 _main_cache——本机若还没
+        # 收到 EVENT_PROXY，新建的代理条目查不到就会把账号误解析成直连。故先刷 main。
+        try:
+            await config.CONFIG_STORE.read_main_async()
+        except Exception as exc:  # noqa: BLE001
+            # 尽力而为：读失败仍用现有 main 缓存继续。阻断整条账号更新（含凭据变更）
+            # 比短暂的代理解析漂移代价更大，且 EVENT_PROXY / 60s 对账会纠正。
+            logger.warning(f"[runtime_handlers] account 事件 {name} 刷新 main 配置失败: {exc}")
+
         try:
             cfg = await config.CONFIG_STORE.read_provider_async(provider)
         except FileNotFoundError:
@@ -117,58 +127,84 @@ async def _on_group_event(name: str | None, payload: dict) -> None:
 
 
 async def _on_apikey_event(name: str | None, payload: dict) -> None:
-    """API Key blocked 状态变更：把 blocked_until 落到本实例内存。
+    """API Key blocked 状态变更：按 subject 回查 Redis 权威 until，落到本实例内存。
 
-    extra: {subject, field, until}。缺 field 表示配置变更（无内存 block 维护，忽略）。
+    广播只作为触发信号；blocked_until 的权威值在 Redis 计数窗口的 TTL 里。
+    不直接采用 payload.extra.until，避免广播体失真时内存与权威存储脱离。
     """
+    subject = name
     extra = payload.get("extra") or {}
-    subject = name  # _set_blocked publish 时 subject 作为 name 发出
     field = extra.get("blocked_field")
-    until = extra.get("until")
     if not subject or not field:
         return
     try:
+        from limits.backend import RedisLimitBackend
         from rate_limiter import RateLimiter
-        RateLimiter.apply_block_event(subject, field, float(until or 0))
+
+        until = await RedisLimitBackend.get_api_key_block_until(subject, field)
+        if until is None:
+            # Redis 里已无该 block（过期或被清）：与权威对齐，清掉本实例内存 block。
+            RateLimiter.clear_block_event(subject, field)
+            return
+        RateLimiter.apply_block_event(subject, field, until)
     except Exception as exc:
         logger.warning(f"[runtime_handlers] apikey 事件 {subject} 处理失败: {exc}")
 
 
 async def _on_cooldown_event(name: str | None, payload: dict) -> None:
-    """账号/模型级冻结解冻事件：落到本实例内存镜像。
+    """账号/模型级冻结解冻事件：按 name 回查 Redis 权威冷却，落到本实例内存镜像。
 
-    extra: 账号冷却 {provider, username, model_id?, until, reason, cleared?}；
-    模型 TPM 冷却 {scope: "model_tpm", model_id, until}。
+    name 形如 ``provider:username``（账号级）或 ``model-tpm:model_id``（模型 TPM）。
+    广播只作为触发信号；冷却到期时间权威在 Redis（TTL），不采用 payload.extra.until。
     """
     extra = payload.get("extra") or {}
     if extra.get("scope") == "model_tpm":
+        model_id = str(extra.get("model_id") or "")
+        if not model_id:
+            return
         try:
+            from limits.backend import RedisLimitBackend
             from rate_limiter import ModelClientPool
-            ModelClientPool.apply_model_tpm_cooldown_event(
-                str(extra.get("model_id") or ""),
-                float(extra.get("until") or 0),
-            )
+
+            until = await RedisLimitBackend.get_model_tpm_cooldown_until(model_id)
+            if until is None:
+                ModelClientPool.clear_model_tpm_cooldown_event(model_id)
+                return
+            ModelClientPool.apply_model_tpm_cooldown_event(model_id, until)
         except Exception as exc:
             logger.warning(f"[runtime_handlers] model_tpm cooldown 事件处理失败: {exc}")
         return
+
     provider = extra.get("provider")
     username = extra.get("username")
     if not provider or not username:
+        if name and ":" in str(name):
+            provider, username = str(name).split(":", 1)
+    if not provider or not username:
         return
+    model_id = extra.get("model_id")
     try:
+        from limits.backend import RedisLimitBackend
         from rate_limiter import ModelClientPool
-        if extra.get("cleared"):
-            ModelClientPool.clear_cooldown_event(provider, username)
+
+        if model_id:
+            info = await RedisLimitBackend.get_account_model_cooldown_info(provider, username, model_id)
+            if info is None:
+                ModelClientPool.clear_cooldown_event(provider, username, model_id)
+                return
+            ModelClientPool.apply_cooldown_event(
+                provider, username, model_id, float(info.get("until") or 0), str(info.get("reason") or "")
+            )
+            return
+        info = await RedisLimitBackend.get_account_cooldown_info(provider, username)
+        if info is None:
+            ModelClientPool.clear_cooldown_event(provider, username, None)
             return
         ModelClientPool.apply_cooldown_event(
-            provider,
-            username,
-            extra.get("model_id"),
-            float(extra.get("until") or 0),
-            extra.get("reason", ""),
+            provider, username, None, float(info.get("until") or 0), str(info.get("reason") or "")
         )
     except Exception as exc:
-        logger.warning(f"[runtime_handlers] cooldown 事件处理失败: {exc}")
+        logger.warning(f"[runtime_handlers] cooldown 事件 {name} 处理失败: {exc}")
 
 
 async def _refresh_proxy_runtime() -> None:
@@ -182,6 +218,20 @@ async def _refresh_proxy_runtime() -> None:
         import admin
         await config.CONFIG_STORE.read_main_async()
         admin._hot_update_proxy_pool()
+        # 同步共享 ProxyManager：provider 出站按 proxy_config_id 路由，其配置源就是
+        # 代理池。update_proxy_config 内容变自动递增 version、触发旧实例重建，故改
+        # 代理 url/密码/模式在这里即时生效（事件 + 60s 对账都过此路径，幂等）。
+        try:
+            from providers.proxy_manager import get_proxy_manager
+            from proxy_utils import to_manager_config
+            main_cfg = config.Config._load()
+            manager = get_proxy_manager()
+            for proxy in main_cfg.get("proxies", []) or []:
+                cfg = to_manager_config(proxy)
+                if cfg.get("id"):
+                    manager.update_proxy_config(cfg)
+        except Exception as exc:
+            logger.warning(f"[runtime_handlers] ProxyManager 代理配置同步失败: {exc}")
     except Exception as exc:
         logger.warning(f"[runtime_handlers] 代理池运行态刷新失败: {exc}")
 
@@ -189,6 +239,18 @@ async def _refresh_proxy_runtime() -> None:
 async def _on_proxy_event(name: str | None, payload: dict) -> None:
     """代理池变更：重读主配置 + 原地刷新运行中账号代理。"""
     await _refresh_proxy_runtime()
+
+
+async def _on_header_templates_event(name: str | None, payload: dict) -> None:
+    """全局 Header 模板变更：从 DB 重读列表并替换本机同步缓存。"""
+    try:
+        from db import PostgresClient
+        from rate_limiter import ModelClientPool
+
+        templates = await PostgresClient.get_header_templates()
+        ModelClientPool.set_header_template_cache(templates)
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] Header 模板事件处理失败: {exc}")
 
 
 async def _reconcile_catalog() -> None:
@@ -218,6 +280,13 @@ async def _reconcile_providers() -> None:
         import admin
         from rate_limiter import ModelClientPool
         providers = await config.Config.get_providers()
+        # 先刷新 main 配置并只规范化一次代理池，再复用于全部账号；否则每个账号各自
+        # _read_proxies 会产生 O(账号数 × 代理数) 的重复解析，且可能读到陈旧 main 缓存。
+        try:
+            await config.CONFIG_STORE.read_main_async()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[runtime_handlers] 账号对账刷新 main 配置失败: {exc}")
+        proxies = admin._read_proxies()
         for provider_name, cfg in (providers or {}).items():
             if not isinstance(cfg, dict):
                 continue
@@ -228,13 +297,20 @@ async def _reconcile_providers() -> None:
             extra = admin._provider_extra(provider_name, cfg)
             for account in cfg.get("accounts", []):
                 try:
-                    admin._reload_account_into_pool(provider_name, account, rpm, extra)
+                    admin._reload_account_into_pool(
+                        provider_name, account, rpm, extra, proxies=proxies
+                    )
                 except Exception as exc:
                     logger.warning(f"[runtime_handlers] 账号对账 provider={provider_name} account={account.get('username')} 失败: {exc}")
     except Exception as exc:
         logger.warning(f"[runtime_handlers] 账号运行态对账失败: {exc}")
     # 代理池对账：兜底代理池 pubsub 丢消息/Redis 不可用/订阅重连期间的遗漏。
     await _refresh_proxy_runtime()
+
+
+async def _reconcile_header_templates() -> None:
+    """60s 对账：重读 Header 模板列表，兜底 PubSub 丢消息。"""
+    await _on_header_templates_event("__default__", {})
 
 
 def register_all() -> None:
@@ -248,12 +324,13 @@ def register_all() -> None:
         (runtime_sync.EVENT_APIKEY, _on_apikey_event),
         (runtime_sync.EVENT_COOLDOWN, _on_cooldown_event),
         (runtime_sync.EVENT_PROXY, _on_proxy_event),
+        (runtime_sync.EVENT_HEADER_TEMPLATES, _on_header_templates_event),
     )
     for event_type, handler in registrations:
         handlers = runtime_sync._handlers.get(event_type, [])
         if handler not in handlers:
             runtime_sync.register_handler(event_type, handler)
-    for reconciler in (_reconcile_catalog, _reconcile_providers):
+    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_header_templates):
         if reconciler not in runtime_sync._reconcilers:
             runtime_sync.register_reconciler(reconciler)
     logger.info("[runtime_handlers] 已注册全部同步 handler 与对账回调")

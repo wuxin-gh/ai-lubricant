@@ -84,6 +84,8 @@ export class TaskControlClient implements TaskRepositoryClient {
   private static readonly CONNECT_TIMEOUT_MS = 10000
   private static readonly DEFAULT_CALL_TIMEOUT_MS = 5000
   private static readonly RESTART_TIMEOUT_MS = 15000
+  private static readonly RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
+  private static readonly RECONNECT_JITTER_MS = 250
 
   private readonly taskId: string
   private readonly onStateChange?: (state: TaskControlClientState) => void
@@ -93,6 +95,7 @@ export class TaskControlClient implements TaskRepositoryClient {
   private socket: WebSocket | null = null
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempts = 0
   private disposed = false
   private connectionId = 0
   private state: TaskControlClientState = {
@@ -138,6 +141,7 @@ export class TaskControlClient implements TaskRepositoryClient {
         return
       }
       this.clearConnectTimeout()
+      this.reconnectAttempts = 0
       this.setStatus("connected")
     }
 
@@ -408,13 +412,21 @@ export class TaskControlClient implements TaskRepositoryClient {
       return
     }
 
+    const delayIndex = Math.min(
+      this.reconnectAttempts,
+      TaskControlClient.RECONNECT_DELAYS_MS.length - 1,
+    )
+    const baseDelay = TaskControlClient.RECONNECT_DELAYS_MS[delayIndex]
+    const jitter = Math.floor(Math.random() * TaskControlClient.RECONNECT_JITTER_MS)
+    this.reconnectAttempts += 1
+
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       if (this.disposed) {
         return
       }
       this.connect()
-    }, 0)
+    }, baseDelay + jitter)
   }
 
   private clearReconnectTimer() {

@@ -6,19 +6,74 @@ import traceback
 import uuid
 from typing import Any, Literal, TYPE_CHECKING
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends, Header
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from agent.config import AgentConfig
 from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
+from agent import conversation_store
 
 if TYPE_CHECKING:
     from agent.agent_main import GenericAgent
 
 
 router = APIRouter(prefix="/agent", tags=["agent"])
+
+
+# ── 调用者鉴权 ────────────────────────────────────────────────────────
+# 一套 /agent/* 接口同时服务两类调用者：
+#   - C 端用户（monkeycode session cookie）：get_agent_caller 返回其 user_id(str)，
+#     数据按 user_id 隔离（只看/管自己的 + 平台公共 Agent）。
+#   - 管理员（/admin/login 换取的 Bearer token）：返回 None，不过滤，保持旧行为。
+# 两者都拿不到 → 401。
+
+async def _resolve_user_from_session() -> str | None:
+    """从 monkeycode C 端 session cookie 解析当前用户 id；无则 None。"""
+    try:
+        from admin import _current_user_cookie
+        from monkeycode_compat.session import session_store, USER_SESSION_COOKIE
+        cookie = _current_user_cookie.get(None)
+        if not cookie:
+            return None
+        data = await session_store.get(USER_SESSION_COOKIE, cookie)
+        return data.uid if data and data.uid else None
+    except Exception:
+        return None
+
+
+async def _is_valid_admin(authorization: str | None) -> bool:
+    """校验应急管理员 Bearer token（复用 admin session 存储）。"""
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    try:
+        import time
+        from admin import _get_admin_session
+        session = await _get_admin_session(authorization[7:])
+        return bool(session and time.time() < session["expires_at"])
+    except Exception:
+        return False
+
+
+async def get_agent_caller(authorization: str | None = Header(None)) -> str | None:
+    """返回 user_id(str)=用户模式；None=管理员模式。两者皆无 → 401。"""
+    uid = await _resolve_user_from_session()
+    if uid:
+        return uid
+    if await _is_valid_admin(authorization):
+        return None
+    raise HTTPException(status_code=401, detail="未登录")
+
+
+def _require_ch() -> None:
+    """对话存储依赖 ClickHouse；未启用 -> 503 明确错误，不进 handler 抛 500。"""
+    if not conversation_store.is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="ClickHouse 未启用，Agent/聊天对话存储不可用",
+        )
 
 TaskStatus = Literal["queued", "running", "completed", "failed", "aborted"]
 
@@ -176,8 +231,6 @@ class CreateAgentRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     display_name: str | None = None
     description: str = ""
-    api_key: str = Field(..., min_length=1)
-    model: str = Field(..., min_length=1)
     system_prompt: str = ""
     max_turns: int = 80
     enabled: bool = True
@@ -193,17 +246,18 @@ class CreateAgentRequest(BaseModel):
     autonomous_enabled: bool = False
     thinking_enabled: bool = False
     reasoning_effort: str = ""
-    llm_config_id: int | None = None
-    main_llm_model_id: int | None = None
-    subagent_llm_model_id: int | None = None
+    # 网关秘钥绑定：agent LLM 走网关 dispatch_entry（计费/限流/归属闭环）。
+    # 主 Agent 必须选（网关 api_keys.id + 模型名）；子 Agent 可空（跟随主）。
+    main_api_key_id: int | None = None
+    main_model: str = ""
+    subagent_api_key_id: int | None = None
+    subagent_model: str = ""
     mcp_user_id: int | None = None
 
 
 class UpdateAgentRequest(BaseModel):
     display_name: str | None = None
     description: str | None = None
-    api_key: str | None = None
-    model: str | None = None
     system_prompt: str | None = None
     max_turns: int | None = None
     enabled: bool | None = None
@@ -219,55 +273,38 @@ class UpdateAgentRequest(BaseModel):
     autonomous_enabled: bool | None = None
     thinking_enabled: bool | None = None
     reasoning_effort: str | None = None
-    llm_config_id: int | None = None
-    main_llm_model_id: int | None = None
-    subagent_llm_model_id: int | None = None
+    main_api_key_id: int | None = None
+    main_model: str | None = None
+    subagent_api_key_id: int | None = None
+    subagent_model: str | None = None
     mcp_user_id: int | None = None
 
 
-async def _resolve_llm_model_with_config(model_id: int) -> dict:
-    """校验模型库存行并返回模型名和 LLM 配置。"""
-    from db import PostgresClient
-    row = await PostgresClient.get_agent_llm_model_with_config(model_id)
-    if not row:
-        raise HTTPException(404, f"LLM model {model_id} not found")
-    if not row.get("model_enabled") or not row.get("config_enabled"):
-        raise HTTPException(400, f"LLM model {model_id} 或其 LLM 配置已停用")
-    return row
+async def _validate_agent_gateway_key(api_key_id: int, caller: str | None) -> None:
+    """校验 api_key_id 对该 Agent owner 可用（自有/分组系统 key）；不可用 → 抛 HTTP。
 
-
-async def _sync_agent_main_model(agent_id: int, llm_model_id: int) -> None:
-    """写主 Agent 角色映射，并同步旧字段 agents.model/llm_config_id。"""
-    from db import PostgresClient
-    row = await _resolve_llm_model_with_config(llm_model_id)
-    await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", llm_model_id)
-    async with PostgresClient.pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE agents SET model=$1, llm_config_id=$2, updated_at=now() WHERE id=$3",
-            row["model_name"], row["llm_config_id"], agent_id,
-        )
-
-
-async def _sync_agent_subagent_model(agent_id: int, llm_model_id: int | None) -> None:
-    """写子 Agent 角色映射；None 表示跟随主 Agent。"""
-    from db import PostgresClient
-    if llm_model_id is None:
-        await PostgresClient.delete_agent_llm_role_mapping(agent_id, "subagent")
-        return
-    await _resolve_llm_model_with_config(llm_model_id)
-    await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "subagent", llm_model_id)
+    复用聊天发送链路的解析器：个人 Agent（caller=用户）只能绑自己名下或所在分组
+    授权的网关 key；平台 Agent（caller=None，管理员建）走全量查找。绑定不可用的 key
+    会让 Agent 运行时报错，故在写库前就挡掉。
+    """
+    await _resolve_caller_api_key(api_key_id, caller)
 
 
 @router.post("/agents")
-async def create_agent(request: CreateAgentRequest) -> dict:
+async def create_agent(request: CreateAgentRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
-    main_model_row = None
-    if request.main_llm_model_id is not None:
-        main_model_row = await _resolve_llm_model_with_config(request.main_llm_model_id)
-    model = main_model_row["model_name"] if main_model_row else request.model
-    llm_config_id = main_model_row["llm_config_id"] if main_model_row else request.llm_config_id
+    # 主 Agent 必须绑定可用网关 key + 模型（LLM 走网关，形成计费/限流/归属闭环）。
+    if not request.main_api_key_id:
+        raise HTTPException(400, "请选择主 Agent 的网关 API Key")
+    if not (request.main_model or "").strip():
+        raise HTTPException(400, "请选择主 Agent 的模型")
+    await _validate_agent_gateway_key(request.main_api_key_id, caller)
+    if request.subagent_api_key_id:
+        await _validate_agent_gateway_key(request.subagent_api_key_id, caller)
+    # 旧列 api_key/model NOT NULL：写空串 / 主模型名以满足约束，新链路只读 *_api_key_id/*_model。
+    # caller=用户 → 归属自己；caller=None（管理员）→ user_id NULL（平台 Agent，所有用户可见）
     async with PostgresClient.pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
@@ -277,50 +314,51 @@ async def create_agent(request: CreateAgentRequest) -> dict:
                     enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
                     workspace_root, allowed_roots, denied_patterns,
                     guardian_enabled, guardian_interval, autonomous_enabled,
-                    thinking_enabled, reasoning_effort, llm_config_id, mcp_user_id
-                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
-                RETURNING id, name, display_name, description, api_key, model, system_prompt, max_turns,
-                    enabled, memory_enabled, skill_auto_learn, scheduler_enabled, mcp_servers,
-                    workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled,
-                    thinking_enabled, reasoning_effort, llm_config_id, mcp_user_id,
-                    created_at, updated_at
+                    thinking_enabled, reasoning_effort, mcp_user_id, user_id,
+                    main_api_key_id, main_model, subagent_api_key_id, subagent_model
+                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
+                RETURNING *
                 """,
                 request.name, request.display_name or request.name, request.description,
-                request.api_key, model, request.system_prompt, request.max_turns,
+                "", request.main_model, request.system_prompt, request.max_turns,
                 request.enabled, request.memory_enabled, request.skill_auto_learn,
                 request.scheduler_enabled, json.dumps(request.mcp_servers, ensure_ascii=False),
                 request.workspace_root, request.allowed_roots, request.denied_patterns,
                 request.guardian_enabled, request.guardian_interval, request.autonomous_enabled,
                 request.thinking_enabled, request.reasoning_effort,
-                llm_config_id, request.mcp_user_id,
+                request.mcp_user_id, caller,
+                request.main_api_key_id, request.main_model,
+                request.subagent_api_key_id, request.subagent_model or "",
             )
         except Exception as e:
-            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-                raise HTTPException(409, f"Agent name '{request.name}' already exists")
             raise HTTPException(500, str(e))
     agent_id = row["id"]
-    if request.main_llm_model_id is not None:
-        await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", request.main_llm_model_id)
-    if request.subagent_llm_model_id is not None:
-        await _sync_agent_subagent_model(agent_id, request.subagent_llm_model_id)
-    return await _agent_row_to_dict(row)
+    result = await _agent_row_to_dict(row)
+    # 为 agent 签发一个身份 token，作为其启动时连内部 MCP runtime 的环境变量。
+    # 明文只此一次返回（token 表只存哈希）；失败不阻断建 agent。
+    try:
+        import builtin_tool_store
+        _token_row, mcp_token = await builtin_tool_store.issue_token(
+            "agent", str(agent_id), display_token=False,
+        )
+        result["mcp_token"] = mcp_token
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[mcp] issue agent token failed agent=%s: %s", agent_id, exc)
+    return result
 
 
 @router.get("/agents")
-async def list_agents() -> list[dict]:
+async def list_agents(caller: str | None = Depends(get_agent_caller)) -> list[dict]:
     from db import PostgresClient
     if not PostgresClient.pool:
         return []
-    async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM agents ORDER BY id ASC"
-        )
+    # caller=None（管理员）看全部；caller=用户 只看自己创建的 Agent（Agent 属于个人）
+    rows = await PostgresClient.list_agents_for_caller(caller)
     return [await _agent_row_to_dict(row) for row in rows]
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: int) -> dict:
+async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -328,6 +366,12 @@ async def get_agent(agent_id: int) -> dict:
         row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
+    # 可见性：用户能看平台 Agent（user_id IS NULL，管理员建，公共可用）+ 自己创建的；
+    # 看不到别人的私有 Agent。改/删权限另在 update/delete 里按 owner 校验（平台 Agent 用户不可改）。
+    if caller is not None:
+        owner = row["user_id"]
+        if owner is not None and str(owner) != str(caller):
+            raise HTTPException(404, f"Agent {agent_id} not found")
     result = await _agent_row_to_dict(row)
     # Add stats
     async with PostgresClient.pool.acquire() as conn:
@@ -352,35 +396,55 @@ async def get_agent(agent_id: int) -> dict:
 
 
 @router.patch("/agents/{agent_id}")
-async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
+async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
+
+    # 编辑权限：用户可改自己创建的 Agent 与平台 Agent（user_id IS NULL，公共可配置）；
+    # 不能改别的用户的私有 Agent。删除权限在 delete_agent 里另行收紧（平台 Agent 不可删）。
+    if caller is not None:
+        owned = await PostgresClient.get_agent_owned(caller, agent_id)
+        if owned is None:
+            # 非本人创建：再确认是否平台 Agent（user_id IS NULL），是则允许编辑。
+            platform = await PostgresClient.get_agent(agent_id)
+            if not platform or platform.get("user_id") is not None:
+                raise HTTPException(404, f"Agent {agent_id} not found")
 
     # Build dynamic SET clause from non-None fields
     updates = []
     params: list[Any] = [agent_id]
     param_idx = 2
 
-    # main_llm_model_id 是新主路径：同步角色映射和旧字段 model/llm_config_id
-    if request.main_llm_model_id is not None:
-        main_model_row = await _resolve_llm_model_with_config(request.main_llm_model_id)
-        request.model = main_model_row["model_name"]
-        request.llm_config_id = main_model_row["llm_config_id"]
+    # 网关秘钥绑定：显式出现在请求里才更新。写库前校验 key 对该 Agent owner 可用。
+    # owner=None 表示平台 Agent（走管理员全量查找）；否则用其 owner 校验归属。
+    owner = None if caller is None else caller
+    if request.main_api_key_id is not None:
+        await _validate_agent_gateway_key(request.main_api_key_id, owner)
+    if request.subagent_api_key_id is not None:
+        await _validate_agent_gateway_key(request.subagent_api_key_id, owner)
 
     field_map = {
-        "display_name": str, "description": str, "api_key": str, "model": str,
+        "display_name": str, "description": str,
         "system_prompt": str, "max_turns": int, "enabled": bool, "memory_enabled": bool,
         "skill_auto_learn": bool, "scheduler_enabled": bool, "workspace_root": str,
         "allowed_roots": list, "denied_patterns": list, "guardian_enabled": bool,
-        "guardian_interval": int, "autonomous_enabled": bool, "llm_config_id": int,
+        "guardian_interval": int, "autonomous_enabled": bool,
         "thinking_enabled": bool, "reasoning_effort": str,
+        "main_model": str, "subagent_model": str,
     }
     for field_name, field_type in field_map.items():
         value = getattr(request, field_name, None)
         if value is not None:
             updates.append(f"{field_name}=${param_idx}")
             params.append(value)
+            param_idx += 1
+
+    # 网关 key id：显式出现在请求里才更新（允许传 null 解绑，子 Agent 回退到跟随主）。
+    for key_field in ("main_api_key_id", "subagent_api_key_id"):
+        if key_field in request.model_fields_set:
+            updates.append(f"{key_field}=${param_idx}")
+            params.append(getattr(request, key_field))
             param_idx += 1
 
     # mcp_servers needs JSON serialization
@@ -395,41 +459,31 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest) -> dict:
         params.append(request.mcp_user_id)
         param_idx += 1
 
-    # 允许仅更新角色映射（main_llm_model_id / subagent_llm_model_id）而无其他字段
-    has_role_update = (
-        request.main_llm_model_id is not None
-        or "subagent_llm_model_id" in request.model_fields_set
-    )
-    if not updates and not has_role_update:
+    if not updates:
         raise HTTPException(400, "No fields to update")
 
-    if updates:
-        updates.append("updated_at=now()")
-        set_clause = ", ".join(updates)
-        async with PostgresClient.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                f"UPDATE agents SET {set_clause} WHERE id=$1 RETURNING *", *params
-            )
-        if not row:
-            raise HTTPException(404, f"Agent {agent_id} not found")
-    else:
-        row = await PostgresClient.get_agent(agent_id)
-        if not row:
-            raise HTTPException(404, f"Agent {agent_id} not found")
-
-    if request.main_llm_model_id is not None:
-        await PostgresClient.upsert_agent_llm_role_mapping(agent_id, "main_agent", request.main_llm_model_id)
-    if "subagent_llm_model_id" in request.model_fields_set:
-        await _sync_agent_subagent_model(agent_id, request.subagent_llm_model_id)
+    updates.append("updated_at=now()")
+    set_clause = ", ".join(updates)
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"UPDATE agents SET {set_clause} WHERE id=$1 RETURNING *", *params
+        )
+    if not row:
+        raise HTTPException(404, f"Agent {agent_id} not found")
     return await _agent_row_to_dict(row)
 
 
 @router.delete("/agents/{agent_id}")
-async def delete_agent(agent_id: int) -> dict:
+async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
-    if agent_id == 1:
+    # 用户模式：只能删自己创建的 Agent。
+    if caller is not None:
+        if await PostgresClient.get_agent_owned(caller, agent_id) is None:
+            raise HTTPException(404, f"Agent {agent_id} not found")
+    elif agent_id == 1:
+        # 管理员模式保留旧行为：禁删默认 Agent。
         raise HTTPException(400, "Cannot delete the default agent")
     async with PostgresClient.pool.acquire() as conn:
         result = await conn.execute("DELETE FROM agents WHERE id=$1", agent_id)
@@ -439,10 +493,13 @@ async def delete_agent(agent_id: int) -> dict:
 
 
 @router.post("/agents/{agent_id}/toggle")
-async def toggle_agent(agent_id: int) -> dict:
+async def toggle_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
+    # 用户模式：只能切换自己创建的 Agent。
+    if caller is not None and await PostgresClient.get_agent_owned(caller, agent_id) is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             "UPDATE agents SET enabled = NOT enabled, updated_at=now() "
@@ -489,35 +546,12 @@ async def _agent_row_to_dict(row) -> dict:
             d["api_key_masked"] = "****"
         # 不向前端回传明文 key
         d.pop("api_key", None)
-    # 附加 LLM 角色映射（main_agent / subagent），供前端回显
-    agent_id = d.get("id")
-    main_model_id: int | None = None
-    subagent_model_id: int | None = None
-    role_mappings: dict[str, Any] = {}
-    try:
-        from db import PostgresClient
-        if PostgresClient.pool and agent_id is not None:
-            mappings = await PostgresClient.list_agent_llm_role_mappings(agent_id)
-            for m in mappings:
-                role = m.get("role")
-                entry = {
-                    "llm_model_id": m.get("llm_model_id"),
-                    "model_name": m.get("model_name"),
-                    "llm_config_id": m.get("llm_config_id"),
-                    "config_name": m.get("config_name"),
-                    "model_enabled": m.get("model_enabled"),
-                    "config_enabled": m.get("config_enabled"),
-                }
-                role_mappings[role] = entry
-                if role == "main_agent":
-                    main_model_id = m.get("llm_model_id")
-                elif role == "subagent":
-                    subagent_model_id = m.get("llm_model_id")
-    except Exception:
-        pass
-    d["main_llm_model_id"] = main_model_id
-    d["subagent_llm_model_id"] = subagent_model_id
-    d["llm_role_mappings"] = role_mappings
+    # 网关秘钥绑定回显：主/子 Agent 各自的 api_key_id + 模型名（秘钥值不回传，
+    # 只回 id 供选择器回显，脱敏名由前端按 listUsableKeys 匹配展示）。
+    d["main_api_key_id"] = d.get("main_api_key_id")
+    d["main_model"] = d.get("main_model") or d.get("model") or ""
+    d["subagent_api_key_id"] = d.get("subagent_api_key_id")
+    d["subagent_model"] = d.get("subagent_model") or ""
     return d
 
 
@@ -559,6 +593,7 @@ class CreateConversationRequest(BaseModel):
     model: str = ""
     llm_model_id: int | None = None
     agent_id: int | None = None
+    node_id: str | None = None
 
 
 class UpdateConversationRequest(BaseModel):
@@ -600,7 +635,8 @@ def _stream_headers() -> dict[str, str]:
 # ── 对话端点 ────────────────────────────────────────────────────────
 
 @router.post("/conversations")
-async def create_conversation(request: CreateConversationRequest) -> dict:
+async def create_conversation(request: CreateConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
     from db import PostgresClient
 
     title = request.title
@@ -608,79 +644,107 @@ async def create_conversation(request: CreateConversationRequest) -> dict:
     model = request.model
     llm_model_id = request.llm_model_id
 
-    if llm_model_id is not None:
-        model_row = await _resolve_llm_model_with_config(llm_model_id)
-        model = model_row["model_name"]
-    elif request.agent_id:
-        role_row = await PostgresClient.resolve_agent_llm_role(request.agent_id, "main_agent")
-        if role_row:
-            llm_model_id = role_row.get("llm_model_id")
-            model = role_row.get("model_name") or model
+    if request.node_id and not request.agent_id:
+        raise HTTPException(status_code=400, detail="节点 AI 对话必须选择 Agent")
 
-    if request.agent_id and (not system_prompt or not model):
+    # 用户模式：可用平台 Agent（user_id IS NULL）或自己的 Agent 开对话；
+    # 别人的私有 Agent → 404。运行时再按调用者校验网关 key 权限（无权则发送失败）。
+    if caller is not None and request.agent_id:
+        agent_row = await PostgresClient.get_agent(request.agent_id)
+        if not agent_row:
+            raise HTTPException(status_code=404, detail="agent not found")
+        owner = agent_row.get("user_id")
+        if owner is not None and str(owner) != str(caller):
+            raise HTTPException(status_code=404, detail="agent not found")
+
+    if request.node_id:
+        agent_row = await PostgresClient.get_agent(request.agent_id) if request.agent_id else None
+        if not agent_row or not agent_row.get("enabled", True):
+            raise HTTPException(status_code=400, detail="所选 Agent 不可用")
+        if not agent_row.get("main_api_key_id") or not agent_row.get("main_model"):
+            raise HTTPException(status_code=400, detail="所选 Agent 未配置网关 API Key 或模型")
+
+    # 模型跟随 Agent 的主网关模型（main_model）；对话级不再引用旧 agent_llm_models。
+    # request.model 若显式给出则作为对话级覆盖（须是该 Agent 网关 key 允许的模型名）。
+    if request.agent_id and (not system_prompt or not model or not title):
         agent = await PostgresClient.get_agent(request.agent_id)
         if agent:
             system_prompt = system_prompt or agent.get("system_prompt") or ""
-            model = model or agent.get("model") or ""
+            model = model or agent.get("main_model") or ""
             title = title or agent.get("display_name") or agent.get("name") or "新对话"
 
-    conv = await PostgresClient.create_conversation(
+    if request.node_id and not system_prompt:
+        system_prompt = (
+            "你是当前节点的管理员操作助手。目标节点由服务端绑定，不要要求用户重复提供节点 ID。"
+            "需要读取或修改节点宿主机时，使用 node_shell_exec 工具；没有工具结果时不要声称操作成功。"
+            "如果工具返回 confirmation_required，明确告诉管理员需要确认，不要尝试绕过确认。"
+        )
+
+    conv = await conversation_store.create_conversation(
         title=title,
         system_prompt=system_prompt,
         model=model,
         agent_id=request.agent_id,
         llm_model_id=llm_model_id,
+        user_id=caller,
+        chat_settings={"node_id": request.node_id} if request.node_id else None,
     )
     return conv
 
 
 @router.get("/conversations")
-async def list_conversations(limit: int = 50) -> list[dict]:
-    from db import PostgresClient
-    return await PostgresClient.list_conversations(limit=limit)
+async def list_conversations(limit: int = 50, caller: str | None = Depends(get_agent_caller)) -> list[dict]:
+    _require_ch()
+    return await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="agent")
 
 
 @router.get("/conversations/{conv_id}")
-async def get_conversation(conv_id: str) -> dict:
-    from db import PostgresClient
-    conv = await PostgresClient.get_conversation(conv_id)
+async def get_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
-    messages = await PostgresClient.get_messages(conv_id)
+    messages = await conversation_store.get_messages(conv_id)
     return {"conversation": conv, "messages": messages}
 
 
 @router.delete("/conversations/{conv_id}")
-async def delete_conversation(conv_id: str) -> dict:
-    from db import PostgresClient
+async def delete_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    # 归属校验：用户只能删自己的对话
+    if await conversation_store.get_conversation_owned(caller, conv_id) is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
     # 如果有正在运行的任务，先取消
     task = _CONV_TASKS.pop(conv_id, None)
     if task and not task.done():
         task.cancel()
-    deleted = await PostgresClient.delete_conversation(conv_id)
+    deleted = await conversation_store.delete_conversation(conv_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="conversation not found")
     return {"deleted": True}
 
 
 @router.patch("/conversations/{conv_id}")
-async def update_conversation(conv_id: str, request: UpdateConversationRequest) -> dict:
-    from db import PostgresClient
+async def update_conversation(conv_id: str, request: UpdateConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    if await conversation_store.get_conversation_owned(caller, conv_id) is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
     fields = {k: v for k, v in request.model_dump(exclude_none=True).items()}
     if not fields:
         raise HTTPException(status_code=400, detail="no fields to update")
-    conv = await PostgresClient.update_conversation(conv_id, **fields)
+    conv = await conversation_store.update_conversation(conv_id, **fields)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
 
 
 @router.post("/conversations/{conv_id}/messages")
-async def send_message(conv_id: str, request: SendMessageRequest):
+async def send_message(conv_id: str, request: SendMessageRequest, caller: str | None = Depends(get_agent_caller)):
+    _require_ch()
     from db import PostgresClient
 
-    # 检查对话存在
-    conv = await PostgresClient.get_conversation(conv_id)
+    # 检查对话存在 + 归属
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
 
@@ -690,18 +754,18 @@ async def send_message(conv_id: str, request: SendMessageRequest):
         raise HTTPException(status_code=409, detail="a task is already running for this conversation")
 
     # 保存用户消息
-    user_msg = await PostgresClient.add_message(conv_id, "user", request.content)
+    user_msg = await conversation_store.add_message(conv_id, "user", request.content)
     # 创建 assistant 占位消息
-    assistant_msg = await PostgresClient.add_message(conv_id, "assistant", "", status="streaming")
+    assistant_msg = await conversation_store.add_message(conv_id, "assistant", "", status="streaming")
     assistant_msg_id = assistant_msg["id"]
 
     # 刷新对话时间
-    await PostgresClient.touch_conversation(conv_id)
+    await conversation_store.touch_conversation(conv_id)
 
     # 首次对话自动用用户输入截断做标题
     if conv.get("title") == "新对话":
         title = request.content[:30] + ("..." if len(request.content) > 30 else "")
-        await PostgresClient.update_conversation(conv_id, title=title)
+        await conversation_store.update_conversation(conv_id, title=title)
 
     queue: asyncio.Queue = asyncio.Queue()
     collected_tool_calls: list[dict[str, Any]] = []
@@ -733,34 +797,23 @@ async def send_message(conv_id: str, request: SendMessageRequest):
         try:
             from agent.agent_main import GenericAgent
             from agent.agent_loop import agent_runner_loop, BaseHandler as _BH
-            from agent.llm_bridge import LLMBridge
 
-            config = AgentConfig()
-            # 从关联 Agent 加载 api_key / model / system_prompt / max_turns，始终以 Agent 当前配置为准
-            # 注意：AgentConfig 没有 system_prompt 字段，用局部变量承接，避免 AttributeError
+            # Agent 配置一律由 GenericAgent 按 agent_id 从 DB 加载（含网关秘钥绑定
+            # main_api_key_id/main_model 与 owner），不再手工预建 config —— 预建 config
+            # 会让 _ensure_config 提前返回、跳过 DB 加载，导致网关列/owner 缺失。
             agent_id = conv.get("agent_id")
             agent_system_prompt = ""
+            agent_max_turns = 80
             if agent_id:
                 agent_row = await PostgresClient.get_agent(agent_id)
                 if agent_row:
-                    if agent_row.get("api_key"):
-                        config.api_key = agent_row["api_key"]
-                    if agent_row.get("model"):
-                        config.model = agent_row["model"]
-                    if agent_row.get("llm_config_id"):
-                        config.llm_config_id = agent_row["llm_config_id"]
-                    if agent_row.get("system_prompt"):
-                        agent_system_prompt = agent_row["system_prompt"]
-                    if agent_row.get("max_turns"):
-                        config.max_turns = agent_row["max_turns"]
-                    # agent 级思考模式
-                    config.thinking_enabled = bool(agent_row.get("thinking_enabled", False))
-                    config.reasoning_effort = agent_row.get("reasoning_effort") or ""
+                    agent_system_prompt = agent_row.get("system_prompt") or ""
+                    agent_max_turns = agent_row.get("max_turns") or 80
             # system_prompt：对话级覆盖优先，否则用 Agent 当前配置
             effective_system_prompt = conv.get("system_prompt") or agent_system_prompt or ""
 
             # 构建历史消息上下文
-            history = await PostgresClient.get_messages(conv_id)
+            history = await conversation_store.get_messages(conv_id)
             initial_messages: list[dict] = []
             if effective_system_prompt:
                 initial_messages.append({"role": "system", "content": effective_system_prompt})
@@ -775,34 +828,24 @@ async def send_message(conv_id: str, request: SendMessageRequest):
                     entry["tool_results"] = msg["tool_results"]
                 initial_messages.append(entry)
 
-            llm_override = None
-            conv_llm_model_id = conv.get("llm_model_id")
-            if conv_llm_model_id:
-                model_row = await _resolve_llm_model_with_config(conv_llm_model_id)
-                llm_override = LLMBridge(
-                    {
-                        "id": model_row.get("llm_config_id"),
-                        "name": model_row.get("name"),
-                        "base_url": model_row.get("base_url"),
-                        "chat_path": model_row.get("chat_path"),
-                        "api_key": model_row.get("api_key"),
-                        "protocol": model_row.get("protocol"),
-                        "enabled": model_row.get("config_enabled"),
-                        "timeout_seconds": model_row.get("timeout_seconds"),
-                        "max_retries": model_row.get("max_retries"),
-                        # agent 级思考模式（LLMBridge 只认 llm_config dict）
-                        "thinking_enabled": getattr(config, "thinking_enabled", False),
-                        "reasoning_effort": getattr(config, "reasoning_effort", ""),
-                    },
-                    model_row["model_name"],
-                )
-
-            agent = GenericAgent(config, agent_id=agent_id, llm=llm_override, tools=_build_tool_registry())
+            # run_as_caller=caller：网关 key 权限按当前发起用户校验（无权 → 发送失败），
+            # 而非按 Agent owner。平台 Agent 对所有用户可见但各自用自己的身份跑。
+            agent = GenericAgent(agent_id=agent_id, tools=_build_tool_registry(), run_as_caller=caller)
+            node_id = ((conv.get("chat_settings") or {}).get("node_id") or "").strip()
+            if node_id:
+                from monkeycode_compat.node_client.tools import register_node_shell_exec
+                register_node_shell_exec(agent._tools, node_id, caller, conv_id)
             # 注入事件出口：子 agent spawn 时把 subagent_* 事件透传回主对话 SSE 流。
             agent.set_event_sink(on_event)
+            config = await agent._ensure_config()
             llm = await agent._ensure_llm()
+            # 对话级模型覆盖（conv.model 与 Agent 主模型不同）：复用主 Agent 的网关 key，
+            # 仅换模型名 —— fork 保留同一 api_key，计费/归属仍归主 key。
+            conv_model = conv.get("model")
+            if conv_model and conv_model != getattr(llm, "model", None):
+                llm = llm.fork(model=conv_model)
             tools = await agent._ensure_tools()
-            handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns)
+            handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns or agent_max_turns)
 
             final_content = ""
             async for item in agent_runner_loop(
@@ -818,7 +861,7 @@ async def send_message(conv_id: str, request: SendMessageRequest):
                 final_content = item.get("data", final_content)
 
             # 更新 assistant 消息为完成状态，并持久化工具调用供历史回放。
-            await PostgresClient.update_message(
+            await conversation_store.update_message(
                 assistant_msg_id,
                 content=final_content,
                 tool_calls=collected_tool_calls or None,
@@ -827,11 +870,11 @@ async def send_message(conv_id: str, request: SendMessageRequest):
             )
             await queue.put({"type": "end"})
         except asyncio.CancelledError:
-            await PostgresClient.update_message(assistant_msg_id, status="error", error="已中止")
+            await conversation_store.update_message(assistant_msg_id, status="error", error="已中止")
             await queue.put({"type": "end"})
         except Exception as e:
             error_text = "".join(traceback.format_exception_only(type(e), e)).strip()
-            await PostgresClient.update_message(assistant_msg_id, status="error", error=error_text)
+            await conversation_store.update_message(assistant_msg_id, status="error", error=error_text)
             await queue.put({"type": "error", "message": error_text})
             await queue.put({"type": "end"})
 
@@ -852,7 +895,10 @@ async def send_message(conv_id: str, request: SendMessageRequest):
 
 
 @router.post("/conversations/{conv_id}/abort")
-async def abort_conversation(conv_id: str) -> dict:
+async def abort_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    if await conversation_store.get_conversation_owned(caller, conv_id) is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
     task = _CONV_TASKS.get(conv_id)
     if task and not task.done():
         task.cancel()
@@ -886,77 +932,417 @@ class AppendChatMessageRequest(BaseModel):
     media: list | None = None
 
 
-async def _get_chat_conversation_or_404(conv_id: str) -> dict:
-    from db import PostgresClient
-    conv = await PostgresClient.get_conversation(conv_id)
+async def _get_chat_conversation_or_404(conv_id: str, caller: str | None) -> dict:
+    _require_ch()
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv or conv.get("kind") != "chat":
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
 
 
 @router.post("/chat/conversations")
-async def create_chat_conversation(request: CreateChatConversationRequest) -> dict:
-    from db import PostgresClient
-    return await PostgresClient.create_conversation(
+async def create_chat_conversation(request: CreateChatConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    return await conversation_store.create_conversation(
         title=request.title,
         system_prompt=request.system_prompt,
         model=request.model,
         kind="chat",
         chat_settings=request.chat_settings,
+        user_id=caller,
     )
 
 
 @router.get("/chat/conversations")
-async def list_chat_conversations(limit: int = 50) -> list[dict]:
-    from db import PostgresClient
-    return await PostgresClient.list_conversations(limit=limit, kind="chat")
+async def list_chat_conversations(limit: int = 50, caller: str | None = Depends(get_agent_caller)) -> list[dict]:
+    _require_ch()
+    return await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="chat")
 
 
 @router.get("/chat/conversations/{conv_id}")
-async def get_chat_conversation(conv_id: str) -> dict:
-    from db import PostgresClient
-    conv = await _get_chat_conversation_or_404(conv_id)
-    messages = await PostgresClient.get_messages(conv_id)
+async def get_chat_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    conv = await _get_chat_conversation_or_404(conv_id, caller)
+    messages = await conversation_store.get_messages(conv_id)
     return {"conversation": conv, "messages": messages}
 
 
 @router.delete("/chat/conversations/{conv_id}")
-async def delete_chat_conversation(conv_id: str) -> dict:
-    from db import PostgresClient
-    await _get_chat_conversation_or_404(conv_id)
-    deleted = await PostgresClient.delete_conversation(conv_id)
+async def delete_chat_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    await _get_chat_conversation_or_404(conv_id, caller)
+    deleted = await conversation_store.delete_conversation(conv_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="conversation not found")
     return {"deleted": True}
 
 
 @router.patch("/chat/conversations/{conv_id}")
-async def update_chat_conversation(conv_id: str, request: UpdateChatConversationRequest) -> dict:
-    from db import PostgresClient
-    await _get_chat_conversation_or_404(conv_id)
+async def update_chat_conversation(conv_id: str, request: UpdateChatConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    _require_ch()
+    await _get_chat_conversation_or_404(conv_id, caller)
     fields = {k: v for k, v in request.model_dump(exclude_none=True).items()}
     if not fields:
         raise HTTPException(status_code=400, detail="no fields to update")
-    conv = await PostgresClient.update_conversation(conv_id, **fields)
+    conv = await conversation_store.update_conversation(conv_id, **fields)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
 
 
 @router.post("/chat/conversations/{conv_id}/messages")
-async def append_chat_message(conv_id: str, request: AppendChatMessageRequest) -> dict:
-    from db import PostgresClient
-    conv = await _get_chat_conversation_or_404(conv_id)
-    msg = await PostgresClient.add_message(
+async def append_chat_message(conv_id: str, request: AppendChatMessageRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    conv = await _get_chat_conversation_or_404(conv_id, caller)
+    msg = await conversation_store.add_message(
         conv_id, request.role, request.content, status=request.status, error=request.error,
         media=request.media,
     )
-    await PostgresClient.touch_conversation(conv_id)
+    await conversation_store.touch_conversation(conv_id)
     # 首条用户消息自动取标题
     if conv.get("title") == "新对话" and request.role == "user" and request.content:
         title = request.content[:30] + ("..." if len(request.content) > 30 else "")
-        await PostgresClient.update_conversation(conv_id, title=title)
+        await conversation_store.update_conversation(conv_id, title=title)
     return msg
+
+
+# ── 聊天发送（服务端内部调主链路，前端不碰 api key 明文）────────────────
+# 前端传 api_key_id（整数），后端校验该 key 属于当前用户后取明文，
+# 用它调 main.dispatch_entry 走完整主链路（限流/计费/日志归属）。
+# 用户模式：只能用自己名下的 key；越权 key_id → 403。
+
+class ChatSendRequest(BaseModel):
+    api_key_id: int
+    model: str = Field(..., min_length=1)
+    messages: list[dict] = Field(..., min_length=1)
+    stream: bool = True
+    temperature: float | None = None
+    max_tokens: int | None = None
+
+
+class ChatMediaRequest(BaseModel):
+    api_key_id: int
+    mode: Literal["image", "video", "tts"]
+    model: str = Field(..., min_length=1)
+    prompt: str | None = None          # image / video
+    input: str | None = None           # tts
+    size: str | None = None
+    n: int | None = None
+    seconds: int | None = None         # video
+    voice: str | None = None           # tts
+    response_format: str | None = None
+    speed: float | None = None         # tts
+
+
+async def _resolve_group_system_key(api_key_id: int, caller: str) -> dict | None:
+    """在调用者所在分组绑定的系统 key 里找 api_key_id（平台代配 key 兜底）。
+
+    系统 key 的 user_id 为 NULL（不属于个人），靠 group_ids 授权给分组成员。
+    compat 层未启用 / 无绑定 / 越权 id → None，交由调用方按 403 处理。任何
+    import/查询失败都吞成 None，不影响自有 key 的既有路径。
+    """
+    try:
+        from monkeycode_compat.routes import resolve_system_api_key_for_user
+    except Exception:
+        return None
+    try:
+        rows = await resolve_system_api_key_for_user(str(caller))
+    except Exception:
+        return None
+    for row in rows:
+        if row.get("id") == api_key_id:
+            return row
+    return None
+
+
+async def _resolve_caller_api_key(api_key_id: int, caller: str | None) -> dict:
+    """按调用者解析 api_key_id → 含明文 key 的行；无权/不存在 → 403。
+
+    用户模式：先在自己名下的 key 里找；找不到再看该用户所在分组绑定的系统
+    key（平台代配，user_id 为 NULL，不属于任何人但授权给分组成员使用）。
+    管理员模式：全量 key 里找。
+    """
+    from db import PostgresClient
+    if caller is not None:
+        row = await PostgresClient.get_api_key_by_id_for_user(api_key_id, caller)
+        if not row:
+            row = await _resolve_group_system_key(api_key_id, caller)
+    else:
+        row = None
+        for k in await PostgresClient.list_api_keys():
+            if k.get("id") == api_key_id:
+                row = k
+                break
+    if not row or not row.get("key"):
+        raise HTTPException(status_code=403, detail="无权使用该 API Key")
+    if row.get("disabled"):
+        raise HTTPException(status_code=403, detail="该 API Key 已禁用")
+    return row
+
+
+def _humanize_context_window(tokens: int | None) -> str:
+    """把上下文 token 数格式化成人类可读的窗口大小（如 1M / 200K）。"""
+    try:
+        n = int(tokens or 0)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    if n >= 1_000_000:
+        value = n / 1_000_000
+        return (f"{value:.1f}".rstrip("0").rstrip(".")) + "M"
+    if n >= 1_000:
+        return f"{n // 1000}K"
+    return str(n)
+
+
+def _model_description(m: dict) -> str:
+    """从模型元数据合成一段人类可读的说明（上下文窗口 + 能力标签）。
+
+    模型元数据没有独立的 description 字段，可读信息分散在 name/上下文/能力/模态
+    里。这里把它们拼成聊天与 Agent 选择器要展示的「模型 ID 下方说明」。
+    """
+    parts: list[str] = []
+    if m.get("type") == "model_group":
+        parts.append("自定义模型组")
+    ctx = _humanize_context_window(m.get("max_context_tokens"))
+    if ctx:
+        parts.append(f"{ctx} 上下文")
+    if m.get("function_calling"):
+        parts.append("工具调用")
+    if m.get("is_thinking") or m.get("auto_thinking"):
+        parts.append("思考")
+    outputs = m.get("output_modalities") or []
+    modality_labels = {"image": "图片", "video": "视频", "audio": "语音"}
+    extra_out = [modality_labels[o] for o in outputs if o in modality_labels]
+    if extra_out:
+        parts.append("生成" + "/".join(extra_out))
+    inputs = m.get("input_modalities") or []
+    if any(i in ("image", "video", "audio") for i in inputs):
+        parts.append("多模态输入")
+    return " · ".join(parts)
+
+
+@router.get("/chat/models")
+async def chat_available_models(api_key_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """按 api_key_id 的白/黑名单过滤后的可用模型列表（含自定义 model_group）。
+
+    每条附带合成的 ``description``：上下文窗口 + 能力标签，供前端在模型 ID 下方
+    展示（元数据无独立说明字段，故在此拼装）。
+    """
+    key_row = await _resolve_caller_api_key(api_key_id, caller)
+    api_key = key_row["key"]
+    from rate_limiter import ModelClientPool
+    import config as _config_mod
+    resp = await ModelClientPool.get_models_response()
+    all_models = resp.get("data", []) if isinstance(resp, dict) else []
+    out = []
+    for m in all_models:
+        mid = m.get("id")
+        if not mid:
+            continue
+        if await _config_mod.Config.api_key_allows_model(api_key, mid):
+            item = dict(m)
+            item["description"] = _model_description(item)
+            out.append(item)
+    return {"object": "list", "data": out}
+
+
+@router.get("/agent-llm-models")
+async def list_agent_llm_models_for_caller(caller: str | None = Depends(get_agent_caller)) -> list[dict]:
+    """Agent 创建/编辑时可选的 LLM 模型库存（仅启用项，脱敏）。
+
+    仅返回 id/model_name/display_name/config 名称等展示字段，绝不回传 api_key
+    等密钥。用户和管理员都能读（共享的 LLM 基础设施），依赖 get_agent_caller 拦未登录。
+    """
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return []
+    rows = await PostgresClient.list_agent_llm_models(enabled_only=True)
+    out = []
+    for r in rows:
+        out.append({
+            "id": r.get("id"),
+            "llm_config_id": r.get("llm_config_id"),
+            "model_name": r.get("model_name"),
+            "display_name": r.get("display_name"),
+            "config_name": r.get("config_name"),
+            "enabled": r.get("enabled"),
+            "config_enabled": r.get("config_enabled"),
+        })
+    return out
+
+
+@router.get("/available-mcp")
+async def list_available_mcp(caller: str | None = Depends(get_agent_caller)) -> dict:
+    """Agent 编辑器可选的 MCP 服务，按来源分组返回。
+
+    三类：
+      - builtin：内置服务（cdp-bridge/mail），用户登录即可挂（受服务本身 enabled 门禁）。
+      - admin：管理端配置且 enabled 的服务，user_id IS NULL；用户需被 mcp_service_users 授权。
+      - upstream：当前用户自配的 kind=sse 服务（user_id=自己）。
+
+    每项字段：{id, name, display_name, source, kind, tool_count, enabled, description}。
+    管理员模式（caller=None）不区分个人 upstream，admin 段返回全部管理端服务。
+    """
+    import mcp_plugin_store
+
+    async def _summarize(svc: dict, source: str) -> dict:
+        tools_cache = svc.get("tools_cache") or []
+        return {
+            "id": svc.get("id"),
+            "name": svc.get("name"),
+            "display_name": svc.get("display_name") or svc.get("name"),
+            "source": source,
+            "kind": svc.get("kind") or ("builtin" if svc.get("builtin") else "custom"),
+            "tool_count": len(tools_cache) if isinstance(tools_cache, list) else 0,
+            "enabled": bool(svc.get("enabled")),
+            "description": svc.get("description") or "",
+        }
+
+    try:
+        all_services = await mcp_plugin_store.list_services()
+    except Exception as exc:  # noqa: BLE001 — DB 不可用不阻断 Agent 编辑器打开
+        logger.warning("[agent] available-mcp list_services failed: %s", exc)
+        return {"builtin": [], "admin": [], "upstream": []}
+
+    builtin_items: list[dict] = []
+    admin_items: list[dict] = []
+    upstream_items: list[dict] = []
+
+    # 注：mcp_service_users 表的 user_id 引用 mcp_users.id（INTEGER），与 C 端 session 的
+    # monkeycode user_id（UUID）不是同一个用户模型。此处 admin 段不做按用户授权过滤，
+    # 返回所有 user_id IS NULL 且 enabled 的管理端服务；per-user 授权在此处无意义。
+    for svc in all_services:
+        is_builtin = bool(svc.get("builtin")) or (svc.get("kind") or "stdio") == "builtin"
+        owner = svc.get("user_id")
+        if is_builtin:
+            builtin_items.append(await _summarize(svc, "builtin"))
+            continue
+        if owner is None:
+            admin_items.append(await _summarize(svc, "admin"))
+        elif caller is None or owner == caller:
+            # 用户模式只看自己；管理员模式看所有个人 upstream。
+            upstream_items.append(await _summarize(svc, "upstream"))
+
+    return {"builtin": builtin_items, "admin": admin_items, "upstream": upstream_items}
+
+
+@router.post("/chat/send")
+async def chat_send(request: ChatSendRequest, caller: str | None = Depends(get_agent_caller)):
+    """文本对话：服务端用 api_key_id 对应的明文 key 调主链路 dispatch_entry。"""
+    key_row = await _resolve_caller_api_key(request.api_key_id, caller)
+    api_key = key_row["key"]
+    api_key_name = key_row.get("name") or ""
+
+    import main as _main
+    import config as _config_mod
+
+    body: dict[str, Any] = {
+        "model": request.model,
+        "messages": request.messages,
+        "stream": request.stream,
+    }
+    if request.temperature is not None:
+        body["temperature"] = request.temperature
+    if request.max_tokens is not None:
+        body["max_tokens"] = request.max_tokens
+
+    provider_whitelist, provider_blacklist = await _config_mod.Config.get_api_key_provider_filter(api_key)
+    dispatch = await _main.dispatch_entry(
+        endpoint="/v1/chat/completions",
+        body=body,
+        headers=None,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        provider_whitelist=provider_whitelist,
+        provider_blacklist=provider_blacklist,
+        request_protocol="openai",
+        chat_method="chat",
+        client_type="user-chat",
+    )
+    stream_gen = dispatch["generator"]
+
+    if dispatch["stream"]:
+        async def event_stream():
+            try:
+                async for chunk in stream_gen:
+                    if isinstance(chunk, dict) and "_last_route_info" in chunk:
+                        continue
+                    yield chunk
+            except Exception as e:
+                err = _main._openai_stream_error_chunk(str(e)) if hasattr(_main, "_openai_stream_error_chunk") else f"data: {json.dumps({'error': {'message': str(e)}}, ensure_ascii=False)}\n\n"
+                yield err
+                yield "data: [DONE]\n\n"
+        return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_stream_headers())
+
+    result = await _main._collect_non_stream_result(stream_gen)
+    if isinstance(result, dict):
+        result.pop("_last_route_info", None)
+        result.pop("_first_token_ms", None)
+    return result
+
+
+@router.post("/chat/media")
+async def chat_media(request: ChatMediaRequest, caller: str | None = Depends(get_agent_caller)):
+    """图片 / 视频 / 语音生成：服务端用 api_key_id 对应明文 key 调主链路。"""
+    key_row = await _resolve_caller_api_key(request.api_key_id, caller)
+    api_key = key_row["key"]
+    api_key_name = key_row.get("name") or ""
+
+    import main as _main
+    import config as _config_mod
+
+    body: dict[str, Any] = {"model": request.model}
+    if request.mode in ("image", "video"):
+        if not request.prompt:
+            raise HTTPException(status_code=400, detail="缺少 prompt 参数")
+        body["prompt"] = request.prompt
+        if request.size:
+            body["size"] = request.size
+        if request.n is not None:
+            body["n"] = request.n
+        if request.mode == "video" and request.seconds is not None:
+            body["seconds"] = request.seconds
+        body["response_format"] = request.response_format or "url"
+        operation = request.mode
+    else:  # tts
+        if not request.input:
+            raise HTTPException(status_code=400, detail="缺少 input 参数")
+        body["input"] = request.input
+        body["voice"] = request.voice or "alloy"
+        body["response_format"] = request.response_format or "mp3"
+        if request.speed is not None:
+            body["speed"] = request.speed
+        operation = "tts_generation"
+
+    endpoint_map = {
+        "image": "/v1/images/generations",
+        "video": "/v1/videos/generations",
+        "tts": "/v1/audio/speech",
+    }
+    provider_whitelist, provider_blacklist = await _config_mod.Config.get_api_key_provider_filter(api_key)
+    dispatch = await _main.dispatch_entry(
+        endpoint=endpoint_map[request.mode],
+        body=body,
+        headers=None,
+        api_key=api_key,
+        api_key_name=api_key_name,
+        provider_whitelist=provider_whitelist,
+        provider_blacklist=provider_blacklist,
+        operation=operation,
+        client_type="user-chat",
+    )
+    result = dispatch["result"]
+    # TTS 二进制结果转 base64 交给前端播放；image/video 返回 dict（含 url/b64）
+    if request.mode == "tts":
+        import base64 as _b64
+        if isinstance(result, (bytes, bytearray)):
+            audio_b64 = _b64.b64encode(bytes(result)).decode("ascii")
+            return {"audio": audio_b64, "content_type": _main._audio_content_type(request.response_format or "mp3")}
+        if isinstance(result, dict):
+            return result
+        return {"audio": None, "raw": result}
+    return result
 
 
 # ── 定时任务管理 ─────────────────────────────────────────────────────

@@ -21,6 +21,39 @@ class GeminiProvider(BaseProvider):
     # GeminiClient.init(auto_refresh=True) 会自动续期；根 secure_1psid 失效仍需人工更新。
     SUPPORTS_TOKEN_AUTO_REFRESH = True
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        # 运行时凭据是 secure_1psid(+secure_1psidts)，__init__ 读同名 kwargs，无 password 兜底。
+        # base 默认只声明 password，前端填不进这两个字段 → is_init 恒为 False。
+        # 覆盖为真正消费的字段，字段名与 __init__ 逐字对齐。
+        schema = super().account_schema()
+        schema.update({
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "Google Gemini",
+            "add_guidance": "登录 gemini.google.com 后，从浏览器 Cookie 中复制 __Secure-1PSID 与 __Secure-1PSIDTS 填入下方。",
+        })
+        schema["fields"] = [
+            {
+                "key": "secure_1psid",
+                "label": "__Secure-1PSID",
+                "type": "password",
+                "secret": True,
+                "required": True,
+                "placeholder": "__Secure-1PSID Cookie 值",
+                "section": "基础信息",
+            },
+            {
+                "key": "secure_1psidts",
+                "label": "__Secure-1PSIDTS",
+                "type": "password",
+                "secret": True,
+                "required": False,
+                "placeholder": "__Secure-1PSIDTS Cookie 值（可选，用于自动续期）",
+                "section": "基础信息",
+            },
+        ]
+        return schema
+
     def __init__(self, username: str, password: str, proxy: str = None,
                  secure_1psid: str = None, secure_1psidts: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)

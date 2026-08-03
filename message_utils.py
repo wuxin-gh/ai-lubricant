@@ -1642,6 +1642,10 @@ async def convert_stream_to_anthropic(
                 chunk_data = json.loads(line_data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk_data, dict):
+                # data: null / 数组等非对象帧（json.loads 成功但不是 dict），跳过，
+                # 避免后续 .get("choices") 对 None 抛 AttributeError 中断整条流。
+                continue
 
             choices = chunk_data.get("choices", [])
             if not choices:

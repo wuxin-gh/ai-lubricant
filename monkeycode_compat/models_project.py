@@ -5,10 +5,10 @@ comments. Storage only; multi-user isolation is enforced by ``user_id`` in the
 service layer.
 
 Enums (from MonkeyCode consts):
-* GitPlatform:             github | gitlab | gitea | gitee | codeup | cnb | atomgit
-* ProjectIssueStatus:      open | closed | completed
-* ProjectIssuePriority:    1 | 2 | 3   (default 2)
-* ProjectCollaboratorRole: read_only | read_write
+* ProjectIssueType:             requirement | bug
+* ProjectIssueStatus:           requirement and bug use separate state flows
+* ProjectIssuePriority:         1 | 2 | 3   (default 2)
+* ProjectCollaboratorRole:       read_only | read_write
 """
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ class Project(Model):
     repo_url = fields.CharField(max_length=512, null=True)
     branch = fields.CharField(max_length=255, null=True)
     git_identity_id = fields.UUIDField(null=True)
-    image_id = fields.UUIDField(null=True)
     env_variables = fields.JSONField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -43,15 +42,20 @@ class ProjectIssue(Model):
     id = fields.UUIDField(pk=True)
     user_id = fields.UUIDField()
     project_id = fields.UUIDField()
-    status = fields.CharField(max_length=32, default="open")  # ProjectIssueStatus
+    issue_type = fields.CharField(max_length=16, default="requirement", source_field="type")
+    status = fields.CharField(max_length=32, default="unassigned")
     title = fields.TextField()
     requirement_document = fields.TextField(null=True)
     design_document = fields.TextField(null=True)
+    bug_reason = fields.TextField(null=True)
+    pending_items = fields.JSONField(default=list)
+    resolution_note = fields.TextField(null=True)
     summary = fields.TextField(null=True)
     assignee_id = fields.UUIDField(null=True)
     priority = fields.IntField(default=2)  # ProjectIssuePriority
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
+    closed_at = fields.DatetimeField(null=True)
 
     class Meta:
         table = "mc_project_issues"

@@ -250,6 +250,12 @@ async function handle(el) {
           done({ type: 'aborted' });
         } else if (frame.type === 'chat_agents') {
           done(frame.agents || []);
+        } else if (frame.type === 'chat_conversations') {
+          done({ conversations: frame.conversations || [] });
+        } else if (frame.type === 'chat_conversation_created') {
+          done({ conversation: frame.conversation || null });
+        } else if (frame.type === 'chat_conversation_loaded') {
+          done({ conversation: frame.conversation || null, messages: frame.messages || [] });
         }
       });
       // 不带 tabId：background 用 sender.tab.id 即当前标签页。
@@ -270,6 +276,9 @@ async function handle(el) {
     sending: false,
     currentReqId: null,
     messages: [], // {role:'user'|'assistant', content, toolCalls:[{name,args,status,result}], status}
+    sessions: [], // 会话列表摘要 {id,title,agent_id,updated_at}
+    drawerOpen: false,
+    loadingSessions: false,
   };
 
   // 懒加载面板 DOM（含 Shadow DOM 隔离页面样式）。
@@ -285,9 +294,11 @@ async function handle(el) {
         :host, *{box-sizing:border-box}
         .wrap{position:fixed;top:0;right:0;height:100vh;width:380px;display:flex;flex-direction:column;background:#fff;border-left:1px solid rgba(18,24,38,.10);box-shadow:-12px 0 32px rgba(18,24,38,.12);transform:translateX(100%);transition:transform .22s ease;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#182033;}
         .wrap.open{transform:translateX(0)}
-        header{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.08);background:#fbfcfd}
+        header{display:flex;align-items:center;gap:6px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.08);background:#fbfcfd}
         header .title{font-weight:650;font-size:14px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-        header select{height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 6px;font:12px inherit;background:#fff;max-width:150px}
+        header select{height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 6px;font:12px inherit;background:#fff;max-width:130px}
+        .iconbtn{cursor:pointer;border:1px solid rgba(18,24,38,.14);background:#fff;border-radius:7px;height:28px;width:28px;display:grid;place-items:center;color:#5f6b7a;padding:0;font-size:15px;line-height:1}
+        .iconbtn:hover{color:#182033;background:#f1f3f5}
         header .close{cursor:pointer;border:0;background:transparent;font-size:18px;color:#6b7280;padding:0 4px;line-height:1}
         header .close:hover{color:#182033}
         .body{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:#fff}
@@ -309,11 +320,25 @@ async function handle(el) {
         button:disabled{opacity:.5;cursor:not-allowed}
         button.abort{background:#b32020}
         .hint{font-size:11px;color:#9aa3af;margin-top:6px;text-align:center}
+        /* 会话抽屉 */
+        .drawer{position:absolute;inset:0;background:rgba(255,255,255,.98);display:flex;flex-direction:column;transform:translateX(100%);transition:transform .2s ease;z-index:2}
+        .drawer.open{transform:translateX(0)}
+        .drawer header .title{flex:1}
+        .drawer-list{flex:1;overflow-y:auto;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+        .sess{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid rgba(18,24,38,.10);border-radius:9px;cursor:pointer;background:#fff}
+        .sess:hover{background:#f6f7f9;border-color:rgba(18,24,38,.18)}
+        .sess.active{border-color:#168456;background:#eef8f3}
+        .sess-main{flex:1;min-width:0}
+        .sess-title{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .sess-meta{font-size:10.5px;color:#9aa3af;margin-top:2px}
+        .drawer-empty{align-self:center;color:#9aa3af;font-size:12px;margin-top:24px}
       </style>
       <div class="wrap" id="wrap">
         <header>
           <span class="title" id="title">网页 Agent 对话</span>
           <select id="agentSelect" title="选择绑定的 Agent"></select>
+          <button class="iconbtn" id="sessions" title="会话列表">&#9776;</button>
+          <button class="iconbtn" id="newChat" title="新建会话">+</button>
           <span class="close" id="close">&times;</span>
         </header>
         <div class="body" id="body"></div>
@@ -324,6 +349,14 @@ async function handle(el) {
           </div>
           <div class="hint" id="hint"></div>
         </footer>
+        <div class="drawer" id="drawer">
+          <header>
+            <span class="title">会话列表</span>
+            <button class="iconbtn" id="drawerRefresh" title="刷新">&#8635;</button>
+            <span class="close" id="drawerClose">&times;</span>
+          </header>
+          <div class="drawer-list" id="drawerList"></div>
+        </div>
       </div>`;
     (document.body || document.documentElement).appendChild(host);
     els.wrap = shadow.getElementById('wrap');
@@ -333,10 +366,16 @@ async function handle(el) {
     els.input = shadow.getElementById('input');
     els.send = shadow.getElementById('send');
     els.hint = shadow.getElementById('hint');
+    els.drawer = shadow.getElementById('drawer');
+    els.drawerList = shadow.getElementById('drawerList');
     shadow.getElementById('close').addEventListener('click', () => togglePanel(false));
     els.send.addEventListener('click', onSend);
     els.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSend(); } });
     els.agentSelect.addEventListener('change', () => { state.selectedAgent = Number(els.agentSelect.value) || null; });
+    shadow.getElementById('newChat').addEventListener('click', onNewSession);
+    shadow.getElementById('sessions').addEventListener('click', () => toggleDrawer(true));
+    shadow.getElementById('drawerClose').addEventListener('click', () => toggleDrawer(false));
+    shadow.getElementById('drawerRefresh').addEventListener('click', refreshSessions);
   }
 
   function togglePanel(open) {
@@ -432,6 +471,107 @@ async function handle(el) {
       url: location.href,
       title: document.title,
     }, onEvent);
+  }
+
+  // --- 会话管理：新建 / 列表 / 载入 ---
+  function startFreshSession() {
+    // 清空当前对话上下文，回到「空会话」态（下一条消息若无 conversationId 会新建）。
+    state.conversationId = '';
+    state.messages = [];
+    state.sending = false;
+    if (els.send) els.send.disabled = !state.selectedAgent;
+    renderMessages();
+  }
+
+  async function onNewSession() {
+    if (state.sending) return;
+    if (!state.selectedAgent) { startFreshSession(); return; }
+    // 先本地进入空会话态，避免等待网络；服务端建好后回填 conversationId。
+    startFreshSession();
+    const res = await sendChat('chat_new_conversation', {
+      agentId: state.selectedAgent,
+      title: '',
+    }, () => {});
+    const conv = res && res.conversation;
+    if (conv && conv.id) state.conversationId = conv.id;
+    // 抽屉若开着，刷新列表反映新会话。
+    if (state.drawerOpen) refreshSessions();
+  }
+
+  function toggleDrawer(open) {
+    state.drawerOpen = open !== undefined ? open : !state.drawerOpen;
+    els.drawer.classList.toggle('open', state.drawerOpen);
+    if (state.drawerOpen) refreshSessions();
+  }
+
+  async function refreshSessions() {
+    if (state.loadingSessions) return;
+    state.loadingSessions = true;
+    els.drawerList.innerHTML = '<div class="drawer-empty">加载中…</div>';
+    const res = await sendChat('chat_list_conversations', {}, () => {});
+    state.loadingSessions = false;
+    state.sessions = (res && Array.isArray(res.conversations)) ? res.conversations : [];
+    renderSessions();
+  }
+
+  function renderSessions() {
+    els.drawerList.innerHTML = '';
+    if (!state.sessions.length) {
+      const empty = document.createElement('div'); empty.className = 'drawer-empty';
+      empty.textContent = '还没有会话，发送消息或点“+”新建';
+      els.drawerList.appendChild(empty); return;
+    }
+    for (const s of state.sessions) {
+      const el = document.createElement('div');
+      el.className = 'sess' + (s.id === state.conversationId ? ' active' : '');
+      el.innerHTML = `<div class="sess-main">` +
+        `<div class="sess-title">${escapeHtml(s.title || '未命名会话')}</div>` +
+        `<div class="sess-meta">${escapeHtml(formatTime(s.updated_at))}</div></div>`;
+      el.addEventListener('click', () => loadSession(s.id));
+      els.drawerList.appendChild(el);
+    }
+  }
+
+  function formatTime(value) {
+    if (!value) return '';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return String(value);
+    return d.toLocaleString();
+  }
+
+  async function loadSession(convId) {
+    if (state.sending || !convId) return;
+    const data = await sendChat('chat_load_conversation', { conversationId: convId }, () => {});
+    if (!data || !data.conversation) return;
+    state.conversationId = data.conversation.id || convId;
+    // Agent 跟随会话，避免历史会话与当前所选 agent 错配。
+    if (data.conversation.agent_id && state.agents.some(a => a.id === data.conversation.agent_id)) {
+      state.selectedAgent = data.conversation.agent_id;
+      els.agentSelect.value = String(state.selectedAgent);
+    }
+    // 历史消息（含用户/助手/工具）展平进面板消息流。
+    state.messages = [];
+    for (const m of (data.messages || [])) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        state.messages.push({ role: m.role, content: m.content || '', toolCalls: [], status: m.status || 'done' });
+        // 助手消息附带的工具调用作为 tool 气泡补充展示。
+        if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+          m.tool_calls.forEach((tc, i) => {
+            const result = Array.isArray(m.tool_results) ? m.tool_results[i] : undefined;
+            state.messages.push({
+              role: 'tool',
+              name: tc.name || '',
+              args: typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}),
+              status: tc.status || 'done',
+              result: result && result.data !== undefined ? result.data : result,
+            });
+          });
+        }
+      }
+    }
+    renderMessages();
+    renderSessions();
+    toggleDrawer(false);
   }
 
   // 徽标点击前从 background 查询实时 WS 状态；未连接时不创建聊天面板。

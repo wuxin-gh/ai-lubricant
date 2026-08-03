@@ -668,6 +668,40 @@ def test_responses_stream_extracts_usage_from_completed_response_event():
     assert provider._extract_usage(payload) == payload["response"]["usage"]
 
 
+def test_responses_stream_accepts_chat_completion_chunks_from_codex_simulation(monkeypatch):
+    """Codex 模拟走 Responses 出站，但部分上游实际返回 chat.completion.chunk。"""
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+    )
+    upstream_events = [
+        'data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n',
+        'data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}\n\n',
+        'data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"，我是 Codex"},"finish_reason":null}]}\n\n',
+        'data: {"id":"resp_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}\n\n',
+        'data: {"id":"resp_1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":59,"completion_tokens":425,"total_tokens":484}}\n\n',
+        'data: [DONE]\n\n',
+    ]
+
+    async def fake_send_sse_request(*args, **kwargs):
+        for event in upstream_events:
+            yield event
+
+    monkeypatch.setattr(provider, "send_sse_request", fake_send_sse_request)
+
+    async def collect():
+        return [chunk async for chunk in provider._responses_stream_chat("gpt-5.6-sol", [{"role": "user", "content": "hi"}])]
+
+    chunks = asyncio.run(collect())
+
+    assert chunks[0] == {}
+    assert any(chunk.get("content") == "你好" for chunk in chunks if isinstance(chunk, dict))
+    assert any(chunk.get("content") == "，我是 Codex" for chunk in chunks if isinstance(chunk, dict))
+    assert chunks[-1]["usage"] == {"prompt_tokens": 59, "completion_tokens": 425, "total_tokens": 484}
+
+
 def test_converted_responses_stream_ends_with_done_after_completed():
     async def source():
         yield 'data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
@@ -760,6 +794,54 @@ def test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary():
     assert 'finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)' in body
     assert 'summary_usage_body = _stream_summary_to_openai_response(model, attempt_stream_summary)' not in body
     assert 'usage=_usage(\n                    finalize_usage_body,' in body
+
+
+def test_finalize_failed_attempt_does_not_store_response_body(monkeypatch):
+    """失败 attempt 不保存合成/占位响应体：错误由 error 字段表达，
+    避免 partial summary 合成的 chat.completion 把内部 scheme 模型名写进日志。"""
+    captured = {}
+
+    async def _fake_finalize_channel_attempt_log(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(main, "_finalize_channel_attempt_log", _fake_finalize_channel_attempt_log)
+
+    route_info = {"provider": "p1", "account": "a1", "response_model": "opus"}
+    error = main.IncompleteStreamError(main.UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage")
+    # 有 partial summary（旧逻辑会据此合成 response_body 且模型名 = 内部派生名）
+    attempt_stream_summary = {
+        "content": "half",
+        "reasoning_content": "",
+        "tool_calls": [],
+        "finish_reason": None,
+        "usage": {},
+    }
+
+    asyncio.run(main._finalize_failed_attempt(
+        error=error,
+        route_info=route_info,
+        provider_name="p1",
+        username="a1",
+        model="opus#scheme:4",
+        retry_count=0,
+        request_id="req_1",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        client_request_path="/v1/chat/completions",
+        client_request_body=None,
+        attempt_start=0.0,
+        attempt_stream_summary=attempt_stream_summary,
+        status="error",
+    ))
+
+    assert captured["response_body"] is None
+    assert captured["success"] is False
+    assert captured["error"] == main.UPSTREAM_ZERO_COMPLETION_MESSAGE
+    # 内部派生 scheme 模型名不得出现在失败日志的任何持久化字段里
+    assert "opus#scheme:4" not in json.dumps(captured.get("response_body"))
 
 
 def test_channel_attempt_log_endpoint_uses_client_request_path():
@@ -987,7 +1069,7 @@ def test_admin_test_failure_diagnostics_redact_sensitive_values():
         "upstream error",
     )
 
-    assert diagnostics["request_headers"]["Authorization"] == "***"
+    assert diagnostics["request_headers"]["Authorization"] == "Bearer clie...cret"
     assert diagnostics["router_request"]["token"] == "***"
     assert diagnostics["router_response"] == ["data: error"]
     assert diagnostics["router_request_path"] == "/api/free-trial/chat"
@@ -1033,7 +1115,7 @@ def test_admin_test_account_overwrites_header_status_with_exception_status(monke
     assert result["results"][0]["status_code"] == 502
     assert result["results"][0]["error"] == "upstream returned non JSON"
     assert logs[0]["response_headers"][":status"] == "200"
-    assert logs[0]["router_request_headers"] == {"Authorization": "***", "x-app": "cli"}
+    assert logs[0]["router_request_headers"] == {"Authorization": "Bearer *******", "x-app": "cli"}
     assert logs[0]["upstream_status"] == "502"
 
 
@@ -1069,7 +1151,7 @@ def test_build_channel_attempt_log_uses_attempt_identity():
 
 
 def test_build_channel_attempt_log_includes_router_request_headers():
-    route_info = {"provider": "p1", "account": "a1", "router_request_headers": {"Authorization": "***", "x-app": "cli"}, "attempt_key": "k_1", "attempt_no": 1}
+    route_info = {"provider": "p1", "account": "a1", "router_request_headers": {"Authorization": "Bearer *******", "x-app": "cli"}, "attempt_key": "k_1", "attempt_no": 1}
 
     log = main._build_channel_attempt_log(
         request_id="req_parent",
@@ -1088,7 +1170,7 @@ def test_build_channel_attempt_log_includes_router_request_headers():
         error="",
     )
 
-    assert log["router_request_headers"] == {"Authorization": "***", "x-app": "cli"}
+    assert log["router_request_headers"] == {"Authorization": "Bearer *******", "x-app": "cli"}
 
 
 def test_finalize_channel_attempt_log_enqueues_finalized_event(monkeypatch):
@@ -1404,7 +1486,7 @@ def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_se
                 return "freeze"
             return ""
 
-        def handle_response_error(self, username, status_code, detail):
+        def handle_response_error(self, username, status_code, detail, model_id=None):
             self.calls.append((username, status_code, detail))
             self.cooldown_until = 1
             return "cooldown"
@@ -1600,11 +1682,26 @@ def test_openai_to_responses_conversion_preserves_metadata():
     assert payload["metadata"] == {"trace_id": "abc"}
 
 
-def test_provider_retry_count_uses_global_retry_even_when_provider_has_retry_count(monkeypatch):
+def test_provider_retry_count_uses_explicit_channel_value(monkeypatch):
     monkeypatch.setattr(
         main.config.Config,
-        "get_providers",
+        "get_providers_snapshot",
         classmethod(lambda cls: {"p1": {"retry_count": 9}}),
+    )
+    monkeypatch.setattr(
+        main.config.Config,
+        "_load",
+        classmethod(lambda cls: {"retry": {"max_retries": 2}}),
+    )
+
+    assert main.config.Config.get_provider_retry_count("p1") == 9
+
+
+def test_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_providers_snapshot",
+        classmethod(lambda cls: {"p1": {}}),
     )
     monkeypatch.setattr(
         main.config.Config,
@@ -1618,8 +1715,8 @@ def test_provider_retry_count_uses_global_retry_even_when_provider_has_retry_cou
 def test_provider_retry_count_defaults_to_three_when_global_retry_missing(monkeypatch):
     monkeypatch.setattr(
         main.config.Config,
-        "get_providers",
-        classmethod(lambda cls: {"p1": {"retry_count": 9}}),
+        "get_providers_snapshot",
+        classmethod(lambda cls: {"p1": {}}),
     )
     monkeypatch.setattr(main.config.Config, "_load", classmethod(lambda cls: {}))
 

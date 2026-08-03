@@ -2,7 +2,7 @@
 
 验证本次修复的根因解耦：MCP Runtime 以 lightweight=True 初始化 DB，只建表（幂等），
 跳过主服务专属的启动期数据维护（回填仪表盘小时聚合 / usage 规范化 / 各类迁移）；
-主服务与 agent_server 用默认完整模式，行为不变。
+主服务用默认完整模式，行为不变。
 
 这些重活会随 request_logs 增长而变慢，塞进 MCP 启动路径会拖慢启动、增加被 supervisor
 健康检查误判重启的概率——所以 MCP 路径必须跳过。
@@ -23,7 +23,7 @@ if _proj not in sys.path:
 from db import PostgresClient
 
 # 建表方法（轻量与完整模式都应调用）
-_TABLE_STEPS = ["create_tables", "create_agent_tables", "create_multi_agent_tables"]
+_TABLE_STEPS = ["create_tables", "create_agent_tables", "create_multi_agent_tables", "create_builtin_tool_tables"]
 # 主服务专属重活（仅完整模式应调用）
 _HEAVY_STEPS = [
     "_normalize_legacy_usage_tokens",
@@ -86,7 +86,7 @@ def test_full_mode_runs_all_steps(stub_init):
 
 
 def test_default_mode_is_full(stub_init):
-    """不传参数（主服务 / agent_server 默认）等同完整模式。"""
+    """不传参数（主服务默认）等同完整模式。"""
     called = stub_init
     asyncio.run(PostgresClient.init())
     assert "backfill_hourly_dashboard_stats" in called

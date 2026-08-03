@@ -1,6 +1,6 @@
 /**
  * 数据仪表盘（平台管理页）。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/*`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/*`（纯 axios）。
  * 图表委托同目录的 shadcn + recharts 版 UsageChart（./UsageCharts）。
  * 保留原有全部指标、序列、排行榜与交互（渠道/APIKey/模型筛选、图表类型、单位、时间范围、刷新）。
  */
@@ -50,10 +50,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { getDashboardStats } from '@admin/api/dashboard'
-import { getProviders } from '@admin/api/providers'
-import { getApiKeys } from '@admin/api/apiKeys'
-import type { ApiKey, DashboardRankingItem, DashboardStats, ProviderLite } from '@admin/types/admin'
+import { getDashboardStats } from '@/@admin-port/api/dashboard'
+import { getProviders } from '@/@admin-port/api/providers'
+import { getApiKeys } from '@/@admin-port/api/apiKeys'
+import type { ApiKey, DashboardRankingItem, DashboardStats, ProviderLite } from '@/@admin-port/types/admin'
+import { cn } from '@/lib/utils'
 import { UsageChart } from './UsageCharts'
 import {
   type ChartType,
@@ -66,7 +67,7 @@ import {
   autoGrain,
   presetToRange,
   rangeLabel,
-} from '@admin/pages/shared/chartUtils'
+} from '@/@admin-port/pages/shared/chartUtils'
 
 interface QueryFilters {
   start: string
@@ -239,6 +240,7 @@ function MiniRanking({
   metric,
   timeUnit,
   nameOf,
+  className,
 }: {
   title: string
   icon?: ReactNode
@@ -247,14 +249,15 @@ function MiniRanking({
   metric: RankingMetric
   timeUnit: TimeUnit
   nameOf?: (name: string) => string
+  className?: string
 }) {
   const data = (rows ?? []).slice(0, 3)
   // 仅使用量/请求次数榜显示占比；其它派生指标本身即占比，不再叠加。
   const showShare = metric === 'tokens' || metric === 'requests'
   const shareOf = (row: DashboardRankingItem) => (metric === 'requests' ? row.request_share ?? 0 : row.token_share ?? 0)
   return (
-    <Card size="sm" className="shadow-none">
-      <CardContent className="px-3 py-2">
+    <Card size="sm" className={cn('shadow-none', className)}>
+      <CardContent className="flex h-full flex-col px-3 py-2">
         <div className="mb-2 flex items-center gap-1.5 text-sm font-medium">
           {icon ? <span style={{ color: iconColor }} className="inline-flex items-center [&_svg]:size-4">{icon}</span> : null}
           <span>{title}</span>
@@ -262,18 +265,26 @@ function MiniRanking({
         {data.length === 0 ? (
           <span className="text-xs text-muted-foreground">暂无数据</span>
         ) : (
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-1 flex-col justify-around gap-1">
             {data.map((row, index) => (
               <div key={row.name} className="flex items-center justify-between gap-2 text-[13px]">
-                <span className="flex items-center gap-1.5 overflow-hidden">
+                <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                   <span className="shrink-0 font-bold" style={{ color: RANK_MEDAL_COLORS[index] ?? '#94a3b8' }}>{index + 1}</span>
                   <span className="truncate">{nameOf ? nameOf(row.name) : row.name}</span>
                 </span>
-                <span className="flex shrink-0 items-center gap-2">
+                <span className="flex shrink-0 items-center gap-2.5">
                   <span className="font-semibold" style={{ color: iconColor ?? '#0ea5e9' }}>{rankingValueOf(row, metric, timeUnit)}</span>
                   {showShare ? (
                     <span className="min-w-11 text-right text-xs" style={{ color: '#10b981' }}>{formatPercent(shareOf(row))}</span>
                   ) : null}
+                  <span className="flex items-center gap-0.5 text-xs" style={{ color: '#06b6d4' }} title="缓存命中率">
+                    <Star className="size-3" />
+                    {formatPercent(row.cache_hit_rate ?? 0)}
+                  </span>
+                  <span className="flex min-w-14 items-center justify-end gap-0.5 text-xs text-muted-foreground" title="平均响应">
+                    <Clock className="size-3" />
+                    {formatDuration(row.avg_duration_ms ?? 0)}
+                  </span>
                 </span>
               </div>
             ))}
@@ -644,9 +655,9 @@ export function DataDashboard() {
               </div>
             </CardContent>
           </Card>
-          <div className="flex flex-col gap-3">
-            <MiniRanking title="模型 Top3" icon={<ChartColumn />} iconColor="#3b82f6" rows={rankings?.model_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={modelLabel} />
-            <MiniRanking title="渠道 Top3" icon={<Database />} iconColor="#8b5cf6" rows={rankings?.provider_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={providerLabel} />
+          <div className="flex h-full flex-col gap-3">
+            <MiniRanking title="模型 Top3" icon={<ChartColumn />} iconColor="#3b82f6" rows={rankings?.model_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={modelLabel} className="flex-1" />
+            <MiniRanking title="渠道 Top3" icon={<Database />} iconColor="#8b5cf6" rows={rankings?.provider_usage_top} metric="tokens" timeUnit={timeUnit} nameOf={providerLabel} className="flex-1" />
           </div>
         </div>
 

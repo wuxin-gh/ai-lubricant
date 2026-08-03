@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { IconFolder } from "@tabler/icons-react"
+import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
 import type { Dbv2Cursor, GithubComChaitinMonkeyCodeBackendDomainTeamProjectItem as DomainTeamProjectItem } from "@/api/Api"
@@ -32,6 +33,7 @@ function creatorName(project: DomainTeamProjectItem) {
 
 export default function TeamManagerProjects() {
   const { i18n, t } = useTranslation()
+  const navigate = useNavigate()
   const [projects, setProjects] = useState<DomainTeamProjectItem[]>([])
   const [loading, setLoading] = useState(true)
   const [pageSize, setPageSize] = useState(20)
@@ -129,7 +131,11 @@ export default function TeamManagerProjects() {
             />
           )}
           {projects.map((project) => (
-            <TableRow key={project.id}>
+            <TableRow
+              key={project.id}
+              className={project.id ? "cursor-pointer" : undefined}
+              onClick={project.id ? () => navigate(`/manager/projects/${project.id}`) : undefined}
+            >
               <TableCell className="px-6">
                 <div className="max-w-[480px] space-y-1">
                   <div className="truncate font-medium">

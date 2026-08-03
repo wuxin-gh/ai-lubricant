@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Ai Lubricant 移动端使用与发布：登录私有化服务、项目、任务、模型、节点、EAS 构建与 OTA。">
+  <title>移动端 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav><a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a></nav>
+  <div class="nav-group">操作手册</div><nav><a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a></nav>
+  <div class="nav-group">技术与运维</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>移动端使用与发布</h1><p class="desc">在手机上登录公有或私有 Ai Lubricant，查看项目和任务、发起新任务、选择模型与节点，并跟踪 Agent 执行结果。</p></header>
+<div class="toc"><strong>本页目录</strong><a href="#experience">移动体验</a><a href="#login">登录</a><a href="#tasks">任务</a><a href="#projects">项目</a><a href="#models">模型/节点</a><a href="#dev">本地开发</a><a href="#eas">EAS 发布</a><a href="#ota">OTA</a><a href="#security">安全</a></div>
+
+<h2 id="experience">1. 移动端提供什么</h2>
+<p>移动端位于 <code>mobile/</code>，基于 Expo SDK、React Native 与 Expo Router。它使用与 Web 门户相同的用户账号和后端 API，登录时可填写任意私有化部署域名。</p>
+<div class="cards">
+<div class="card"><h3>任务</h3><p>查看任务列表、状态、执行详情、Agent 输出与 Token 统计。</p></div>
+<div class="card"><h3>项目</h3><p>查看项目概况与相关任务，在移动场景中掌握工作进度。</p></div>
+<div class="card"><h3>新建任务</h3><p>选择项目、模型和节点，在手机上发起新的 AI 开发任务。</p></div>
+<div class="card"><h3>我的</h3><p>查看账号、服务地址、模型、Git identity 与应用版本。</p></div>
+</div>
+<p>移动端适合发起、跟踪和复核任务，不替代桌面编辑器与完整终端。高风险代码审查、节点管理和 Secret 配置应在受控桌面环境完成。</p>
+
+<h2 id="login">2. 登录私有化服务</h2>
+<ol>
+<li>打开 App，在登录页填写<strong>服务器域名</strong>，例如 <code>https://ai.example.com</code>。不要填写控制服务 8003 或数据库地址。</li>
+<li>输入平台用户邮箱与密码，完成登录。</li>
+<li>App 通过 <code>monkeycode_ai_session</code> session cookie 访问 <code>/api/v1/users/*</code>；原生网络层持久化 cookie。</li>
+<li>登录后默认进入“任务”Tab；如果服务器地址不可达，返回登录页检查域名、HTTPS 和后端状态。</li>
+</ol>
+<div class="warn"><strong>生产必须使用 HTTPS</strong>自签名证书可能被 iOS/Android 拒绝；不要在生产包关闭证书验证。HTTP Basic Auth 透传只用于受控测试环境。</div>
+
+<h2 id="tasks">3. 查看与创建任务</h2>
+<h3>任务列表</h3>
+<ul>
+<li>底部“任务”显示当前用户任务，按后端状态更新。</li>
+<li>进入详情查看任务目标、Agent 消息/事件、执行结果和 Token 统计。</li>
+<li>失败任务先查看错误和节点/模型状态，不要连续重复提交同一目标。</li>
+</ul>
+<h3>新建任务</h3>
+<ol>
+<li>点击底部中央“+”，进入 <code>/new-task</code>。</li>
+<li>选择项目；描述清晰目标、范围和验收标准。</li>
+<li>选择有权限的模型/API Key；如任务需要自有机器，选择在线且获授权的 execution 节点。</li>
+<li>确认提示词不包含密码、Token、客户个人数据或不必要源码。</li>
+<li>提交后进入任务详情跟踪执行。</li>
+</ol>
+<div class="shot-grid">
+<figure class="shot device" data-shot="mobile-tasks.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-tasks.png" alt="Ai Lubricant 移动端任务列表" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>任务列表与状态<br><code>mobile-tasks.png</code></div></div><figcaption><b>任务随时可见：</b>在手机上掌握执行状态和异常。</figcaption></figure>
+<figure class="shot device" data-shot="mobile-new-task.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-new-task.png" alt="Ai Lubricant 移动端新建任务" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>选择项目、模型与节点创建任务<br><code>mobile-new-task.png</code></div></div><figcaption><b>移动发起：</b>不在电脑前也可描述目标并选择执行资源。</figcaption></figure>
+<figure class="shot device" data-shot="mobile-task-detail.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-task-detail.png" alt="Ai Lubricant 移动端任务详情" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>Agent 输出、执行结果与 Token 统计<br><code>mobile-task-detail.png</code></div></div><figcaption><b>移动跟踪：</b>查看 Agent 是否真正执行以及资源消耗。</figcaption></figure>
+</div>
+
+<h2 id="projects">4. 项目与工作上下文</h2>
+<ul>
+<li>“项目”Tab 显示当前用户可访问项目；进入详情查看项目概况与任务。</li>
+<li>新建项目前确认名称、仓库与成员边界；敏感 Git 凭据通过专用配置录入。</li>
+<li>复杂编辑器、文件和浏览器终端操作建议回到 Web 端；移动端主要用于概览、发起和跟踪。</li>
+</ul>
+<figure class="shot device" data-shot="mobile-project.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-project.png" alt="Ai Lubricant 移动端项目详情" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>项目概况与相关任务<br><code>mobile-project.png</code></div></div><figcaption><b>项目概览：</b>移动端与 Web 使用相同项目、用户和任务数据。</figcaption></figure>
+
+<h2 id="models">5. 模型、Git identity 与节点</h2>
+<ul>
+<li>用户模型来自平台授权的 API Key 与模型列表；移动端不保存上游模型 Token。</li>
+<li>“模型”页可查看/配置用户可用模型（具体能力由后端权限决定）。</li>
+<li>Git identity 用于 Agent 提交身份，按用户维护，不从设备账号自动推断。</li>
+<li>新建任务选择节点时，只应看到获授权、approved 且可用的 execution 节点。</li>
+<li>节点 onboard、审批、终端和容量管理在 Web 管理端完成，详见 <a href="guide-node.html">节点管理员手册</a>。</li>
+</ul>
+
+<h2 id="dev">6. 移动端本地开发</h2>
+<pre><code>cd mobile
+npm install
+
+# Expo 开发服务
+npm start
+
+# 本地原生运行（需要 Android/iOS 工具链）
+npm run android
+npm run ios
+
+# Web 预览（不能替代原生验收）
+npm run web
+
+# 代码检查与测试
+npm run lint
+npm test</code></pre>
+<p>App 默认 API 地址为项目代码配置的在线域名，但登录页允许覆盖服务器域名。开发/截图使用独立演示账号，不把密码写进脚本、日志或文档。</p>
+
+<h2 id="eas">7. EAS 构建与商店发布</h2>
+<div class="table-wrap"><table><thead><tr><th>Profile</th><th>用途</th><th>分发</th><th>Android</th></tr></thead><tbody>
+<tr><td><code>development</code></td><td>开发客户端</td><td>internal</td><td>Development Client</td></tr>
+<tr><td><code>preview</code></td><td>内测</td><td>internal；channel=preview</td><td>APK</td></tr>
+<tr><td><code>production</code></td><td>生产商店</td><td>channel=production；autoIncrement</td><td>AAB</td></tr>
+</tbody></table></div>
+<pre><code>cd mobile
+eas login
+
+# 内测 APK
+eas build --profile preview --platform android
+
+# 生产 AAB
+eas build --profile production --platform android
+
+# 提交 Google Play（需受控的 service account key）
+eas submit --profile production --platform android</code></pre>
+<ul>
+<li>发布前核对 <code>app.json</code> 的 name、slug、scheme、bundleIdentifier/package、runtimeVersion 和 updates URL。</li>
+<li><code>google-service-account.json</code> 是高敏感凭据，不提交 Git，不打入公开构建产物。</li>
+<li>开发、preview、production 使用不同 channel 与后端环境；不要让内测包访问生产数据。</li>
+</ul>
+
+<h2 id="ota">8. 自建 OTA 更新</h2>
+<p><code>mobile/ota-server/server.js</code> 是零依赖 Expo Updates v1 服务，将 <code>expo export</code> 产出的 dist 包装成 multipart manifest。</p>
+<pre><code>cd mobile
+
+# 先生成与原生二进制兼容的 JS/资源
+npx expo export --platform android --platform ios
+
+# 默认 :4747，读取 mobile/dist
+node ota-server/server.js
+
+# 自定义目录/端口；资源可交给 OSS/CDN
+OTA_PORT=4747 OTA_DIST=/abs/path/to/dist node ota-server/server.js
+OTA_ASSET_BASE_URL=https://cdn.example.com/mobile node ota-server/server.js</code></pre>
+<div class="table-wrap"><table><thead><tr><th>路由</th><th>用途</th></tr></thead><tbody>
+<tr><td><code>GET /manifest</code></td><td>按 <code>expo-platform</code> / <code>expo-runtime-version</code> 返回 multipart manifest。</td></tr>
+<tr><td><code>GET /assets?p=...</code></td><td>下发 bundle/资源，带目录穿越保护；可由 OSS/CDN 替代。</td></tr>
+<tr><td><code>GET /app-version/&lt;platform&gt;.json</code></td><td>原生 APK/应用版本升级提示。</td></tr>
+</tbody></table></div>
+<div class="danger"><strong>OTA 必须匹配 runtimeVersion</strong>当前 demo 服务会把客户端请求头里的 runtimeVersion 回填 manifest；导出的 JS 必须与装机二进制来自同一代码指纹。生产应按实际指纹多版本路由并启用 expo-updates code signing。</div>
+<ul>
+<li>OTA 只能更新 JS 与资源；原生依赖、权限、scheme、native module 变化必须发新原生包。</li>
+<li>先推 preview channel，验证启动、登录、任务、图片/语音和更新回滚，再推 production。</li>
+<li>OTA manifest/资源使用 HTTPS；保留上一可用版本和回滚路径。</li>
+</ul>
+
+<h2 id="security">9. 移动端安全清单</h2>
+<ul>
+<li>☐ 生产服务器地址使用 HTTPS，证书链在目标设备正常。</li>
+<li>☐ App 不包含上游 API Key、管理员密码、node secret 或内部 token。</li>
+<li>☐ Session cookie 为 HttpOnly，并按部署设置 SameSite/Secure。</li>
+<li>☐ 相机、相册、麦克风等权限只在实际使用时请求，并在隐私政策说明。</li>
+<li>☐ EAS service account、签名证书和 Apple/Google 凭据由 Secret 管理。</li>
+<li>☐ OTA 按 runtimeVersion 匹配并启用签名；有 preview 验证和回滚。</li>
+<li>☐ 截图、崩溃报告和遥测不包含任务提示词、代码、Token 或客户数据。</li>
+</ul>
+
+<footer class="footer"><span><a href="guide-node.html">← 节点管理员</a></span><span><a href="users-api.html">下一篇：API 接入 →</a></span></footer>
+</article></main></div>
+</body></html>

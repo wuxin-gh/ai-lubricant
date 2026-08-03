@@ -69,28 +69,41 @@ def test_resource_validation_required_types_readonly_and_constraints():
 
 
 def test_runtime_snapshot_materializes_shared_resources(monkeypatch):
+    """快照 materialize：driver_settings 仍走 cdp_driver singleton（mcp_runtime_configs）；
+    CDP clients / 邮箱 upstream_accounts 的实例数据现在源自 builtin_tool_* 新表，经
+    builtin_tool_store 的投影函数产出连接层既有形状。
+    """
+    import builtin_tool_store
     async def service_env(_sid): return {"BASE": "1"}
     async def service_auth(_sid): return {"auth_enabled": True, "allowed_tokens": {"tok"}, "allowed_user_ids": {1}}
     async def configs(_sid, config_type, *, include_secrets=False):
-        if config_type == "mail_account": return [{"id": 7, "instance_key": "acct", "username": "a@example.com"}]
-        if config_type == "mail_address": return [{"id": 8, "parent_instance_key": "acct", "address": "x@example.com"}]
-        if config_type == "cdp_client": return [{"id": 5, "instance_key": "client-1", "name": "Chrome", "user_ids": [1], "enabled": True, "token_hash": "abc"}]
         return []
     async def by_key(_sid, config_type, key, *, include_secrets=False):
         return {"id": 9, "instance_key": key, "external_ws": True} if config_type == "cdp_driver" else None
-    async def users(mask_token=True): return [{"id": 1, "token": "tok", "enabled": True}]
+    # 内置工具实例数据源投影：CDP client 行（每个 active token 一行，client_id=实例 id）、
+    # 邮箱账户 + 地址列表。都来自 builtin_tool_* 新表，明文 token 不落库、只搬 token_hash。
+    async def cdp_clients():
+        return [{"id": "2", "instance_key": "2", "name": "Chrome", "owner_user_id": "u1",
+                 "enabled": True, "token_hash": "abc", "token_hint": "cdp...bc"}]
+    async def mail_accounts():
+        return [{"id": 1, "instance_key": "1", "enabled": True, "username": "a@example.com",
+                 "addresses": [{"id": 8, "address": "x@example.com"}]}]
     monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_env", service_env)
     monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_auth", service_auth)
     monkeypatch.setattr(runtime_config.mcp_plugin_store, "list_runtime_configs", configs)
     monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_runtime_config_by_key", by_key)
-    monkeypatch.setattr(runtime_config.mcp_plugin_store, "list_mcp_users", users)
+    monkeypatch.setattr(builtin_tool_store, "cdp_driver_clients", cdp_clients)
+    monkeypatch.setattr(builtin_tool_store, "mail_upstream_accounts", mail_accounts)
     mail = asyncio.run(build_builtin_snapshot({"id": 1, "name": "mail", "env_template": {}}))
     assert mail.resources["upstream_accounts"][0]["addresses"][0]["id"] == 8
     cdp = asyncio.run(build_builtin_snapshot({"id": 2, "name": "cdp-bridge", "env_template": {}}))
     assert cdp.resources["driver_settings"]["external_ws"] is True
     assert cdp.resources["clients"][0]["token_hash"] == "abc"
-    # token→client_id 路由：user_ids 含用户 1 的客户端 client-1（instance_key）。
-    assert cdp.resources["_cdp_client_ids_by_token"] == {"tok": "client-1"}
+    # token → client_id 不再预计算：请求时由 driver.authenticate_client 现场 hash 解析。
+    assert "_cdp_client_ids_by_token" not in cdp.resources
+    # cdp-bridge 的连接鉴权走「每客户端连接 token」，WS 握手硬要求 ctx.auth_enabled=True
+    # 才放行——快照必须强制 True，否则扩展在校验 token 前就被 4403 拒（连不上第二成因）。
+    assert cdp.auth_enabled is True
 
 
 def test_cdp_driver_uses_shared_clients_not_service_auth_tokens():
@@ -121,4 +134,64 @@ def test_shared_adapter_uses_allowlisted_config_type(monkeypatch):
     result = asyncio.run(adapter.update(ctx, None, {"external_ws": True}))
     assert saved["config_type"] == "cdp_driver"
     assert result["external_ws"] is True
+
+
+def test_resync_builtin_service_pushes_snapshot_to_live_plugin(monkeypatch):
+    """用户改 CDP/邮箱数据后，resync_builtin_service 应重建快照并原地下发给活着的插件。
+
+    这是修「新建 CDP 客户端后扩展连不上」的核心：只写 DB 不够，必须把新 token_hash
+    推进运行中的 driver（clients_by_hash）。这里断言 update_builtin_config 收到最新
+    snapshot 的 resources。
+    """
+    import builtin_tool_store
+
+    async def get_service_by_name(name):
+        return {"id": 2, "name": name, "env_template": {}, "enabled": True}
+    async def service_env(_sid): return {}
+    async def service_auth(_sid): return {"auth_enabled": False, "allowed_tokens": set(), "allowed_user_ids": set()}
+    async def configs(_sid, config_type, *, include_secrets=False): return []
+    async def by_key(_sid, config_type, key, *, include_secrets=False):
+        return {"id": 9, "instance_key": key, "external_ws": True} if config_type == "cdp_driver" else None
+    async def cdp_clients():
+        return [{"id": "5", "instance_key": "5", "name": "C", "enabled": True, "token_hash": "newhash", "token_hint": "cdp...sh"}]
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_by_name", get_service_by_name)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_env", service_env)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_auth", service_auth)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "list_runtime_configs", configs)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_runtime_config_by_key", by_key)
+    monkeypatch.setattr(builtin_tool_store, "cdp_driver_clients", cdp_clients)
+
+    pushed = {}
+
+    class _FakeRegistry:
+        def get(self, name):
+            return object()  # 已注册（driver 活着）
+
+        async def update_builtin_config(self, name, **kwargs):
+            pushed.update(name=name, **kwargs)
+            return object()
+
+    monkeypatch.setattr("mcp_runtime.registry.registry", _FakeRegistry())
+    ok = asyncio.run(runtime_config.resync_builtin_service("cdp-bridge"))
+    assert ok is True
+    assert pushed["name"] == "cdp-bridge"
+    assert pushed["resources"]["clients"][0]["token_hash"] == "newhash"
+    # cdp-bridge 强制 auth_enabled=True：WS 握手入口硬要求它才放行，连接鉴权已收口
+    # 到每客户端连接 token，与 mcp_services.auth_enabled 无关。即使 DB 开关是关的
+    # （service_auth 返回 False），下发给 driver 的也必须是 True。
+    assert pushed["auth_enabled"] is True
+
+
+def test_resync_builtin_service_degrades_when_not_registered(monkeypatch):
+    """driver 尚未起（未注册）时 resync 返回 False，不抛——下次 start 会带上最新配置。"""
+    async def get_service_by_name(name):
+        return {"id": 2, "name": name, "env_template": {}, "enabled": True}
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_by_name", get_service_by_name)
+
+    class _EmptyRegistry:
+        def get(self, name):
+            return None
+
+    monkeypatch.setattr("mcp_runtime.registry.registry", _EmptyRegistry())
+    assert asyncio.run(runtime_config.resync_builtin_service("cdp-bridge")) is False
 

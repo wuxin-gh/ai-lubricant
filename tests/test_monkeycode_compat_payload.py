@@ -74,7 +74,8 @@ def test_sanitize_masks_sensitive_keys():
     # Nested header sensitive key masked (original key preserved, value masked),
     # non-sensitive preserved.
     headers = out["request_headers"]
-    assert headers.get("Authorization") == "***" or headers.get("authorization") == "***"
+    # Authorization 保留认证方案，仅部分遮蔽凭据（"Bearer secret" → "Bearer ******"）。
+    assert headers.get("Authorization") == "Bearer ******" or headers.get("authorization") == "Bearer ******"
     assert headers["X-Trace"] == "keep"
     # Non-sensitive body preserved.
     assert out["response_body"] == {"ok": True}

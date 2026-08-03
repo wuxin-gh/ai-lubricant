@@ -119,7 +119,7 @@ class QoderProvider(BaseProvider):
         if not self.api_key:
             return False
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.get(
                     gemini_models_url(self.base_url, self.models_path),
                     headers=self._headers(),
@@ -140,7 +140,7 @@ class QoderProvider(BaseProvider):
         if not self.api_key:
             return []
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.get(
                     gemini_models_url(self.base_url, self.models_path),
                     headers=self._headers(),
@@ -173,7 +173,7 @@ class QoderProvider(BaseProvider):
 
         full_content = ""
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
                     await self.record_response_headers(response.headers, kwargs)
                     if response.status != 200:
@@ -242,7 +242,7 @@ class QoderProvider(BaseProvider):
         await self.record_router_request_path(url, kwargs)
 
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as response:
                     await self.record_response_headers(response.headers, kwargs)
                     text = await response.text()

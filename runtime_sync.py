@@ -11,7 +11,7 @@
 - 启动空窗：调用方负责"先订阅、再全量加载"（见 main.py lifespan）。
 - Redis 不可用：publish/订阅均降级为 no-op，单实例靠直接内存更新照常工作。
 
-事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy。
+事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / header_templates。
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import traceback
 from typing import Awaitable, Callable
 
 from loguru import logger
@@ -36,6 +37,7 @@ EVENT_GROUP = "group"
 EVENT_APIKEY = "apikey"
 EVENT_COOLDOWN = "cooldown"
 EVENT_PROXY = "proxy"
+EVENT_HEADER_TEMPLATES = "header_templates"
 
 # type -> handler(name: str | None, payload: dict)；name 可为实体名或 __all__/__default__ 哨兵
 Handler = Callable[[str | None, dict], Awaitable[None]]
@@ -85,7 +87,9 @@ async def publish(event_type: str, name: str | None = None, version: float | Non
                   extra: dict | None = None) -> None:
     """发布一条同步事件。Redis 不可用时静默 no-op。
 
-    version 缺省用当前时间戳；调用方若有 updated_at 应显式传入以支持乱序丢弃与对账。
+    - ``name`` 作为实体的标识（ID/主键），接收方应凭借它去 DB/Redis 重读最新权威状态。
+    - ``extra`` 仅做冗余/透传辅助信号，不应被当作权威数据直接落内存。
+    - ``version`` 缺省用当前时间戳；调用方若有 updated_at 应显式传入以支持乱序丢弃。
     """
     redis = _redis()
     if redis is None:
@@ -151,8 +155,12 @@ async def _subscribe_loop() -> None:
                     await _dispatch(payload)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            logger.warning(f"[runtime_sync] 订阅中断，3s 后重连: {exc}")
+        except BaseException as exc:
+            # coredis pubsub 把 reader/keepalive/consumer 的异常包成 ExceptionGroup 抛出，
+            # {exc} 的 str() 只显示 "unhandled errors in a TaskGroup (N sub-exception)"，
+            # 真正的子异常被吞掉、无法定位根因。这里用 repr 展开子异常 + 打全 traceback。
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            logger.warning(f"[runtime_sync] 订阅中断，3s 后重连: {exc!r}\n{tb}")
             await asyncio.sleep(3)
 
 

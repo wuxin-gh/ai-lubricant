@@ -33,6 +33,15 @@ from .plugin_loader import current_request_token
 
 router = APIRouter(prefix="/mcp", tags=["mcp-runtime-sse"])
 
+# 扩展连接空闲读超时（秒）：客户端每 ~24s 发一次 keepalive ping，
+# 超过这个窗口没收到任何帧即判定为半开死连接（MV3 worker 被杀、断网、休眠
+# 都不会发 TCP FIN，receive_text 会永久阻塞），主动关闭以触发 finally 里的
+# unregister_client 释放 client_id 槽位，让同一浏览器的正常重连能成功。
+_EXT_IDLE_TIMEOUT = 60
+# MCP Runtime 已并入主服务，CDP 网页对话的内部 HTTP 路由也挂在同一
+# FastAPI app 上。固定回环主服务端口，不再支持独立 Agent 服务地址。
+_AGENT_INTERNAL_BASE = "http://127.0.0.1:8001"
+
 
 @dataclass
 class _Session:
@@ -65,8 +74,19 @@ def _extract_token(request: Request) -> str:
     return request.query_params.get("token", "").strip()
 
 
-def _check_service_auth(service_name: str, token: str) -> None:
-    """服务开启鉴权时校验 token；不通过抛 HTTPException(401/403)。"""
+# 内置工具服务名 → 实例 tool_kind。instance token 只能访问对应类别的内置服务。
+_BUILTIN_SERVICE_TOOL_KIND = {"cdp-bridge": "cdp", "mail": "mail", "issue-workflow": "issue"}
+
+
+async def _check_service_auth(service_name: str, token: str) -> None:
+    """服务开启鉴权时校验 token；不通过抛 HTTPException(401/403)。
+
+    统一走 builtin_tool_store.resolve_token：token → 解析授权目标。
+    - 外部 MCP：token 绑 service_id，解析出的服务名必须与本次 service_name 一致。
+    - 内置工具（cdp-bridge/mail）：token 绑 instance_id，实例 tool_kind 必须与本次
+      服务对应的类别一致（cdp-bridge→cdp、mail→mail）。会话/浏览器归属再由各自
+      连接层按 client_id 隔离（CDP 经 driver.authenticate_client 二次定位实例）。
+    """
     plugin = registry.get(service_name)
     if not plugin:
         raise HTTPException(404, f"MCP service not loaded: {service_name}")
@@ -77,8 +97,30 @@ def _check_service_auth(service_name: str, token: str) -> None:
         return  # 未开启鉴权，放行（保持向后兼容）
     if not token:
         raise HTTPException(401, "该 MCP 服务已开启访问控制，请提供 token")
-    if token not in ctx.allowed_tokens:
+
+    import builtin_tool_store
+    resolved = await builtin_tool_store.resolve_token(token)
+    if not resolved:
         raise HTTPException(403, "token 未被授权访问该 MCP 服务")
+    kind = resolved["kind"]
+    if kind == "service":
+        if resolved["target"].get("name") == service_name:
+            return
+    elif kind == "instance":
+        want_kind = _BUILTIN_SERVICE_TOOL_KIND.get(service_name)
+        if want_kind and resolved["target"].get("tool_kind") == want_kind:
+            return
+    elif kind == "identity":
+        # Session-scoped internal tools (e.g. issue-workflow) use an identity
+        # token. The plugin itself narrows target_type/target_id to one task and
+        # derives the issue from that task, so the gateway only verifies that
+        # this is an authenticated identity and leaves object-level authorization
+        # to the adapter.
+        if service_name == "issue-workflow":
+            target_type = (resolved.get("token") or {}).get("target_type")
+            if target_type in ("agent", "node"):
+                return
+    raise HTTPException(403, "token 未被授权访问该 MCP 服务")
 
 
 def _tools_for_service(service_name: str) -> list[dict]:
@@ -101,7 +143,7 @@ async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | No
     params = payload.get("params") or {}
 
     # 所有方法都受 auth_enabled 约束（已开鉴权则必须带合法 token）。
-    _check_service_auth(service_name, token)
+    await _check_service_auth(service_name, token)
 
     if method == "initialize":
         return _jsonrpc_result(req_id, {
@@ -143,7 +185,7 @@ async def open_sse(service_name: str, request: Request):
     if not registry.get(service_name):
         raise HTTPException(404, f"MCP service not loaded: {service_name}")
     token = _extract_token(request)
-    _check_service_auth(service_name, token)
+    await _check_service_auth(service_name, token)
     session_id = uuid.uuid4().hex
     queue: asyncio.Queue[str] = asyncio.Queue()
     _sessions[session_id] = _Session(queue=queue, service_name=service_name, token=token)
@@ -206,8 +248,20 @@ class _ExtWsAdapter:
             # 发送失败（连接已断等）静默：driver 的超时轮询会兜底。
             pass
     def close_auth(self, code: int, reason: str) -> None:
+        # 可能从两种上下文被调用：
+        # - driver 工作线程（execute_js 等）：跨线程，用 run_coroutine_threadsafe 并等待。
+        # - WebSocket 事件循环本身（config reload 撤销）：此时不能在本循环上 .result()
+        #   阻塞，否则关闭协程永远排不上队 → 卡死 10s。直接 fire-and-forget 调度关闭即可。
+        coro = self._ws.close(code=code, reason=reason)
         try:
-            fut = asyncio.run_coroutine_threadsafe(self._ws.close(code=code, reason=reason), self._loop)
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            self._loop.create_task(coro)
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
             fut.result(timeout=10)
         except Exception:
             pass
@@ -284,6 +338,18 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
         await _proxy_chat_abort(frame, {}, identity, websocket)
         return
 
+    if kind == "chat_list_conversations":
+        await _proxy_chat_list_conversations(frame, identity, websocket)
+        return
+
+    if kind == "chat_new_conversation":
+        await _proxy_chat_new_conversation(frame, identity, websocket)
+        return
+
+    if kind == "chat_load_conversation":
+        await _proxy_chat_load_conversation(frame, identity, websocket)
+        return
+
     if kind != "chat_send":
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "unsupported chat frame"})
         return
@@ -315,12 +381,21 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
 
 
 async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket: WebSocket) -> None:
-    """调用 agent_server 的内部 SSE 端点，并逐事件回投到扩展 WebSocket。"""
+    """调用主服务进程内挂载的 CDP Agent SSE 端点，并逐事件回投到扩展 WebSocket。
+
+    收尾策略（稳健优先）：
+    - agent 流正常结束会带 ``done``/``error`` 事件，收到即回投并返回。
+    - 若底层 chunked 传输被截断（aiohttp 抛 ClientPayloadError/TransferEncodingError）
+      或流在没有终止事件的情况下自然 EOF：只要已经收到过内容，就补发一个合成
+      ``done`` 事件，让面板正常收尾而不是把传输层抖动当成对话失败。
+    - 只有在「一个字节都没读到」时才按错误回传，避免把 agent 输出丢给用户。
+    - 任何路径都保证最终有且只有一个终止帧（done/error），面板才能解锁。
+    """
     import os
     import aiohttp
 
     req_id = str(frame["reqId"])
-    agent_base = os.environ.get("AGENT_INTERNAL_BASE_URL", "http://127.0.0.1:8002").rstrip("/")
+    agent_base = _AGENT_INTERNAL_BASE
     internal_token = os.environ.get("AGENT_INTERNAL_TOKEN", "")
     if not internal_token:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
@@ -340,6 +415,17 @@ async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket:
         "conversation_id": frame.get("conversationId") or "",
     }
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
+
+    saw_terminal = False   # 收到过 agent 明确的 done/error 事件
+    saw_any_event = False  # 收到过任何可解析事件（含 conversation/content/...）
+
+    async def _emit_event(event: dict) -> bool:
+        """回投一个 agent 事件；返回 True 表示这是终止事件（done/error）。"""
+        nonlocal saw_any_event
+        saw_any_event = True
+        await _send_chat_frame(websocket, {"type": "chat_event", "reqId": req_id, "event": event})
+        return event.get("type") in {"done", "error"}
+
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(f"{agent_base}/agent/client/messages", headers=headers, json=payload) as response:
@@ -348,28 +434,52 @@ async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket:
                     await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": detail or f"agent service HTTP {response.status}"})
                     return
                 buffer = ""
-                async for chunk in response.content.iter_any():
-                    buffer += chunk.decode("utf-8", errors="replace")
-                    lines = buffer.split("\n")
-                    buffer = lines.pop()
-                    for line in lines:
-                        if not line.startswith("data: "):
-                            continue
-                        try:
-                            event = json.loads(line[6:])
-                        except json.JSONDecodeError:
-                            continue
-                        await _send_chat_frame(websocket, {"type": "chat_event", "reqId": req_id, "event": event})
-                        if event.get("type") in {"done", "error"}:
-                            return
+                try:
+                    async for chunk in response.content.iter_any():
+                        buffer += chunk.decode("utf-8", errors="replace")
+                        lines = buffer.split("\n")
+                        buffer = lines.pop()
+                        for line in lines:
+                            if not line.startswith("data: "):
+                                continue
+                            try:
+                                event = json.loads(line[6:])
+                            except json.JSONDecodeError:
+                                continue
+                            if await _emit_event(event):
+                                saw_terminal = True
+                                return
+                except (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError) as exc:
+                    # chunked 传输被截断（"Not enough data for satisfy transfer length
+                    # header." 即属此类）。已读到内容 → 按正常收尾补 done；否则才算失败。
+                    if not saw_any_event:
+                        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent 流传输中断：{exc}"})
+                        return
+                # EOF：flush 尾部缓冲里可能残留的最后一条完整 data 行。
+                tail = buffer.strip()
+                if tail.startswith("data: "):
+                    try:
+                        event = json.loads(tail[6:])
+                    except json.JSONDecodeError:
+                        event = None
+                    if event is not None and await _emit_event(event):
+                        saw_terminal = True
+                        return
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
+        if not saw_terminal:
+            await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
+        return
+
+    # 流结束但 agent 没发终止事件（自然 EOF / 截断后已有内容）：补一个 done 收尾，
+    # 面板据此解锁，不把传输层抖动误报成对话错误。
+    if not saw_terminal:
+        await _send_chat_frame(websocket, {"type": "chat_event", "reqId": req_id, "event": {"type": "done"}})
 
 
 async def _proxy_chat_abort(frame: dict, _user: dict, identity: dict, websocket: WebSocket) -> None:
-    """取消本 runtime 的流任务，并通知 agent_server 取消对应 conversation。"""
+    """取消本 runtime 的流任务，并通知主服务取消对应 conversation。"""
     import os
     import aiohttp
 
@@ -379,7 +489,7 @@ async def _proxy_chat_abort(frame: dict, _user: dict, identity: dict, websocket:
         task.cancel()
     conversation_id = str(frame.get("conversationId") or "")
     if conversation_id:
-        base = os.environ.get("AGENT_INTERNAL_BASE_URL", "http://127.0.0.1:8002").rstrip("/")
+        base = _AGENT_INTERNAL_BASE
         internal_token = os.environ.get("AGENT_INTERNAL_TOKEN", "")
         if internal_token:
             try:
@@ -396,6 +506,104 @@ async def _proxy_chat_abort(frame: dict, _user: dict, identity: dict, websocket:
             except Exception:
                 pass
     await _send_chat_frame(websocket, {"type": "chat_aborted", "reqId": req_id})
+
+
+def _internal_agent_headers(identity: dict, internal_token: str) -> dict:
+    return {
+        "X-Internal-Token": internal_token,
+        "X-Cdp-Client-Id": identity["client_id"],
+        "X-Cdp-Client-Alias": identity["client_alias"],
+        "X-Cdp-Session-Key": identity["session_key"],
+    }
+
+
+async def _agent_internal_request(method: str, path: str, identity: dict, *, json_body: dict | None = None):
+    """向主服务进程内的 CDP Agent 端点发一次非流式请求，返回 (status, json_or_none)。
+
+    未配置 internal token → (None, None)。网络/解析异常 → (status, None) 或 (None, None)。
+    """
+    import os
+    import aiohttp
+
+    base = _AGENT_INTERNAL_BASE
+    internal_token = os.environ.get("AGENT_INTERNAL_TOKEN", "")
+    if not internal_token:
+        return None, None
+    headers = _internal_agent_headers(identity, internal_token)
+    timeout = aiohttp.ClientTimeout(total=30, sock_connect=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.request(method, f"{base}{path}", headers=headers, json=json_body) as response:
+            status = response.status
+            try:
+                data = await response.json()
+            except Exception:  # noqa: BLE001
+                data = None
+            return status, data
+
+
+async def _proxy_chat_list_conversations(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """列出本页面名下的会话，回投 chat_conversations 帧。"""
+    req_id = str(frame.get("reqId") or "")
+    try:
+        status, data = await _agent_internal_request("GET", "/agent/client/conversations", identity)
+    except Exception as exc:  # noqa: BLE001
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent service HTTP {status}"})
+        return
+    await _send_chat_frame(websocket, {"type": "chat_conversations", "reqId": req_id, "conversations": data.get("conversations") or []})
+
+
+async def _proxy_chat_new_conversation(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """显式新建一个空会话，回投 chat_conversation_created 帧。"""
+    req_id = str(frame.get("reqId") or "")
+    agent_id = frame.get("agentId")
+    if not isinstance(agent_id, int):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "agentId is required"})
+        return
+    body = {"agent_id": agent_id, "title": str(frame.get("title") or "")}
+    try:
+        status, data = await _agent_internal_request("POST", "/agent/client/conversations", identity, json_body=body)
+    except Exception as exc:  # noqa: BLE001
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent service HTTP {status}"})
+        return
+    await _send_chat_frame(websocket, {"type": "chat_conversation_created", "reqId": req_id, "conversation": data.get("conversation") or {}})
+
+
+async def _proxy_chat_load_conversation(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """取一个会话的消息历史，回投 chat_conversation_loaded 帧。"""
+    req_id = str(frame.get("reqId") or "")
+    conv_id = str(frame.get("conversationId") or "").strip()
+    if not conv_id:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId is required"})
+        return
+    try:
+        status, data = await _agent_internal_request("GET", f"/agent/client/conversations/{conv_id}", identity)
+    except Exception as exc:  # noqa: BLE001
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": str(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent service HTTP {status}"})
+        return
+    await _send_chat_frame(websocket, {
+        "type": "chat_conversation_loaded",
+        "reqId": req_id,
+        "conversation": data.get("conversation") or {},
+        "messages": data.get("messages") or [],
+    })
 
 
 _CHAT_TASKS: dict[str, asyncio.Task] = {}
@@ -470,7 +678,15 @@ async def ext_session(websocket: WebSocket, service_name: str):
             await websocket.close(code=4401)
             return
         while True:
-            raw = await websocket.receive_text()
+            # 空闲读超时：半开连接（MV3 worker 被杀 / 网络切换 / 睡眠）不会发 TCP FIN，
+            # receive_text() 会永远阻塞，WebSocketDisconnect 永不触发 → finally 里的
+            # unregister_client 永不执行 → ws_client 一直非空 → 同一浏览器正常重连撞
+            # already_connected 被锁死。客户端每 ~24s 发一次 ping（keepalive），故 60s
+            # 内一帧都收不到即判定连接已死，主动关闭让 finally 释放会话槽。
+            try:
+                raw = await asyncio.wait_for(websocket.receive_text(), timeout=_EXT_IDLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                break
             # Re-check the persisted hash snapshot on every frame so a runtime
             # reload after revoke/rotation invalidates the live connection.
             if not adapter._token or adapter._token not in driver.token_manager.clients_by_hash:

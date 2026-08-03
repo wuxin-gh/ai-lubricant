@@ -1,5 +1,4 @@
-import { ConstsCliName, ConstsGitPlatform, ConstsHostStatus, ConstsOwnerType, ConstsTaskType, ConstsUserRole, type DomainGitIdentity, type DomainSkillListItem } from "@/api/Api";
-import Icon from "@/components/common/Icon";
+import { ConstsCliName, ConstsTaskType, type DomainSkillListItem } from "@/api/Api";
 import { useCommonData } from "@/components/console/data-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,68 +9,73 @@ import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupTextarea } from "@/components/ui/input-group";
 import { InputGroupAddon } from "@/components/ui/input-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
-import { findIdentitiesForRepoUrl, getGitPlatformIcon, getHostBadges, getImageShortName, getOSFromImageName, getOwnerTypeBadge, getRepoIcon, getRepoNameFromUrl, selectHost, selectImage, selectPreferredTaskModel, uploadFileWithPresignedUrl } from "@/utils/common";
+import { findIdentitiesForRepoUrl, getGitPlatformIcon, selectNode, selectPreferredTaskModel, uploadFileWithPresignedUrl } from "@/utils/common";
+import { NODE_ROLE_LABEL, isNodeUsable } from "@/api/nodes";
 import { apiRequest } from "@/utils/requestUtils";
-import { IconLink, IconSend, IconSourceCode, IconUpload, IconUser, IconXboxX } from "@tabler/icons-react";
+import { IconSend, IconSourceCode, IconUpload, IconMessage, IconRobot, IconFolder } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useSettingsDialog } from "@/pages/console/user/settings-dialog-context";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { VoiceInputButton } from "./voice-input-button";
 import { TaskConcurrentLimitDialog } from "./task-concurrent-limit-dialog";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { defaultSkills } from "@/utils/config";
 import { IS_OFFLINE_EDITION } from "@/utils/edition";
 import { readStoredTaskDialogParams, writeStoredTaskDialogParams } from "./task-dialog-params-storage";
-import { IdentityRepoSubmenu } from "./identity-repo-submenu";
-import ModelSelect from "./model-select";
 import { ALL_SKILLS_TAG, TaskSkillSelector } from "./task-skill-selector";
 import { MAX_TASK_CONTENT_LENGTH } from "./task-content-limit";
 import { filterSelectableSkillIds } from "./task-skill-selection";
+import { EditorResourcePicker } from "@/components/console/editor/resource-picker";
+import StartDevelopTaskDialog from "@/components/console/project/start-develop-task-dialog";
+import {
+  createConversation,
+  listAgents,
+  listAvailableMcp,
+  listUsableKeys,
+  listChatModels,
+  sendMessageStream,
+  createChatConversation,
+  chatSendStream,
+  type AgentInstance,
+  type AvailableMcpItem,
+  type RuntimeKeyItem,
+  type AvailableModel,
+} from "@/api/agentClient";
 import { useTranslation } from "react-i18next";
 
 type DomainSkill = DomainSkillListItem & { tags?: string[] };
 
-/** Identities that can be used to select repositories from the repository list. */
-function isIdentityWithRepos(identity: DomainGitIdentity): boolean {
-  return [
-    ConstsGitPlatform.GitPlatformGithub,
-    ConstsGitPlatform.GitPlatformGitee,
-    ConstsGitPlatform.GitPlatformGitea,
-    ConstsGitPlatform.GitPlatformGitLab,
-    ConstsGitPlatform.GitPlatformCodeup,
-    ConstsGitPlatform.GitPlatformCnb,
-    ConstsGitPlatform.GitPlatformAtomgit,
-  ].includes(identity.platform as ConstsGitPlatform);
-}
+/**
+ * 新任务模式：
+ * - chat：普通对话任务，露出对话模型选择（默认）。
+ * - agent：选择一个具体 Agent（子菜单），跳到 Agent 对话页新建会话。
+ * - project：选择一个具体项目（子菜单），露出 MCP / 技能选择。
+ *
+ * agent / project 必须从子菜单里选中具体条目才生效，只点父项不切换。
+ */
+type TaskMode = "chat" | "agent" | "project";
 
 interface TaskInputProps {
-  repos: string[];
   onTaskCreated: () => void;
 }
 
-export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
+export function TaskInput({ onTaskCreated }: TaskInputProps) {
   const navigate = useNavigate()
   const { t } = useTranslation()
   const [taskContent, setTaskContent] = useState<string>("");
   const taskType = ConstsTaskType.TaskTypeDevelop;
   const [skillPopoverOpen, setSkillPopoverOpen] = useState<boolean>(false);
-  const [searchInput, setSearchInput] = useState<string>("");
   const [selectedRepo, setSelectedRepo] = useState<string>("");
   const [selectedRepoDisplayName, setSelectedRepoDisplayName] = useState<string>("");
   const [selectedRepoFromMyRepos, setSelectedRepoFromMyRepos] = useState<boolean>(false);
-  const [codeDropdownOpen, setCodeDropdownOpen] = useState(false);
   const [selectedSkill, setSelectedSkill] = useState<string[]>(defaultSkills);
   const [skillList, setSkillList] = useState<DomainSkill[]>([]);
   const [activeSkillTag, setActiveSkillTag] = useState<string>(ALL_SKILLS_TAG);
 
   const [selectedModelId, setSelectedModelId] = useState<string>("");
-  const [selectedHostId, setSelectedHostId] = useState<string>("");
-  const [selectedImageId, setSelectedImageId] = useState<string>("");
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [selectedIdentityId, setSelectedIdentityId] = useState<string>("");
   const [branch, setBranch] = useState<string>("");
 
@@ -84,13 +88,245 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
   const [selectedZipFile, setSelectedZipFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const { models, images, hosts, identities, user, subscription } = useCommonData();
-  const { setOpen: setSettingsOpen } = useSettingsDialog();
+  // ── 模式：对话（默认） / Agent 对话 / 项目 ────────────────────────────
+  const [mode, setMode] = useState<TaskMode>("chat");
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [agents, setAgents] = useState<AgentInstance[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [availableMcp, setAvailableMcp] = useState<AvailableMcpItem[]>([]);
+  const [selectedMcp, setSelectedMcp] = useState<Record<string, unknown>[]>([]);
+  const [runtimeKeys, setRuntimeKeys] = useState<RuntimeKeyItem[]>([]);
+  const [selectedApiKeyId, setSelectedApiKeyId] = useState<number | null>(null);
+  const [chatModels, setChatModels] = useState<AvailableModel[]>([]);
+  const [modelSearch, setModelSearch] = useState("");
+  const [agentExecution, setAgentExecution] = useState<{ content: string; status: "running" | "done" | "error"; error?: string } | null>(null);
+  const agentAbortRef = useRef<(() => void) | null>(null);
 
-  const selectableIdentities = useMemo(
-    () => identities.filter(isIdentityWithRepos),
-    [identities]
+  const { models, nodes, identities, subscription, projects } = useCommonData();
+
+  // Agent 列表按需拉一次：模式菜单的 Agent 子菜单要列出可用 Agent。
+  useEffect(() => {
+    let active = true;
+    listAgents()
+      .then((list) => { if (active) setAgents(list.filter((a) => a.enabled)); })
+      .catch(() => { if (active) setAgents([]); });
+    return () => { active = false; };
+  }, []);
+
+  // 项目模式才需要 MCP 目录；进入该模式时懒加载一次。
+  useEffect(() => {
+    if (mode !== "project" || availableMcp.length > 0) return;
+    let active = true;
+    listAvailableMcp()
+      .then((resp) => {
+        if (active) setAvailableMcp([...resp.builtin, ...resp.admin, ...resp.upstream]);
+      })
+      .catch(() => { if (active) setAvailableMcp([]); });
+    return () => { active = false; };
+  }, [mode, availableMcp.length]);
+
+  // 对话/项目模式需要 API Key；懒加载可用网关 Key（自有 + 分组授权系统 key）。
+  useEffect(() => {
+    if (mode === "agent" || runtimeKeys.length > 0) return;
+    let active = true;
+    listUsableKeys()
+      .then((keys) => {
+        if (!active) return;
+        const enabled = keys.filter((k) => !k.disabled);
+        setRuntimeKeys(enabled);
+        if (enabled.length > 0) setSelectedApiKeyId((current) => current ?? enabled[0].id);
+      })
+      .catch(() => { if (active) setRuntimeKeys([]); });
+    return () => { active = false; };
+  }, [mode, runtimeKeys.length]);
+
+  // API Key 变化 -> 重拉该 Key 白名单下可用模型，并校正当前选中模型（不在新列表则清空）。
+  useEffect(() => {
+    if (mode === "agent" || selectedApiKeyId == null) {
+      setChatModels([]);
+      return;
+    }
+    let active = true;
+    listChatModels(selectedApiKeyId)
+      .then((list) => {
+        if (!active) return;
+        setChatModels(list);
+        setSelectedModelId((current) => (current && list.some((m) => m.id === current) ? current : list[0]?.id || ""));
+      })
+      .catch(() => { if (active) setChatModels([]); });
+    return () => { active = false; };
+  }, [mode, selectedApiKeyId]);
+
+  const selectedAgent = useMemo(
+    () => agents.find((a) => a.id === selectedAgentId) || null,
+    [agents, selectedAgentId]
   );
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) || null,
+    [projects, selectedProjectId]
+  );
+
+  const filteredChatModels = useMemo(() => {
+    const keyword = modelSearch.trim().toLocaleLowerCase()
+    if (!keyword) return chatModels
+    return chatModels.filter((model) => [model.name, model.remark, model.id, model.description]
+      .filter(Boolean)
+      .some((value) => String(value).toLocaleLowerCase().includes(keyword)))
+  }, [chatModels, modelSearch])
+
+  const selectedChatModel = useMemo(
+    () => chatModels.find((model) => model.id === selectedModelId) || null,
+    [chatModels, selectedModelId]
+  );
+
+  const modeLabel = useMemo(() => {
+    if (mode === "agent") {
+      return selectedAgent
+        ? `Agent · ${selectedAgent.display_name || selectedAgent.name}`
+        : "Agent 对话";
+    }
+    if (mode === "project") {
+      return selectedProject ? `项目 · ${selectedProject.name}` : "项目";
+    }
+    return "对话";
+  }, [mode, selectedAgent, selectedProject]);
+
+  const ModeIcon = mode === "agent" ? IconRobot : mode === "project" ? IconFolder : IconMessage;
+
+  /** 选中一个具体 Agent：切到 agent 模式并跳到 Agent 对话页新建会话。 */
+  const handlePickAgent = (agent: AgentInstance) => {
+    setMode("agent");
+    setSelectedAgentId(agent.id);
+    setModeMenuOpen(false);
+  };
+
+  /** 选中一个具体项目：切到 project 模式，露出 MCP / 技能选择。 */
+  const handlePickProject = (projectId: string) => {
+    const project = projects.find((item) => item.id === projectId);
+    setMode("project");
+    setSelectedProjectId(projectId);
+    setSelectedRepo(project?.repo_url || "");
+    setSelectedRepoDisplayName("");
+    setSelectedIdentityId(project?.git_identity_id || "none");
+    setSelectedRepoFromMyRepos(true);
+    setModeMenuOpen(false);
+  };
+
+  const executeAgentInPlace = async () => {
+    if (!selectedAgentId) {
+      toast.error("请从模式菜单的 Agent 子菜单选择一个 Agent");
+      return;
+    }
+    setCreatingTask(true);
+    setAgentExecution({ content: "", status: "running" });
+    try {
+      const conversation = await createConversation({
+        agent_id: selectedAgentId,
+        // Agent 模式不传模型：Agent 用自己配置里绑定的网关 Key/模型，前端不覆盖。
+      });
+      const { response, abort } = sendMessageStream(conversation.id, taskContent.trim());
+      agentAbortRef.current = abort;
+      await streamAgentResponse(await response);
+    } catch (error) {
+      setAgentExecution({ content: "", status: "error", error: error instanceof Error ? error.message : "Agent 执行失败" });
+    } finally {
+      agentAbortRef.current = null;
+      setCreatingTask(false);
+    }
+  };
+
+  // 流式读取 Agent SSE 响应，把 content 事件累加进 agentExecution。
+  const streamAgentResponse = async (response: Response) => {
+    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        const data = line.trim().startsWith("data:") ? line.trim().slice(5).trim() : "";
+        if (!data || data === "[DONE]") continue;
+        try {
+          const event = JSON.parse(data) as { type?: string; text?: string; message?: string };
+          if (event.type === "content") {
+            content += event.text || "";
+            setAgentExecution({ content, status: "running" });
+          }
+          if (event.type === "error") throw new Error(event.message || "执行失败");
+        } catch (error) {
+          if (error instanceof Error && error.message !== "Unexpected end of JSON input") throw error;
+        }
+      }
+    }
+    setAgentExecution({ content, status: "done" });
+  };
+
+  // 对话/项目模式：用 API Key + 模型发起一次 chat 会话并流式显示（与聊天页同口径）。
+  const executeChatInPlace = async () => {
+    if (!selectedApiKeyId) {
+      toast.error("请选择 API Key");
+      return;
+    }
+    if (!selectedModelId) {
+      toast.error("请选择模型");
+      return;
+    }
+    setCreatingTask(true);
+    setAgentExecution({ content: "", status: "running" });
+    try {
+      const conversation = await createChatConversation({
+        title: taskContent.slice(0, 30) || "新对话",
+        model: selectedModelId,
+      });
+      const { response, abort } = chatSendStream({
+        api_key_id: selectedApiKeyId,
+        model: selectedModelId,
+        messages: [{ role: "user", content: taskContent.trim() }],
+      });
+      agentAbortRef.current = abort;
+      const result = await response;
+      if (!result.ok || !result.body) throw new Error(`HTTP ${result.status}`);
+      const reader = result.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let content = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          const data = line.trim().startsWith("data:") ? line.trim().slice(5).trim() : "";
+          if (!data || data === "[DONE]") continue;
+          try {
+            const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }>; error?: { message?: string } };
+            if (chunk.error) throw new Error(chunk.error.message || "上游错误");
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (delta) {
+              content += delta;
+              setAgentExecution({ content, status: "running" });
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message !== "Unexpected end of JSON input") throw error;
+          }
+        }
+      }
+      setAgentExecution({ content, status: "done" });
+      void conversation;
+    } catch (error) {
+      setAgentExecution({ content: "", status: "error", error: error instanceof Error ? error.message : "对话执行失败" });
+    } finally {
+      agentAbortRef.current = null;
+      setCreatingTask(false);
+    }
+  };
 
   useEffect(() => {
     const userChoiceStillValid =
@@ -121,36 +357,37 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
 
   const setDefaultConfig = () => {
     const storedParams = readStoredTaskDialogParams();
-    setSelectedModelId(selectPreferredTaskModel(models, subscription));
-    const nextImageId = (
-      storedParams.imageId
-      && images.some((image) => image.id === storedParams.imageId)
-    )
-      ? storedParams.imageId
-      : selectImage(images, true);
-
-    setSelectedImageId(nextImageId);
-
-    if (user.role === ConstsUserRole.UserRoleSubAccount) {
-      const nextHostId = hosts.some((host) => host.id === storedParams.hostId && host.status === ConstsHostStatus.HostStatusOnline)
-        ? (storedParams.hostId || "public_host")
-        : IS_OFFLINE_EDITION
-          ? (hosts.find((host) => host.id && host.status === ConstsHostStatus.HostStatusOnline)?.id || "")
-          : selectHost(hosts, true);
-
-      setSelectedHostId(nextHostId);
-      return;
+    // 项目模式顶部已经按 API Key 选好了模型，参数弹框不要再用全局任务模型覆盖它。
+    if (!selectedModelId) {
+      setSelectedModelId(selectPreferredTaskModel(models, subscription));
     }
-
-    setSelectedHostId(selectHost(hosts, false));
+    // Runtime is a chosen agent-compose node. Prefer the last-used node when it
+    // is still usable, else the first usable node.
+    const storedNodeUsable = storedParams.nodeId
+      && nodes.some((node) => node.node_id === storedParams.nodeId && isNodeUsable(node));
+    setSelectedNodeId(storedNodeUsable ? (storedParams.nodeId as string) : selectNode(nodes, true));
   };
 
   const selectedModel = useMemo(
     () => models.find((model) => model.id === selectedModelId),
     [models, selectedModelId]
   );
+  const selectedModelLabel = selectedChatModel?.name
+    || selectedChatModel?.remark
+    || selectedChatModel?.id
+    || selectedModel?.model
+    || t("taskWorkflow.model.select");
 
-  const selectedPublicModel = selectedModel?.owner?.type === ConstsOwnerType.OwnerTypePublic;
+  const inputPlaceholder = useMemo(() => {
+    if (mode === "agent" && selectedAgent) {
+      return `向 ${selectedAgent.display_name || selectedAgent.name} 提问…`
+    }
+    if (mode === "project" && selectedProject) {
+      return `在项目「${selectedProject.name}」中开始开发…`
+    }
+    return t("taskWorkflow.input.placeholder")
+  }, [mode, selectedAgent, selectedProject, t])
+
   const taskContentLength = taskContent.length;
   const taskContentTooLong = taskContentLength > MAX_TASK_CONTENT_LENGTH;
 
@@ -168,12 +405,6 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
     return true;
   };
 
-  useEffect(() => {
-    if (!IS_OFFLINE_EDITION && selectedPublicModel && selectedHostId && selectedHostId !== "public_host") {
-      setSelectedHostId("public_host");
-    }
-  }, [selectedPublicModel, selectedHostId]);
-
   const readyToExecuteTask = () => {
     if (!validateTaskContent()) {
       return;
@@ -184,16 +415,12 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
       return;
     }
 
-    if (!IS_OFFLINE_EDITION && selectedModel?.owner?.type === ConstsOwnerType.OwnerTypePublic && selectedHostId !== "public_host") {
-      toast.warning(t("taskWorkflow.toast.builtinModelHostOnly"));
+    if (!selectedNodeId) {
+      toast.error(t("taskWorkflow.toast.missingNode", "请选择运行节点"));
       return;
     }
 
-    const storedParams = readStoredTaskDialogParams();
-    writeStoredTaskDialogParams({
-      hostId: user.role === ConstsUserRole.UserRoleSubAccount ? selectedHostId : storedParams.hostId,
-      imageId: selectedImageId,
-    });
+    writeStoredTaskDialogParams({ nodeId: selectedNodeId });
 
     executeTask();
   };
@@ -208,8 +435,7 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
       cli_name: ConstsCliName.CliNameOpencode,
       content: taskContent,
       git_identity_id: (selectedIdentityId && selectedIdentityId !== "none") ? selectedIdentityId : undefined,
-      host_id: selectedHostId,
-      image_id: selectedImageId,
+      node_id: selectedNodeId,
       model_id: selectedModelId,
       task_type: taskType,
       repo: selectedRepoDisplayName.endsWith('.zip') ? {
@@ -221,6 +447,9 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
       },
       extra: {
         skill_ids: selectedSkill,
+        // 项目模式把选中的项目 id 带进 extra（后端 TaskExtraConfig 支持的字段）。
+        // MCP/API Key 是前端交互态，不塞进任务协议——沿用现有 model_id 作为模型来源。
+        ...(mode === "project" && selectedProjectId ? { project_id: selectedProjectId } : {}),
       },
       resource: {
         core: 2,
@@ -291,9 +520,30 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
       return;
     }
 
-    flushSync(() => {
-      setDefaultConfig();
-    });
+    // Agent 模式：用 Agent 自身配置的网关 Key/模型，在当前页直接发起 Agent 会话。
+    if (mode === "agent") {
+      if (!selectedAgentId) {
+        toast.error("请从模式菜单的 Agent 子菜单选择一个 Agent");
+        return;
+      }
+      void executeAgentInPlace();
+      return;
+    }
+
+    // 对话模式 = 快捷模式：用所选 API Key + 模型直接发起一次 chat 会话，不落开发任务。
+    if (mode === "chat") {
+      void executeChatInPlace();
+      return;
+    }
+
+    // 项目模式 = 真正的开发任务：仍走 v1UsersTasksCreate（占执行节点、克隆仓库、
+    // 跑 opencode）。API Key + 模型只作为该任务的模型来源。
+    if (!selectedProjectId || !selectedProject) {
+      toast.error("请从模式菜单的项目子菜单选择一个项目");
+      return;
+    }
+    // 项目模式复用项目现有的开发会话弹框；它支持编辑器、父 Key 和模型多选，
+    // 而不是走只接受单个 model_id 的旧任务创建入口。
     setDialogOpen(true);
   };
 
@@ -340,143 +590,222 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
         <InputGroupTextarea 
           className="min-h-30 max-h-60 break-all" 
           aria-invalid={taskContentTooLong}
-          placeholder={t("taskWorkflow.input.placeholder")}
+          placeholder={inputPlaceholder}
           value={taskContent} 
           onChange={(e) => setTaskContent(e.target.value)} 
         />
-        <InputGroupAddon align="block-end" className="flex flex-row w-full justify-between">
-          <div className="flex flex-row gap-2">
-            <DropdownMenu open={codeDropdownOpen} onOpenChange={setCodeDropdownOpen}>
+        <InputGroupAddon align="block-end" className="flex w-full flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {/* 模式菜单：对话 / Agent 对话▸ / 项目▸。后两者必须从子菜单选中具体条目。 */}
+            <DropdownMenu open={modeMenuOpen} onOpenChange={setModeMenuOpen}>
               <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="outline" className={cn("rounded-full max-w-[200px] sm:max-w-full", selectedRepo ? "text-primary hover:text-primary" : "")}>
-                  <IconSourceCode />
-                  <span className="line-clamp-1 break-all text-ellipsis hidden sm:block">
-                    {selectedRepo ? (selectedRepoDisplayName || getRepoNameFromUrl(selectedRepo)) : t("taskWorkflow.input.code")}
-                  </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={cn(
+                    "rounded-full max-w-[220px] sm:max-w-full",
+                    mode !== "chat" ? "text-primary hover:text-primary" : ""
+                  )}
+                >
+                  <ModeIcon className="size-4" />
+                  <span className="line-clamp-1 break-all text-ellipsis hidden sm:block">{modeLabel}</span>
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {selectedRepo && <DropdownMenuItem onSelect={() => {
-                  setSelectedRepo("");
-                  setSelectedRepoDisplayName("");
-                  setSelectedRepoFromMyRepos(false);
-                }}>
-                  <IconXboxX className="size-4" />
-                  {t("taskWorkflow.input.clearSelection")}
-                </DropdownMenuItem>}
-                <DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
-                  <IconUpload className="size-4" />
-                  {t("taskWorkflow.input.zipFile")}
+              <DropdownMenuContent align="start" className="min-w-[200px]">
+                <DropdownMenuItem
+                  onSelect={() => {
+                    setMode("chat")
+                    setSelectedAgentId(null)
+                    setSelectedProjectId("")
+                  }}
+                >
+                  <IconMessage className="size-4" />
+                  对话
                 </DropdownMenuItem>
+
                 <DropdownMenuSub>
                   <DropdownMenuSubTrigger className="w-full">
-                    <IconUser className="size-4" />
-                    {t("taskWorkflow.repo.myRepositories")}
+                    <IconRobot className="size-4" />
+                    Agent 对话
                   </DropdownMenuSubTrigger>
                   <DropdownMenuPortal>
-                    <DropdownMenuSubContent className="min-w-[200px] p-0">
-                      {selectableIdentities.length === 0 ? (
-                        <div className="flex items-center justify-between gap-3 px-3 py-3">
-                          <span className="text-sm text-muted-foreground">{t("taskWorkflow.repo.unboundGitAccount")}</span>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setCodeDropdownOpen(false);
-                              setSettingsOpen(true);
-                            }}
-                          >
-                            {t("taskWorkflow.repo.goToSettings")}
-                          </Button>
+                    <DropdownMenuSubContent className="max-h-72 min-w-[220px] overflow-y-auto">
+                      {agents.length === 0 ? (
+                        <div className="px-3 py-3 text-sm text-muted-foreground">
+                          暂无可用 Agent
                         </div>
-                      ) : selectableIdentities.map((identity) => (
-                        <IdentityRepoSubmenu
-                          key={identity.id || ""}
-                          identity={identity}
-                          onSelectRepo={({ repoUrl, repoName, gitIdentityId }) => {
-                            setSelectedRepo(repoUrl);
-                            setSelectedRepoDisplayName(repoName);
-                            setSelectedIdentityId(gitIdentityId);
-                            setSelectedRepoFromMyRepos(true);
-                          }}
-                        />
-                      ))}
+                      ) : (
+                        agents.map((agent) => (
+                          <DropdownMenuItem key={agent.id} onSelect={() => handlePickAgent(agent)}>
+                            <IconRobot className="size-4" />
+                            <span className="min-w-0 flex-1 truncate">
+                              {agent.display_name || agent.name}
+                            </span>
+                            {agent.user_id == null && (
+                              <span className="shrink-0 text-[10px] text-muted-foreground">平台</span>
+                            )}
+                          </DropdownMenuItem>
+                        ))
+                      )}
                     </DropdownMenuSubContent>
                   </DropdownMenuPortal>
                 </DropdownMenuSub>
+
                 <DropdownMenuSub>
                   <DropdownMenuSubTrigger className="w-full">
-                    <IconLink className="size-4" />
-                    {t("taskWorkflow.repo.otherRepositories")}
+                    <IconFolder className="size-4" />
+                    项目
                   </DropdownMenuSubTrigger>
                   <DropdownMenuPortal>
-                    <DropdownMenuSubContent className="p-2">
-                      <Input
-                        placeholder={t("taskWorkflow.repo.otherRepoPlaceholder")}
-                        className="text-sm w-full"
-                        value={searchInput}
-                        onChange={(e) => setSearchInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === "Enter") {
-                            try {
-                              new URL(searchInput);
-                              setSelectedRepo(searchInput);
-                              setSelectedRepoDisplayName("");
-                              setSelectedRepoFromMyRepos(false);
-                            } catch {
-                              toast.error(t("taskWorkflow.toast.invalidRepoUrl"));
-                            }
-                          }
-                        }}
-                      />
-                      <Separator className="my-2" />
-                      {repos.filter((repo) => repo.includes(searchInput)).map((repo) => (
-                        <DropdownMenuItem
-                          key={repo}
-                          onSelect={() => {
-                            setSelectedRepo(repo);
-                            setSelectedRepoDisplayName("");
-                            setSelectedRepoFromMyRepos(false);
-                          }}
-                        >
-                          {getRepoIcon(repo)}
-                          {repo}
-                        </DropdownMenuItem>
-                      ))}
-                      {repos.filter((repo) => !repo.includes(searchInput)).map((repo) => (
-                        <DropdownMenuItem
-                          key={repo}
-                          disabled
-                          onSelect={() => {
-                            setSelectedRepo(repo);
-                            setSelectedRepoDisplayName("");
-                            setSelectedRepoFromMyRepos(false);
-                          }}
-                        >
-                          {getRepoIcon(repo)}
-                          {repo}
-                        </DropdownMenuItem>
-                      ))}
+                    <DropdownMenuSubContent className="max-h-72 min-w-[220px] overflow-y-auto">
+                      {projects.length === 0 ? (
+                        <div className="px-3 py-3 text-sm text-muted-foreground">
+                          暂无项目
+                        </div>
+                      ) : (
+                        projects.map((project) => (
+                          <DropdownMenuItem
+                            key={project.id}
+                            onSelect={() => handlePickProject(project.id || "")}
+                          >
+                            <IconFolder className="size-4" />
+                            <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                          </DropdownMenuItem>
+                        ))
+                      )}
                     </DropdownMenuSubContent>
                   </DropdownMenuPortal>
                 </DropdownMenuSub>
               </DropdownMenuContent>
             </DropdownMenu>
-            <TaskSkillSelector
-              open={skillPopoverOpen}
-              onOpenChange={setSkillPopoverOpen}
-              selectedSkills={selectedSkill}
-              skills={skillList}
-              skillTags={skillTags}
-              activeSkillTag={activeSkillTag}
-              onActiveSkillTagChange={setActiveSkillTag}
-              onSkillChange={handleSkillChange}
-              triggerClassName="rounded-full"
-              labelClassName="hidden sm:block"
-            />
+
+            {/* 对话/项目模式：API Key + 模型（随 API Key 变化重拉）。Agent 模式隐藏两者。 */}
+            {(mode === "chat" || mode === "project") && (
+              <>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="outline" className="rounded-full max-w-[220px]">
+                      <IconSourceCode className="size-4" />
+                      <span className="line-clamp-1 break-all text-ellipsis hidden sm:block">
+                        {runtimeKeys.find((k) => k.id === selectedApiKeyId)?.name || "API Key"}
+                      </span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="min-w-[200px]">
+                    {runtimeKeys.length === 0 ? (
+                      <div className="px-3 py-2 text-sm text-muted-foreground">暂无可用 Key</div>
+                    ) : (
+                      runtimeKeys.map((key) => (
+                        <DropdownMenuItem
+                          key={key.id}
+                          onSelect={() => setSelectedApiKeyId(key.id)}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{key.name || `Key #${key.id}`}</span>
+                          {key.id === selectedApiKeyId && <span className="text-xs text-primary">✓</span>}
+                        </DropdownMenuItem>
+                      ))
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="max-w-[260px] rounded-full"
+                      disabled={selectedApiKeyId == null}
+                    >
+                      <span className="line-clamp-1 min-w-0 truncate text-ellipsis hidden sm:block">
+                        {selectedChatModel?.name || selectedChatModel?.remark || selectedChatModel?.id || "选择模型"}
+                      </span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="start"
+                    className="min-w-[300px] p-1"
+                  >
+                    <div className="relative mb-1">
+                      <IconSourceCode className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        value={modelSearch}
+                        onChange={(event) => setModelSearch(event.target.value)}
+                        onKeyDown={(event) => event.stopPropagation()}
+                        placeholder="搜索模型…"
+                        className="h-8 pl-8"
+                      />
+                    </div>
+                    <div className="max-h-[min(360px,var(--radix-dropdown-menu-content-available-height))] overflow-y-auto">
+                    {chatModels.length === 0 ? (
+                      <div className="px-3 py-2 text-sm text-muted-foreground">当前 Key 暂无可用模型</div>
+                    ) : filteredChatModels.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-sm text-muted-foreground">无匹配模型</div>
+                    ) : (
+                      filteredChatModels.map((model) => (
+                        <DropdownMenuItem
+                          key={model.id}
+                          onSelect={() => setSelectedModelId(model.id)}
+                          className="items-start gap-3"
+                        >
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">
+                              {model.name || model.remark || model.id}
+                            </span>
+                            {(model.name || model.remark) && (
+                              <span className="block truncate text-xs text-muted-foreground">{model.id}</span>
+                            )}
+                            {model.description && (
+                              <span className="mt-0.5 block line-clamp-2 text-xs text-muted-foreground">
+                                {model.description}
+                              </span>
+                            )}
+                          </span>
+                          {model.id === selectedModelId && <span className="shrink-0 text-xs text-primary">✓</span>}
+                        </DropdownMenuItem>
+                      ))
+                    )}
+                    </div>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </>
+            )}
+
+            {/* 项目模式额外：MCP + 技能。 */}
+            {mode === "project" && (
+              <>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="outline" className="rounded-full">
+                      <IconSourceCode className="size-4" />
+                      <span className="hidden sm:block">
+                        MCP{selectedMcp.length > 0 ? ` · ${selectedMcp.length}` : ""}
+                      </span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-72 p-2">
+                    <EditorResourcePicker
+                      label="MCP 服务"
+                      items={availableMcp}
+                      selected={selectedMcp}
+                      onChange={setSelectedMcp}
+                    />
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <TaskSkillSelector
+                  open={skillPopoverOpen}
+                  onOpenChange={setSkillPopoverOpen}
+                  selectedSkills={selectedSkill}
+                  skills={skillList}
+                  skillTags={skillTags}
+                  activeSkillTag={activeSkillTag}
+                  onActiveSkillTagChange={setActiveSkillTag}
+                  onSkillChange={handleSkillChange}
+                  triggerClassName="rounded-full"
+                  labelClassName="hidden sm:block"
+                />
+              </>
+            )}
           </div>
-          <div className="flex flex-row gap-2">
+          <div className="flex shrink-0 flex-row justify-end gap-2 self-end sm:self-auto">
             {!IS_OFFLINE_EDITION && (
               <VoiceInputButton
                 disabled={false}
@@ -484,12 +813,27 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
               />
             )}
             <Button size="sm" className="rounded-full" disabled={creatingTask || taskContentTooLong} onClick={handleExecuteButtonClick}>
-              <span className="hidden sm:block">{t("taskWorkflow.input.execute")}</span>
+              <span className="hidden sm:block">
+                {mode === "chat" || mode === "agent" ? "发送" : t("taskWorkflow.input.execute")}
+              </span>
               {creatingTask ? <Spinner /> : <IconSend />}
             </Button>
           </div>
         </InputGroupAddon>
       </InputGroup>
+      {agentExecution && (
+        <div className="mt-3 rounded-xl border bg-card p-4 shadow-sm">
+          <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+            <IconRobot className="size-4 text-primary" />
+            {selectedAgent?.display_name || selectedAgent?.name || "Agent"}
+            {agentExecution.status === "running" && <Spinner className="size-4 animate-spin" />}
+          </div>
+          <div className="whitespace-pre-wrap text-sm leading-6">
+            {agentExecution.content || (agentExecution.status === "running" ? "Agent 正在执行…" : "")}
+          </div>
+          {agentExecution.error && <div className="mt-2 text-xs text-destructive">{agentExecution.error}</div>}
+        </div>
+      )}
       {taskContentTooLong && (
         <div className="mt-1 px-1 text-xs text-destructive">
           {t("taskWorkflow.input.contentTooLongInline", {
@@ -499,135 +843,12 @@ export function TaskInput({ repos, onTaskCreated }: TaskInputProps) {
         </div>
       )}
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="flex max-h-[90vh] flex-col overflow-hidden">
-          <DialogHeader className="shrink-0">
-            <DialogTitle>{t("taskWorkflow.dialog.params.title")}</DialogTitle>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
-            <Field>
-              <FieldLabel>{t("taskWorkflow.dialog.params.model")}</FieldLabel>
-              <FieldContent>
-                <ModelSelect
-                  models={models}
-                  selectedModel={selectedModel}
-                  selectedModelId={selectedModelId}
-                  setSelectedModelId={setSelectedModelId}
-                  subscription={subscription}
-                />
-              </FieldContent>
-            </Field>
-            {selectedRepo && !selectedRepoDisplayName.endsWith('.zip') && <>
-              <Field>
-                <FieldLabel>{t("taskWorkflow.dialog.params.branch")}</FieldLabel>
-                <FieldContent>
-                  <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder={t("taskWorkflow.dialog.params.branchPlaceholder")} className="text-sm" />
-                </FieldContent>
-              </Field>
-              {!selectedRepoFromMyRepos && (
-                <Field>
-                  <FieldLabel>{t("taskWorkflow.dialog.params.identity")}</FieldLabel>
-                  <FieldContent>
-                    <Select value={selectedIdentityId || "none"} onValueChange={setSelectedIdentityId}>
-                      <SelectTrigger className="w-full">
-                        <SelectValue placeholder={t("taskWorkflow.dialog.params.selectIdentity")} />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="none">{t("taskWorkflow.dialog.params.anonymous")}</SelectItem>
-                        {(() => {
-                          const matched = findIdentitiesForRepoUrl(selectedRepo, identities);
-                          return matched.length > 0 ? (
-                            matched.map((identity) => (
-                              <SelectItem key={identity.id} value={identity.id as string}>
-                                {getGitPlatformIcon(identity.platform || '')}
-                                {identity.remark || identity.username}
-                              </SelectItem>
-                            ))
-                          ) : (
-                            <SelectItem value="unknown" disabled>{t("taskWorkflow.dialog.params.noIdentity")}</SelectItem>
-                          );
-                        })()}
-                      </SelectContent>
-                    </Select>
-                  </FieldContent>
-                </Field>
-              )}
-            </>}
-            {user.role === ConstsUserRole.UserRoleSubAccount && <Field>
-              <FieldLabel>{t("taskWorkflow.dialog.params.host")}</FieldLabel>
-              <FieldContent>
-                <Select value={selectedHostId} onValueChange={setSelectedHostId}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("taskWorkflow.dialog.params.selectHost")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {!IS_OFFLINE_EDITION && (
-                      <SelectItem value={"public_host"}>
-                        <div className="flex items-center gap-2">
-                          <span>MonkeyCode</span>
-                          <Badge className="!text-primary-foreground">{t("taskWorkflow.dialog.params.free")}</Badge>
-                        </div>
-                      </SelectItem>
-                    )}
-                    {hosts.map((host) => {
-                      return (
-                        <SelectItem
-                          key={host.id}
-                          value={host.id!}
-                          disabled={host.status !== ConstsHostStatus.HostStatusOnline || (!IS_OFFLINE_EDITION && selectedPublicModel)}>
-                          <div className="flex items-center gap-2">
-                            <span>{host.remark || `${host.name}-${host.external_ip}`}</span>
-                            {getHostBadges(host)}
-                          </div>
-                        </SelectItem>
-                      )
-                    })}
-                  </SelectContent>
-                </Select>
-              </FieldContent>
-            </Field>}
-            <Field>
-              <FieldLabel>{t("taskWorkflow.dialog.params.image")}</FieldLabel>
-              <FieldContent>
-                <Select value={selectedImageId} onValueChange={setSelectedImageId}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("taskWorkflow.dialog.params.selectImage")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {images.filter(image => image.id).map((image) => (
-                      <SelectItem key={image.id} value={image.id!}>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <div className="flex items-center gap-2">
-                              <Icon name={getOSFromImageName(image.name || '')} className="h-4 w-4" />
-                              <span>{image.remark || getImageShortName(image.name || '')}</span>
-                              {getOwnerTypeBadge(image.owner)}
-                            </div>
-                          </TooltipTrigger>
-                          <TooltipContent side="right">
-                            {image.name}
-                          </TooltipContent>
-                        </Tooltip>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </FieldContent>
-            </Field>
-          </div>
-          <DialogFooter className="shrink-0 border-t pt-4">
-            <Button variant="outline" onClick={() => setDialogOpen(false)}>
-              {t("taskWorkflow.dialog.params.cancel")}
-            </Button>
-            <Button disabled={creatingTask || taskContentTooLong} onClick={() => {
-              readyToExecuteTask();
-            }}>
-              {creatingTask && <Spinner />}
-              {t("taskWorkflow.dialog.params.confirmExecute")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <StartDevelopTaskDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        project={selectedProject || undefined}
+        initialMessage={taskContent}
+      />
 
       <input
         type="file"

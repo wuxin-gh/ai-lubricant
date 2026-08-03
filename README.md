@@ -46,11 +46,27 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 ### 3. 运行服务
 
+本服务由两个独立进程组成，共用同一份 `env.ini` 与同一套 PostgreSQL / Redis：
+
 ```bash
+# 数据服务（对外唯一入口，uvicorn，HTTP/1.1 + WebSocket + SSE，:8001）
 python main.py
+
+# 节点控制服务（仅节点与数据服务内部可达，Hypercorn + h2c，:8003）
+python -m node_server
 ```
 
-服务将在 `http://localhost:8000` 启动
+浏览器 / App / 终端 / 文件 / 会话客户端一律连数据服务（:8001），不直连控制服务。
+节点则从各自机器拨到控制服务（`node_server_public_url`）。
+
+两台机器部署时，数据服务和控制服务分别读取对应的配置，但 `node_control_token` 必须在两边使用同一个值：
+
+- `node_control_token` — 数据服务→控制服务的内部 Bearer token；控制服务用同一值校验
+- `node_credential_encryption_key` — 节点 TOTP 凭据的 AES-256 加密密钥，仅控制服务使用，不能随意轮换
+- `node_server_public_url` — 节点拨号地址
+- `agent_compose_base_url` — 数据面→控制面地址
+
+切换铁律：先停旧控制进程再启新进程，绝不让两个 Registry 同时对同一批节点下发命令。
 
 ### Docker 运行
 

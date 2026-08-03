@@ -1,7 +1,7 @@
 /**
  * 安全中心平台管理页。
  * 从 admin-frontend 的 antd 版（`src/pages/Security/Security.tsx`）重写为 shadcn，
- * 融入 /manager 控制台。数据层继续复用 `@admin/api/*`（纯 axios），仅重写视图层。
+ * 融入 /manager 控制台。数据层继续复用 `@/@admin-port/api/*`（纯 axios），仅重写视图层。
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Info } from 'lucide-react'
@@ -78,7 +78,7 @@ import {
   testSecurityRules,
   updateSecurityConfig,
   updateSecurityRules,
-} from '@admin/api/security'
+} from '@/@admin-port/api/security'
 import type {
   Notification,
   RuleTestMatch,
@@ -86,7 +86,7 @@ import type {
   SecurityConfig,
   SecurityEvent,
   SecurityStats,
-} from '@admin/types/admin'
+} from '@/@admin-port/types/admin'
 
 // ── 工具函数 ──────────────────────────────────────────────
 

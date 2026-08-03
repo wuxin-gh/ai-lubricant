@@ -82,15 +82,15 @@ def test_dashboard_stats_live_range_does_not_overlap_hourly_aggregate():
     assert "add_raw_range(aggregate_end, end_dt" not in body
 
 
-def test_dashboard_stats_raw_queries_include_archived_logs():
+def test_dashboard_stats_raw_queries_use_main_table_only():
     db = load_source("db.py")
     body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
     raw_range = body[body.index("def add_raw_range"):body.index("            # 实时段：")]
     fallback = body[body.index("if not parts:"):body.index("            combined_sql")]
     raw_source = body[body.index("raw_source ="):body.index("def add_raw_range")]
     assert "FROM request_logs" in raw_source
-    assert "FROM request_logs_archive" in raw_source
-    assert "UNION ALL" in raw_source
+    # 归档表已下线，看板只查主表 request_logs。
+    assert "request_logs_archive" not in raw_source
     for query in (raw_range, fallback):
         assert "FROM ({raw_source}) src" in query
         assert "total_tokens > 0" in query

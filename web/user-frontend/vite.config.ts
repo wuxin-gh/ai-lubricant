@@ -29,12 +29,10 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: {
         "@": path.resolve(__dirname, "./src"),
-        "@admin": path.resolve(__dirname, "../admin-frontend/src"),
       },
-      // ``@admin`` pulls source from ../admin-frontend which has its own
-      // node_modules; dedupe forces a single copy of these packages so hooks
-      // don't crash with "Invalid hook call" (two React instances). We use
-      // dedupe (not hard path aliases) so package.json ``exports`` still
+      // dedupe forces a single copy of these packages across the tree so
+      // hooks don't crash with "Invalid hook call" (two React instances). We
+      // use dedupe (not hard path aliases) so package.json ``exports`` still
       // resolve correctly — a directory alias breaks named exports like
       // zustand's ``create``.
       dedupe: ["react", "react-dom", "react-router-dom", "zustand"],

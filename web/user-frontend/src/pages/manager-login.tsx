@@ -8,8 +8,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import React from "react"
 import { useNavigate } from "react-router-dom"
 import { Eye, EyeOff, ShieldCheck } from "lucide-react"
-import { useAuthStore } from "@admin/store/authStore"
-import { saveToken } from "@admin/api/client"
+import { useAuthStore } from "@/@admin-port/store/authStore"
+import { saveToken } from "@/@admin-port/api/client"
 
 /**
  * 应急管理员登录（单密码），shadcn 版，样式与用户侧登录一致。

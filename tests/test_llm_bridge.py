@@ -418,3 +418,100 @@ def test_fork_inherits_thinking_config():
     assert child.reasoning_effort == "xhigh"
     body = child._build_body([{"role": "user", "content": "x"}], None, stream=False)
     assert body["reasoning_effort"] == "xhigh"
+
+
+# ==================== GatewayLLMBridge ====================
+# 走网关（main.dispatch_entry）的桥：验证请求体组装、SSE 解析、非流式收集。
+
+
+def _install_fake_main(monkeypatch, *, generator, stream: bool, non_stream_result=None):
+    """安装一个假的 main 模块，拦截 dispatch_entry / _collect_non_stream_result。
+
+    dispatch_entry 记录调用参数到返回的 spy dict；generator 为异步生成器工厂。
+    """
+    import sys as _sys
+
+    spy: dict = {}
+
+    async def fake_dispatch_entry(**kwargs):
+        spy["dispatch_kwargs"] = kwargs
+        return {"kind": "chat", "stream": stream, "generator": generator(), "model": kwargs.get("body", {}).get("model")}
+
+    async def fake_collect(gen):
+        # 消费 generator（跳过 _last_route_info），返回预设非流式结果。
+        async for _ in gen:
+            pass
+        return non_stream_result
+
+    fake_main = MagicMock()
+    fake_main.dispatch_entry = fake_dispatch_entry
+    fake_main._collect_non_stream_result = fake_collect
+    monkeypatch.setitem(_sys.modules, "main", fake_main)
+    return spy
+
+
+def test_gateway_bridge_stream_parses_sse_content_and_tool_calls(monkeypatch):
+    from agent.llm_bridge import GatewayLLMBridge
+
+    async def gen():
+        # 路由信息 dict 应被跳过；SSE 字符串按 OpenAI 增量解析。
+        yield {"_last_route_info": {"provider": "p"}}
+        yield f"data: {json.dumps({'choices': [{'delta': {'content': 'Hello'}}]})}\n\n"
+        yield f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'function': {'name': 'lookup', 'arguments': '{}'}}]}}]})}\n\n"
+        yield f"data: {json.dumps({'usage': {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5}})}\n\n"
+
+    spy = _install_fake_main(monkeypatch, generator=gen, stream=True)
+    bridge = GatewayLLMBridge(api_key="sk-gw", api_key_name="k", model="gpt-x")
+
+    async def run():
+        out = []
+        async for chunk in bridge.stream_chat([{"role": "user", "content": "hi"}], tools=[{"type": "function"}]):
+            out.append(chunk)
+        return out
+
+    chunks = _run(run())
+    contents = "".join(c.content for c in chunks if c.content)
+    assert contents == "Hello"
+    tool_calls = [tc for c in chunks for tc in (c.tool_calls or [])]
+    assert any(tc["function"]["name"] == "lookup" for tc in tool_calls)
+    usage = next((c.usage for c in chunks if c.usage), None)
+    assert usage and usage["total_tokens"] == 5
+    # dispatch_entry 被以网关 key + /v1/chat/completions 调用，且透传 tools。
+    kwargs = spy["dispatch_kwargs"]
+    assert kwargs["api_key"] == "sk-gw"
+    assert kwargs["endpoint"] == "/v1/chat/completions"
+    assert kwargs["body"]["tools"] == [{"type": "function"}]
+    assert kwargs["body"]["stream"] is True
+
+
+def test_gateway_bridge_chat_non_stream(monkeypatch):
+    from agent.llm_bridge import GatewayLLMBridge
+
+    async def gen():
+        yield {"_last_route_info": {"provider": "p"}}
+
+    result = {
+        "choices": [{"message": {"content": "done", "tool_calls": []}}],
+        "usage": {"total_tokens": 7},
+    }
+    _install_fake_main(monkeypatch, generator=gen, stream=False, non_stream_result=result)
+    bridge = GatewayLLMBridge(api_key="sk-gw", model="gpt-x")
+
+    resp = _run(bridge.chat([{"role": "user", "content": "hi"}]))
+    assert resp.content == "done"
+    assert resp.usage == {"total_tokens": 7}
+
+
+def test_gateway_bridge_fork_keeps_key_changes_model(monkeypatch):
+    from agent.llm_bridge import GatewayLLMBridge
+
+    bridge = GatewayLLMBridge(
+        api_key="sk-gw", api_key_name="k", model="main-model",
+        provider_whitelist={"openai"},
+    )
+    child = bridge.fork(model="sub-model")
+    assert child.api_key == "sk-gw"
+    assert child.model == "sub-model"
+    assert child.provider_whitelist == {"openai"}
+    # 网关自带重试，本层不叠加。
+    assert bridge.max_retries == 0

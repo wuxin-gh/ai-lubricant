@@ -22,7 +22,7 @@ import { formatTokens, getModelDisplayNameForModel, getTaskDisplayName, renderHo
 import { apiRequest } from "@/utils/requestUtils";
 import { IconAlertTriangle, IconCircleCheck } from "@tabler/icons-react";
 import dayjs from "dayjs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useCommonData } from "@/components/console/data-provider";
 import { toast } from "sonner";
@@ -174,24 +174,11 @@ export default function TasksPage() {
     return () => observer.disconnect()
   }, [hasMore, loading, loadMore])
 
-  const repos = useMemo(() => {
-    const reposList = tasks.filter((task: DomainProjectTask) => {
-      return !!task.repo_url
-    }).map((task: DomainProjectTask) => {
-      return task.repo_url as string
-    })
-    if (reposList.length > 0) {
-      return reposList.filter((repo, idx, arr) => arr.indexOf(repo) === idx)
-    } else {
-      return ["https://github.com/chaitin/monkeycode-practise"]
-    } 
-  }, [tasks])
-
   return (
     <div className="flex flex-col flex-1 items-center">
       <h1 className="text-4xl pt-30 pb-10">{t("consoleTasks.title")}</h1>
-      <div className="max-w-[800px] w-full py-10">
-        <TaskInput repos={repos} onTaskCreated={() => { setPage(1); setHasMore(true); fetchTasks(1, false); reloadProjects(); reloadUnlinkedTasks(); }} />
+      <div className="w-full max-w-[1040px] py-10">
+        <TaskInput onTaskCreated={() => { setPage(1); setHasMore(true); fetchTasks(1, false); reloadProjects(); reloadUnlinkedTasks(); }} />
       </div>
       <Separator className="my-4"/>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(350px,1fr))] gap-4 w-full">

@@ -1,6 +1,6 @@
 /**
  * 模型元数据（模型广场，平台管理页）。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/*`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/*`（纯 axios）。
  * 交互、状态、API 调用、字段、表格、弹框、校验与错误路径与原版保持一致。
  */
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactElement, type ReactNode } from 'react'
@@ -44,10 +44,10 @@ import {
   type ModelsDevCatalogItem,
   type RuntimeModelEntry,
   type UpdateModelMetadataBody,
-} from '@admin/api/modelMetadata'
-import { deleteProvider, getProviders } from '@admin/api/providers'
-import type { ProviderLite } from '@admin/types/admin'
-import { UnifiedProviderModal } from '@admin/pages/Channels/Channels'
+} from '@/@admin-port/api/modelMetadata'
+import { getProviders } from '@/@admin-port/api/providers'
+import type { ProviderLite } from '@/@admin-port/types/admin'
+import { UnifiedProviderModal } from './Channels'
 
 type ViewMode = 'card' | 'table'
 type StatusFilter = 'configured' | 'missing' | 'no-route' | 'runtime' | 'all'
@@ -456,7 +456,7 @@ export function ModelMetadata() {
   const [pageSize, setPageSize] = useState(24)
   const [page, setPage] = useState(1)
   const [modal, setModal] = useState<ModalState>(null)
-  const [editingProvider, setEditingProvider] = useState<ProviderLite | null>(null)
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [form, setForm] = useState<MetadataFormState>(() => createFormState(null))
   const [formError, setFormError] = useState<string | null>(null)
   const [openRouterCatalog, setOpenRouterCatalog] = useState<CatalogItem[] | null>(null)
@@ -782,11 +782,10 @@ export function ModelMetadata() {
     setGlobalConfig((current) => ({ ...current, selectedOwnedBy: current.selectedOwnedBy.includes(ownedBy) ? current.selectedOwnedBy.filter((item) => item !== ownedBy) : [...current.selectedOwnedBy, ownedBy] }))
   }, [])
 
+  // 渠道 id 即渠道名，弹窗自行按 id 拉取详情，这里不再反查快照列表。
   const openProviderEditor = useCallback((providerName: string) => {
-    const summary = providerSummaries.find((item) => item.name === providerName || item.id === providerName)
-    if (!summary) { setError(`未找到渠道：${providerName}`); return }
-    setEditingProvider(summary)
-  }, [providerSummaries])
+    setEditingProviderId(providerName)
+  }, [])
 
   const providerTags = useCallback((model: UnifiedModel) => (
     <span className="flex flex-wrap gap-1">
@@ -942,11 +941,17 @@ export function ModelMetadata() {
     const wide = modal.kind === 'import' || modal.kind === 'global-config'
     return (
       <Dialog open onOpenChange={(o) => { if (!o) setModal(null) }}>
-        <DialogContent className={cn('flex max-h-[85vh] flex-col gap-4', wide ? 'max-w-[900px]' : 'w-[80vw] max-w-[900px] overflow-y-auto')}>
+        {/* 宽度用行内 style：shadcn DialogContent 基础类含 sm:max-w-md（响应式变体，
+            编译后排在普通 max-w-* 之后），会压过 className 里的 max-w-[…]，导致弹框
+            怎么调 className 都卡在 448px。行内 style 优先级最高，稳定生效。 */}
+        <DialogContent
+          className="flex max-h-[90vh] flex-col gap-4"
+          style={{ width: wide ? '94vw' : '90vw', maxWidth: wide ? 1400 : 1200 }}
+        >
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
           </DialogHeader>
-          <div className="max-h-[76vh] overflow-auto pr-1">
+          <div className="max-h-[80vh] overflow-auto pr-1">
             {modal.kind === 'import' ? renderImportModal(modal.source, modal.model) : modal.kind === 'global-config' ? renderGlobalConfigModal() : renderMetadataForm(isDefaultModal, isMetadataModal)}
           </div>
         </DialogContent>
@@ -962,11 +967,11 @@ export function ModelMetadata() {
           <div className="flex min-h-0 flex-1 flex-col gap-[18px]">
             <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索 model_id / name / 渠道 / upstream" />
             <div className="flex flex-col gap-2.5 border-t pt-[18px]"><div className="text-[11px] font-bold uppercase tracking-[0.4px] text-muted-foreground">状态</div><div className="flex flex-wrap gap-1.5">{STATUS_FILTERS.map((item) => <Chip key={item.key} active={status === item.key} onClick={() => setStatus(item.key)}>{item.label}</Chip>)}</div></div>
-            <div className="flex min-h-0 flex-col gap-2.5 border-t pt-[18px]"><div className="text-[11px] font-bold uppercase tracking-[0.4px] text-muted-foreground">渠道</div><div className="flex max-h-[120px] flex-wrap content-start gap-1.5 overflow-y-auto">{providers.length === 0 ? <span className="text-xs text-muted-foreground">暂无渠道</span> : providers.map((provider) => <Chip key={provider} active={selectedProviders.includes(provider)} onClick={() => toggleProvider(provider)}>{providerLabel(provider)}</Chip>)}</div></div>
             <div className="flex flex-col gap-3 border-t pt-[18px]">
               <div className="flex items-center justify-between gap-2.5"><div className="text-[11px] font-bold uppercase tracking-[0.4px] text-muted-foreground">max_tokens 范围</div><span className="font-mono text-[11px] text-muted-foreground">{formatCount(parseTokenFilter(minTokens) ?? tokenBounds.min)} - {formatCount(parseTokenFilter(maxTokens) ?? tokenBounds.max)}</span></div>
               <Slider min={sliderMin} max={sliderMax} step={sliderStep} disabled={sliderDisabled} value={[Math.min(sliderLow, sliderHigh), Math.max(sliderLow, sliderHigh)]} onValueChange={([low, high]) => { setMinTokens(String(low)); setMaxTokens(String(high)) }} />
             </div>
+            <div className="flex min-h-0 flex-1 flex-col gap-2.5 border-t pt-[18px]"><div className="text-[11px] font-bold uppercase tracking-[0.4px] text-muted-foreground">渠道</div><div className="flex min-h-0 flex-1 flex-wrap content-start gap-1.5 overflow-y-auto">{providers.length === 0 ? <span className="text-xs text-muted-foreground">暂无渠道</span> : providers.map((provider) => <Chip key={provider} active={selectedProviders.includes(provider)} onClick={() => toggleProvider(provider)}>{providerLabel(provider)}</Chip>)}</div></div>
           </div>
         </SectionCard>
         <div className="flex h-full min-w-0 flex-col gap-4">
@@ -980,12 +985,11 @@ export function ModelMetadata() {
       </div>
       {renderModal()}
       <UnifiedProviderModal
-        open={editingProvider !== null}
-        provider={editingProvider}
+        open={editingProviderId !== null}
+        providerId={editingProviderId ?? undefined}
         initialTab="basic"
-        onClose={() => setEditingProvider(null)}
-        onRefresh={loadData}
-        onDelete={async (id) => { await deleteProvider(id); await loadData() }}
+        onClose={() => setEditingProviderId(null)}
+        onChanged={() => { void loadData() }}
       />
     </AdminPage>
   )

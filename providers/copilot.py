@@ -205,7 +205,7 @@ class CopilotProvider(CustomProvider):
         logger.info(f"[copilot] begin_device_flow POST {url} domain={domain} proxy={self.proxy!r}")
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.post(url, headers=headers, data=data, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()
@@ -270,7 +270,7 @@ class CopilotProvider(CustomProvider):
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.post(
                     url,
                     headers=headers,
@@ -350,7 +350,7 @@ class CopilotProvider(CustomProvider):
             "Editor-Plugin-Version": COPILOT_PLUGIN_VERSION,
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status == 200:
                         return await resp.json()
@@ -371,7 +371,7 @@ class CopilotProvider(CustomProvider):
             "Editor-Plugin-Version": COPILOT_PLUGIN_VERSION,
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -407,7 +407,7 @@ class CopilotProvider(CustomProvider):
             "Editor-Plugin-Version": COPILOT_PLUGIN_VERSION,
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -492,7 +492,7 @@ class CopilotProvider(CustomProvider):
         headers = self._copilot_api_headers()
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._make_session() as session:
                 async with session.get(url, headers=headers, proxy=self.proxy) as resp:
                     if resp.status != 200:
                         text = await resp.text()

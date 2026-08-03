@@ -41,12 +41,14 @@ class _FakeSession:
 
 
 def _provider_with_oauth_token(monkeypatch, token="github-secret-token"):
-    monkeypatch.setattr(
-        copilot_module.aiohttp,
-        "ClientSession",
-        lambda: _FakeSession({"access_token": token}),
-    )
     provider = CopilotProvider("copilot-auth", "")
+    # 出站统一走 provider._make_session（基类工厂）；stub 该方法注入假 session，
+    # 覆盖此前 stub 模块级 aiohttp.ClientSession 的方式（工厂现带 connector/url_prefix 拦截）。
+    monkeypatch.setattr(
+        provider,
+        "_make_session",
+        lambda *a, **k: _FakeSession({"access_token": token}),
+    )
 
     async def fetch_user(github_token, domain):
         return {"login": "octocat", "email": "octocat@example.com"}

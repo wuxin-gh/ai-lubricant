@@ -28,6 +28,30 @@ class PuterProvider(BaseProvider):
         'priority': 'u=1, i',
     }
 
+    @classmethod
+    def account_schema(cls) -> dict:
+        # 运行时凭据是 token，__init__ 读同名 kwargs，无 password 兜底。
+        # base 默认只声明 password，前端填不进 token → is_init 恒为 False。
+        # 覆盖为真正消费的字段，字段名与 __init__ 逐字对齐。
+        schema = super().account_schema()
+        schema.update({
+            "provider_name": cls.PROVIDER_NAME,
+            "display_name": "Puter AI",
+            "add_guidance": "登录 puter.chat 后，从其请求的鉴权信息中复制 token 填入下方。",
+        })
+        schema["fields"] = [
+            {
+                "key": "token",
+                "label": "Token",
+                "type": "password",
+                "secret": True,
+                "required": True,
+                "placeholder": "Puter auth token",
+                "section": "基础信息",
+            },
+        ]
+        return schema
+
     def __init__(self, username: str, password: str, proxy: str = None, token: str = None, **kwargs):
         super().__init__(username, password, proxy, **kwargs)
         self.token = token
@@ -51,7 +75,7 @@ class PuterProvider(BaseProvider):
             return []
 
         url = f"{self.BASE_URL}/puterai/chat/models/details"
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.get(url, headers=self.DEFAULT_HEADERS, proxy=self.proxy) as response:
                 if response.status != 200:
                     raise HTTPException(status_code=response.status, detail=await response.text())
@@ -75,7 +99,7 @@ class PuterProvider(BaseProvider):
         data = self._build_chat_request(model_id, messages, True, **kwargs)
         url = f"{self.BASE_URL}/drivers/call"
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
@@ -105,7 +129,7 @@ class PuterProvider(BaseProvider):
         data = self._build_chat_request(model_id, messages, False, **kwargs)
         url = f"{self.BASE_URL}/drivers/call"
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             await self.record_router_request_body(data, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:
                 await self.record_response_headers(response.headers, kwargs)
@@ -303,7 +327,7 @@ class PuterProvider(BaseProvider):
 
     async def _call_driver(self, data: dict, **kwargs):
         url = f"{self.BASE_URL}/drivers/call"
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             await self.record_router_request_body(data, kwargs)
             await self.record_router_request_path(url, kwargs)
             async with session.post(url, headers=self.DEFAULT_HEADERS, data=json.dumps(data, ensure_ascii=False), proxy=self.proxy) as response:

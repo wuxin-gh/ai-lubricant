@@ -1,6 +1,6 @@
 /**
  * MCP 服务注册/编辑/安装弹层。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/mcp`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/mcp`（纯 axios）。
  */
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
@@ -25,7 +25,7 @@ import {
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import type { CreateMcpPayload, McpService, UpdateMcpPayload } from '@admin/api/mcp'
+import type { CreateMcpPayload, McpService, UpdateMcpPayload } from '@/@admin-port/api/mcp'
 
 interface Props {
   service: McpService | null

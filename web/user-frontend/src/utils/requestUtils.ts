@@ -143,7 +143,7 @@ export const apiRequest = async (
       // 应急管理员用 admin token（Bearer）登录，没有 C 端 session cookie；
       // /api/v1/teams/* 这类 MonkeyCode 接口只认 C 端 session，对其必然 401。
       // 此时不能把人踢出去：admin token 对 model-api 的 /admin/*、/mcp/* 有效
-      // （那些页走 @admin/api 的 axios，带 Bearer）。有 admin token 就让 401
+      // （那些页走 @/@admin-port/api 的 axios，带 Bearer）。有 admin token 就让 401
       // 落到 onError 优雅降级，不重定向。
       const hasAdminToken = !!localStorage.getItem('admin_access_token');
       if (window.location.pathname.startsWith('/manager')) {

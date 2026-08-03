@@ -2,12 +2,15 @@
 try { importScripts('config.js'); } catch (_) {}
 
 const DEFAULT_BRIDGE_CONFIG = {
-  bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:8003/mcp/cdp-bridge/session',
+  bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:8001/mcp/cdp-bridge/session',
   clientToken: typeof DEFAULT_CLIENT_TOKEN !== 'undefined' ? DEFAULT_CLIENT_TOKEN : '',
   bridgeEnabled: true,
 };
+// already_connected 不是永久错误：另一条连接可能是半开的死连接，服务端空闲读
+// 超时（~60s）会释放会话槽。故这里不把它列为永久错误——客户端继续探测重连，
+// 待服务端放开后自动接管，而不是永久卡死在"已在其他浏览器连接"。
 const PERMANENT_AUTH_ERRORS = new Set([
-  'invalid', 'invalid_token', 'disabled', 'permission_denied', 'already_connected',
+  'invalid', 'invalid_token', 'disabled', 'permission_denied',
   'protocol_required', 'revoked',
 ]);
 let bridgeConfig = { ...DEFAULT_BRIDGE_CONFIG };
@@ -178,7 +181,9 @@ async function handleExtMessage(msg, sender) {
     } catch (e) { return { ok: false, error: e.message }; }
   }
   // 网页侧对话面板：经已鉴权的 cdp WS 通道代理到服务端 agent。
-  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_abort') {
+  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_abort'
+      || msg.cmd === 'chat_list_conversations' || msg.cmd === 'chat_new_conversation'
+      || msg.cmd === 'chat_load_conversation') {
     return await sendChatFrame(msg, sender);
   }
 
@@ -212,8 +217,15 @@ function sendChatFrame(msg, sender) {
   if (msg.cmd === 'chat_abort') {
     frame.conversationId = msg.conversationId || '';
   }
-  if (msg.cmd === 'chat_list_agents') {
-    // 仅取 agent 列表，无需 tabId。
+  if (msg.cmd === 'chat_new_conversation') {
+    frame.agentId = msg.agentId;
+    frame.title = msg.title || '';
+  }
+  if (msg.cmd === 'chat_load_conversation') {
+    frame.conversationId = msg.conversationId || '';
+  }
+  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_list_conversations') {
+    // 仅取列表，无需额外字段。
   }
   _chatReqs.set(reqId, tabId);
   // 清理过期 reqId（防止 SW 长跑后内存累积）。
@@ -231,7 +243,10 @@ function forwardChatFrameToTab(data) {
   chrome.tabs.sendMessage(Number(tabId), { cmd: 'chat_frame', data }).catch(() => {
     // 标签页可能已关闭/不可注入，清理即可。
   });
+  // 一次性应答帧（会话列表 / 新建 / 载入）与流终止帧都要清理映射，避免累积。
+  const ONE_SHOT = ['chat_agents', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded'];
   if (data.type === 'chat_error' || data.type === 'chat_aborted' ||
+      ONE_SHOT.includes(data.type) ||
       (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
     _chatReqs.delete(String(data.reqId));
   }

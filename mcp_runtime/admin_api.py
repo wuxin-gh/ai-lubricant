@@ -48,7 +48,12 @@ async def start_service(service_id: int, request: Request):
     if not service:
         raise HTTPException(404, "service not found")
     name = service["name"]
-    is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
+    kind = service.get("kind") or "stdio"
+    is_builtin = bool(service.get("builtin")) or kind == "builtin"
+    # stdio 类：不在本进程拉起子进程，转发给独立执行器（污染面隔离在执行器边界内）。
+    # 本期只留转发点；执行器未部署时 activate_stdio 抛 PluginLoadError，如实标错。
+    is_stdio = (not is_builtin) and (service.get("transport") == "stdio" or kind == "stdio")
+    is_sse = (not is_builtin) and (kind == "sse")
     if is_builtin:
         snapshot = await build_builtin_snapshot(service)
         env = snapshot.env
@@ -76,6 +81,24 @@ async def start_service(service_id: int, request: Request):
                     auth_enabled=auth["auth_enabled"],
                     allowed_tokens=auth["allowed_tokens"],
                 )
+        elif is_stdio:
+            from .stdio_executor import StdioSpec
+            spec = StdioSpec.from_service(service, env=env)
+            plugin = await registry.activate_stdio(
+                name, spec,
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
+        elif is_sse:
+            url = service.get("url")
+            if not url:
+                raise HTTPException(400, "sse 服务缺少 url")
+            plugin = await registry.activate_sse(
+                name, url,
+                headers=service.get("headers") or {},
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
         else:
             version = await mcp_plugin_store.get_active_version(service_id)
             if not version:
@@ -233,7 +256,11 @@ async def reload_service(service_id: int, request: Request):
     if not service:
         raise HTTPException(404, "service not found")
     name = service["name"]
-    is_builtin = bool(service.get("builtin")) or (service.get("kind") or "stdio") == "builtin"
+    kind = service.get("kind") or "stdio"
+    is_builtin = bool(service.get("builtin")) or kind == "builtin"
+    # stdio 类：转发给独立执行器（污染面隔离在执行器边界内）；本期只留转发点。
+    is_stdio = (not is_builtin) and (service.get("transport") == "stdio" or kind == "stdio")
+    is_sse = (not is_builtin) and (kind == "sse")
     if is_builtin:
         snapshot = await build_builtin_snapshot(service)
         env = snapshot.env
@@ -251,6 +278,24 @@ async def reload_service(service_id: int, request: Request):
             plugin = await registry.update_builtin_config(
                 name, env=env,
                 resources=snapshot.resources,
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
+        elif is_stdio:
+            from .stdio_executor import StdioSpec
+            spec = StdioSpec.from_service(service, env=env)
+            plugin = await registry.activate_stdio(
+                name, spec,
+                auth_enabled=auth["auth_enabled"],
+                allowed_tokens=auth["allowed_tokens"],
+            )
+        elif is_sse:
+            url = service.get("url")
+            if not url:
+                raise HTTPException(400, "sse 服务缺少 url")
+            plugin = await registry.activate_sse(
+                name, url,
+                headers=service.get("headers") or {},
                 auth_enabled=auth["auth_enabled"],
                 allowed_tokens=auth["allowed_tokens"],
             )

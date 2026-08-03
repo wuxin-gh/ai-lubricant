@@ -6,6 +6,7 @@ import Cap from "@cap.js/widget"
 import { HoverCardContent } from "@/components/ui/hover-card"
 import { ConstsGitPlatform, ConstsHostStatus, ConstsInterfaceType, ConstsOwnerType, ConstsProjectIssueStatus, GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesConditionType, GithubComChaitinMonkeyCodeBackendPkgTaskflowVirtualMachineStatus as TaskflowVirtualMachineStatus, type DomainGitIdentity, type DomainHost, type DomainImage, type DomainModel, type DomainOwner, type DomainProjectTask, type DomainProviderModelListItem, type DomainSubscriptionResp, type DomainUser, type DomainVirtualMachine, type GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesCondition } from "@/api/Api"
 import { apiRequest } from "./requestUtils"
+import { isNodeUsable, type NodeInfo } from "@/api/nodes"
 import { remark } from "remark"
 import strip from "strip-markdown"
 import i18n from "@/i18n"
@@ -897,6 +898,20 @@ export function selectImage(images: DomainImage[], followDefault: boolean = true
   }
 
   return result
+}
+
+// 选择一个可用于任务的节点。任务运行时改为选择 agent-compose 节点（稀缺、独占
+// 资源）：只有「执行节点 + 已审批 + 在线」才可派活。followDefault 时退而取第一个
+// 节点（即便不满足可用条件，用于占位展示）；返回 node_id，无可用节点则空串。
+export function selectNode(nodes: NodeInfo[], followDefault: boolean = true): string {
+  const usable = nodes.find(isNodeUsable)
+  if (usable) {
+    return usable.node_id
+  }
+  if (followDefault) {
+    return nodes[0]?.node_id || ''
+  }
+  return ''
 }
 
 /**

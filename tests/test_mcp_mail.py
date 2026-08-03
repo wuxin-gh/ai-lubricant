@@ -181,6 +181,174 @@ def test_mail_action_allows_empty_address_for_selected_config(monkeypatch):
     assert result["received_address"] == ""
 
 
+def test_mail_query_instance_key_isolates_accounts(monkeypatch):
+    """外部 MCP token 绑定单实例：instance_key 过滤后只查得到本实例账户，
+    杜绝一个 token 读到其它实例配置的邮箱。"""
+    class FakeSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+
+    called: dict = {}
+
+    async def fake_list_mail(self, session, **kwargs):
+        called["username"] = self.username
+        return []
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    # 两个实例的账户混在同一 upstream_accounts 快照里（运行时全量投影）。
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [
+        {"id": 1, "instance_key": "1", "enabled": True, "username": "a@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "", "addresses": []},
+        {"id": 2, "instance_key": "2", "enabled": True, "username": "b@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "", "addresses": []},
+    ]})
+    ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
+
+    # 绑定实例 2 的 token：只应命中 b@x.com。
+    result = asyncio.run(mail_plugin._query_messages(
+        {"address": ""}, ctx, require_address=False, instance_key="2"))
+    assert called["username"] == "b@x.com"
+    assert result["messages"] == []
+
+
+def test_mail_query_instance_key_rejects_other_instance_address(monkeypatch):
+    """带 instance_key 时，查询另一实例配置的别名地址应报「未找到」，而非跨实例命中。"""
+    class FakeSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+
+    async def fake_list_mail(self, session, **kwargs):  # 不应被调用
+        raise AssertionError("cross-instance address must not reach upstream")
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [
+        {"id": 1, "instance_key": "1", "enabled": True, "username": "a@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "",
+         "addresses": [{"address": "alias@x.com", "source_address": "real@x.com"}]},
+        {"id": 2, "instance_key": "2", "enabled": True, "username": "b@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "", "addresses": []},
+    ]})
+    ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
+
+    # 实例 2 的 token 查实例 1 的别名 → 该地址不在实例 2 → 报未找到（require_address 命中地址但无账户）。
+    with pytest.raises(ValueError):
+        asyncio.run(mail_plugin._query_messages(
+            {"address": "alias@x.com"}, ctx, require_address=True, instance_key="2"))
+
+
+def _projection_ctx(monkeypatch, messages):
+    class FakeSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+
+    async def fake_list_mail(self, session, **kwargs):
+        return messages
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [{
+        "enabled": True,
+        "username": "login@example.com",
+        "password": "secret",
+        "base_url": "https://mail.example.com",
+        "secret_key": "key",
+        "addresses": [{"address": "target@cc.com", "source_address": "source@qq.com"}],
+    }]})
+    ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
+    return ctx
+
+
+def test_mail_list_projection_drops_raw_html_and_unknown_fields(monkeypatch):
+    # normalize_mail 保留完整 MIME/HTML；投影后这些不得暴露给模型。
+    normalized = normalize_mail({"raw": MIME_SAMPLE, "address": "source@example.com", "subject": "hello"})
+    normalized["internal_secret"] = "must-not-leak"
+    ctx = _projection_ctx(monkeypatch, [normalized])
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    msg = result["messages"][0]
+
+    assert "raw" not in msg
+    assert "raw_content" not in msg
+    assert "html_content" not in msg
+    assert "html" not in msg
+    assert "internal_secret" not in msg
+    # 有用字段保留。
+    assert msg["subject"] == "hello"
+    assert msg["text_content"].strip() == "Plain body"
+    assert msg["received_address"] == "target@example.com"
+    assert result["returned_count"] == 1
+
+
+def test_mail_list_projection_truncates_long_body_with_marker(monkeypatch):
+    big_body = "验证码" * 5000  # 远超单封预算
+    normalized = normalize_mail({"content": big_body, "subject": "code", "address": "a@b.com"})
+    ctx = _projection_ctx(monkeypatch, [normalized])
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    msg = result["messages"][0]
+
+    assert msg["content_truncated"] is True
+    assert msg["content_length"] == len(big_body)
+    assert len(msg["text_content"]) == mail_plugin.MAIL_TEXT_BUDGET
+    assert result["truncated_count"] == 1
+
+
+def test_mail_list_projection_html_only_email_returns_decoded_text(monkeypatch):
+    normalized = normalize_mail({"html": "<div>你的验证码<br>246810</div>", "address": "a@b.com"})
+    ctx = _projection_ctx(monkeypatch, [normalized])
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    msg = result["messages"][0]
+
+    assert "html_content" not in msg
+    assert "你的验证码" in msg["text_content"]
+    assert "246810" in msg["text_content"]
+
+
+def test_mail_list_projection_reports_pagination(monkeypatch):
+    # 上游返回满 limit 条 → has_more/next_offset 提示还能翻页。
+    messages = [normalize_mail({"content": f"body{i}", "address": "a@b.com"}) for i in range(20)]
+    ctx = _projection_ctx(monkeypatch, messages)
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com", "limit": 20, "offset": 0}, ctx))
+
+    assert result["returned_count"] == 20
+    assert result["has_more"] is True
+    assert result["next_offset"] == 20
+
+
+def test_mail_list_projection_attachment_metadata_only(monkeypatch):
+    normalized = normalize_mail({"content": "see attachment", "address": "a@b.com"})
+    normalized["attachments"] = [
+        {"filename": "report.pdf", "content_type": "application/pdf", "size": 1024, "data": "BASE64BYTES"},
+    ]
+    ctx = _projection_ctx(monkeypatch, [normalized])
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    attachments = result["messages"][0]["attachments"]
+
+    assert attachments == [{"filename": "report.pdf", "content_type": "application/pdf", "size": 1024}]
+    assert "data" not in attachments[0]
+
+
+def test_mail_list_projection_total_body_budget_enforced(monkeypatch):
+    # 多封大邮件合计超过总预算 → 后续邮件正文被清空并标记截断，但仍返回元数据。
+    per = mail_plugin.MAIL_TEXT_BUDGET
+    count = (mail_plugin.MAIL_TOTAL_TEXT_BUDGET // per) + 3
+    messages = [
+        normalize_mail({"content": "x" * (per * 2), "subject": f"s{i}", "address": "a@b.com"})
+        for i in range(count)
+    ]
+    ctx = _projection_ctx(monkeypatch, messages)
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    total_text = sum(len(m["text_content"]) for m in result["messages"])
+
+    assert total_text <= mail_plugin.MAIL_TOTAL_TEXT_BUDGET
+    assert result["body_budget_exhausted"] is True
+    # 即使正文预算耗尽，主题等元数据仍在。
+    assert all(m.get("subject") for m in result["messages"])
+
+
 def test_registrar_allows_same_name_across_capability_kinds():
     reg = PluginRegistrar("test")
 

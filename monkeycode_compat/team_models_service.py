@@ -1,4 +1,4 @@
-"""Team-models / OIDC / VM-idle-policy / license domain service (storage only).
+"""Team-models / OIDC / VM-idle-policy domain service (storage only).
 
 Pure storage + configuration for the MonkeyCode team-admin surface. This layer
 never touches the VM runtime: the VM-idle-policy endpoints only read/write the
@@ -108,23 +108,6 @@ def _oidc_dict(c: TeamOIDCConfig | None, team_id: str) -> dict:
     }
 
 
-def _policy_dict(team: Team) -> dict:
-    sleep_seconds = team.task_vm_sleep_seconds
-    recycle_seconds = team.task_vm_recycle_seconds
-    return {
-        "team_id": str(team.id),
-        "sleep_enabled": team.task_vm_sleep_enabled,
-        "sleep_seconds": sleep_seconds,
-        "recycle_enabled": team.task_vm_recycle_enabled,
-        "recycle_seconds": recycle_seconds,
-        "task_concurrency_limit": team.task_concurrency_limit,
-        "effective_sleep_seconds": sleep_seconds,
-        "effective_recycle_seconds": recycle_seconds,
-        "sleep_inherited": False,
-        "recycle_inherited": False,
-    }
-
-
 async def _groups_for_model(model_id: uuid.UUID | str) -> list[dict]:
     """Resolve the DomainTeamGroup list linked to a model via TeamModelGroup."""
     links = await TeamModelGroup.filter(model_id=model_id)
@@ -195,7 +178,7 @@ def _chat_probe_url(base_url: str, interface_type: str | None) -> tuple[str, dic
 
 
 class TeamModelsService:
-    """Storage-side team models / OIDC / VM-idle-policy / license operations."""
+    """Storage-side team models / OIDC / VM-idle-policy operations."""
 
     # ---- models ---------------------------------------------------------------
     async def list_models(self, team_id: str) -> dict:
@@ -336,42 +319,6 @@ class TeamModelsService:
         success, error = await _probe(url, None, None)
         message = "OIDC issuer reachable" if success else error
         return {"success": success, "message": message, "issuer": body.get("issuer") or ""}
-
-    # ---- VM idle policy -------------------------------------------------------
-    async def get_vm_idle_policy(self, team_id: str) -> dict | None:
-        team = await Team.get_or_none(id=team_id)
-        if team is None:
-            return None
-        return _policy_dict(team)
-
-    async def update_vm_idle_policy(self, team_id: str, body: dict) -> dict | None:
-        team = await Team.get_or_none(id=team_id)
-        if team is None:
-            return None
-        if "sleep_enabled" in body:
-            team.task_vm_sleep_enabled = bool(body.get("sleep_enabled"))
-        if "sleep_seconds" in body:
-            team.task_vm_sleep_seconds = int(body.get("sleep_seconds") or 0)
-        if "recycle_enabled" in body:
-            team.task_vm_recycle_enabled = bool(body.get("recycle_enabled"))
-        if "recycle_seconds" in body:
-            team.task_vm_recycle_seconds = int(body.get("recycle_seconds") or 0)
-        if "task_concurrency_limit" in body:
-            team.task_concurrency_limit = int(body.get("task_concurrency_limit") or 0)
-        await team.save()
-        return _policy_dict(team)
-
-    # ---- license --------------------------------------------------------------
-    async def license_status(self, team_id: str) -> dict:
-        used_seats = await TeamMember.filter(team_id=team_id).count()
-        return {
-            "state": "active",
-            "customer_name": "",
-            "license_id": "",
-            "seats": 0,
-            "used_seats": used_seats,
-            "expires_at": None,
-        }
 
 
 team_models_service = TeamModelsService()

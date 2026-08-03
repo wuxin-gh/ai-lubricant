@@ -189,7 +189,7 @@ class MimoCodeFreeProvider(BaseProvider):
         headers = {"Content-Type": "application/json", "User-Agent": self._pick_user_agent()}
         data = {"client": self._generate_fingerprint()}
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(MIMO_BOOTSTRAP_URL, json=data, headers=headers, proxy=self.proxy) as response:
                 body = await response.text()
                 if response.status >= 400:
@@ -273,7 +273,7 @@ class MimoCodeFreeProvider(BaseProvider):
         return payload
 
     async def _post_chat(self, payload: dict, headers: dict) -> aiohttp.ClientResponse:
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             return await session.post(MIMO_CHAT_URL, json=payload, headers=headers, proxy=self.proxy)
 
     async def _do_stream_chat(
@@ -288,7 +288,7 @@ class MimoCodeFreeProvider(BaseProvider):
         headers = self._build_chat_headers(jwt)
 
         async def _send(headers_to_use: dict):
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 return await session.post(url, json=payload, headers=headers_to_use, proxy=self.proxy).__aenter__()
 
         response = await _send(headers)

@@ -15,30 +15,77 @@ _api_key_request_config: ContextVar[dict | None] = ContextVar("api_key_request_c
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
+# 可配置的「不可重试上游错误」默认值。上下文/token 超限已从这里抽走，改由 retry_policy
+# 的硬编码归一器（canonicalize_upstream_error）统一识别+归一，受开关
+# context_overflow_not_retryable_enabled 控制；这里只保留与超限无关的通用参数错标志。
 DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
-    "status_codes": [413],
+    "status_codes": [],
     "types": [],
-    "codes": [
-        "context_too_large",
-        "context_length_exceeded",
-        "request_too_large",
-        "payload_too_large",
-    ],
+    "codes": [],
     "params": [],
     "markers": [
-        "context_too_large",
-        "context_length_exceeded",
-        "context window",
-        "context length",
-        "maximum context",
-        "too many tokens",
-        "max tokens",
-        "token limit",
-        "request too large",
-        "payload too large",
         "invalid value",
     ],
 }
+
+# 「上下文超限不重试」策略默认开启。开启时：命中超限特征即判为不可重试、直接毙掉，
+# 并给下游返回归一后的标准 context_length_exceeded 报错（供 Claude Code 等自动压缩重发）。
+# 关闭时：既不做超限判定、也不做归一返回，退回普通错误流程（能重试则重试，否则原样透传）。
+DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED = True
+
+# ==================== 账号测试类型默认值 ====================
+# 账号测试的「测试类型」现在可由管理员在渠道配置弹框里维护。每个类型的粒度：
+#   key       : 唯一标识（前端下拉 value、后端分派 key）
+#   label     : 中文显示名
+#   operation : 媒体类型的操作名（image / video / tts_generation）；对话类为 None
+#   messages  : 对话消息数组（媒体类型为空）
+#   body      : 附加到请求体的字段（不含 model/messages；stream 由 body.stream 或 key=="stream" 决定）
+# 下面 8 项是历史硬编码类型落成的默认值（openai 形态），配置缺失时回退到它们。
+# 注意：管理员自定义/覆盖某类型后，该类型走「扁平 messages+body」，不再按目标协议自动
+# 改写 tools/thinking 形态；未在配置里出现的 key 仍回退 _build_test_body 的协议感知逻辑。
+_TEST_TOOL_PROMPT = "What's the weather in Beijing? Use the get_weather tool."
+_TEST_THINKING_PROMPT = "Think step by step: prove 17 is prime."
+_TEST_TOOL_OPENAI = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "City name"}},
+            "required": ["city"],
+        },
+    },
+}]
+_TEST_MULTI_MESSAGES = [
+    {"role": "user", "content": "Hi"},
+    {"role": "assistant", "content": "Hello! How can I help?"},
+    {"role": "user", "content": "Say bye."},
+]
+
+DEFAULT_TEST_TYPES = [
+    {"key": "chat", "label": "聊天", "operation": None,
+     "messages": [{"role": "user", "content": "hi"}], "body": {}},
+    {"key": "stream", "label": "流式", "operation": None,
+     "messages": [{"role": "user", "content": "hi"}], "body": {"stream": True}},
+    {"key": "tool", "label": "工具", "operation": None,
+     "messages": [{"role": "user", "content": _TEST_TOOL_PROMPT}],
+     "body": {"tools": _TEST_TOOL_OPENAI, "tool_choice": "auto"}},
+    {"key": "thinking", "label": "思考", "operation": None,
+     "messages": [{"role": "user", "content": _TEST_THINKING_PROMPT}],
+     "body": {"reasoning_effort": "medium"}},
+    {"key": "multi", "label": "多messages", "operation": None,
+     "messages": list(_TEST_MULTI_MESSAGES), "body": {}},
+    {"key": "image", "label": "图片生成", "operation": "image",
+     "messages": [],
+     "body": {"prompt": "A simple test image of a red apple on a desk.", "n": 1, "size": "1024x1024"}},
+    {"key": "video", "label": "视频生成", "operation": "video",
+     "messages": [],
+     "body": {"prompt": "A short test video of ocean waves."}},
+    {"key": "tts", "label": "语音合成", "operation": "tts_generation",
+     "messages": [],
+     "body": {"input": "Hello, this is an account test.", "voice": "alloy", "response_format": "mp3"}},
+]
 
 
 def _catalog_field(snapshot: Any, *names: str) -> Mapping:
@@ -398,6 +445,57 @@ class Config:
             "markers": raw.get("markers", defaults["markers"]),
         }
 
+    @classmethod
+    def context_overflow_not_retryable_enabled(cls) -> bool:
+        """「上下文超限不重试」开关（默认开）。
+
+        开：命中上下文/token 超限特征即判为不可重试、直接毙掉，并给下游返回归一后的标准
+        context_length_exceeded 报错，供客户端自动压缩重发。
+        关：不做超限判定、也不做归一返回，退回普通错误流程。
+        """
+        retry = cls._load().get("retry", {}) or {}
+        value = retry.get("context_overflow_not_retryable_enabled")
+        if value is None:
+            return DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED
+        return value is not False
+
+    # ==================== 账号测试类型 ====================
+    @classmethod
+    def get_test_types(cls) -> list[dict]:
+        """账号测试类型列表。配置缺失/非法/存储不可用时回退 DEFAULT_TEST_TYPES；对每项补全字段。"""
+        try:
+            raw = cls._load().get("account_test", {}) or {}
+        except Exception:
+            # 配置存储不可用（如未初始化）时不阻断测试构造：回退后端默认类型。
+            raw = {}
+        items = raw.get("types")
+        if not isinstance(items, list) or not items:
+            items = DEFAULT_TEST_TYPES
+        result: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            operation = item.get("operation")
+            if operation is not None:
+                operation = str(operation).strip() or None
+            messages = item.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+            body = item.get("body")
+            if not isinstance(body, dict):
+                body = {}
+            result.append({
+                "key": key,
+                "label": str(item.get("label") or key),
+                "operation": operation,
+                "messages": messages,
+                "body": body,
+            })
+        return result or [dict(t) for t in DEFAULT_TEST_TYPES]
+
     # ==================== Reasoning & Thinking ====================
     @classmethod
     def get_reasoning_owned_by(cls) -> list[str]:
@@ -512,7 +610,17 @@ class Config:
 
     @classmethod
     def get_provider_retry_count(cls, provider: str) -> int:
-        return int(cls._load().get("retry", {}).get("max_retries", 3) or 0)
+        """返回渠道级瞬态请求重试次数；未设置时回退全局默认值。"""
+        provider_config = cls.get_providers_snapshot().get(provider) or {}
+        if "retry_count" in provider_config and provider_config.get("retry_count") is not None:
+            per_channel = provider_config.get("retry_count")
+        else:
+            retry_config = cls._load().get("retry", {}) or {}
+            per_channel = retry_config.get("max_retries", 3)
+        try:
+            return max(0, min(10, int(per_channel or 0)))
+        except (TypeError, ValueError):
+            return 0
 
     @classmethod
     async def get_provider_check_interval(cls, provider: str) -> int:
@@ -651,36 +759,15 @@ class Config:
         return max(24, cls.get_log_retention_days() * 24)
 
     @classmethod
-    def keep_log_days(cls) -> int:
-        return cls._load().get("data_retention", {}).get("keep_log_days", 7)
-
-    @classmethod
     def get_log_retention_days(cls) -> int:
         val = cls._load().get("data_retention", {}).get("log_days")
         return max(1, int(val)) if val is not None else 30
 
     @classmethod
-    def get_archive_keep_entries(cls) -> int:
-        """全局保留最新 N 条完整日志（request_logs 主表）；<=0 表示关闭归档。默认 0。
-
-        超出 N 条的旧行会被「元数据搬进 request_logs_archive + 主表删整行」，
-        避免大字段随主表长期留存造成 TOAST 膨胀。
-        读 data_retention.archive_keep_entries；兼容回退旧键 keep_full_entries_per_provider。
-        """
-        dr = cls._load().get("data_retention", {})
-        val = dr.get("archive_keep_entries")
-        if val is None:
-            val = dr.get("keep_full_entries_per_provider")  # 旧键兼容
-        try:
-            return int(val) if val is not None else 0
-        except (TypeError, ValueError):
-            return 0
-
-    @classmethod
     def get_cleanup_hour(cls) -> int:
         """每日清理任务执行的本地小时（0-23），默认 2（凌晨 2 点）。
 
-        控制 clean_response_loop：归档主表超额行 + 清理归档表
+        控制 clean_response_loop：按日志保留天数清理主表旧行
         统一在这个整点触发。超出 0-23 的值回退到 2。
         """
         val = cls._load().get("data_retention", {}).get("cleanup_hour")
@@ -723,4 +810,3 @@ class Config:
 # 兼容旧代码
 is_debug = Config.is_debug()
 tool_url = os.getenv("TOOL_URL", "http://10.31.2.56:14828")
-notice_url = os.getenv("TOOL_URL", "http://10.31.2.56:14827")

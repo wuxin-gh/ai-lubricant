@@ -97,7 +97,7 @@ class QwenProvider(BaseProvider):
         resp_text = ""
         headers = self._build_auth_headers()
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.post(url, json=data, headers=headers,
                                         proxy=self.proxy) as response:
                     resp_text = await response.text()
@@ -143,7 +143,7 @@ class QwenProvider(BaseProvider):
 
         resp_text = ""
         try:
-            async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+            async with self._make_session() as session:
                 async with session.request(method, f"{self.BASE_URL}{path}", headers=headers, proxy=self.proxy,
                                            **kwargs) as response:
                     resp = json.loads(await response.text())

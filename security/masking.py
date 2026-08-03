@@ -12,12 +12,56 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 from typing import Any
 
 from security.sensitive_rules import get_masking_rules
 from security.types import MaskingRule, MaskResult
 
 logger = logging.getLogger("security.masking")
+
+
+# 与 Authorization 不同，这些敏感 header 仍整体遮蔽 —— 保留更多字符会增加
+# 泄露面（cookie 常含多条凭据），而渠道排查只需识别用的是哪把 key。
+_SENSITIVE_HEADER_PARTS = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
+
+
+def mask_secret_value(value: Any) -> str:
+    """部分隐藏敏感值，保留首尾各 4 位，中间用 ... 占位。
+
+    过短的值仍全部以星号遮蔽，避免暴露完整凭据。
+    """
+    text = str(value or "")
+    if not text:
+        return "***"
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}...{text[-4:]}"
+
+
+def mask_authorization_header(value: Any) -> str:
+    """保留 Authorization 认证方案（Bearer/Basic 等），仅部分隐藏凭据部分。
+
+    例如 ``Bearer sk-II2KB0...Hemfn`` —— 方案 + token 首尾用于排查用的是哪把 key，
+    中间凭据不暴露。
+    """
+    text = str(value or "")
+    if not text:
+        return "***"
+    scheme, separator, credential = text.partition(" ")
+    if separator and credential:
+        return f"{scheme} {mask_secret_value(credential)}"
+    return mask_secret_value(text)
+
+
+def sanitize_header_value(key: Any, value: Any) -> str:
+    """按 header 名脱敏：Authorization 部分遮蔽用于排查，其余敏感头整体 ***。"""
+    lower_key = str(key).lower()
+    if "authorization" in lower_key:
+        return mask_authorization_header(value)
+    if any(part in lower_key for part in _SENSITIVE_HEADER_PARTS):
+        return "***"
+    return str(value)
 
 
 def _make_unique_fake(base_fake: str, used: dict[str, str]) -> str:

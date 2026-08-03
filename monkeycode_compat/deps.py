@@ -1,7 +1,7 @@
 """FastAPI dependencies for C-side user authentication.
 
 These dependencies resolve the current platform user for the team-admin surface
-(``/api/v1/teams/*``, ``/api/v1/license/*``). Two auth channels are accepted so
+(``/api/v1/teams/*``). Two auth channels are accepted so
 the management console works under both entry points:
 
 * Primary — the independent Redis-backed C-side session cookie
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from typing import Any
 
 from fastapi import Depends, HTTPException, Request
 
@@ -28,7 +29,18 @@ from .session import USER_SESSION_COOKIE, session_store
 # Deterministic identity for the emergency admin (admin-token channel with no
 # real admin user yet). A fixed UUID keeps its team membership stable across
 # requests instead of spawning a new principal each call.
-_EMERGENCY_ADMIN_ID = uuid.UUID("00000000-0000-0000-0000-0000000adm1n")
+_EMERGENCY_ADMIN_ID = uuid.UUID("00000000-0000-0000-0000-00000000adad")
+
+
+def client_meta(request: Request) -> tuple[str | None, str | None]:
+    """(source_ip, user_agent) for an audit row.
+
+    ``source_ip`` prefers the first ``X-Forwarded-For`` hop (real client behind
+    a proxy), falling back to the direct peer. Both may be ``None``.
+    """
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = forwarded or (request.client.host if request.client else None)
+    return ip, request.headers.get("user-agent")
 
 
 async def _valid_admin_token(request: Request) -> bool:
@@ -132,3 +144,34 @@ async def resolve_team_id(user_id: str) -> str:
 async def get_current_team_id(user_id: str = Depends(get_current_user_id)) -> str:
     """FastAPI dependency: current user's team id (lazily created if missing)."""
     return await resolve_team_id(user_id)
+
+
+async def audit_user_action(
+    request: Request,
+    user: User,
+    operation: str,
+    *,
+    request_body: Any = None,
+    response: Any = None,
+) -> None:
+    """Record one C-side user write action into the shared audit stream.
+
+    Thin wrapper over ``team_users_service.record_audit``: resolves the caller's
+    team (``mc_audits`` is team-scoped) and client IP/UA, then writes one row.
+    The whole thing is best-effort — an audit failure (team unresolvable, DB
+    down, …) must never break the business action it records, so every error is
+    swallowed. Secret fields in ``request_body``/``response`` are masked by
+    ``record_audit`` itself.
+    """
+    try:
+        team_id = await resolve_team_id(str(user.id))
+        ip, ua = client_meta(request)
+        from .team_users_service import team_users_service
+
+        await team_users_service.record_audit(
+            team_id, str(user.id), operation,
+            request=request_body, response=response,
+            source_ip=ip, user_agent=ua,
+        )
+    except Exception:  # noqa: BLE001 - audit must never break the business action
+        pass

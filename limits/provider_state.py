@@ -2,11 +2,47 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import time
 
 from .manager import LimitManager
 from .backend import RedisLimitBackend
 from .rules import LimitDecision, UpstreamQuotaSnapshot
+
+
+def _broadcast_account_cooldown(provider_name: str, username: str | None, until: float, reason: str, clients) -> None:
+    """响应头触发账号级冻结时同步广播，使本机之外的实例对齐 _cooldown_until。"""
+    try:
+        import runtime_sync
+        targets = [username] if username else [getattr(c, "username", "") for c in (clients or [])]
+        for uname in targets:
+            if not uname:
+                continue
+            asyncio.create_task(runtime_sync.publish(
+                runtime_sync.EVENT_COOLDOWN,
+                f"{provider_name}:{uname}",
+                extra={"provider": provider_name, "username": uname, "until": until, "reason": reason},
+            ))
+    except Exception:
+        pass
+
+
+def _broadcast_model_cooldown(provider_name: str, username: str | None, model_id: str, until: float, reason: str, clients) -> None:
+    """响应头触发模型级冻结时同步广播，使本机之外的实例对齐 account_model 镜像。"""
+    try:
+        import runtime_sync
+        targets = [username] if username else [getattr(c, "username", "") for c in (clients or [])]
+        for uname in targets:
+            if not uname:
+                continue
+            asyncio.create_task(runtime_sync.publish(
+                runtime_sync.EVENT_COOLDOWN,
+                f"{provider_name}:{uname}",
+                extra={"provider": provider_name, "username": uname, "model_id": model_id, "until": until, "reason": reason},
+            ))
+    except Exception:
+        pass
 
 
 class ProviderLimitState:
@@ -102,20 +138,31 @@ class ProviderLimitState:
             except Exception:
                 pool = None
             clients = getattr(pool, "clients", None) or []
+            until = time.time() + seconds
             if scope == "channel_model":
+                # 与 apply_freeze_policy 的 channel_model 分支对称：写本机模型级镜像 + pubsub，
+                # 否则本进程选账号走 _is_account_model_cooling（内存镜像）会漏判、反复选中已冻结的账号-模型。
                 for client in clients:
+                    ModelClientPool.set_account_model_cooldown_mirror(provider_name, client.username, model_id, until)
                     await RedisLimitBackend.set_account_model_cooldown(provider_name, client.username, model_id, seconds, freeze_reason)
+                _broadcast_model_cooldown(provider_name, None, model_id, until, freeze_reason, clients)
             else:
                 for client in clients:
                     client.set_cooldown(seconds, freeze_reason)
                     await RedisLimitBackend.set_account_cooldown(provider_name, client.username, seconds, freeze_reason)
+                _broadcast_account_cooldown(provider_name, None, until, freeze_reason, clients)
             return
         if scope == "account_model":
+            until = time.time() + seconds
+            from rate_limiter import ModelClientPool
+            ModelClientPool.set_account_model_cooldown_mirror(provider_name, username, model_id, until)
             await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
+            _broadcast_model_cooldown(provider_name, username, model_id, until, freeze_reason, None)
         else:
             await RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, freeze_reason)
             if account_client is not None:
                 account_client.set_cooldown(seconds, freeze_reason)
+            _broadcast_account_cooldown(provider_name, username, time.time() + seconds, freeze_reason, None)
 
     async def update_snapshot(self, snapshot: UpstreamQuotaSnapshot, ttl_seconds: int = 86400) -> None:
         payload = {

@@ -1,11 +1,11 @@
 /**
  * 自定义模型路由（平台管理页）。
- * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@admin/api/*`（纯 axios）。
+ * 从 admin-frontend 的 antd 版重写为 shadcn；数据层继续复用 `@/@admin-port/api/*`（纯 axios）。
  * 交互、状态、API 调用、校验与错误路径与原版保持一致。
  */
 import { useState, useEffect, useCallback } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import { Check, ChevronsUpDown, CircleHelp, Copy, Eye, Pencil, RefreshCw, X } from 'lucide-react'
+import { Check, ChevronsUpDown, CircleHelp, Copy, Eye, GripVertical, ListOrdered, Pencil, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { AdminPage, SectionCard } from '@/components/manager/platform-page'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -41,14 +41,35 @@ import { cn } from '@/lib/utils'
 import {
   createModelGroup,
   deleteModelGroup,
+  getModelRouting,
   getModelRoutingWithFallback,
+  previewRouting,
   updateModelGroup,
-} from '@admin/api/modelRouting'
-import { getProviderAccounts, getProviderDetail } from '@admin/api/providers'
-import type { ModelRouteProvider, ModelRoutingResponse, ProviderAccount, ProviderLite } from '@admin/types/admin'
-import { UnifiedProviderModal } from '@admin/pages/Channels/Channels'
+} from '@/@admin-port/api/modelRouting'
+import { getProviderAccounts } from '@/@admin-port/api/providers'
+import type { ModelRouteProvider, ModelRoutingResponse, ProviderAccount, RoutingPreviewResponse } from '@/@admin-port/types/admin'
+import { UnifiedProviderModal } from './Channels'
 
 // ==================== Draft 类型 ====================
+
+// 一套方案：id 是稳定身份（同组内唯一），name 只是展示标签（可空、可重复、可改名）。
+// 同一自定义模型下可多套，但同一时刻只有 activeScheme(=某方案 id) 一套生效，其三字段
+// 投影到组顶层 models/白/黑名单。activeScheme 认 id 不认 name——改名不影响激活指向。
+interface Scheme {
+  id: string
+  name: string
+  models: string[]
+  provider_whitelist: string[]
+  provider_blacklist: string[]
+  // is_backup：显式标记「作为备用方案」。仅被标记的非激活方案进降级链，按数组顺序降级；
+  // 未标记的方案只能手动切换为激活方案，不会自动兜底。备用方案自身不再二次备用。
+  is_backup: boolean
+}
+
+// 生成同组内唯一的方案 id（时间戳 + 随机后缀，避免同一 tick 连开多套碰撞）。
+function newSchemeId(): string {
+  return `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
 
 interface GroupDraft extends Record<string, unknown> {
   name: string
@@ -61,7 +82,12 @@ interface GroupDraft extends Record<string, unknown> {
   backup_model_group: string
   response_model: string
   metadata_model: string
+  schemes: Scheme[]
+  activeScheme: string // 存激活方案的 id（不是 name）
 }
+
+// 无 schemes 的旧组由顶层字段合成的那一套方案名（须与后端 DEFAULT_SCHEME_NAME 一致）。
+const DEFAULT_SCHEME_NAME = '默认'
 
 type GroupModalState =
   | { mode: 'create'; draft: GroupDraft }
@@ -92,8 +118,47 @@ function numberValue(value: unknown, fallback: number): number {
   return fallback
 }
 
+// 解析后端 schemes 数组；方案身份是 id（不是 name）。id 缺失（旧数据）时按位置补
+// 确定性兜底 id，与后端 _normalize_schemes 的 legacy-{序号} 对齐；按 id 去重。
+// name 只是展示标签，允许为空、允许重复。
+function schemesFromRaw(raw: unknown): Scheme[] {
+  if (!Array.isArray(raw)) return []
+  const result: Scheme[] = []
+  const seen = new Set<string>()
+  raw.forEach((item, index) => {
+    if (!item || typeof item !== 'object') return
+    const record = item as Record<string, unknown>
+    const schemeId = textValue(record.id).trim() || `legacy-${index}`
+    if (seen.has(schemeId)) return
+    seen.add(schemeId)
+    result.push({
+      id: schemeId,
+      name: textValue(record.name).trim(),
+      models: stringList(record.models),
+      provider_whitelist: stringList(record.provider_whitelist),
+      provider_blacklist: stringList(record.provider_blacklist),
+      is_backup: boolValue(record.is_backup, false),
+    })
+  })
+  return result
+}
+
+// 旧组（无 schemes）用顶层三字段合成一条默认方案，保证任何组至少一套方案。
+// legacy 组读出的合成方案沿用后端确定性 id（legacy-0），避免每次进出弹框 id 抖动。
+function synthesizeDefaultScheme(models: string[], whitelist: string[], blacklist: string[], id = 'legacy-0'): Scheme {
+  return {
+    id,
+    name: DEFAULT_SCHEME_NAME,
+    models,
+    provider_whitelist: whitelist,
+    provider_blacklist: blacklist,
+    is_backup: false,
+  }
+}
+
 function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupDraft {
   if (!raw) {
+    const scheme = synthesizeDefaultScheme([], [], [], newSchemeId())
     return {
       name: name ?? '',
       remark: '',
@@ -105,35 +170,69 @@ function groupDraftFromRaw(name?: string, raw?: Record<string, unknown>): GroupD
       backup_model_group: '',
       response_model: '',
       metadata_model: '',
+      schemes: [scheme],
+      activeScheme: scheme.id,
     }
   }
+
+  const topModels = stringList(raw.models)
+  const topWhitelist = stringList(raw.provider_whitelist)
+  const topBlacklist = stringList(raw.provider_blacklist)
+  let schemes = schemesFromRaw(raw.schemes)
+  if (!schemes.length) {
+    schemes = [synthesizeDefaultScheme(topModels, topWhitelist, topBlacklist)]
+  }
+  // 激活方案按 id 命中（id 是方案身份，绝不按 name 匹配）；落空回落首套。
+  const rawActive = textValue(raw.active_scheme).trim()
+  const active = schemes.find((s) => s.id === rawActive) ?? schemes[0]
 
   return {
     name: textValue(raw.name) || name || '',
     remark: textValue(raw.remark),
     enabled: boolValue(raw.enabled, true),
     aliases: stringList(raw.aliases),
-    models: stringList(raw.models),
-    provider_whitelist: stringList(raw.provider_whitelist),
-    provider_blacklist: stringList(raw.provider_blacklist),
+    // 顶层三字段 = 激活方案的投影，保证卡片/预演/可用渠道口径一致。
+    models: active.models,
+    provider_whitelist: active.provider_whitelist,
+    provider_blacklist: active.provider_blacklist,
     backup_model_group: textValue(raw.backup_model_group || raw.backup_group),
     response_model: textValue(raw.response_model),
     metadata_model: textValue(raw.metadata_model),
+    schemes,
+    activeScheme: active.id,
+  }
+}
+
+// 清洗一套方案：id 保留（身份），name/models/名单去空 trim。name 允许为空、允许重复。
+function cleanScheme(scheme: Scheme): Scheme {
+  return {
+    id: scheme.id,
+    name: scheme.name.trim(),
+    models: scheme.models.map((m) => m.trim()).filter(Boolean),
+    provider_whitelist: scheme.provider_whitelist.map((s) => s.trim()).filter(Boolean),
+    provider_blacklist: scheme.provider_blacklist.map((s) => s.trim()).filter(Boolean),
+    is_backup: scheme.is_backup === true,
   }
 }
 
 function groupPayload(draft: GroupDraft): Record<string, unknown> {
+  // 按 id 保留全部方案（name 可空可重，不以 name 过滤）；激活方案按 id 命中。
+  const schemes = draft.schemes.map(cleanScheme).filter((s) => s.id)
+  const active = schemes.find((s) => s.id === draft.activeScheme.trim()) ?? schemes[0]
+  // 顶层三字段 = 激活方案的投影（后端 normalize 也会做，这里带上保证与列表接口一致）。
   return {
     name: draft.name.trim(),
     remark: draft.remark.trim(),
     enabled: draft.enabled,
     aliases: draft.aliases.map((s) => s.trim()).filter(Boolean),
-    models: draft.models.map((model) => model.trim()).filter(Boolean),
-    provider_whitelist: draft.provider_whitelist.map((s) => s.trim()).filter(Boolean),
-    provider_blacklist: draft.provider_blacklist.map((s) => s.trim()).filter(Boolean),
+    models: active ? active.models : [],
+    provider_whitelist: active ? active.provider_whitelist : [],
+    provider_blacklist: active ? active.provider_blacklist : [],
     backup_model_group: draft.backup_model_group.trim() || null,
     response_model: draft.response_model.trim(),
     metadata_model: draft.metadata_model.trim() || null,
+    schemes,
+    active_scheme: active ? active.id : '',
   }
 }
 
@@ -183,6 +282,85 @@ function computeAvailableChannels(draft: GroupDraft, providers: ModelRouteProvid
 
 // 卡片上模型/渠道过滤标签的最大展示数量，超出折叠为"+N"
 const CARD_TAG_LIMIT = 5
+
+// ==================== 路由预演：策略与评分标签 ====================
+
+// 与后端 config.SELECTION_STRATEGIES 对齐；label 供预演弹框策略下拉展示。
+const SELECTION_STRATEGY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'intelligent', label: '智能选择（多维评分）' },
+  { value: 'fast_intelligent', label: '智能快速（速度×可靠性主导）' },
+  { value: 'sequential', label: '顺序（优先级→权重）' },
+  { value: 'random_member', label: '渠道随机' },
+  { value: 'model_random', label: '模型随机' },
+  { value: 'random_all', label: '全部随机' },
+]
+
+// 评分分项展示顺序（与后端 _intelligent_score 返回 dict 的键对齐）。
+const SCORE_BREAKDOWN_ORDER = [
+  'speed_score',
+  'error_score',
+  'balance_score',
+  'priority_score',
+  'weight_score',
+  'quota_score',
+  'headroom_score',
+  'frequency_score',
+  'volume_error_factor',
+  'reliability_factor',
+  'reuse_score',
+  'session_anti_affinity_score',
+  'short_term_success_score',
+  'short_term_latency_score',
+  'success_rotation_score',
+  'upstream_model_score',
+  'session_score',
+  'consecutive_failures',
+  'consecutive_factor',
+]
+
+const SCORE_FACTOR_LABELS: Record<string, string> = {
+  speed_score: '速度',
+  error_score: '错误率',
+  balance_score: '余额',
+  priority_score: '优先级',
+  weight_score: '权重',
+  quota_score: '配额',
+  headroom_score: '余量',
+  frequency_score: '频率',
+  volume_error_factor: '流量抑制',
+  reliability_factor: '长期可靠性',
+  reuse_score: '复用亲和',
+  session_anti_affinity_score: 'session 反亲和',
+  short_term_success_score: '近期成功',
+  short_term_latency_score: '近期时延',
+  success_rotation_score: '连续成功让权',
+  upstream_model_score: '上游模型亲和',
+  session_score: 'session 亲和',
+  consecutive_failures: '连续失败次数',
+  consecutive_factor: '连续失败降权',
+}
+
+const SCORE_FACTOR_HINTS: Record<string, string> = {
+  speed_score: '相对速度分（候选集内最快 ttft 为满分）；加权 20%（智能）/ 67%（快速）',
+  error_score: '(1 - 账号即时错误率) × 连续失败降权；加权 25%（智能）',
+  balance_score: '余额 / 阈值，钳制在 0~1；未配置阈值恒为 1',
+  priority_score: '1 / (1 + 优先级)，优先级越小分越高；加权 25%（智能）',
+  weight_score: '权重 / 100，钳制在 0~1；加权 15%（智能）',
+  quota_score: '上游/模型级配额余量系数，越接近耗尽越低',
+  headroom_score: 'RPM/TPM/并发余量系数，越接近限流越低',
+  frequency_score: '短窗被选频率惩罚：用多了降权，打破粘性（账号级+渠道级）',
+  volume_error_factor: '高 QPS 的 Key 对近期报错渠道/账号更保守（预演不绑 Key 恒为 1）',
+  reliability_factor: '当天长期成功率作为乘性因子（解冻≠回满血）',
+  reuse_score: 'session 亲和 × 上游模型亲和取最大值，成功复用升权',
+  session_anti_affinity_score: '本 session 失败过的账号降权/排除（预演无 session 恒为 1）',
+  short_term_success_score: '账号近期短窗成功率信号',
+  short_term_latency_score: '账号近期短窗时延信号',
+  success_rotation_score: '连续成功超过 grace 后指数让权，把流量让给其它健康渠道',
+  upstream_model_score: '同一上游模型近期成功的账号升权（prompt cache 命中）',
+  session_score: 'session 亲和原始分（展示用，实际拆分为反亲和×复用）',
+  consecutive_failures: '当前连续账号级失败次数',
+  consecutive_factor: '连续失败的指数降权系数（<1 越小惩罚越重）',
+}
 
 // ==================== 色调与标签 ====================
 
@@ -283,7 +461,8 @@ function summarizeChannelStatus(enabled: boolean, accounts: ProviderAccount[] | 
 
 const gridStyle: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))',
+  // 卡片最小宽度取 420px：保证底部四个操作按钮（详情/渠道状态/复制/删除）恒定同行不换行。
+  gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
   gap: '14px',
 }
 
@@ -518,14 +697,22 @@ function TagsInput({
   )
 }
 
-function ModalShell({ title, error, saving, onClose, onSave, children }: {
+function ModalShell({ title, error, saving, onClose, onSave, saveDisabled, saveHint, children }: {
   title: string
   error: string | null
   saving: boolean
   onClose: () => void
   onSave: () => void
+  saveDisabled?: boolean
+  saveHint?: string
   children: ReactNode
 }) {
+  const saveButton = (
+    <Button onClick={onSave} disabled={saving || saveDisabled}>
+      {saving ? <Spinner /> : null}
+      保存当前项
+    </Button>
+  )
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose() }}>
       <DialogContent className="flex max-h-[85vh] max-w-[1000px] sm:max-w-[1000px] flex-col gap-4">
@@ -542,10 +729,14 @@ function ModalShell({ title, error, saving, onClose, onSave, children }: {
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>取消</Button>
-          <Button onClick={onSave} disabled={saving}>
-            {saving ? <Spinner /> : null}
-            保存当前项
-          </Button>
+          {saveDisabled && saveHint ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="cursor-not-allowed">{saveButton}</span>
+              </TooltipTrigger>
+              <TooltipContent>{saveHint}</TooltipContent>
+            </Tooltip>
+          ) : saveButton}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -561,13 +752,28 @@ export function ModelRouting() {
   const [groupModal, setGroupModal] = useState<GroupModalState | null>(null)
   const [saving, setSaving] = useState(false)
   const [modalError, setModalError] = useState<string | null>(null)
+  // 方案区视图：
+  //  current = 直接编辑当前启用方案（默认态，底部弹框保存可用）
+  //  manage  = 已有方案列表（可编辑/删除/切换当前方案；切换只改 draft，底部弹框保存可用）
+  //  edit    = 编辑/新增单套方案，改动落在独立缓冲 schemeEdit 上，保存才写回 draft、退出则丢弃
+  const [schemeView, setSchemeView] = useState<'current' | 'manage' | 'edit'>('current')
+  // edit 态的编辑缓冲：target 为已有方案下标，或 'new' 表示新增（保存前不落 draft）
+  const [schemeEdit, setSchemeEdit] = useState<{ target: number | 'new'; scheme: Scheme } | null>(null)
+  // 备用方案降级顺序的拖动重排：记录当前被拖起的方案下标与悬停目标下标（用于高亮放置位）。
+  const [schemeDragIndex, setSchemeDragIndex] = useState<number | null>(null)
+  const [schemeDragOverIndex, setSchemeDragOverIndex] = useState<number | null>(null)
   // 查看可用渠道弹框：记录被查看的自定义模型名，渠道数据从已加载的 data.providers 现算
   const [channelsModal, setChannelsModal] = useState<{ name: string; draft: GroupDraft } | null>(null)
   // 弹框打开时按命中渠道逐个拉取账号实时状态：{ 渠道名: 账号列表 }；渠道级状态由账号态聚合而来
   const [channelAccounts, setChannelAccounts] = useState<Record<string, ProviderAccount[]>>({})
   const [channelsLoading, setChannelsLoading] = useState(false)
-  // 就地打开的渠道编辑弹框：复用渠道页 UnifiedProviderModal，仅需一个最小 ProviderLite 定位目标，其余数据由弹框自行按 id 拉取
-  const [editorProvider, setEditorProvider] = useState<ProviderLite | null>(null)
+  // 就地打开的渠道编辑弹框：只需渠道 id，其余数据由弹框自行按 id 拉取
+  const [editorProviderId, setEditorProviderId] = useState<string | null>(null)
+  // 路由预演弹框：记录被预演的自定义模型 + 当前所选策略；结果只读，从后端 preview 接口现拉
+  const [previewModal, setPreviewModal] = useState<{ name: string; draft: GroupDraft; strategy: string } | null>(null)
+  const [previewData, setPreviewData] = useState<RoutingPreviewResponse | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState<string | null>(null)
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -614,11 +820,129 @@ export function ModelRouting() {
     setGroupModal((current) => (current ? { ...current, draft: updater(current.draft) } : current))
   }
 
-  const openGroup = (name?: string, raw?: Record<string, unknown>) => {
+  // 把激活方案（按 id 定位）的三字段投影回顶层 models/白/黑名单，保证卡片/预演/可用渠道口径一致。
+  const projectActive = (draft: GroupDraft): GroupDraft => {
+    const active = draft.schemes.find((s) => s.id === draft.activeScheme) ?? draft.schemes[0]
+    if (!active) return { ...draft, models: [], provider_whitelist: [], provider_blacklist: [] }
+    return {
+      ...draft,
+      activeScheme: active.id,
+      models: active.models,
+      provider_whitelist: active.provider_whitelist,
+      provider_blacklist: active.provider_blacklist,
+    }
+  }
+
+  // 修改指定方案的某个字段（按 index 定位）。id 不变，改名不影响 activeScheme 指向。
+  const updateScheme = (index: number, patch: Partial<Scheme>) => {
+    setGroupDraft((current) => {
+      const schemes = current.schemes.map((s, i) => (i === index ? { ...s, ...patch } : s))
+      return projectActive({ ...current, schemes })
+    })
+  }
+
+  // 编辑缓冲的当前字段改动（仅改 schemeEdit，不落 draft）。
+  const patchSchemeEdit = (patch: Partial<Scheme>) => {
+    setSchemeEdit((current) => (current ? { ...current, scheme: { ...current.scheme, ...patch } } : current))
+  }
+
+  // 进入编辑态编辑已有方案：把该方案拷进缓冲，改动落缓冲，保存才写回 draft。
+  const beginEditScheme = (index: number) => {
+    const scheme = groupModal?.draft.schemes[index]
+    if (!scheme) return
+    setSchemeEdit({ target: index, scheme: { ...scheme } })
+    setSchemeView('edit')
+  }
+
+  // 进入编辑态新增方案：建一套带新 id 的空方案放进缓冲（保存前不进 draft，退出即丢弃）。
+  const addScheme = () => {
+    const current = groupModal?.draft
+    if (!current) return
+    const names = new Set(current.schemes.map((s) => s.name))
+    let idx = current.schemes.length + 1
+    let candidate = `方案${idx}`
+    while (names.has(candidate)) {
+      idx += 1
+      candidate = `方案${idx}`
+    }
+    setSchemeEdit({ target: 'new', scheme: { id: newSchemeId(), name: candidate, models: [], provider_whitelist: [], provider_blacklist: [], is_backup: false } })
+    setSchemeView('edit')
+  }
+
+  // 编辑态「保存」：把缓冲写回 draft（新增则追加，已有则按 id 替换），不写后端；返回管理态。
+  // 方案身份是 id，名称允许重复/为空，不做重名校验。
+  const commitSchemeEdit = () => {
+    if (!schemeEdit) return
+    const cleaned = cleanScheme(schemeEdit.scheme)
     setModalError(null)
-    const draft = groupDraftFromRaw(name, raw)
-    if (name && raw) setGroupModal({ mode: 'edit', originalName: name, draft })
-    else setGroupModal({ mode: 'create', draft })
+    setGroupDraft((current) => {
+      if (schemeEdit.target === 'new') {
+        return projectActive({ ...current, schemes: [...current.schemes, cleaned] })
+      }
+      const schemes = current.schemes.map((s, i) => (i === schemeEdit.target ? cleaned : s))
+      // id 不变，activeScheme 指向不受改名影响。
+      return projectActive({ ...current, schemes })
+    })
+    setSchemeEdit(null)
+    setSchemeView('manage')
+  }
+
+  // 编辑态「退出」：丢弃缓冲改动，返回管理态（新增方案则本就没进 draft，直接丢弃）。
+  const cancelSchemeEdit = () => {
+    setModalError(null)
+    setSchemeEdit(null)
+    setSchemeView('manage')
+  }
+
+  // 删除一套方案；至少保留一套。删除激活方案时激活按 id 回落到第一套。
+  const removeScheme = (index: number) => {
+    setGroupDraft((current) => {
+      if (current.schemes.length <= 1) return current
+      const removed = current.schemes[index]
+      const schemes = current.schemes.filter((_, i) => i !== index)
+      const activeScheme = removed?.id === current.activeScheme ? schemes[0].id : current.activeScheme
+      return projectActive({ ...current, schemes, activeScheme })
+    })
+  }
+
+  // 设某套方案为启用（按 id，同一时刻仅一套生效）。只改 draft，弹框保存才写后端。
+  const activateScheme = (id: string) => {
+    setGroupDraft((current) => projectActive({ ...current, activeScheme: id }))
+  }
+
+  // 把 from 下标的方案拖动重排到 to 下标，用于调整备用方案的降级顺序。
+  // id 不变，activeScheme 按 id 指向，移动不影响激活指向。
+  const reorderScheme = (from: number, to: number) => {
+    if (from === to) return
+    setGroupDraft((current) => {
+      const schemes = current.schemes.slice()
+      const [moved] = schemes.splice(from, 1)
+      schemes.splice(to, 0, moved)
+      return projectActive({ ...current, schemes })
+    })
+  }
+
+  const openGroup = async (name?: string, raw?: Record<string, unknown>) => {
+    setModalError(null)
+    // 默认进入「当前方案」态：直接编辑激活方案那一套，无独立编辑缓冲。
+    setSchemeView('current')
+    setSchemeEdit(null)
+    if (!name) {
+      setGroupModal({ mode: 'create', draft: groupDraftFromRaw() })
+      return
+    }
+    // 整组 PUT 依赖完整 schemes；打开详情前拉取最新快照，避免卡片缓存过期。
+    // 同时更新 data，确保详情中的渠道下拉列表反映渠道页刚完成的变更。
+    let latest = raw
+    try {
+      const fresh = await getModelRouting()
+      setData(fresh)
+      const current = fresh.model_groups.groups[name]
+      if (current && typeof current === 'object') latest = current as Record<string, unknown>
+    } catch {
+      // 拉最新失败时退回列表缓存。
+    }
+    setGroupModal({ mode: 'edit', originalName: name, draft: groupDraftFromRaw(name, latest) })
   }
 
   // 按命中渠道逐个拉取账号实时状态；供打开弹框与手动刷新复用
@@ -650,35 +974,37 @@ export function ModelRouting() {
     void loadChannelAccounts(draft)
   }
 
-  // 就地打开该渠道的编辑弹框：先拉渠道详情拿到 custom_channel/builtin_type/protocol，
-  // 这几项决定弹框展示哪些 tab（UnifiedProviderModal 的 isCustom 读的是 provider 而非重载后的 detail），
-  // 因此必须在打开前带准，否则内置渠道会被当自定义渠道渲染错 tab。
-  const openChannelEditor = async (providerName: string) => {
-    const hit = providers.find((p) => p.name === providerName)
-    const base: ProviderLite = {
-      id: providerName,
-      name: providerName,
-      enabled: hit ? hit.enabled !== false : true,
-      remark: hit?.remark || '',
-      custom_channel: false,
-      builtin_type: '',
-      protocol: null,
-      models: hit?.models ?? [],
-    }
+  // 路由预演：按模型 + 策略拉取只读排名。策略在 API Key 上（预演不绑 key），缺省 intelligent。
+  const loadPreview = useCallback(async (model: string, strategy: string) => {
+    setPreviewLoading(true)
+    setPreviewError(null)
     try {
-      const detail = await getProviderDetail(providerName)
-      setEditorProvider({
-        ...base,
-        enabled: detail.enabled !== false,
-        remark: detail.remark || base.remark,
-        custom_channel: detail.custom_channel ?? false,
-        builtin_type: detail.builtin_type || '',
-        protocol: detail.protocol ?? null,
-      })
-    } catch {
-      // 详情拉取失败时退化为快照数据，仍可打开弹框（弹框内部会再拉一次并展示错误）
-      setEditorProvider(base)
+      const result = await previewRouting(model, strategy)
+      setPreviewData(result)
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : '路由预演失败')
+      setPreviewData(null)
+    } finally {
+      setPreviewLoading(false)
     }
+  }, [])
+
+  const openPreview = (name: string, raw: Record<string, unknown>) => {
+    const draft = groupDraftFromRaw(name, raw)
+    const strategy = 'intelligent'
+    setPreviewData(null)
+    setPreviewError(null)
+    setPreviewModal({ name, draft, strategy })
+    void loadPreview(name, strategy)
+  }
+
+  const changePreviewStrategy = (strategy: string) => {
+    setPreviewModal((current) => (current ? { ...current, strategy } : current))
+    if (previewModal) void loadPreview(previewModal.name, strategy)
+  }
+
+  const openChannelEditor = (providerName: string) => {
+    setEditorProviderId(providerName)
   }
 
   const afterMutation = async (messageText: string) => {
@@ -688,15 +1014,26 @@ export function ModelRouting() {
 
   const saveGroup = async () => {
     if (!groupModal) return
-    const payload = groupPayload(groupModal.draft)
+    // edit 态有未落 draft 的方案编辑缓冲，禁止越过「保存/退出」直接落库（底部按钮也已 disabled，此为兜底）。
+    if (schemeView === 'edit') {
+      setModalError('请先「保存」或「退出」当前正在编辑的方案')
+      return
+    }
+    const draft = groupModal.draft
+    const payload = groupPayload(draft)
     const name = textValue(payload.name)
-    const models = Array.isArray(payload.models) ? payload.models : []
     if (!name) {
       setModalError('自定义模型名称不能为空')
       return
     }
-    if (!models.length) {
-      setModalError('至少需要一个模型')
+    const ids = draft.schemes.map((s) => s.id)
+    if (new Set(ids).size !== ids.length) {
+      setModalError('方案 id 重复')
+      return
+    }
+    const activeScheme = draft.schemes.find((s) => s.id === draft.activeScheme) ?? draft.schemes[0]
+    if (!activeScheme || !activeScheme.models.filter((m) => m.trim()).length) {
+      setModalError('启用方案至少需要一个模型')
       return
     }
     setSaving(true)
@@ -714,9 +1051,19 @@ export function ModelRouting() {
   }
 
   const toggleGroup = async (name: string, raw: Record<string, unknown>) => {
-    const draft = groupDraftFromRaw(name, raw)
     setSaving(true)
     try {
+      // 启停也是整组 PUT；不能使用卡片渲染时的 raw，否则旧页面/并发保存会把最新 schemes 覆盖掉。
+      // 先读数据库当前值，再只改变 enabled，其余字段（包括 schemes/active_scheme）原样带回。
+      let latest = raw
+      try {
+        const fresh = await getModelRouting()
+        const current = fresh.model_groups.groups[name]
+        if (current && typeof current === 'object') latest = current as Record<string, unknown>
+      } catch {
+        // 刷新失败时保留原行为；后端错误会阻止本次写入，不会静默删除方案。
+      }
+      const draft = groupDraftFromRaw(name, latest)
       await updateModelGroup(name, groupPayload({ ...draft, enabled: !draft.enabled }))
       await afterMutation(draft.enabled ? '自定义模型已禁用' : '自定义模型已启用')
     } finally {
@@ -752,6 +1099,8 @@ export function ModelRouting() {
     const draft = groupDraftFromRaw(name, raw)
     const title = draft.remark || name
     const aliasTags = draft.aliases
+    // 备用方案：显式勾选 is_backup 且非激活的方案，按数组顺序即降级顺序。
+    const backupSchemes = draft.schemes.filter((scheme) => scheme.is_backup && scheme.id !== draft.activeScheme)
     return (
       <article key={name} className="relative overflow-hidden rounded-lg border bg-card p-[18px] shadow-sm">
         <div className="mb-3 flex justify-between gap-3">
@@ -810,28 +1159,75 @@ export function ModelRouting() {
             </div>
             <span className="text-[13px] text-foreground">{draft.backup_model_group || '无（直接报错）'}</span>
           </div>
+          <div>
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[11px] font-extrabold text-muted-foreground">备用方案</span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="cursor-help text-muted-foreground">
+                    <CircleHelp className="size-3" />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-sm">当前启用方案全部不可用时，按以下顺序逐套降级兜底；全部方案耗尽再走「备用自定义模型」。</TooltipContent>
+              </Tooltip>
+            </div>
+            {backupSchemes.length ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {backupSchemes.slice(0, CARD_TAG_LIMIT).map((scheme, index) => (
+                  <ColorTag key={scheme.id} tone="orange">
+                    {index + 1}. {scheme.name || scheme.id}
+                  </ColorTag>
+                ))}
+                {backupSchemes.length > CARD_TAG_LIMIT ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="cursor-help">
+                        <ColorTag tone="orange">+{backupSchemes.length - CARD_TAG_LIMIT}</ColorTag>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {backupSchemes.slice(CARD_TAG_LIMIT).map((s, i) => `${CARD_TAG_LIMIT + i + 1}. ${s.name || s.id}`).join('、')}
+                    </TooltipContent>
+                  </Tooltip>
+                ) : null}
+              </div>
+            ) : (
+              <span className="text-[13px] text-muted-foreground">无（仅启用方案）</span>
+            )}
+          </div>
         </div>
         {draft.response_model ? (
           <div className="mt-3">
             <ColorTag tone="geekblue">返回模型名：{draft.response_model}</ColorTag>
           </div>
         ) : null}
-        <div className={draft.response_model ? 'mt-2' : 'mt-3'}>
+        <div className={cn('flex flex-wrap items-center gap-1.5', draft.response_model ? 'mt-2' : 'mt-3')}>
           <ColorTag tone={draft.metadata_model ? 'cyan' : 'default'}>
             元数据：{draft.metadata_model || '最小值'}
           </ColorTag>
+          {draft.schemes.length > 1 ? (
+            <ColorTag tone="orange">
+              {draft.schemes.length} 套方案 · 启用 {(() => {
+                const active = draft.schemes.find((s) => s.id === draft.activeScheme) ?? draft.schemes[0]
+                return active?.name || active?.id || '—'
+              })()}
+            </ColorTag>
+          ) : null}
         </div>
-        <div className="mt-4 flex flex-wrap items-center gap-1">
-          <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => openGroup(name, raw)}>
+        <div className="mt-4 flex flex-nowrap items-center gap-1">
+          <Button variant="ghost" size="sm" className="shrink-0 whitespace-nowrap text-muted-foreground" onClick={() => openGroup(name, raw)}>
             <Pencil /> 详情
           </Button>
-          <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => openChannels(name, raw)}>
+          <Button variant="ghost" size="sm" className="shrink-0 whitespace-nowrap text-muted-foreground" onClick={() => openChannels(name, raw)}>
             <Eye /> 渠道状态
           </Button>
-          <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => void copyGroup(name, raw)}>
+          <Button variant="ghost" size="sm" className="shrink-0 whitespace-nowrap text-muted-foreground" onClick={() => openPreview(name, raw)}>
+            <ListOrdered /> 路由预演
+          </Button>
+          <Button variant="ghost" size="sm" className="shrink-0 whitespace-nowrap text-muted-foreground" onClick={() => void copyGroup(name, raw)}>
             <Copy /> 复制
           </Button>
-          <Button variant="ghost" size="sm" className="text-red-600 hover:text-red-600 dark:text-red-400" onClick={() => void removeGroup(name)}>
+          <Button variant="ghost" size="sm" className="mr-auto shrink-0 whitespace-nowrap text-red-600 hover:text-red-600 dark:text-red-400" onClick={() => void removeGroup(name)}>
             删除
           </Button>
         </div>
@@ -949,24 +1345,176 @@ export function ModelRouting() {
     )
   }
 
+  // ==================== 路由预演弹框 ====================
+
+  const renderPreviewModal = () => {
+    if (!previewModal) return null
+    const { name, draft, strategy } = previewModal
+    const title = draft.remark || name
+    return (
+      <Dialog open onOpenChange={(o) => { if (!o) setPreviewModal(null) }}>
+        <DialogContent className="flex max-h-[88vh] w-[92vw] max-w-[1200px] sm:max-w-[1200px] flex-col gap-4">
+          <DialogHeader>
+            <DialogTitle>{`路由预演 · ${title}`}</DialogTitle>
+          </DialogHeader>
+          <div className="flex max-h-[74vh] flex-col gap-4 overflow-auto pr-1">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="min-w-[220px]">
+                <div className="mb-1.5 text-[11px] font-extrabold text-muted-foreground">选择策略</div>
+                <div className="w-[240px]">
+                  <SearchSelect
+                    value={strategy}
+                    onChange={(value) => changePreviewStrategy(value || 'intelligent')}
+                    placeholder="选择策略"
+                    options={SELECTION_STRATEGY_OPTIONS}
+                  />
+                </div>
+              </div>
+              <Button variant="outline" disabled={previewLoading} onClick={() => void loadPreview(name, strategy)}>
+                {previewLoading ? <Spinner /> : <RefreshCw />}
+                刷新
+              </Button>
+            </div>
+            <Alert>
+              <AlertDescription>
+                <span className="block text-muted-foreground">
+                  预演口径：不绑定具体 API Key，因此<b> 不含流量(volume)抑制、Key 白/黑名单、session 亲和 </b>；
+                  冻结 / 冷却 / 禁用照真实规则淘汰。结果为拉取时的实时快照。
+                </span>
+              </AlertDescription>
+            </Alert>
+            {previewError ? (
+              <Alert variant="destructive"><AlertDescription>{previewError}</AlertDescription></Alert>
+            ) : null}
+            {previewLoading && !previewData ? (
+              <span className="flex items-center gap-1.5 text-[13px] text-muted-foreground"><Spinner className="size-3" /> 预演计算中…</span>
+            ) : previewData ? renderPreviewBody(previewData) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPreviewModal(null)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    )
+  }
+
+  const renderPreviewBody = (result: RoutingPreviewResponse) => {
+    const strategyLabel = SELECTION_STRATEGY_OPTIONS.find((o) => o.value === result.strategy)?.label || result.strategy
+    return (
+      <>
+        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+          <ColorTag tone="geekblue">策略：{strategyLabel}</ColorTag>
+          {result.is_group ? <ColorTag tone="cyan">模型组（{result.member_models.length} 个成员）</ColorTag> : <ColorTag tone="blue">真实模型</ColorTag>}
+          <ColorTag tone={result.ranked ? 'green' : 'orange'}>{result.ranked ? '有稳定排名' : '随机策略 · 无稳定排名'}</ColorTag>
+          <span className="text-muted-foreground">命中候选 <b>{result.candidates.length}</b> 个</span>
+        </div>
+        {result.candidates.length ? (
+          <div className="flex flex-col gap-2">
+            {result.candidates.map((c, idx) => (
+              <div key={`${c.provider}:${c.account}:${c.routed_model}:${idx}`} className="rounded-md border bg-background p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    {result.ranked && c.rank ? (
+                      <Badge variant="outline" className={c.rank === 1 && !c.zeroed_by ? TAG_TONE.green : ''}>#{c.rank}</Badge>
+                    ) : null}
+                    <span className="text-[15px] font-bold text-foreground">{providerLabel(c.provider)}</span>
+                    <Badge variant="outline">{c.account}</Badge>
+                    <ColorTag tone="blue">{c.routed_model}</ColorTag>
+                    {c.protocol ? <ColorTag tone="purple">{c.protocol}</ColorTag> : null}
+                  </div>
+                  {typeof c.score === 'number' ? (
+                    <span className={cn('text-[15px] font-bold', c.zeroed_by ? TONE_TEXT.red : TONE_TEXT.green)}>
+                      {c.score.toFixed(4)}
+                    </span>
+                  ) : null}
+                </div>
+                {c.zeroed_by ? (
+                  <div className={cn('mt-2 text-xs', TONE_TEXT.red)}>
+                    分数为 0，不会被选中：{c.zeroed_by_label || c.zeroed_by}
+                  </div>
+                ) : null}
+                {result.strategy === 'sequential' ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span>排序依据：优先级 <b className="text-foreground">{c.priority}</b>（小者先）</span>
+                    <span>· 权重 <b className="text-foreground">{c.weight}</b>（大者先）</span>
+                  </div>
+                ) : null}
+                {c.score_breakdown ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {SCORE_BREAKDOWN_ORDER.filter((k) => k in (c.score_breakdown || {})).map((k) => {
+                      const v = c.score_breakdown?.[k]
+                      return (
+                        <Tooltip key={k}>
+                          <TooltipTrigger asChild>
+                            <span className="cursor-help">
+                              <Badge variant="outline" className="font-normal">
+                                {SCORE_FACTOR_LABELS[k] || k}: {typeof v === 'number' ? v.toFixed(3) : String(v)}
+                              </Badge>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{SCORE_FACTOR_HINTS[k] || k}</TooltipContent>
+                        </Tooltip>
+                      )
+                    })}
+                    {typeof c.billing_factor === 'number' && c.billing_factor !== 1 ? (
+                      <Badge variant="outline" className="font-normal">计费偏好: {c.billing_factor.toFixed(3)}</Badge>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <Empty>
+            <EmptyHeader>
+              <EmptyDescription>当前没有任何命中候选，请查看下方被淘汰原因</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        )}
+        {result.skipped.length ? (
+          <div>
+            <div className="mb-1.5 text-[11px] font-extrabold text-muted-foreground">被淘汰候选原因</div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {result.skipped.map((s) => (
+                <Badge key={s.reason} variant="outline" className={TONE_TEXT.yellow}>
+                  {s.label} × {s.count}
+                </Badge>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
   // ==================== 自定义模型详情弹框 ====================
 
   const renderGroupModal = () => {
     if (!groupModal) return null
     const draft = groupModal.draft
-    // 白/黑名单只列出"承载了当前已选成员模型至少一个"的渠道；未选模型时不做限制。
+    // 白/黑名单只列出"承载了该方案已选成员模型至少一个"的渠道；未选模型时不做限制。
     // 已在名单里的渠道始终保留为选项，避免历史配置里的渠道被过滤后无法显示/取消。
-    const selectedModels = new Set(draft.models)
-    const providerSupportsSelected = (p: ModelRouteProvider): boolean =>
-      !selectedModels.size || (p.models ?? []).some((m) => selectedModels.has(m))
-    const whitelistOptions = providers
-      .filter((p) => providerSupportsSelected(p) || draft.provider_whitelist.includes(p.name))
-      .map((p) => ({ value: p.name, label: p.remark || p.name }))
-    const blacklistOptions = providers
-      .filter((p) => providerSupportsSelected(p) || draft.provider_blacklist.includes(p.name))
-      .map((p) => ({ value: p.name, label: p.remark || p.name }))
+    const providerOptionsFor = (models: string[], selected: string[]) => {
+      const selectedModels = new Set(models)
+      return providers
+        .filter(
+          (p) =>
+            !selectedModels.size ||
+            (p.models ?? []).some((m) => selectedModels.has(m)) ||
+            selected.includes(p.name),
+        )
+        .map((p) => ({ value: p.name, label: p.remark || p.name }))
+    }
     return (
-      <ModalShell title={groupModal.mode === 'create' ? '新增自定义模型' : '自定义模型详情'} error={modalError} saving={saving} onClose={() => setGroupModal(null)} onSave={() => void saveGroup()}>
+      <ModalShell
+        title={groupModal.mode === 'create' ? '新增自定义模型' : '自定义模型详情'}
+        error={modalError}
+        saving={saving}
+        onClose={() => setGroupModal(null)}
+        onSave={() => void saveGroup()}
+        saveDisabled={schemeView === 'edit'}
+        saveHint="请先「保存」或「退出」当前正在编辑的方案"
+      >
         {/* 成对字段一行两个：自定义模型 ID + 备注 */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '14px' }}>
           <Field label="自定义模型 ID" hint="允许与真实模型或其他自定义模型重名，重名时按创建时间优先解析">
@@ -1008,38 +1556,249 @@ export function ModelRouting() {
             />
           </Field>
         </div>
-        {/* 渠道白名单：独占一行 */}
-        <div>
-          <Field label="渠道白名单" hint="只在所选渠道中调用该自定义模型，留空表示不限制；仅列出承载了已选成员模型的渠道">
-            <MultiSelect
-              value={draft.provider_whitelist}
-              onChange={(values) => setGroupDraft((current) => ({ ...current, provider_whitelist: values }))}
-              placeholder={selectedModels.size ? '不限制（留空）' : '请先选择模型'}
-              options={whitelistOptions}
-            />
-          </Field>
-        </div>
-        {/* 渠道黑名单：独占一行 */}
-        <div>
-          <Field label="渠道黑名单" hint="排除所选渠道，留空表示不限制；仅列出承载了已选成员模型的渠道">
-            <MultiSelect
-              value={draft.provider_blacklist}
-              onChange={(values) => setGroupDraft((current) => ({ ...current, provider_blacklist: values }))}
-              placeholder={selectedModels.size ? '不限制（留空）' : '请先选择模型'}
-              options={blacklistOptions}
-            />
-          </Field>
-        </div>
-        {/* 选择模型：独占一行 */}
-        <div>
-          <Field label="选择模型" hint="只能选择真实模型（模型广场中的模型），不支持选择其他自定义模型或别名">
-            <MultiSelect
-              value={draft.models}
-              onChange={(values) => setGroupDraft((current) => ({ ...current, models: values }))}
-              placeholder="从列表选择真实模型"
-              options={modelOptions.map((m) => ({ value: m, label: m }))}
-            />
-          </Field>
+        {/* 方案区三态：
+            current  —— 默认。直接编辑当前启用方案（改动实时进 draft，弹框保存即落库）。顶部仅「管理方案」。
+            manage   —— 已有方案列表。编辑/删除/切换当前方案（切换只改 draft，弹框保存才生效）。顶部「新增方案」「返回」。
+            edit     —— 用独立缓冲编辑/新增单套方案。顶部「保存」「退出」，弹框底部保存被禁用（须先保存或退出）。 */}
+        <div className="flex flex-col gap-2.5">
+          {schemeView === 'current' ? (
+            (() => {
+              const idx = draft.schemes.findIndex((s) => s.id === draft.activeScheme)
+              const scheme = draft.schemes[idx] ?? draft.schemes[0]
+              if (!scheme) return null
+              const realIdx = draft.schemes.indexOf(scheme)
+              const whitelistOptions = providerOptionsFor(scheme.models, scheme.provider_whitelist)
+              const blacklistOptions = providerOptionsFor(scheme.models, scheme.provider_blacklist)
+              return (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel label="当前方案" hint="当前启用方案的配置。可直接修改，点弹框底部「保存当前项」即保存。多套方案的管理、切换点右侧「管理方案」。" />
+                    <div className="flex items-center gap-2">
+                      <ColorTag tone="green">启用中 · {scheme.name || '未命名'}</ColorTag>
+                      <Button type="button" variant="outline" size="sm" onClick={() => setSchemeView('manage')}>
+                        管理方案
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-3 rounded-lg border border-green-600/50 bg-green-50/40 p-3.5 dark:border-green-400/40 dark:bg-green-400/5">
+                    <Field label="方案名" hint="仅作展示标签，可留空、可与其他方案重名；方案的唯一身份由系统自动分配，改名不影响启用指向">
+                      <Input
+                        value={scheme.name}
+                        onChange={(event) => updateScheme(realIdx, { name: event.target.value })}
+                        placeholder="如：高配 / 省配"
+                      />
+                    </Field>
+                    <Field label="选择模型" hint="只能选择真实模型（模型广场中的模型），不支持选择其他自定义模型或别名">
+                      <MultiSelect
+                        value={scheme.models}
+                        onChange={(values) => updateScheme(realIdx, { models: values })}
+                        placeholder="从列表选择真实模型"
+                        options={modelOptions.map((m) => ({ value: m, label: m }))}
+                      />
+                    </Field>
+                    <Field label="渠道白名单" hint="只在所选渠道中调用该方案，留空表示不限制；仅列出承载了已选成员模型的渠道">
+                      <MultiSelect
+                        value={scheme.provider_whitelist}
+                        onChange={(values) => updateScheme(realIdx, { provider_whitelist: values })}
+                        placeholder={scheme.models.length ? '不限制（留空）' : '请先选择模型'}
+                        options={whitelistOptions}
+                      />
+                    </Field>
+                    <Field label="渠道黑名单" hint="排除所选渠道，留空表示不限制；仅列出承载了已选成员模型的渠道">
+                      <MultiSelect
+                        value={scheme.provider_blacklist}
+                        onChange={(values) => updateScheme(realIdx, { provider_blacklist: values })}
+                        placeholder={scheme.models.length ? '不限制（留空）' : '请先选择模型'}
+                        options={blacklistOptions}
+                      />
+                    </Field>
+                  </div>
+                </>
+              )
+            })()
+          ) : schemeView === 'edit' && schemeEdit ? (
+            (() => {
+              const scheme = schemeEdit.scheme
+              const isNew = schemeEdit.target === 'new'
+              const whitelistOptions = providerOptionsFor(scheme.models, scheme.provider_whitelist)
+              const blacklistOptions = providerOptionsFor(scheme.models, scheme.provider_blacklist)
+              return (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel label={isNew ? '新增方案' : '编辑方案'} hint="改动先暂存，点「保存」写回该自定义模型的方案列表（此时仍未落库，需再点弹框底部「保存当前项」才真正生效）；点「退出」丢弃本次改动。" />
+                    <div className="flex items-center gap-1">
+                      <Button type="button" size="sm" onClick={() => commitSchemeEdit()}>
+                        保存
+                      </Button>
+                      <Button type="button" variant="ghost" size="sm" onClick={() => cancelSchemeEdit()}>
+                        <X className="size-3.5" /> 退出
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-3 rounded-lg border bg-background p-3.5">
+                    <Field label="方案名" hint="仅作展示标签，允许为空、允许重复；方案身份由内部 id 唯一标识，改名不影响启用指向">
+                      <Input
+                        value={scheme.name}
+                        onChange={(event) => patchSchemeEdit({ name: event.target.value })}
+                        placeholder="如：高配 / 省配"
+                      />
+                    </Field>
+                    <Field label="选择模型" hint="只能选择真实模型（模型广场中的模型），不支持选择其他自定义模型或别名">
+                      <MultiSelect
+                        value={scheme.models}
+                        onChange={(values) => patchSchemeEdit({ models: values })}
+                        placeholder="从列表选择真实模型"
+                        options={modelOptions.map((m) => ({ value: m, label: m }))}
+                      />
+                    </Field>
+                    <Field label="渠道白名单" hint="只在所选渠道中调用该方案，留空表示不限制；仅列出承载了已选成员模型的渠道">
+                      <MultiSelect
+                        value={scheme.provider_whitelist}
+                        onChange={(values) => patchSchemeEdit({ provider_whitelist: values })}
+                        placeholder={scheme.models.length ? '不限制（留空）' : '请先选择模型'}
+                        options={whitelistOptions}
+                      />
+                    </Field>
+                    <Field label="渠道黑名单" hint="排除所选渠道，留空表示不限制；仅列出承载了已选成员模型的渠道">
+                      <MultiSelect
+                        value={scheme.provider_blacklist}
+                        onChange={(values) => patchSchemeEdit({ provider_blacklist: values })}
+                        placeholder={scheme.models.length ? '不限制（留空）' : '请先选择模型'}
+                        options={blacklistOptions}
+                      />
+                    </Field>
+                    <div className="flex items-center justify-between gap-3 rounded-md border border-dashed p-2.5">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[13px] font-medium text-foreground">作为备用方案</span>
+                        <span className="text-xs text-muted-foreground">
+                          开启后，当激活方案整组不可用时按「已有方案」列表的顺序自动降级到本方案；未开启则只能手动切换为当前方案。备用方案自身不再二次降级。
+                        </span>
+                      </div>
+                      <Switch
+                        checked={scheme.is_backup === true}
+                        onCheckedChange={(checked) => patchSchemeEdit({ is_backup: checked === true })}
+                      />
+                    </div>
+                  </div>
+                </>
+              )
+            })()
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <FieldLabel label="已有方案" hint="列出该自定义模型下的全部方案。激活方案是主路由；勾选了「作为备用方案」的方案按列表顺序组成降级链，整组不可用时从「备用 1」开始逐套兜底，全部备用耗尽再走「备用自定义模型」。未勾选备用的方案只能手动切换为当前方案。可编辑、删除或切换。切换只改暂存配置，点弹框底部「保存当前项」才真正生效。" />
+                <div className="flex items-center gap-1">
+                  <Button type="button" variant="outline" size="sm" onClick={() => addScheme()}>
+                    新增方案
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setSchemeView('current')}>
+                    <X className="size-3.5" /> 返回
+                  </Button>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {draft.schemes.map((scheme, index) => {
+                  const isActive = scheme.id === draft.activeScheme
+                  const isBackup = scheme.is_backup === true && !isActive
+                  // 备用序号：只数勾了「作为备用方案」且非激活的方案，按数组顺序编号 1..N（即降级顺序）。
+                  const backupIndex = (() => {
+                    let n = 0
+                    for (let i = 0; i < index; i++) {
+                      const s = draft.schemes[i]
+                      if (s.is_backup === true && s.id !== draft.activeScheme) n += 1
+                    }
+                    return n + 1
+                  })()
+                  const isDragging = schemeDragIndex === index
+                  const isDragOver = schemeDragOverIndex === index
+                  return (
+                    <div
+                      key={scheme.id}
+                      draggable
+                      onDragStart={(e) => {
+                        setSchemeDragIndex(index)
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onDragOver={(e) => {
+                        if (schemeDragIndex === null) return
+                        e.preventDefault()
+                        e.dataTransfer.dropEffect = 'move'
+                        if (schemeDragOverIndex !== index) setSchemeDragOverIndex(index)
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault()
+                        if (schemeDragIndex !== null && schemeDragIndex !== index) {
+                          reorderScheme(schemeDragIndex, index)
+                        }
+                        setSchemeDragIndex(null)
+                        setSchemeDragOverIndex(null)
+                      }}
+                      onDragEnd={() => {
+                        setSchemeDragIndex(null)
+                        setSchemeDragOverIndex(null)
+                      }}
+                      className={cn(
+                        'flex flex-wrap items-center justify-between gap-2 rounded-md border p-2.5',
+                        isActive ? 'border-green-600/50 bg-green-50/40 dark:border-green-400/40 dark:bg-green-400/5' : 'bg-background',
+                        isDragging && 'opacity-40',
+                        isDragOver && 'border-orange-500 ring-1 ring-orange-400/60',
+                      )}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="cursor-grab touch-none text-muted-foreground active:cursor-grabbing"
+                          title="拖动调整顺序"
+                        >
+                          <GripVertical className="size-3.5" />
+                        </span>
+                        {isActive ? (
+                          <ColorTag tone="green">当前</ColorTag>
+                        ) : isBackup ? (
+                          <ColorTag tone="orange">备用 {backupIndex}</ColorTag>
+                        ) : (
+                          <ColorTag tone="default">未启用</ColorTag>
+                        )}
+                        <span className="text-[14px] font-semibold text-foreground">{scheme.name || '未命名方案'}</span>
+                        <span className="text-xs text-muted-foreground">{scheme.models.length} 个模型</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="text-muted-foreground"
+                          onClick={() => beginEditScheme(index)}
+                        >
+                          <Pencil className="size-3.5" /> 编辑
+                        </Button>
+                        {draft.schemes.length > 1 ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="text-red-600 hover:text-red-600 dark:text-red-400"
+                            onClick={() => removeScheme(index)}
+                          >
+                            <X className="size-3.5" /> 删除
+                          </Button>
+                        ) : null}
+                        {!isActive ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => activateScheme(scheme.id)}
+                          >
+                            切换为当前方案
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </>
+          )}
         </div>
       </ModalShell>
     )
@@ -1085,21 +1844,23 @@ export function ModelRouting() {
             </Empty>
           </SectionCard>
         ) : (
-          <SectionCard title="自定义模型" description="每个自定义模型独立编辑、复制、启停和删除；按创建时间排序" toolbar={<span className="text-xs text-muted-foreground">共 {groupEntries.length} 个 · 启用 {groupEntries.filter(({ group }) => boolValue(group.enabled, true)).length}</span>}>
+          <div className="flex flex-col gap-3">
+            <div className="text-xs text-muted-foreground">共 {groupEntries.length} 个 · 启用 {groupEntries.filter(({ group }) => boolValue(group.enabled, true)).length}</div>
             {groupEntries.length ? <div style={gridStyle}>{groupEntries.map(({ name, group }) => renderGroupCard(name, group))}</div> : <div className="py-6 text-muted-foreground">暂无自定义模型，点击"新增自定义模型"创建。</div>}
-          </SectionCard>
+          </div>
         )}
       </AdminPage>
 
       {renderGroupModal()}
       {renderChannelsModal()}
+      {renderPreviewModal()}
 
       <UnifiedProviderModal
-        open={editorProvider !== null}
-        provider={editorProvider}
+        open={editorProviderId !== null}
+        providerId={editorProviderId ?? undefined}
         initialTab="overview"
-        onClose={() => setEditorProvider(null)}
-        onRefresh={() => { void loadData(); if (channelsModal) void loadChannelAccounts(channelsModal.draft) }}
+        onClose={() => setEditorProviderId(null)}
+        onChanged={() => { void loadData(); if (channelsModal) void loadChannelAccounts(channelsModal.draft) }}
       />
     </TooltipProvider>
   )

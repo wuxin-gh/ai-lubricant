@@ -182,7 +182,16 @@ class RequestPayloadWriter:
         return sanitized
 
     def _sanitize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {k: ("***" if k.lower() in _SENSITIVE_KEYS else v) for k, v in data.items()}
+        from security import sanitize_header_value
+
+        return {
+            k: sanitize_header_value(k, v)
+            if "authorization" in k.lower()
+            else "***"
+            if k.lower() in _SENSITIVE_KEYS
+            else v
+            for k, v in data.items()
+        }
 
     async def _close_client(self) -> None:
         client, self._client = self._client, None

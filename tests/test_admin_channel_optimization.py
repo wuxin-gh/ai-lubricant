@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import admin
+import config
 from config_store import RedisConfigCache
 
 
@@ -122,16 +123,24 @@ def test_provider_retry_count_endpoint_is_not_registered():
     assert "/admin/providers/{name}/retry-count" not in routes
 
 
-def test_provider_summary_response_does_not_expose_channel_retry_count():
+def test_provider_summary_response_does_expose_channel_retry_count():
     response = admin._provider_summary_response("example", {"retry_count": 9})
 
-    assert "retry_count" not in response
+    assert response["retry_count"] == 9
+
+    response_default = admin._provider_summary_response("example", {})
+
+    assert response_default["retry_count"] is None
 
 
-def test_provider_base_response_does_not_expose_channel_retry_count():
+def test_provider_base_response_does_expose_channel_retry_count():
     response = admin._provider_base_response("example", {"retry_count": 9})
 
-    assert "retry_count" not in response
+    assert response["retry_count"] == 9
+
+    response_default = admin._provider_base_response("example", {})
+
+    assert response_default["retry_count"] is None
 
 
 def test_builtin_default_config_does_not_include_retry_count():
@@ -207,20 +216,29 @@ def test_read_builtin_provider_config_merges_cloudflare_defaults(monkeypatch):
     assert cfg["chat_path"] == "/chat/completions"
 
 
-def test_create_custom_provider_source_does_not_write_retry_count():
+def test_create_custom_provider_does_write_retry_count():
     source = Path(admin.__file__).read_text(encoding="utf-8")
-    start = source.index("async def create_custom_provider")
-    end = source.index("async def list_custom_providers", start)
+    start = source.index("def _custom_provider_config_from_payload")
+    end = source.index("async def _fetch_unsaved_custom_provider_models", start)
 
-    assert '"retry_count"' not in source[start:end]
+    assert '"retry_count"' in source[start:end]
 
 
-def test_update_custom_provider_source_does_not_accept_retry_count():
+def test_custom_provider_auto_update_models_defaults_to_false():
+    """自定义渠道默认不开启定时同步：避免上游无 /v1/models 的渠道被周期任务改写模型。"""
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("def _custom_provider_config_from_payload")
+    end = source.index("async def _fetch_unsaved_custom_provider_models", start)
+
+    assert '"auto_update_models": data.get("auto_update_models", False)' in source[start:end]
+
+
+def test_update_custom_provider_does_accept_retry_count():
     source = Path(admin.__file__).read_text(encoding="utf-8")
     start = source.index("async def update_custom_provider_config")
     end = source.index("# ==================== 账号操作", start)
 
-    assert '"retry_count"' not in source[start:end]
+    assert '"retry_count"' in source[start:end]
 
 
 def test_channel_config_cards_do_not_render_retry_count():
@@ -407,6 +425,31 @@ def _stub_config_store(monkeypatch, accounts_by_provider: dict):
     monkeypatch.setattr(admin, "CONFIG_STORE", SimpleNamespace(list_providers=lambda: providers))
 
 
+def test_reload_account_updates_proxy_config_id_in_place(monkeypatch):
+    """账号换绑/解绑代理时同步 ProxyManager 的真实路由字段，无需重启。"""
+    proxies = [
+        {"id": "p1", "name": "P1", "url": "http://proxy-1.example:7890"},
+        {"id": "p2", "name": "P2", "url": "http://proxy-2.example:7890"},
+    ]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: proxies)
+
+    provider = SimpleNamespace(
+        username="acc1", password="", proxy="http://proxy-1.example:7890",
+        url_prefix=None, proxy_config_id="p1",
+    )
+    client = SimpleNamespace(provider=provider, username="acc1")
+    pool = SimpleNamespace(clients=[client], channel=SimpleNamespace(enabled=False))
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
+
+    admin._reload_account_into_pool("demo", {"username": "acc1", "proxy_id": "p2"}, 0, {})
+    assert provider.proxy == "http://proxy-2.example:7890"
+    assert provider.proxy_config_id == "p2"
+
+    admin._reload_account_into_pool("demo", {"username": "acc1"}, 0, {})
+    assert provider.proxy is None
+    assert provider.proxy_config_id == ""
+
+
 def test_hot_update_proxy_pool_refreshes_resolved_url_in_place(monkeypatch):
     """修改代理 URL/认证后，所有绑定该 proxy_id 的运行中 provider 立即变为新有效地址。"""
     new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u s", "password": "p@ss"}]
@@ -545,6 +588,116 @@ def test_update_proxies_hot_reloads_runtime_and_publishes_event(monkeypatch):
     assert captured and captured[0][0] == "proxy"  # 事件类型为 proxy，不含 extra 密钥
     assert captured[0][2] is None
 
+
+def _make_runtime_account_with_prefix():
+    """带 url_prefix 字段的运行态替身，用于前缀代理热更新测试。"""
+
+    class _Provider:
+        def __init__(self, username, proxy=None, url_prefix=None):
+            self.username = username
+            self.proxy = proxy
+            self.url_prefix = url_prefix
+
+    class _Client:
+        def __init__(self, username, proxy=None, url_prefix=None):
+            self.username = username
+            self.provider = _Provider(username, proxy, url_prefix)
+
+    return _Client
+
+
+def test_hot_update_proxy_pool_applies_url_prefix_mode(monkeypatch):
+    """绑定 url_prefix 模式代理后，运行中 provider 得到前缀基址且 proxy 置空。"""
+    new_proxies = [{"id": "pre1", "name": "P1", "mode": "url_prefix", "url": "https://relay.example/p", "username": "", "password": ""}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "pre1"}]})
+
+    Client = _make_runtime_account_with_prefix()
+    client = Client("acc1", proxy=None, url_prefix=None)
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider.proxy is None
+    assert client.provider.url_prefix == "https://relay.example/p"
+    assert result["changed"] == 1
+
+
+def test_hot_update_proxy_pool_switches_network_to_url_prefix(monkeypatch):
+    """从 network 切换到 url_prefix：清空旧 proxy，写入新前缀。"""
+    new_proxies = [{"id": "pre1", "name": "P1", "mode": "url_prefix", "url": "https://relay.example/p", "username": "", "password": ""}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "pre1"}]})
+
+    Client = _make_runtime_account_with_prefix()
+    client = Client("acc1", proxy="http://old.example:7890", url_prefix=None)
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider.proxy is None
+    assert client.provider.url_prefix == "https://relay.example/p"
+    assert result["changed"] == 1
+
+
+def test_hot_update_proxy_pool_deleting_url_prefix_clears_both_fields(monkeypatch):
+    """删除被绑定的 url_prefix 代理后，两个运行时字段都恢复无代理。"""
+    new_proxies: list = []
+    monkeypatch.setattr(admin, "_read_proxies", lambda: new_proxies)
+    _stub_config_store(monkeypatch, {"demo": [{"username": "acc1", "proxy_id": "pre1"}]})
+
+    Client = _make_runtime_account_with_prefix()
+    client = Client("acc1", proxy=None, url_prefix="https://relay.example/p")
+    restore = _install_runtime_pool("demo", [client])
+    try:
+        result = admin._hot_update_proxy_pool(new_proxies)
+    finally:
+        restore()
+
+    assert client.provider.proxy is None
+    assert client.provider.url_prefix is None
+    assert result["changed"] == 1
+
+
+def test_normalize_proxy_item_validates_url_prefix_mode():
+    """url_prefix 模式校验：要求绝对 http(s)、去尾 /、清空认证、拒绝 query。"""
+    ok = admin._normalize_proxy_item({"name": "P", "mode": "url_prefix", "url": "https://relay.example/p/", "username": "u", "password": "x"})
+    assert ok["mode"] == "url_prefix"
+    assert ok["url"] == "https://relay.example/p"
+    assert ok["username"] == "" and ok["password"] == ""
+
+    for bad in (
+        {"name": "P", "mode": "url_prefix", "url": "relay.example/p"},
+        {"name": "P", "mode": "url_prefix", "url": "https://relay.example/p?x=1"},
+        {"name": "P", "mode": "bogus", "url": "http://x"},
+    ):
+        try:
+            admin._normalize_proxy_item(bad)
+            assert False, f"expected HTTPException for {bad}"
+        except admin.HTTPException:
+            pass
+
+
+def test_normalize_proxy_item_defaults_to_network_mode():
+    """缺省 mode 的旧条目规范化为 network，保留认证。"""
+    item = admin._normalize_proxy_item({"name": "P", "url": "http://127.0.0.1:7890", "username": "u", "password": "x"})
+    assert item["mode"] == "network"
+    assert item["username"] == "u" and item["password"] == "x"
+
+
+def test_normalize_proxy_item_direct_mode_needs_no_url():
+    """direct 模式（强制直连）无需 url，规范化后清空 url/认证。"""
+    item = admin._normalize_proxy_item({"name": "D", "mode": "direct", "url": "http://ignored", "username": "u", "password": "x"})
+    assert item["mode"] == "direct"
+    assert item["url"] == ""
+    assert item["username"] == "" and item["password"] == ""
+    # 仅名称即可创建 direct 条目
+    only_name = admin._normalize_proxy_item({"name": "D2", "mode": "direct"})
+    assert only_name["mode"] == "direct" and only_name["url"] == ""
 
 
 
@@ -969,3 +1122,52 @@ def test_refresh_route_channel_body_preserves_current_enabled_entries():
     assert "collectRouteChannelEntries()" in body
     assert "routeChannelRows(draft)" in body
     assert "bindRouteChannelSwitches()" in body
+
+
+def test_get_provider_retry_count_uses_channel_override(monkeypatch):
+    cache = {"chan": {"retry_count": 4}}
+
+    class FakeStore:
+        def read_main(self):
+            return {"retry": {"max_retries": 3}}
+
+        store = type("obj", (), {"_providers_cache": cache})()
+
+    monkeypatch.setattr(config, "CONFIG_STORE", FakeStore())
+
+    assert config.Config.get_provider_retry_count("chan") == 4
+
+
+def test_get_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
+    cache = {"chan": {"timeout": 600}}
+
+    class FakeStore:
+        def read_main(self):
+            return {"retry": {"max_retries": 3}}
+
+        store = type("obj", (), {"_providers_cache": cache})()
+
+    monkeypatch.setattr(config, "CONFIG_STORE", FakeStore())
+
+    assert config.Config.get_provider_retry_count("chan") == 3
+    assert config.Config.get_provider_retry_count("missing") == 3
+
+
+def test_get_provider_retry_count_bounds_and_disable(monkeypatch):
+    cache = {
+        "huge": {"retry_count": 99},
+        "neg": {"retry_count": -5},
+        "off": {"retry_count": 0},
+    }
+
+    class FakeStore:
+        def read_main(self):
+            return {"retry": {"max_retries": 3}}
+
+        store = type("obj", (), {"_providers_cache": cache})()
+
+    monkeypatch.setattr(config, "CONFIG_STORE", FakeStore())
+
+    assert config.Config.get_provider_retry_count("huge") == 10
+    assert config.Config.get_provider_retry_count("neg") == 0
+    assert config.Config.get_provider_retry_count("off") == 0

@@ -1,10 +1,12 @@
-"""Phase C tests: agent-compose client safety.
+"""Remote node-client safety (data service dials the control process).
 
-These tests avoid a real database and a running orchestrator. They assert the
-critical safety property: when agent-compose is disabled (the default), every
-orchestration call short-circuits with ``AgentComposeDisabled`` and never
-attempts a network request — so the task surface degrades to storage/read only
-without ever blocking the main app.
+The in-process node client is gone. The data service always dials the separate
+control process over HTTP, so the safety properties that matter now are:
+
+* With a control base url + token configured, ``enabled`` is True and calls go
+  over HTTP (no local service is ever built).
+* With base url / token unset, ``enabled`` is False and every control call
+  raises ``NodeServerUnavailable`` before any network attempt.
 """
 from __future__ import annotations
 
@@ -13,53 +15,48 @@ import asyncio
 import pytest
 
 
-def test_agent_compose_disabled_by_default(monkeypatch):
-    for key in ("AGENT_COMPOSE_ENABLED", "AGENT_COMPOSE_BASE_URL"):
-        monkeypatch.delenv(key, raising=False)
-    import importlib
+def _reload_with(monkeypatch, **overrides):
+    """Patch the loaded data settings with agent_compose_* overrides."""
+    from dataclasses import replace
 
     import monkeycode_compat.config as cfg
+    import monkeycode_compat.node_client.client as client_mod
 
-    importlib.reload(cfg)
-    assert cfg.settings.agent_compose_enabled is False
+    monkeypatch.setattr(
+        cfg,
+        "settings",
+        replace(
+            cfg.settings,
+            agent_compose_base_url=overrides.get("base_url", "http://control.local"),
+            node_control_token=overrides.get("token", "tok-123"),
+        ),
+    )
+    return cfg, client_mod
 
 
-def test_disabled_client_raises_without_network(monkeypatch):
-    """A disabled client must raise before any network call is attempted."""
-    for key in ("AGENT_COMPOSE_ENABLED", "AGENT_COMPOSE_BASE_URL"):
-        monkeypatch.delenv(key, raising=False)
-    import importlib
+def test_client_enabled_when_base_url_and_token_set(monkeypatch):
+    _, client_mod = _reload_with(monkeypatch, base_url="http://control.local", token="tok-123")
+    assert client_mod.NodeClient().enabled is True
 
-    import monkeycode_compat.config as cfg
 
-    importlib.reload(cfg)
-    import monkeycode_compat.agent_compose_client as acc
+def test_client_disabled_when_base_url_or_token_missing(monkeypatch):
+    _, client_mod = _reload_with(monkeypatch, base_url="", token="tok-123")
+    assert client_mod.NodeClient().enabled is False
 
-    importlib.reload(acc)
+    _, client_mod = _reload_with(monkeypatch, base_url="http://control.local", token="")
+    assert client_mod.NodeClient().enabled is False
 
-    client = acc.AgentComposeClient()
+
+def test_disabled_client_raises_before_network(monkeypatch):
+    _, client_mod = _reload_with(monkeypatch, base_url="", token="")
+
+    client = client_mod.NodeClient()
     assert client.enabled is False
 
     async def _run():
-        with pytest.raises(acc.AgentComposeDisabled):
-            await client.create_vm({"user_id": "u", "task_id": "t"})
-        with pytest.raises(acc.AgentComposeDisabled):
-            await client.stop_task("t")
+        with pytest.raises(client_mod.NodeServerUnavailable):
+            await client.list_nodes()
+        with pytest.raises(client_mod.NodeServerUnavailable):
+            await client.dispatch_session("node-x", {"provider": "claude"})
 
     asyncio.run(_run())
-
-
-def test_enabled_requires_base_url(monkeypatch):
-    """Enabling the flag without a base URL must stay disabled (no half-on)."""
-    monkeypatch.setenv("AGENT_COMPOSE_ENABLED", "1")
-    monkeypatch.delenv("AGENT_COMPOSE_BASE_URL", raising=False)
-    import importlib
-
-    import monkeycode_compat.config as cfg
-
-    importlib.reload(cfg)
-    import monkeycode_compat.agent_compose_client as acc
-
-    importlib.reload(acc)
-
-    assert acc.AgentComposeClient().enabled is False

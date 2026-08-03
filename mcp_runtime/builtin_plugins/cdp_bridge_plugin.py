@@ -97,6 +97,33 @@ def _driver_config(resources: dict | None, auth_enabled: bool, allowed_tokens) -
     return {"clients": clients}
 
 
+async def _resolve_cdp_client_id(token: str, driver) -> str:
+    """把每请求 token 解析成要驱动的 CDP 客户端 client_id（会话池隔离键）。
+
+    支持两类 token（见 [[project-external-mcp-token-instance-binding]]）：
+    - CDP 客户端连接 token：DB 只存 token_hash，driver.authenticate_client(明文)
+      现场 hash 查表得到 client_id（与扩展 WS 握手同一路径）。
+    - 外部 MCP 访问 token（builtin_tool_tokens 行，hash 不在 driver 索引里）：
+      经 builtin_tool_store.resolve_external_cdp_client 复核 external+cdp+已启用客户端，
+      拿到其绑定的 cdp_client 明细 id 作为 client_id。
+
+    两条都拿不到就报错，区分「外部 token 未绑客户端」与「连接 token 无效」。
+    """
+    config = driver.authenticate_client(token) if driver is not None else None
+    client_id = config.get("client_id") if config else None
+    if client_id is not None:
+        return str(client_id)
+    # 不是 CDP 连接 token：尝试当外部 MCP 访问 token 解析其绑定的客户端。
+    try:
+        import builtin_tool_store
+        client_id = await builtin_tool_store.resolve_external_cdp_client(token)
+    except Exception:
+        client_id = None
+    if client_id is None:
+        raise ValueError("MCP token is not authorized to operate any CDP client")
+    return str(client_id)
+
+
 def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], Awaitable[Any]]:
     """Adapt a cdp-bridge tool function to the runtime's (args, ctx) signature.
 
@@ -106,18 +133,19 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     gateway can shape it as MCP content.
 
     此外把 runtime 通用 current_request_token 桥接到 cdp 的 current_token：
-    先由 _cdp_client_ids_by_token 把 MCP 用户 token 解析成其被授权操作的
-    CDP 客户端 client_id，再以 client_id 作为浏览器会话池的隔离键
-    （插件单点登录=一个客户端一个浏览器，会话按 client 隔离）。
+    用 driver 自带的 authenticate_client 把请求 token 解析成它对应的 CDP 客户端
+    client_id（纯内存 hash 查找，与浏览器扩展 WS 握手走同一条解析路径），再以
+    client_id 作为浏览器会话池的隔离键（一个 CDP 实例=一个浏览器，会话按 client 隔离）。
+    token 明文永不落库，鉴权只比对 token_hash。
     """
+    from mcp_builtin.cdp_bridge import server as cdp_server
     from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
     from mcp_runtime.plugin_loader import current_request_token
 
     async def handler(args: dict, ctx: PluginContext) -> Any:
         token = current_request_token.get("")
-        client_id = (ctx.resources.get("_cdp_client_ids_by_token") or {}).get(token)
-        if client_id is None:
-            raise ValueError("MCP user token is not authorized to operate any CDP client")
+        driver = cdp_server.driver
+        client_id = await _resolve_cdp_client_id(token, driver)
         tok = cdp_current_token.set(str(client_id))
         try:
             result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})

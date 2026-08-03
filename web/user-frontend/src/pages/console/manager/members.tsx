@@ -10,6 +10,7 @@ import {
   IconTrash,
   IconUser,
   IconUserCircle,
+  IconUsersGroup,
 } from "@tabler/icons-react"
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -51,6 +52,8 @@ import {
 import { Separator } from "@/components/ui/separator"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { Checkbox } from "@/components/ui/checkbox"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -62,6 +65,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { apiRequest } from "@/utils/requestUtils"
+import { GroupPermissionDialog } from "@/components/manager/group-permission-dialog"
 
 /** 后端 /api/v1/teams/users/all 返回的一行。 */
 interface UserRow {
@@ -78,6 +82,22 @@ interface UserRow {
     status: string
     is_blocked: boolean
   }
+}
+
+/** DomainUser：分组成员里的一行。 */
+interface GroupUser {
+  id: string
+  name: string
+  email: string | null
+}
+
+/** 后端 /api/v1/teams/groups 返回的一行。 */
+interface GroupRow {
+  id: string
+  name: string
+  created_at: number | null
+  updated_at: number | null
+  users: GroupUser[]
 }
 
 export default function TeamManagerMembers() {
@@ -108,6 +128,28 @@ export default function TeamManagerMembers() {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [passwordTitle, setPasswordTitle] = useState("初始密码")
 
+  // ── 分组（团队分组）─────────────────────────────────────────────
+  const [groups, setGroups] = useState<GroupRow[]>([])
+  const [groupsLoading, setGroupsLoading] = useState(true)
+
+  const [groupEditOpen, setGroupEditOpen] = useState(false)
+  const [groupEditing, setGroupEditing] = useState<GroupRow | null>(null) // null = 新建
+  const [groupName, setGroupName] = useState("")
+  const [groupBusy, setGroupBusy] = useState(false)
+
+  const [groupDeleteOpen, setGroupDeleteOpen] = useState(false)
+  const [groupDeleting, setGroupDeleting] = useState<GroupRow | null>(null)
+  const [groupDeleteBusy, setGroupDeleteBusy] = useState(false)
+
+  const [membersOpen, setMembersOpen] = useState(false)
+  const [membersGroup, setMembersGroup] = useState<GroupRow | null>(null)
+  const [memberIds, setMemberIds] = useState<Set<string>>(new Set())
+  const [membersBusy, setMembersBusy] = useState(false)
+
+  // ── 分组权限配置（API Key / MCP / 管理节点 / Skills）────────────────────────
+  const [permOpen, setPermOpen] = useState(false)
+  const [permGroup, setPermGroup] = useState<GroupRow | null>(null)
+
   const fetchUsers = async () => {
     setLoading(true)
     await apiRequest("v1TeamsUsersAllList", {}, [], (resp) => {
@@ -120,11 +162,116 @@ export default function TeamManagerMembers() {
     setLoading(false)
   }
 
+  const fetchGroups = async () => {
+    setGroupsLoading(true)
+    await apiRequest("v1TeamsGroupsList", {}, [], (resp) => {
+      if (resp.code === 0) {
+        setGroups(resp.data?.groups || [])
+      } else {
+        toast.error(resp.message || "获取分组列表失败")
+      }
+    })
+    setGroupsLoading(false)
+  }
+
   useEffect(() => {
     fetchUsers()
+    fetchGroups()
   }, [])
 
   const adminCount = users.filter((u) => u.is_admin).length
+
+  const openCreateGroup = () => {
+    setGroupEditing(null)
+    setGroupName("")
+    setGroupEditOpen(true)
+  }
+
+  const openRenameGroup = (group: GroupRow) => {
+    setGroupEditing(group)
+    setGroupName(group.name)
+    setGroupEditOpen(true)
+  }
+
+  const handleSaveGroup = async () => {
+    if (!groupName.trim()) {
+      toast.error("请输入分组名称")
+      return
+    }
+    setGroupBusy(true)
+    await apiRequest(
+      groupEditing ? "v1TeamsGroupsUpdate" : "v1TeamsGroupsCreate",
+      { name: groupName.trim() },
+      groupEditing ? [groupEditing.id] : [],
+      (resp) => {
+        if (resp.code === 0) {
+          toast.success(groupEditing ? "分组已重命名" : "分组已创建")
+          setGroupEditOpen(false)
+          fetchGroups()
+        } else {
+          toast.error(resp.message || "保存分组失败")
+        }
+      },
+    )
+    setGroupBusy(false)
+  }
+
+  const handleDeleteGroup = async () => {
+    if (!groupDeleting) return
+    setGroupDeleteBusy(true)
+    await apiRequest("v1TeamsGroupsDelete", {}, [groupDeleting.id], (resp) => {
+      if (resp.code === 0) {
+        toast.success("分组已删除")
+        setGroupDeleteOpen(false)
+        setGroupDeleting(null)
+        fetchGroups()
+      } else {
+        toast.error(resp.message || "删除分组失败")
+      }
+    })
+    setGroupDeleteBusy(false)
+  }
+
+  const openGroupMembers = (group: GroupRow) => {
+    setMembersGroup(group)
+    setMemberIds(new Set(group.users.map((member) => member.id)))
+    setMembersOpen(true)
+  }
+
+  const toggleMember = (userId: string, checked: boolean) => {
+    setMemberIds((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(userId)
+      else next.delete(userId)
+      return next
+    })
+  }
+
+  const handleSaveMembers = async () => {
+    if (!membersGroup) return
+    setMembersBusy(true)
+    await apiRequest(
+      "v1TeamsGroupsUsersUpdate",
+      { user_ids: Array.from(memberIds) },
+      [membersGroup.id],
+      (resp) => {
+        if (resp.code === 0) {
+          toast.success("分组成员已更新")
+          setMembersOpen(false)
+          setMembersGroup(null)
+          fetchGroups()
+        } else {
+          toast.error(resp.message || "更新分组成员失败")
+        }
+      },
+    )
+    setMembersBusy(false)
+  }
+
+  const openGroupPermissions = (group: GroupRow) => {
+    setPermGroup(group)
+    setPermOpen(true)
+  }
 
   const handleToggleAdmin = async (row: UserRow, next: boolean) => {
     if (togglingId) return
@@ -357,6 +504,94 @@ export default function TeamManagerMembers() {
         </CardContent>
       </Card>
 
+      {/* 分组（团队分组）：给模型/镜像授权时按分组下发。 */}
+      <Card className="shadow-none">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <IconUsersGroup />
+            分组
+          </CardTitle>
+          <CardDescription>
+            共 {groups.length} 个分组。分组用于给模型、镜像等资源按组授权，成员可跨分组。
+          </CardDescription>
+          <CardAction>
+            <Button variant="outline" onClick={openCreateGroup}>
+              <IconCirclePlus />
+              新增分组
+            </Button>
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+          {groupsLoading ? (
+            <div className="flex justify-center py-10">
+              <Spinner className="size-6" />
+            </div>
+          ) : groups.length === 0 ? (
+            <div className="py-10 text-center text-sm text-muted-foreground">暂无分组，点击「新增分组」创建。</div>
+          ) : (
+            <ItemGroup className="flex flex-col">
+              {groups.map((group) => (
+                <Fragment key={group.id}>
+                  <Separator />
+                  <Item variant="default" size="sm">
+                    <ItemMedia className="hidden sm:flex">
+                      <Avatar>
+                        <AvatarFallback>
+                          <IconUsersGroup className="size-4" />
+                        </AvatarFallback>
+                      </Avatar>
+                    </ItemMedia>
+                    <ItemContent>
+                      <ItemTitle>
+                        {group.name}
+                        <Badge variant="outline" className="ml-2 text-muted-foreground">
+                          {group.users.length} 人
+                        </Badge>
+                      </ItemTitle>
+                      <ItemDescription className="flex flex-wrap gap-2">
+                        {group.users.length > 0 ? (
+                          <span className="truncate">
+                            {group.users.slice(0, 5).map((member) => member.name || member.email).join("、")}
+                            {group.users.length > 5 ? ` 等 ${group.users.length} 人` : ""}
+                          </span>
+                        ) : (
+                          <span>暂无成员</span>
+                        )}
+                      </ItemDescription>
+                    </ItemContent>
+                    <ItemActions className="gap-1">
+                      <Button variant="ghost" size="sm" onClick={() => openGroupMembers(group)}>
+                        管理成员
+                      </Button>
+                      <Button variant="ghost" size="sm" onClick={() => openGroupPermissions(group)}>
+                        权限配置
+                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button variant="ghost" size="icon-sm">
+                            <IconDotsVertical className="size-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem onClick={() => openRenameGroup(group)}>
+                            <IconEdit />
+                            重命名
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => { setGroupDeleting(group); setGroupDeleteOpen(true) }}>
+                            <IconTrash />
+                            删除
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </ItemActions>
+                  </Item>
+                </Fragment>
+              ))}
+            </ItemGroup>
+          )}
+        </CardContent>
+      </Card>
+
       {/* 新增用户 */}
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
         <DialogContent>
@@ -480,6 +715,105 @@ export default function TeamManagerMembers() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 新建 / 重命名分组 */}
+      <Dialog open={groupEditOpen} onOpenChange={setGroupEditOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{groupEditing ? "重命名分组" : "新建分组"}</DialogTitle>
+          </DialogHeader>
+          <Field>
+            <FieldLabel>分组名称</FieldLabel>
+            <FieldContent>
+              <Input
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                placeholder="如：研发组"
+                autoFocus
+              />
+            </FieldContent>
+          </Field>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGroupEditOpen(false)} disabled={groupBusy}>
+              取消
+            </Button>
+            <Button onClick={handleSaveGroup} disabled={!groupName.trim() || groupBusy}>
+              {groupBusy && <Spinner className="mr-2 size-4" />}
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 删除分组确认 */}
+      <AlertDialog open={groupDeleteOpen} onOpenChange={setGroupDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除分组</AlertDialogTitle>
+            <AlertDialogDescription>
+              确认删除分组「{groupDeleting?.name}」？分组内的用户不会被删除，仅解除该分组归属。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={groupDeleteBusy}>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={handleDeleteGroup} disabled={groupDeleteBusy}>
+              {groupDeleteBusy ? "删除中..." : "确认删除"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* 管理分组成员 */}
+      <Dialog open={membersOpen} onOpenChange={setMembersOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>管理成员 · {membersGroup?.name}</DialogTitle>
+            <DialogDescription>勾选要归入该分组的用户，保存后覆盖分组成员。</DialogDescription>
+          </DialogHeader>
+          {users.length === 0 ? (
+            <div className="py-6 text-center text-sm text-muted-foreground">暂无用户可选。</div>
+          ) : (
+            <ScrollArea className="max-h-[50vh]">
+              <div className="flex flex-col gap-1 pr-3">
+                {users.map((row) => (
+                  <label
+                    key={row.user.id}
+                    className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-2 hover:bg-accent"
+                  >
+                    <Checkbox
+                      checked={memberIds.has(row.user.id)}
+                      onCheckedChange={(checked) => toggleMember(row.user.id, checked === true)}
+                    />
+                    <span className="text-sm">
+                      {row.user.name}
+                      {row.user.email ? ` - ${row.user.email}` : ""}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMembersOpen(false)} disabled={membersBusy}>
+              取消
+            </Button>
+            <Button onClick={handleSaveMembers} disabled={membersBusy}>
+              {membersBusy && <Spinner className="mr-2 size-4" />}
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 分组权限配置：API Key / MCP / 管理节点 / Skills */}
+      <GroupPermissionDialog
+        group={permGroup ? { id: permGroup.id, name: permGroup.name } : null}
+        open={permOpen}
+        onOpenChange={(next) => {
+          setPermOpen(next)
+          if (!next) setPermGroup(null)
+        }}
+      />
     </div>
   )
 }

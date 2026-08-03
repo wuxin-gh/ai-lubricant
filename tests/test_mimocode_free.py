@@ -60,7 +60,7 @@ class _Session:
 @pytest.mark.asyncio
 async def test_bootstrap_caches_jwt(monkeypatch):
     provider = mf.MimoCodeFreeProvider("u", "p")
-    monkeypatch.setattr(mf.aiohttp, "ClientSession", lambda *a, **k: _Session([
+    monkeypatch.setattr(provider, "_make_session", lambda *a, **k: _Session([
         _Resp(200, json.dumps({"jwt": "hdr.eyJleHAiOjQwMDAwMDAwMDB9.sig"}))
     ]))
     jwt = await provider._get_jwt()
@@ -99,7 +99,7 @@ async def test_stream_chat_retries_on_403(monkeypatch):
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
-    monkeypatch.setattr(mf.aiohttp, "ClientSession", lambda *a, **k: Session())
+    monkeypatch.setattr(provider, "_make_session", lambda *a, **k: Session())
 
     chunks = []
     with pytest.raises(Exception):

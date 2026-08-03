@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Ai Lubricant 智能开发平台：带上 LLM Token，即可获得模型网关、Agent、项目工作区、远程节点、浏览器终端和完整治理能力。">
+  <title>Ai Lubricant 智能开发平台 · 产品文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+  <div class="wrap">
+    <aside class="sidebar">
+      <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+      <div class="nav-group">产品</div>
+      <nav>
+        <a href="index.html"><span class="ic">⌂</span>产品首页</a>
+        <a href="capabilities.html"><span class="ic">✦</span>能力中心</a>
+        <a href="solutions.html"><span class="ic">◎</span>场景方案</a>
+        <a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+      </nav>
+      <div class="nav-group">操作手册</div>
+      <nav>
+        <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a>
+        <a href="users-admin.html"><span class="ic">♙</span>平台管理员</a>
+        <a href="guide-node.html"><span class="ic">◇</span>节点管理员</a>
+        <a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+      </nav>
+      <div class="nav-group">技术与运维</div>
+      <nav>
+        <a href="users-api.html"><span class="ic">↔</span>API 接入</a>
+        <a href="governance.html"><span class="ic">◈</span>安全与治理</a>
+        <a href="deploy.html"><span class="ic">⇩</span>生产部署</a>
+        <a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+      </nav>
+    </aside>
+    <main class="main">
+      <div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+      <article class="content">
+        <header class="product-hero">
+          <span class="eyebrow">AI-native development platform</span>
+          <h1>带上 LLM Token，<br>直接开始完成开发任务</h1>
+          <p class="claim"><strong>Ai Lubricant</strong> 为团队准备好模型网关、Agent、项目工作区、远程节点、工具接入与治理能力。节点主动连接平台，日常使用无需开放 SSH，也无需维护 SSH Key。</p>
+          <p class="boundary">私有化场景仍需部署平台服务；使用自有机器执行时需安装节点并允许其主动连接控制服务。Git、外部 MCP 与第三方业务系统仍使用各自的授权凭据。</p>
+          <div class="cta-row">
+            <a class="cta primary" href="capabilities.html">查看完整能力</a>
+            <a class="cta" href="solutions.html">了解场景方案</a>
+            <a class="cta" href="screenshots.html">浏览实机界面</a>
+            <a class="cta" href="deploy.html">评估私有化部署</a>
+          </div>
+        </header>
+
+        <figure class="shot" data-shot="console-task-agent-trace.png">
+          <div class="frame">
+            <div class="chrome"><i></i><i></i><i></i><span class="addr">Ai Lubricant · Agent 任务执行</span></div>
+            <button class="shot-open" type="button" aria-label="放大 Agent 任务执行截图">
+              <img src="assets/screenshots/console-task-agent-trace.png" alt="Ai Lubricant Agent 任务执行轨迹" loading="eager">
+            </button>
+            <div class="pending"><span class="tag">实机截图待补</span><br>Agent 任务详情：计划、工具调用、终端执行与结果回传<br><code>console-task-agent-trace.png</code></div>
+          </div>
+          <figcaption><b>不是只会回答问题的聊天窗口。</b> Agent 在项目上下文中调用模型、工具、终端与文件，持续推进任务并回传结果。</figcaption>
+        </figure>
+
+        <h2 id="why">从“准备环境”变成“直接做事”</h2>
+        <div class="value-layer">
+          <span class="tier">体验层</span>
+          <h3>开发者从目标开始，而不是从工具链开始</h3>
+          <div class="who">面向开发者与研发团队</div>
+          <ul>
+            <li>不再先拼模型网关、Agent 循环、执行环境、SSH、终端和文件系统。</li>
+            <li>从项目、任务或聊天发起目标，平台提供工作区、模型、Agent 与工具。</li>
+            <li>Web 与移动端统一查看项目、任务、执行进度和产物。</li>
+          </ul>
+        </div>
+        <div class="value-layer">
+          <span class="tier">能力层</span>
+          <h3>从一次模型请求，到一次真实的软件交付动作</h3>
+          <div class="who">面向技术负责人和平台架构师</div>
+          <ul>
+            <li>统一 LLM 网关把多协议、多渠道和账号池收敛为稳定模型入口。</li>
+            <li>Agent 将项目上下文、技能、插件、MCP 与 Sub-agent 组织成执行计划。</li>
+            <li>远程节点把终端、文件、工作区、Provider CLI 和网络出口延伸到自有机器。</li>
+          </ul>
+        </div>
+        <div class="value-layer">
+          <span class="tier">治理层</span>
+          <h3>把零散 Token 与机器，变成团队可治理的生产能力</h3>
+          <div class="who">面向管理者、安全团队与平台运维</div>
+          <ul>
+            <li>API Key 权限、额度、模型/渠道范围与生命周期统一管理。</li>
+            <li>请求、路由、渠道账号、Token 用量、节点和任务都有可追踪证据。</li>
+            <li>支持私有化部署，执行可保留在客户控制的节点与网络中。</li>
+          </ul>
+        </div>
+
+        <h2 id="loop">一条任务，贯穿六层能力</h2>
+        <p>Ai Lubricant 不是功能菜单的集合，而是一条从用户目标到真实执行、再到治理审计的闭环。</p>
+        <div class="chain">
+          <div class="chain-step"><span class="num">1</span><div class="body"><h4>统一模型网关</h4><p>兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口；路由到多渠道账号池，并处理限流、重试、冷却与故障切换。</p></div></div>
+          <div class="chain-step"><span class="num">2</span><div class="body"><h4>Agent 与 Sub-agent</h4><p>将目标拆解为步骤，加载项目提示词、技能、插件与 MCP，并按需委派子 Agent。</p></div></div>
+          <div class="chain-step"><span class="num">3</span><div class="body"><h4>项目工作区</h4><p>项目、任务、编辑器、Git identity、文件与终端共享同一执行上下文。</p></div></div>
+          <div class="chain-step"><span class="num">4</span><div class="body"><h4>远程节点</h4><p>execution / management 节点主动连接控制面，提供 PTY、host exec、文件、工作区和节点 HTTP 代理。</p></div></div>
+          <div class="chain-step"><span class="num">5</span><div class="body"><h4>工具与外部系统</h4><p>内置 CDP 浏览器桥接、Mail，支持外部 MCP、技能与插件，让 Agent 在授权范围内操作真实系统。</p></div></div>
+          <div class="chain-step"><span class="num">6</span><div class="body"><h4>治理与观测</h4><p>API Key、用户权限、节点审批、请求日志、Token 用量与状态信息回到平台统一治理。</p></div></div>
+        </div>
+        <p><a href="capabilities.html">深入了解六层能力与实现边界 →</a></p>
+
+        <h2 id="no-ssh">无需 SSH，不是托管 SSH，而是绕过 SSH 依赖</h2>
+        <div class="cards">
+          <div class="card"><h3>节点主动连接</h3><p>Go 节点从客户机器主动拨向控制服务，支持断线退避重连。位于 NAT 或受控内网后也无需平台反向拨入。</p></div>
+          <div class="card"><h3>浏览器直达 PTY</h3><p>浏览器终端经 WebSocket 与 NodeConnect 帧桥接到本机 PTY，输入、输出、窗口缩放均在同一受控链路中。</p></div>
+          <div class="card"><h3>不分发 SSH Key</h3><p>日常终端、host exec、文件和节点代理不依赖 22 端口与 SSH Key，节点可以统一审批、撤销和观察状态。</p></div>
+        </div>
+        <figure class="shot" data-shot="manager-node-terminal.png">
+          <div class="frame">
+            <div class="chrome"><i></i><i></i><i></i><span class="addr">Ai Lubricant · 节点终端</span></div>
+            <button class="shot-open" type="button" aria-label="放大节点终端截图">
+              <img src="assets/screenshots/manager-node-terminal.png" alt="浏览器中的 Ai Lubricant 节点终端" loading="lazy">
+            </button>
+            <div class="pending"><span class="tag">实机截图待补</span><br>浏览器直接操作远程节点 PTY，无需 SSH 登录<br><code>manager-node-terminal.png</code></div>
+          </div>
+          <figcaption><b>核心体验证据：</b>管理员或获授权用户直接在浏览器中使用节点终端。节点必须预先安装并能主动访问控制服务，但无需开放 SSH 端口。</figcaption>
+        </figure>
+        <p><a href="guide-node.html">查看节点接入、角色与安全边界 →</a></p>
+
+        <h2 id="scenes">从统一模型入口，到真实研发工作</h2>
+        <div class="cards">
+          <div class="card"><h3>统一企业模型入口</h3><p>把不同供应商、账号和协议收敛为稳定 API；业务只面向平台模型名，不绑定单一 Provider。</p><a href="solutions.html#gateway">查看方案 →</a></div>
+          <div class="card"><h3>AI 项目与任务交付</h3><p>Agent 持有项目上下文，使用工作区、终端、文件和工具持续完成开发任务。</p><a href="solutions.html#delivery">查看方案 →</a></div>
+          <div class="card"><h3>自有机器远程执行</h3><p>把 Agent 执行安全延伸到客户自己的 Linux、macOS 或 Windows 节点与网络出口。</p><a href="solutions.html#node">查看方案 →</a></div>
+          <div class="card"><h3>浏览器与邮箱自动化</h3><p>通过作用域隔离的 CDP、Mail 与外部 MCP，让 Agent 接入真实业务工具。</p><a href="solutions.html#tools">查看方案 →</a></div>
+          <div class="card"><h3>私有化与统一治理</h3><p>数据、执行节点、模型凭据和运维边界由企业控制；平台提供权限、额度、日志与审计。</p><a href="solutions.html#private">查看方案 →</a></div>
+        </div>
+
+        <h2 id="screens">用实机界面证明能力</h2>
+        <p>产品截图将来自当前运行版本，统一脱敏后离线收录。截图未采集前显示明确占位，不用旧版 UI 或设计稿冒充现状。</p>
+        <div class="shot-grid">
+          <figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">模型路由</span></div><button class="shot-open" type="button" aria-label="放大模型路由截图"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>多模型、多渠道与账号池路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>统一网关：</b>对外模型名可映射到多个渠道与账号，由平台完成选择和故障切换。</figcaption></figure>
+          <figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 对话</span></div><button class="shot-open" type="button" aria-label="放大 Agent 对话截图"><img src="assets/screenshots/console-agent-chat.png" alt="Ai Lubricant Agent 对话页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent、模型、技能与 MCP 协同<br><code>console-agent-chat.png</code></div></div><figcaption><b>Agent 工作层：</b>模型只是 Agent 的一部分，项目上下文、工具和执行环境共同组成工作能力。</figcaption></figure>
+          <figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点管理</span></div><button class="shot-open" type="button" aria-label="放大节点管理截图"><img src="assets/screenshots/manager-nodes.png" alt="Ai Lubricant 节点管理页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>execution / management 节点、状态与审批<br><code>manager-nodes.png</code></div></div><figcaption><b>执行基础设施：</b>节点角色、连接、容量和审批在平台统一管理。</figcaption></figure>
+          <figure class="shot" data-shot="manager-request-logs.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求日志</span></div><button class="shot-open" type="button" aria-label="放大请求日志截图"><img src="assets/screenshots/manager-request-logs.png" alt="Ai Lubricant 请求日志页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、路由、渠道、耗时与 Token<br><code>manager-request-logs.png</code></div></div><figcaption><b>生产观测：</b>每次模型请求都能追踪到模型、渠道账号、状态、耗时与用量。</figcaption></figure>
+        </div>
+        <p><a href="screenshots.html">进入完整实机界面画廊 →</a></p>
+
+        <h2 id="roles">按你的角色开始</h2>
+        <div class="roles">
+          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我是开发者</strong><span>项目、任务、聊天、Agent、编辑器、终端与文件。</span></a>
+          <a class="role" href="users-admin.html"><span class="ico">♙</span><strong>我是平台管理员</strong><span>渠道、路由、API Key、日志、MCP 与节点治理。</span></a>
+          <a class="role" href="guide-node.html"><span class="ico">◇</span><strong>我是节点管理员</strong><span>节点 onboard、审批、主动连接、终端、文件和代理。</span></a>
+          <a class="role" href="users-api.html"><span class="ico">↔</span><strong>我要接入 API</strong><span>OpenAI / Anthropic 兼容接口、SDK 与生产错误处理。</span></a>
+          <a class="role" href="deploy.html"><span class="ico">⇩</span><strong>我要私有化部署</strong><span>数据服务、前端、控制服务、依赖、备份与升级边界。</span></a>
+          <a class="role" href="governance.html"><span class="ico">◈</span><strong>我负责安全治理</strong><span>权限、凭据、节点、日志、数据保留与审计。</span></a>
+        </div>
+
+        <h2 id="responsibility">产品承诺与责任边界</h2>
+        <div class="table-wrap"><table><thead><tr><th>Ai Lubricant 提供</th><th>私有化客户负责</th></tr></thead><tbody>
+          <tr><td>统一模型网关、路由、账号池、限流、重试与观测</td><td>提供合法可用的模型 Token/凭据，管理其供应商额度与合规</td></tr>
+          <tr><td>Agent、项目工作区、技能、插件、MCP 与任务管理</td><td>配置组织权限、项目数据和外部系统授权</td></tr>
+          <tr><td>节点主动连接协议、浏览器终端、文件、host exec 与节点代理</td><td>安装节点、允许其主动出站、加固节点操作系统和网络</td></tr>
+          <tr><td>私有化部署组件与运维接口</td><td>部署 PostgreSQL/Redis/反向代理，管理 TLS、备份、升级和 Secret</td></tr>
+        </tbody></table></div>
+
+        <footer class="footer"><span>Ai Lubricant 智能开发平台 · 独立产品文档</span><span><a href="capabilities.html">下一篇：能力中心 →</a></span></footer>
+      </article>
+    </main>
+  </div>
+</body>
+</html>

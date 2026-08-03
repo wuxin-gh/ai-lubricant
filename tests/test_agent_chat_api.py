@@ -11,19 +11,24 @@ if _proj not in sys.path:
 
 import agent.api as agent_api
 import db
+from agent import conversation_store as _real_conversation_store
 
 
 def make_client():
     app = FastAPI()
     app.include_router(agent_api.router)
+    # 覆盖鉴权依赖为管理员模式（caller=None，不做 user_id 过滤），
+    # 使这些持久化 CRUD 测试无需构造 session cookie / admin token。
+    app.dependency_overrides[agent_api.get_agent_caller] = lambda: None
     return TestClient(app)
 
 
-class FakePostgresClient:
+class FakeConversationStore:
+    """内存版对话存储，镜像 conversation_store 的对话方法签名。"""
     conversations: dict[str, dict] = {}
     messages: dict[str, list[dict]] = {}
-    counter = 0
-    msg_counter = 0
+    counter: int = 0
+    msg_counter: int = 0
     touched: list[str] = []
 
     @classmethod
@@ -39,6 +44,10 @@ class FakePostgresClient:
         return datetime.now(timezone.utc).isoformat()
 
     @classmethod
+    def is_ready(cls):
+        return True
+
+    @classmethod
     async def create_conversation(
         cls,
         title='新对话',
@@ -48,9 +57,11 @@ class FakePostgresClient:
         llm_model_id=None,
         kind='agent',
         chat_settings=None,
+        user_id=None,
     ):
         cls.counter += 1
         conv_id = f"{kind}-{cls.counter}"
+        now = cls._now()
         row = {
             "id": conv_id,
             "title": title,
@@ -61,8 +72,9 @@ class FakePostgresClient:
             "status": "active",
             "kind": kind,
             "chat_settings": chat_settings,
-            "created_at": cls._now(),
-            "updated_at": cls._now(),
+            "user_id": user_id,
+            "created_at": now,
+            "updated_at": now,
         }
         cls.conversations[conv_id] = row
         cls.messages[conv_id] = []
@@ -74,9 +86,40 @@ class FakePostgresClient:
         return [dict(r) for r in rows[:limit]]
 
     @classmethod
+    async def list_conversations_for_caller(cls, user_id, limit=50, kind='agent'):
+        # 测试用管理员模式（user_id=None）：等价 list_conversations，不做归属过滤。
+        if user_id is None:
+            return await cls.list_conversations(limit=limit, kind=kind)
+        rows = [
+            c for c in cls.conversations.values()
+            if c.get("status") == "active" and c.get("kind") == kind
+            and str(c.get("user_id") or "") == str(user_id)
+        ]
+        return [dict(r) for r in rows[:limit]]
+
+    @classmethod
+    async def list_conversations_admin(cls, *, kind, limit=20, cursor=None):
+        rows = [
+            c for c in cls.conversations.values()
+            if c.get("status") == "active" and c.get("kind") == kind
+        ]
+        return {"conversations": [dict(r) for r in rows[:limit]], "page": {"cursor": None, "has_next_page": False}}
+
+    @classmethod
     async def get_conversation(cls, conv_id):
         row = cls.conversations.get(conv_id)
         return dict(row) if row else None
+
+    @classmethod
+    async def get_conversation_owned(cls, user_id, conv_id):
+        conv = await cls.get_conversation(conv_id)
+        if conv is None:
+            return None
+        if user_id is None:
+            return conv
+        if str(conv.get("user_id") or "") != str(user_id):
+            return None
+        return conv
 
     @classmethod
     async def delete_conversation(cls, conv_id):
@@ -118,6 +161,14 @@ class FakePostgresClient:
         return [dict(m) for m in cls.messages.get(conversation_id, [])]
 
     @classmethod
+    async def update_message(cls, message_id, **fields):
+        for msgs in cls.messages.values():
+            for m in msgs:
+                if m.get("id") == message_id:
+                    m.update(fields)
+                    return
+
+    @classmethod
     async def touch_conversation(cls, conv_id):
         cls.touched.append(conv_id)
         if conv_id in cls.conversations:
@@ -125,8 +176,15 @@ class FakePostgresClient:
 
 
 def install_fake(monkeypatch):
-    FakePostgresClient.reset()
-    monkeypatch.setattr(db, "PostgresClient", FakePostgresClient)
+    FakeConversationStore.reset()
+    # agent.api 通过 `from agent import conversation_store` 引用模块；替换模块级函数指向 fake 类方法。
+    for _fn in (
+        "create_conversation", "list_conversations", "list_conversations_for_caller",
+        "list_conversations_admin", "get_conversation", "get_conversation_owned",
+        "delete_conversation", "update_conversation", "add_message", "get_messages",
+        "update_message", "touch_conversation", "is_ready",
+    ):
+        monkeypatch.setattr(_real_conversation_store, _fn, getattr(FakeConversationStore, _fn))
 
 
 def test_chat_conversation_crud_and_message_append(monkeypatch):
@@ -162,7 +220,7 @@ def test_chat_conversation_crud_and_message_append(monkeypatch):
             "status": "done",
         })
         assert assistant.status_code == 200
-        assert FakePostgresClient.touched == [conv["id"], conv["id"]]
+        assert FakeConversationStore.touched == [conv["id"], conv["id"]]
 
         detail = client.get(f"/agent/chat/conversations/{conv['id']}")
         assert detail.status_code == 200

@@ -294,3 +294,141 @@ class _LLMHttpError(Exception):
         self.status_code = status_code
         self.upstream_status = upstream_status or str(status_code)
         self.message = message
+
+
+class GatewayLLMBridge:
+    """走本系统网关（main.dispatch_entry）的 LLM 客户端，与 LLMBridge 同接口。
+
+    与 LLMBridge 的区别：不直连上游 base_url，而是用一个**网关 api_keys 明文 key**
+    调主链路 dispatch_entry（/v1/chat/completions）。这样 agent 的每次 LLM 调用都
+    经过网关的限流（TPM/并发）、计费、请求日志与归属，形成"谁在用、用了多少"的
+    管理闭环。模型名必须是网关（providers）提供的模型。
+
+    agent_runner_loop 只依赖 chat / stream_chat / max_retries / model 接口，故本类
+    可与 LLMBridge 互换。网关自身已有重试/组回退，故本层 max_retries 固定为 0，
+    避免与网关重试叠加。
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        api_key_name: str = "",
+        model: str,
+        provider_whitelist: set[str] | None = None,
+        provider_blacklist: set[str] | None = None,
+        thinking_enabled: bool = False,
+        reasoning_effort: str = "",
+        session_id: str | None = None,
+    ):
+        self.api_key = api_key or ""
+        self.api_key_name = api_key_name or ""
+        self.model = model
+        self.session_id = session_id
+        self.provider_whitelist = set(provider_whitelist or set())
+        self.provider_blacklist = set(provider_blacklist or set())
+        self.thinking_enabled = bool(thinking_enabled)
+        self.reasoning_effort = (str(reasoning_effort or "")).strip()
+        # 网关自带重试/组回退；本层不叠加。agent loop 读取此值决定循环级重试次数。
+        self.max_retries = 0
+        # 与 LLMBridge 对齐的展示字段，供日志/调试用。
+        self.name = self.api_key_name or "gateway"
+        self.protocol = "openai"
+
+    def fork(self, model: str | None = None, *, session_id: str | None = None) -> "GatewayLLMBridge":
+        """派生一个仅换模型/会话的桥，复用同一网关 key 与渠道过滤（子 agent 用）。"""
+        return GatewayLLMBridge(
+            api_key=self.api_key,
+            api_key_name=self.api_key_name,
+            model=self.model if model is None else model,
+            provider_whitelist=self.provider_whitelist,
+            provider_blacklist=self.provider_blacklist,
+            thinking_enabled=self.thinking_enabled,
+            reasoning_effort=self.reasoning_effort,
+            session_id=self.session_id if session_id is None else session_id,
+        )
+
+    def _build_body(self, messages: list[dict], tools: list[dict] | None, stream: bool) -> dict:
+        body: dict = {"model": self.model, "messages": messages, "stream": stream}
+        if tools:
+            body["tools"] = tools
+        # 思考模式：openai 协议走 reasoning_effort，dispatch_entry 的 _build_protocol_kwargs 会透传。
+        if self.thinking_enabled and self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
+        return body
+
+    async def _dispatch(self, messages: list[dict], tools: list[dict] | None, stream: bool) -> dict:
+        import main as _main
+
+        body = self._build_body(messages, tools, stream)
+        return await _main.dispatch_entry(
+            endpoint="/v1/chat/completions",
+            body=body,
+            headers=None,
+            api_key=self.api_key,
+            api_key_name=self.api_key_name,
+            provider_whitelist=self.provider_whitelist,
+            provider_blacklist=self.provider_blacklist,
+            request_protocol="openai",
+            chat_method="chat",
+            client_type="agent",
+        )
+
+    async def chat(self, messages: list[dict], tools: list[dict] | None = None, on_retry: OnRetry | None = None) -> LLMResponse:
+        """非流式：用网关明文 key 调主链路，收集整段结果转 LLMResponse。
+
+        网关的限流/计费/日志在 dispatch_entry 内完成，本层只解析结果。
+        on_retry 参数为与 LLMBridge 对齐而保留（网关自带重试，本层不冒泡）。
+        """
+        import main as _main
+
+        dispatch = await self._dispatch(messages, tools, stream=False)
+        result = await _main._collect_non_stream_result(dispatch["generator"])
+        if isinstance(result, dict):
+            result.pop("_last_route_info", None)
+            result.pop("_first_token_ms", None)
+        return LLMBridge._response_from_dict(result if isinstance(result, dict) else {})
+
+    async def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        on_retry: OnRetry | None = None,
+    ) -> AsyncGenerator[LLMResponse, None]:
+        """流式：迭代网关 SSE 生成器，复用 LLMBridge 的 SSE 解析逐 chunk yield LLMResponse。"""
+        dispatch = await self._dispatch(messages, tools, stream=True)
+        generator = dispatch["generator"]
+        if not dispatch.get("stream"):
+            # 上游按非流式返回（dispatch 判定 stream=False）：整段收集后一次性 yield。
+            import main as _main
+
+            result = await _main._collect_non_stream_result(generator)
+            if isinstance(result, dict):
+                result.pop("_last_route_info", None)
+                result.pop("_first_token_ms", None)
+            yield LLMBridge._response_from_dict(result if isinstance(result, dict) else {})
+            return
+
+        tool_call_state: dict[int, dict] = {}
+        usage: dict | None = None
+        async for chunk in generator:
+            # 路由信息标记 dict 不是内容，跳过。
+            if isinstance(chunk, dict):
+                continue
+            if not chunk:
+                continue
+            for payload in iter_sse_payloads(chunk):
+                if payload == "[DONE]":
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if isinstance(payload.get("usage"), dict):
+                    usage = merge_usage(usage, payload["usage"]) if usage else payload["usage"]
+                    yield LLMResponse(usage=usage, raw=payload)
+                for choice in payload.get("choices", []) or []:
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or ""
+                    tool_calls = LLMBridge._merge_stream_tool_calls(tool_call_state, delta.get("tool_calls") or [])
+                    finish_reason = choice.get("finish_reason") or ""
+                    if content or tool_calls or finish_reason:
+                        yield LLMResponse(content=content, tool_calls=tool_calls, finish_reason=finish_reason or None, raw=payload)

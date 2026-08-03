@@ -12,12 +12,20 @@ class AgentConfig:
     api_key: str = ""
     model: str = ""
 
-    # 关联 agent_llm_configs.id（agent 服务专用 LLM 配置；空表示用默认 LLM 配置）
+    # 关联 agent_llm_configs.id（旧：agent 服务专用 LLM 配置）。已停用，保留仅为
+    # 兼容历史数据/序列化，新链路不再读取。LLM 走网关秘钥（下方 *_api_key_id）。
     llm_config_id: int | None = None
 
-    # Subagent 默认 LLM（可选覆盖）
+    # Subagent 默认 LLM（可选覆盖）——旧字段，保留兼容。
     subagent_api_key: str = ""
     subagent_model: str = ""
+
+    # ── 网关秘钥绑定（新）：agent LLM 走本系统网关 dispatch_entry，形成计费/限流/归属闭环 ──
+    # 主 Agent：绑定的网关 api_keys.id + 模型名（模型必须是网关 providers 提供的）。
+    main_api_key_id: int | None = None
+    main_model: str = ""
+    # 子 Agent：空 api_key_id 表示跟随主 Agent（同 key，可另选模型）。
+    subagent_api_key_id: int | None = None
 
     # 运行控制
     max_turns: int = 80
@@ -79,6 +87,9 @@ class AgentConfig:
             "llm_config_id": self.llm_config_id,
             "subagent_api_key": self.subagent_api_key,
             "subagent_model": self.subagent_model,
+            "main_api_key_id": self.main_api_key_id,
+            "main_model": self.main_model,
+            "subagent_api_key_id": self.subagent_api_key_id,
             "max_turns": self.max_turns,
             "max_concurrent_tasks": self.max_concurrent_tasks,
             "memory_enabled": self.memory_enabled,

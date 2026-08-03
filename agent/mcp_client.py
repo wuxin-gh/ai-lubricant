@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import shutil
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -24,23 +23,6 @@ logger = logging.getLogger(__name__)
 MCPTransport = Literal["stdio", "streamable-http"]
 
 
-def _runtime_base() -> str:
-    """Base URL of the MCP runtime subprocess (SSE gateway lives here).
-
-    Agent clients always connect through loopback. The port comes from MCP
-    settings (falling back to MCP_RUNTIME_PORT / 8003), so changing the port in
-    the admin UI affects both the supervisor and in-process Agent clients.
-    """
-    port = int(os.environ.get("MCP_RUNTIME_PORT", "8003"))
-    try:
-        import config
-        main_config = config.CONFIG_STORE.read_main()
-        port = int((main_config.get("mcp_runtime") or {}).get("port") or port)
-    except Exception:
-        pass
-    return f"http://127.0.0.1:{port}"
-
-
 @dataclass
 class MCPServerConfig:
     name: str
@@ -49,6 +31,7 @@ class MCPServerConfig:
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
     builtin: bool = False
 
     @classmethod
@@ -68,6 +51,14 @@ class MCPServerConfig:
                 raw_env = {}
         if not isinstance(raw_env, dict):
             raw_env = {}
+        raw_headers = data.get("headers") or {}
+        if isinstance(raw_headers, str):
+            try:
+                raw_headers = json.loads(raw_headers)
+            except Exception:
+                raw_headers = {}
+        if not isinstance(raw_headers, dict):
+            raw_headers = {}
         return cls(
             name=data["name"],
             transport=data.get("transport") or "stdio",
@@ -75,6 +66,7 @@ class MCPServerConfig:
             args=list(raw_args),
             env=dict(raw_env),
             url=data.get("url"),
+            headers={str(k): str(v) for k, v in raw_headers.items() if v is not None},
             builtin=bool(data.get("builtin", False)),
         )
 
@@ -86,6 +78,7 @@ class MCPServerConfig:
             "args": self.args,
             "env": self.env,
             "url": self.url,
+            "headers": self.headers,
             "builtin": self.builtin,
         }
 
@@ -114,69 +107,6 @@ class MCPConnectionError(RuntimeError):
     pass
 
 
-class _SSEStream:
-    """在打开的 aiohttp SSE 响应上按帧解析 event/data，按 JSON-RPC id 回读。
-
-    网关帧形如：
-        event: endpoint\ndata: /mcp/{svc}/messages?session_id=...\n\n
-        event: message\ndata: {json-rpc}\n\n
-        : keepalive\n\n
-    """
-
-    def __init__(self, resp) -> None:
-        self._resp = resp
-        self._buf = ""
-
-    async def _next_event(self) -> tuple[str, str] | None:
-        """读到下一条完整 SSE 帧（event, data）；流结束返回 None。"""
-        while True:
-            sep = "\n\n" if "\n\n" in self._buf else ("\r\n\r\n" if "\r\n\r\n" in self._buf else None)
-            if sep:
-                raw, self._buf = self._buf.split(sep, 1)
-                event = "message"
-                data_lines: list[str] = []
-                for line in raw.splitlines():
-                    if line.startswith(":"):
-                        continue  # keepalive 注释行
-                    if line.startswith("event:"):
-                        event = line[6:].strip()
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip())
-                if data_lines:
-                    return event, "\n".join(data_lines)
-                continue  # 纯 keepalive 帧，继续读
-            chunk = await self._resp.content.read(4096)
-            if not chunk:
-                return None
-            self._buf += chunk.decode("utf-8", errors="replace")
-
-    async def read_endpoint(self) -> str:
-        """读首个 event: endpoint 帧，返回 messages 相对/绝对路径。"""
-        while True:
-            frame = await self._next_event()
-            if frame is None:
-                raise MCPConnectionError("SSE 流在拿到 endpoint 前关闭")
-            event, data = frame
-            if event == "endpoint":
-                return data.strip()
-
-    async def read_message(self, expect_id: Any) -> dict:
-        """读到 id 匹配的 event: message JSON-RPC 帧。"""
-        while True:
-            frame = await self._next_event()
-            if frame is None:
-                raise MCPConnectionError(f"SSE 流在收到 id={expect_id} 响应前关闭")
-            event, data = frame
-            if event != "message":
-                continue
-            try:
-                payload = json.loads(data)
-            except Exception:
-                continue
-            if payload.get("id") == expect_id:
-                return payload
-
-
 def _is_builtin(service: dict) -> bool:
     return bool(service.get("builtin")) or service.get("kind") == "builtin"
 
@@ -184,13 +114,15 @@ def _is_builtin(service: dict) -> bool:
 async def resolve_effective_services(agent_mcp_servers: list[dict] | None) -> list[dict]:
     """解析 agent 的有效 MCP 服务集。
 
-    规则（对齐 plan）：
+    规则（对齐 plan，数据层合并后简化）：
       - 所有 enabled 的内置服务默认入选，除非 agent 在 mcp_servers 里对该内置项
         显式写了 enabled=False（用户在编辑器取消勾选内置）。
-      - 并上 agent 显式勾选的非内置服务（名字命中且服务本身 enabled）。
+      - 并上 agent 显式勾选的非内置服务（service_id 命中且服务本身 enabled）。
+        老数据只存 name 的条目按 name 兼容匹配一次。
     存量 agent（mcp_servers 里没有内置条目）→ 内置默认挂上，满足「自动生效」。
 
-    返回项直接复用 mcp_plugin_store 的 service dict（含 tools_cache/id/auth 等）。
+    返回项直接复用 mcp_plugin_store 的 service dict（含 tools_cache/id/auth/headers 等）；
+    kind 由 DB 行自带（builtin/custom/sse/stdio），MCPManager 不再分派，全部过 _gateway_rpc。
     """
     import mcp_plugin_store
 
@@ -202,30 +134,41 @@ async def resolve_effective_services(agent_mcp_servers: list[dict] | None) -> li
 
     enabled_services = [s for s in all_services if s.get("enabled")]
     agent_items = agent_mcp_servers or []
-    # agent 侧按服务名索引：区分「显式关闭」与「显式勾选」。
-    disabled_names: set[str] = set()
-    selected_names: set[str] = set()
+
+    # agent 侧每条勾选记录可能带 service_id（新格式）或只有 name（老格式）。
+    # 同时建 id→enabled 与 name→enabled 两张表；匹配服务时优先按 id，id 未命中再按 name。
+    id_enabled: dict[int, bool] = {}
+    name_enabled: dict[str, bool] = {}
     for item in agent_items:
         if not isinstance(item, dict):
             continue
+        is_on = item.get("enabled", True)
+        sid = item.get("service_id") or item.get("id")
+        if isinstance(sid, int):
+            id_enabled[sid] = is_on
         name = item.get("name")
-        if not name:
-            continue
-        # enabled 缺省视为 True（老数据只存了勾选项，没有 enabled 字段）。
-        if item.get("enabled") is False:
-            disabled_names.add(name)
-        else:
-            selected_names.add(name)
+        if name:
+            name_enabled[str(name)] = is_on
+
+    def _agent_preference(svc: dict) -> bool | None:
+        """返回 agent 对该服务的显式偏好：True=勾选 False=停用 None=未表态。"""
+        sid = svc.get("id")
+        if sid is not None and sid in id_enabled:
+            return id_enabled[sid]
+        name = svc.get("name")
+        if name and name in name_enabled:
+            return name_enabled[name]
+        return None
 
     effective: list[dict] = []
     for svc in enabled_services:
-        name = svc.get("name")
+        pref = _agent_preference(svc)
         if _is_builtin(svc):
-            if name in disabled_names:
+            if pref is False:
                 continue  # 用户对该 agent 显式停用了内置服务
             effective.append(svc)
         else:
-            if name in selected_names:
+            if pref is True:
                 effective.append(svc)
     return effective
 
@@ -352,102 +295,46 @@ class MCPManager:
             return {"status": "error", "msg": f"MCP 调用失败: {exc}"}
         return {"status": "ok", "content": content, "service": service_name, "tool": tool_name}
 
-    async def _sse_call(self, service_name: str, tool_name: str, arguments: dict[str, Any]) -> list[dict]:
-        """执行一次 SSE 握手 + initialize + tools/call，返回 result.content 列表。"""
-        import aiohttp
+    @staticmethod
+    async def _gateway_rpc(service_name: str, method: str, params: dict, token: str) -> dict:
+        """进程内直调 MCP 网关的 JSON-RPC 处理器。
 
-        base = _runtime_base()
-        token = self._service_tokens.get(service_name, "")
-        sse_url = f"{base}/mcp/{service_name}/sse"
-        params = {"token": token} if token else None
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        MCP Runtime 已合并进主程序：网关（sse_gateway._handle_rpc）与本 agent 同进程、
+        同 registry 单例。原先绕 127.0.0.1:8003 的 SSE 握手/回环纯属自打回环——runtime
+        退役后那个端口根本没人监听。这里直接调 _handle_rpc，鉴权（_check_service_auth）、
+        请求 token 注入 ContextVar（cdp-bridge 按 client_id 隔离要用）、content 整形都在
+        网关侧原样发生，与外部 MCP 客户端走 SSE 完全同一条路径。
+        """
+        from mcp_runtime.sse_gateway import _handle_rpc
 
-        timeout = aiohttp.ClientTimeout(total=120, sock_connect=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(sse_url, params=params, headers=headers) as sse_resp:
-                if sse_resp.status != 200:
-                    body = await sse_resp.text()
-                    raise MCPConnectionError(
-                        f"SSE 握手失败 service={service_name} status={sse_resp.status}: {body[:200]}"
-                    )
-                stream = _SSEStream(sse_resp)
-                endpoint = await stream.read_endpoint()
-                messages_url = endpoint if endpoint.startswith("http") else f"{base}{endpoint}"
-
-                # 1) initialize（网关 POST 只回 {"ok":true}，真正响应从流回读）。
-                await self._post_rpc(session, messages_url, headers, {
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "model-api-agent", "version": "0.1.0"},
-                    },
-                })
-                await stream.read_message(1)
-
-                # 2) tools/call
-                await self._post_rpc(session, messages_url, headers, {
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": arguments},
-                })
-                result = await stream.read_message(2)
-
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        try:
+            result = await _handle_rpc(service_name, payload, token)
+        except Exception as exc:  # noqa: BLE001 — 网关鉴权/未加载等抛的异常一律归为连接错误
+            raise MCPConnectionError(f"MCP 网关调用失败 service={service_name} method={method}: {exc}") from exc
+        if not isinstance(result, dict):
+            raise MCPConnectionError(f"MCP 网关 {method} 无响应 service={service_name}")
         if "error" in result:
             err = result["error"] or {}
             raise MCPConnectionError(err.get("message") or f"MCP error: {err}")
-        payload = result.get("result") or {}
+        return result.get("result") or {}
+
+    async def _sse_call(self, service_name: str, tool_name: str, arguments: dict[str, Any]) -> list[dict]:
+        """经进程内网关执行 tools/call，返回 result.content 列表。"""
+        token = self._service_tokens.get(service_name, "")
+        payload = await self._gateway_rpc(
+            service_name, "tools/call", {"name": tool_name, "arguments": arguments}, token
+        )
         content = payload.get("content")
         if isinstance(content, list):
             return content
         return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
 
-    async def _post_rpc(self, session, messages_url: str, headers: dict, body: dict) -> None:
-        """POST 一条 JSON-RPC；网关只回 ack，真正响应经 SSE 流回读。"""
-        async with session.post(messages_url, json=body, headers=headers) as resp:
-            if resp.status >= 400:
-                text = await resp.text()
-                raise MCPConnectionError(
-                    f"POST {body.get('method')} 失败 status={resp.status}: {text[:200]}"
-                )
-
     async def _sse_list_tools(self, service_name: str) -> list[dict]:
-        """经 SSE 网关 tools/list，返回 tool 描述列表。tools_cache 回退时用。"""
-        import aiohttp
-
-        base = _runtime_base()
+        """经进程内网关 tools/list，返回 tool 描述列表。tools_cache 回退时用。"""
         token = self._service_tokens.get(service_name, "")
-        sse_url = f"{base}/mcp/{service_name}/sse"
-        params = {"token": token} if token else None
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-
-        timeout = aiohttp.ClientTimeout(total=30, sock_connect=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(sse_url, params=params, headers=headers) as sse_resp:
-                if sse_resp.status != 200:
-                    body = await sse_resp.text()
-                    raise MCPConnectionError(
-                        f"SSE 握手失败 service={service_name} status={sse_resp.status}: {body[:200]}"
-                    )
-                stream = _SSEStream(sse_resp)
-                endpoint = await stream.read_endpoint()
-                messages_url = endpoint if endpoint.startswith("http") else f"{base}{endpoint}"
-                await self._post_rpc(session, messages_url, headers, {
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "model-api-agent", "version": "0.1.0"},
-                    },
-                })
-                await stream.read_message(1)
-                await self._post_rpc(session, messages_url, headers, {
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/list",
-                })
-                result = await stream.read_message(2)
-        if "error" in result:
-            err = result["error"] or {}
-            raise MCPConnectionError(err.get("message") or f"MCP error: {err}")
-        tools = (result.get("result") or {}).get("tools")
+        payload = await self._gateway_rpc(service_name, "tools/list", {}, token)
+        tools = payload.get("tools")
         return tools if isinstance(tools, list) else []
 
     async def close(self) -> None:

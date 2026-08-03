@@ -94,13 +94,8 @@ def test_exchange_token_populates_user_login_from_atomgit_username(monkeypatch):
             "email": "zigbeeeeee@noreply.gitcode.com",
         },
     }
-    monkeypatch.setattr(
-        atomcode_module.aiohttp,
-        "ClientSession",
-        lambda: _FakeAtomcodeSession(token_payload),
-    )
-
     provider = AtomcodeProvider("", "old-refresh")
+    monkeypatch.setattr(provider, "_make_session", lambda *a, **kw: _FakeAtomcodeSession(token_payload))
     import asyncio
     result = asyncio.run(provider._exchange_token("state-abc"))
 

@@ -20,9 +20,24 @@ from urllib.parse import urlparse, parse_qs
 from fastapi import HTTPException
 from providers.base import BaseProvider, make_insecure_connector
 from message_utils import generate_completion_id, MESSAGE_TAG_GUIDE
+from usage_utils import estimate_usage, normalize_usage
 from rd import JdbcClient
 
 user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+
+
+def _usage_has_tokens(usage: dict | None) -> bool:
+    """usage 是否带任何有效 token（协议无关，走统一归一口径）。"""
+    if not isinstance(usage, dict):
+        return False
+    normalized = normalize_usage(usage)
+    return (
+        normalized["prompt_tokens"]
+        + normalized["completion_tokens"]
+        + normalized["cached_tokens"]
+        + normalized["cache_creation_tokens"]
+        + normalized["reasoning_tokens"]
+    ) > 0
 
 
 class EaiChatProvider(BaseProvider):
@@ -114,7 +129,7 @@ class EaiChatProvider(BaseProvider):
             await self.init_auth()
         url = f"{self.BASE_URL}{path}"
         headers = self._build_chat_headers(params, data)
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.request(method, url, headers=headers, params=params, proxy=self.proxy,
                                        json=data) as response:
                 resp_text = await response.text()
@@ -211,7 +226,7 @@ class EaiChatProvider(BaseProvider):
         headers.pop("Content-Type", None)
         headers["Origin"] = self.BASE_URL
 
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, headers=headers, data=form, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 try:
@@ -319,7 +334,12 @@ class EaiChatProvider(BaseProvider):
                 # 检测非 SSE 格式错误响应
                 if message.strip().startswith("{"):
                     try:
-                        error_data = json.loads(message.strip())
+                        error_text = message.strip()
+                        # Some transports escape the SSE terminator before it
+                        # reaches the parser (literal ``\\n\\n`` suffix).
+                        if error_text.endswith(r"\n\n"):
+                            error_text = error_text[:-4].rstrip()
+                        error_data = json.loads(error_text)
                         logger.warning(
                             f"[EaiChat] error response: code={error_data.get('code')}, msg={str(error_data.get('message', ''))[:100]}")
                         # 非流式 JSON 错误帧应当作异常抛出，复用上层的账号级重试，
@@ -509,11 +529,20 @@ class EaiChatProvider(BaseProvider):
         all_tool_calls = full_tool_calls if full_tool_calls else (parsed_tool_calls or None)
 
         completion_id = generate_completion_id()
-        return self.build_openai_response(
+        response = self.build_openai_response(
             completion_id, model_id, cleaned_content,
             thinking=full_thinking,
             tool_calls=all_tool_calls
         )
+        # 上游不返回 token 统计，build_openai_response 的 usage 恒为全 0。
+        # 全 0 usage 会在主链路校验阶段被删除，导致渠道请求日志拿不到可估算的
+        # 响应体、最终记 0。这里按本次真实输入/输出内容自行估算补齐。
+        if not _usage_has_tokens(response.get("usage")):
+            response["usage"] = estimate_usage(
+                {"messages": messages, "tools": tools},
+                response,
+            )
+        return response
 
     # ==================== 内部方法 ====================
     def _build_chat_headers(self, params=None, data=None, is_signature=True) -> dict:
@@ -631,7 +660,7 @@ class EaiChatProvider(BaseProvider):
             'password': hashlib.sha256(self.password.encode('utf-8')).hexdigest(),
             'userAccount': self.username,
         }
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, headers=headers, json=data, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
@@ -678,7 +707,7 @@ class EaiChatProvider(BaseProvider):
         headers = self._build_chat_headers()
         headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
         url = self.BASE_URL + "/sso/login/v2/iam/ticketAuthorize"
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.post(url, headers=headers, proxy=self.proxy, data=data) as response:
                 resp_text = await response.text()
                 resp = json.loads(resp_text)
@@ -697,7 +726,7 @@ class EaiChatProvider(BaseProvider):
     async def get_sys_info(self):
         headers = self._build_chat_headers()
         url = self.GWY_URL + "/server/eaiSysInfo"
-        async with aiohttp.ClientSession(connector=make_insecure_connector()) as session:
+        async with self._make_session() as session:
             async with session.get(url, headers=headers, proxy=self.proxy) as response:
                 resp_text = await response.text()
                 return json.loads(self.decrypt_sysinfo(json.loads(resp_text)['data']))['sso']

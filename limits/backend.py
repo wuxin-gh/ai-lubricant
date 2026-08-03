@@ -323,6 +323,28 @@ class RedisLimitBackend:
         return await cls.incrby_window(f"model:{model_id}:tpm", tokens, ttl_seconds)
 
     @classmethod
+    async def get_api_key_block_until(cls, subject: str, field: str) -> float | None:
+        """从 Redis 固定窗口 TTL 推算 API Key block 到期时间戳。
+
+        RateLimiter.acquire 对窗口做 incr 后，越线时在内存记 blocked_until=now+ttl 并广播。
+        权威剩余时间就是窗口 key 的 TTL；窗口消失或无 TTL 时返回 None。
+        """
+        used, ttl = await cls.get_window(f"api-key:{subject}:{field}")
+        if used <= 0 or ttl <= 0:
+            return None
+        return time.time() + float(ttl)
+
+    @classmethod
+    async def get_model_tpm_cooldown_until(cls, model_id: str) -> float | None:
+        """从 Redis 模型 TPM 窗口的 TTL 推算冷却到期时间戳。"""
+        if not model_id:
+            return None
+        used, ttl = await cls.get_window(f"model:{model_id}:tpm")
+        if used <= 0 or ttl <= 0:
+            return None
+        return time.time() + float(ttl)
+
+    @classmethod
     async def list_model_tpm_windows(cls) -> list[tuple[str, int, int]]:
         """启动恢复用：返回仍存活的模型 TPM 窗口 (model_id, used, ttl)。不进请求热路径。"""
         redis = cls.redis()
@@ -1122,6 +1144,47 @@ class RedisLimitBackend:
             return None
 
     @classmethod
+    async def batch_get_calendar_counts(cls, keys: list[str], calendar: str) -> dict[str, int]:
+        """批量读多个日历计数 key 的当前值。
+
+        单次非事务 pipeline（GET），替代逐 key 的 :meth:`get_calendar_count`。
+        用于选路热路径的候选可靠性批量读取，避免 ``2 × 候选数`` 次 Redis 往返。
+        返回 ``{key: 当前值}``；不存在 / 非数值 / Redis 不可用的 key 记为 0。
+
+        注意：``pipe.get`` 是 coredis 原生方法，不经 :class:`RedisJdbc.get_key`
+        自动加前缀，故必须用 :meth:`_key` 显式补前缀，与 :meth:`get_calendar_count`
+        经覆写 ``redis.get`` 加前缀的读路径保持对称。
+        """
+        redis = cls.redis()
+        if redis is None or not keys:
+            return {}
+        window_id, _ = cls.calendar_window_id(calendar)
+        try:
+            bare_keys = [f"limit:counter:{k}:{calendar}:{window_id}" for k in keys]
+            full_keys = [cls._key(bk) for bk in bare_keys]
+
+            async with redis.pipeline(transaction=False) as pipe:
+                for key in full_keys:
+                    pipe.get(key)
+
+            result: dict[str, int] = {}
+            raw_results = pipe._results or ()
+            for i, orig_key in enumerate(keys):
+                raw = raw_results[i] if i < len(raw_results) else None
+                if raw is None:
+                    result[orig_key] = 0
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                try:
+                    result[orig_key] = int(raw)
+                except (TypeError, ValueError):
+                    result[orig_key] = 0
+            return result
+        except Exception:
+            return {}
+
+    @classmethod
     async def incr_calendar_count(cls, key: str, calendar: str, amount: int = 1) -> None:
         redis = cls.redis()
         if redis is None or amount <= 0:
@@ -1131,6 +1194,33 @@ class RedisLimitBackend:
         try:
             await redis.incrby(redis_key, amount)
             await redis.expire(redis_key, ttl)
+        except Exception:
+            pass
+
+    @classmethod
+    async def batch_incr_calendar_counts(cls, increments: dict[str, int], calendar: str) -> None:
+        """批量累加多个日历计数 key（合并可靠性写入）。
+
+        单次非事务 pipeline，把 ``{key: amount}`` 里每个 key 的 ``INCRBY`` + ``EXPIRE``
+        合并到一次往返，替代逐事件的 :meth:`incr_calendar_count`（两条命令 × 事件数）。
+
+        注意：pipeline 上的 ``incrby`` / ``expire`` 是 coredis 原生方法，不经
+        :class:`RedisJdbc.get_key` 自动加前缀（覆写只在客户端实例上生效），故必须用
+        :meth:`_key` 显式补前缀，与 :meth:`incr_calendar_count` 走覆写方法的写路径对称。
+        """
+        redis = cls.redis()
+        if redis is None or not increments:
+            return
+        window_id, ttl = cls.calendar_window_id(calendar)
+        items = [(k, int(v)) for k, v in increments.items() if int(v) > 0]
+        if not items:
+            return
+        try:
+            async with redis.pipeline(transaction=False) as pipe:
+                for key, amount in items:
+                    redis_key = f"limit:counter:{key}:{calendar}:{window_id}"
+                    pipe.incrby(cls._key(redis_key), amount)
+                    pipe.expire(cls._key(redis_key), ttl)
         except Exception:
             pass
 

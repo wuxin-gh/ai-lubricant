@@ -1,6 +1,11 @@
-"""MCP Runtime 进程入口。
+"""MCP Runtime 可选独立进程入口（默认已合并进主程序，一般不用起）。
 
-独立 FastAPI 进程（默认 8003），复用 DB / redis / config_store / admin session 鉴权。
+MCP Runtime 现在随主程序（main.py）一起跑：sse_gateway / admin_api 的 router 直接挂在
+主 app 上，插件在主 lifespan 的 restore_active_plugins() 里注册进 registry 单例。原先
+独立子进程 + supervisor + 127.0.0.1:8003 回环那套已退役。
+
+本模块保留一个自成一体的 FastAPI app，仅供「想把 MCP 单独拆成一个进程部署」的场景用
+（`python -m mcp_runtime.main`）；正常单进程部署无需启动它。
 对外：/mcp/{service}/sse、/mcp/{service}/messages —— 任何 MCP 客户端以 SSE 接入。
 对内（管理员）：/mcp/admin/* —— 版本管理 + 安全审查 + 热加载。
 """
@@ -23,8 +28,8 @@ _PUBLIC_PATHS = {"/mcp/health", "/docs", "/openapi.json", "/redoc"}
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # lightweight=True：MCP Runtime 只需连接池/config/redis 存取插件元数据，
-    # 不跑主服务的回填/规范化/迁移——那些会拖慢启动、增加被 supervisor 误判重启的概率。
+    # lightweight=True：独立部署时 MCP Runtime 只需连接池/config/redis 存取插件元数据，
+    # 不跑主服务的回填/规范化/迁移——那些会拖慢启动。（合并进主程序时走主 lifespan，不经此。）
     await init_shared_services(lightweight=True)
     from .startup import restore_active_plugins
     await restore_active_plugins()

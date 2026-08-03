@@ -88,15 +88,23 @@ function CommandInput({
 
 function CommandList({
   className,
+  onWheel,
   ...props
 }: React.ComponentProps<typeof CommandPrimitive.List>) {
   return (
     <CommandPrimitive.List
       data-slot="command-list"
       className={cn(
-        "no-scrollbar max-h-72 scroll-py-1 overflow-x-hidden overflow-y-auto outline-none",
+        "show-scrollbar max-h-72 scroll-py-1 overflow-x-hidden overflow-y-auto outline-none",
         className
       )}
+      // 弹层常被 portal 到 body，处在 Dialog/Sheet 的 react-remove-scroll 滚动锁
+      // 之外，滚轮事件会被其 document 监听器 preventDefault，导致只能拖滚动条不能
+      // 滚轮滚动。阻止冒泡到 document 让列表原生滚动生效。调用方传入的 onWheel 仍会执行。
+      onWheel={(e) => {
+        e.stopPropagation()
+        onWheel?.(e)
+      }}
       {...props}
     />
   )

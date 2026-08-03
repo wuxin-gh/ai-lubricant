@@ -1,7 +1,10 @@
-"""Optional MonkeyCode compatibility services.
+"""Optional MonkeyCode compatibility services (data service only).
 
 The compatibility layer is disabled by default and must never become a hard
-runtime dependency of the model request pipeline.
+runtime dependency of the model request pipeline. It runs inside the data
+service (``main.py``). The node control service is a separate, self-contained
+package (:mod:`node_server`) that shares no Python code with this one; the data
+service reaches it only over HTTP through :mod:`monkeycode_compat.node_client`.
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ _initialized = False
 
 
 async def init() -> bool:
-    """Initialize optional compatibility services when explicitly enabled."""
+    """Initialize the data service's compatibility layer when enabled."""
     global _initialized
     if _initialized:
         return True
@@ -31,8 +34,6 @@ async def init() -> bool:
             from .user_adapter import ensure_system_user
 
             await ensure_system_user()
-        # Idempotent bootstrap admin: gives a login-able C-side account out of
-        # the box when configured. No-op when the email is empty.
         from .user_adapter import seed_bootstrap_admin
 
         await seed_bootstrap_admin()
@@ -45,7 +46,7 @@ async def init() -> bool:
 
 
 async def close() -> None:
-    """Close optional compatibility services without affecting the main app."""
+    """Close the data service's compatibility layer."""
     global _initialized
     if not _initialized:
         return
@@ -60,44 +61,109 @@ async def close() -> None:
 
 
 def mount_routes(app) -> bool:
-    """Mount C-side platform routes when the compat layer is enabled.
+    """Mount the data-service surface, called only by ``main.py``.
 
-    Import is lazy and failure-tolerant: a missing optional dependency
-    (e.g. tortoise) or any import error must never break the main app.
-    Returns True when routes were mounted.
+    Browser/app node routes remain on this public service, but calls behind them
+    use the separate control service. This process never builds NodeService or
+    holds a live Registry.
     """
     if not settings.enabled:
         return False
     try:
         from .routes import router as user_router
         from .routes_task import router as task_router
+        from .routes_editors import router as editors_router, admin_router as editor_admin_router
+        from .routes_editors_workspace import router as editors_workspace_router
         from .routes_project import router as project_router
         from .routes_git import identity_router as git_identity_router, bot_router as git_bot_router
-        from .routes_host import router as host_router
         from .routes_mcp import router as mcp_router
         from .routes_skill import skill_router, plugin_router
         from .routes_notify import router as notify_router
         from .routes_server import router as server_router
-        # Team-administration domain (/api/v1/teams/*, /api/v1/license/*):
-        # users/groups/audit, models/oidc/vm-idle/license, hosts/images.
+        from .routes_captcha import router as captcha_router
+        from .routes_user_models import models_router as user_models_router
         from .routes_team_users import router as team_users_router
         from .routes_team_models import router as team_models_router
-        from .routes_team_hosts import router as team_hosts_router
-
+        from .routes_nodes import admin_router as nodes_admin_router, team_router as nodes_team_router
+        from .routes_nodes_terminal import router as nodes_terminal_router
+        from .routes_nodes_files import router as nodes_files_router
+        from .routes_node_bootstrap import router as node_bootstrap_router
+        from .routes_builtin_tools import router as builtin_tools_router
+        from .routes_project_prompts import (
+            admin_router as project_prompts_admin_router,
+            user_router as project_prompts_user_router,
+        )
         app.include_router(server_router)
+        app.include_router(captcha_router)
+        app.include_router(user_models_router)
         app.include_router(user_router)
         app.include_router(task_router)
+        app.include_router(editors_router)
+        app.include_router(editors_workspace_router)
+        app.include_router(editor_admin_router)
         app.include_router(project_router)
         app.include_router(git_identity_router)
         app.include_router(git_bot_router)
-        app.include_router(host_router)
         app.include_router(mcp_router)
         app.include_router(skill_router)
         app.include_router(plugin_router)
         app.include_router(notify_router)
         app.include_router(team_users_router)
         app.include_router(team_models_router)
-        app.include_router(team_hosts_router)
+        app.include_router(nodes_admin_router)
+        app.include_router(nodes_team_router)
+        app.include_router(nodes_terminal_router)
+        app.include_router(nodes_files_router)
+        app.include_router(node_bootstrap_router)
+        app.include_router(builtin_tools_router)
+        app.include_router(project_prompts_admin_router)
+        app.include_router(project_prompts_user_router)
+
+        # Provider node mode is remote: control owns Registry/NodeConnect; data
+        # receives an equivalent streaming response facade over HTTP.
+        try:
+            from .node_client.proxy import RemoteNodeConnectManager
+            from providers.proxy_manager import set_node_manager
+
+            set_node_manager(
+                RemoteNodeConnectManager(
+                    base_url=settings.agent_compose_base_url,
+                    token=settings.node_control_token,
+                    timeout=max(1, settings.agent_compose_timeout),
+                )
+            )
+        except Exception:
+            logger.exception("[monkeycode-compat] remote node proxy setup failed")
+
+        # Preserve Connect server-stream framing while forwarding
+        # FollowNodeSession to the control process.
+        try:
+            from starlette.routing import Route
+            from .node_client.follow import proxy_follow_asgi
+
+            class _FollowProxyASGI:
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") != "http":
+                        return
+                    await proxy_follow_asgi(
+                        scope,
+                        receive,
+                        send,
+                        base_url=settings.agent_compose_base_url,
+                        token=settings.node_control_token,
+                    )
+
+            app.router.routes.insert(
+                0,
+                Route(
+                    "/agentcompose.v2.NodeService/FollowNodeSession",
+                    _FollowProxyASGI(),
+                    methods=["POST"],
+                ),
+            )
+        except Exception:
+            logger.exception("[monkeycode-compat] follow proxy mount failed")
+
         logger.info("[monkeycode-compat] platform routes mounted")
         return True
     except Exception:

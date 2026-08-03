@@ -9,7 +9,7 @@
  *   import { AdminPage, SectionCard, StatGrid, StatCard, InfoList, SimpleTable } from '@/components/manager/platform-page'
  * 其余 JSX 基本照搬（antd 原子组件 → shadcn 原子组件另行替换）。
  *
- * 数据层复用 `@admin/api/*`（纯 axios，无 UI 依赖）。此文件仅是视图脚手架。
+ * 数据层复用 `@/@admin-port/api/*`（纯 axios，无 UI 依赖）。此文件仅是视图脚手架。
  */
 import type { CSSProperties, ReactNode } from "react"
 import {
@@ -49,7 +49,12 @@ export function AdminPage({ title, description, actions, children, contentStyle 
     (title !== undefined && title !== null && title !== "") || description || actions
   const fill = contentStyle !== undefined
   return (
-    <div className={cn("h-full px-1 pb-4", fill ? "flex flex-col overflow-hidden" : "overflow-auto")}>
+    <div
+      className={cn(
+        "px-1 pb-4",
+        fill ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "h-full overflow-auto",
+      )}
+    >
       {showHeader ? (
         <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -64,7 +69,7 @@ export function AdminPage({ title, description, actions, children, contentStyle 
         </div>
       ) : null}
       {fill ? (
-        <div className="flex min-h-0 flex-1 flex-col" style={contentStyle}>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" style={contentStyle}>
           {children}
         </div>
       ) : (

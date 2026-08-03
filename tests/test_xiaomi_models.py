@@ -195,3 +195,119 @@ def test_refresh_models_adds_public_web_mapping(monkeypatch):
     assert upserts == [("xiaomi", "mimo-v2-pro", "mimo-v2-pro-web")]
     assert deletes == []
     assert debug_messages == []
+
+
+def test_refresh_models_skips_sync_when_upstream_fetch_fails(monkeypatch):
+    """上游拉取失败（返回空 + _last_fetch_models_error）时，不得删除/改写已有模型行。"""
+
+    class _Provider:
+        auto_update_models = True
+        _last_fetch_models_error = ""
+
+        async def fetch_upstream_model_list(self):
+            # 模拟 Cline 无 /v1/models：请求失败，返回空并写错误。
+            self._last_fetch_models_error = "GET https://api.cline.bot/api/v1/models → HTTP 404"
+            return []
+
+    from channel import Channel
+
+    class _Pool:
+        clients = [type("Client", (), {"provider": _Provider()})()]
+        channel = Channel("api-cline-bot", {"provider_name": "api-cline-bot"})
+
+        async def get_initialized_provider(self):
+            return self.clients[0].provider
+
+    _pool_instance = _Pool()
+
+    # 本地已有一条模型行，绝不能被误删/误改。
+    provider_rows = [{"provider": "api-cline-bot", "upstream_model_id": "glm-5.2", "model_id": "glm-5.2"}]
+    upserts = []
+    deletes = []
+
+    async def list_provider_models(cls, provider=None):
+        return list(provider_rows)
+
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id):
+        upserts.append((provider, upstream_model_id, model_id))
+
+    async def delete_provider_model(cls, provider, upstream_model_id):
+        deletes.append((provider, upstream_model_id))
+        return True
+
+    monkeypatch.setattr(ModelClientPool, "get_provider_names", classmethod(lambda cls: ["api-cline-bot"]))
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, provider: _pool_instance))
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"api-cline-bot": _pool_instance})
+    monkeypatch.setattr(PostgresClient, "list_provider_models", classmethod(list_provider_models))
+    monkeypatch.setattr(PostgresClient, "upsert_provider_model", classmethod(upsert_provider_model))
+    monkeypatch.setattr(PostgresClient, "delete_provider_model", classmethod(delete_provider_model))
+
+    async def rebuild_model_response_cache(cls):
+        return None
+
+    monkeypatch.setattr(ModelClientPool, "rebuild_model_response_cache", classmethod(rebuild_model_response_cache))
+    warnings = []
+    monkeypatch.setattr(rate_limiter.logger, "warning", lambda message: warnings.append(message))
+
+    asyncio.run(ModelClientPool.refresh_models())
+
+    # 拉取失败：既不新增也不删除，本地模型原样保留。
+    assert upserts == []
+    assert deletes == []
+    assert any("跳过本轮同步" in w for w in warnings)
+
+
+def test_refresh_models_skips_sync_on_empty_upstream_without_error_flag(monkeypatch):
+    """上游返回空列表但未写 _last_fetch_models_error（如 200 但无 data 键）时，
+    同样不得删除/改写已有模型行——空列表一律视为本次未正常返回。"""
+
+    class _Provider:
+        auto_update_models = True
+        _last_fetch_models_error = ""
+
+        async def fetch_upstream_model_list(self):
+            # 模拟上游 200 但 JSON 无 data 数组：归一化为空，且不写错误标志。
+            return []
+
+    from channel import Channel
+
+    class _Pool:
+        clients = [type("Client", (), {"provider": _Provider()})()]
+        channel = Channel("api-cline-bot", {"provider_name": "api-cline-bot"})
+
+        async def get_initialized_provider(self):
+            return self.clients[0].provider
+
+    _pool_instance = _Pool()
+
+    provider_rows = [{"provider": "api-cline-bot", "upstream_model_id": "glm-5.2", "model_id": "glm-5.2"}]
+    upserts = []
+    deletes = []
+
+    async def list_provider_models(cls, provider=None):
+        return list(provider_rows)
+
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id):
+        upserts.append((provider, upstream_model_id, model_id))
+
+    async def delete_provider_model(cls, provider, upstream_model_id):
+        deletes.append((provider, upstream_model_id))
+        return True
+
+    monkeypatch.setattr(ModelClientPool, "get_provider_names", classmethod(lambda cls: ["api-cline-bot"]))
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, provider: _pool_instance))
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"api-cline-bot": _pool_instance})
+    monkeypatch.setattr(PostgresClient, "list_provider_models", classmethod(list_provider_models))
+    monkeypatch.setattr(PostgresClient, "upsert_provider_model", classmethod(upsert_provider_model))
+    monkeypatch.setattr(PostgresClient, "delete_provider_model", classmethod(delete_provider_model))
+
+    async def rebuild_model_response_cache(cls):
+        return None
+
+    monkeypatch.setattr(ModelClientPool, "rebuild_model_response_cache", classmethod(rebuild_model_response_cache))
+
+    asyncio.run(ModelClientPool.refresh_models())
+
+    # 上游空列表：既不新增也不删除，本地模型原样保留。
+    assert upserts == []
+    assert deletes == []

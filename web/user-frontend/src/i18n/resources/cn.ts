@@ -1,10 +1,10 @@
 const cn = {
   meta: {
     default: {
-      title: "MonkeyCode 智能开发平台",
+      title: "Ai Lubricant 智能开发平台",
       description:
-        "MonkeyCode AI 是一个智能代码生成平台，通过AI驱动的编程助手、自动化工作流和智能开发工具，帮助开发者更快速地构建应用程序。",
-      keywords: "AI代码生成, 智能编程, 开发者工具, 自动化编程, 代码助手, AI开发平台, MonkeyCode, 人工智能编程",
+        "Ai Lubricant AI 是一个智能代码生成平台，通过AI驱动的编程助手、自动化工作流和智能开发工具，帮助开发者更快速地构建应用程序。",
+      keywords: "AI代码生成, 智能编程, 开发者工具, 自动化编程, 代码助手, AI开发平台, Ai Lubricant, 人工智能编程",
     },
   },
   common: {
@@ -78,7 +78,7 @@ const cn = {
       pro: "专业模型",
       ultra: "旗舰模型",
     },
-    taskPromptPlaceholder: "你想让 MonkeyCode 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
+    taskPromptPlaceholder: "你想让 Ai Lubricant 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
     time: {
       seconds: "{{count}} 秒",
       minutes: "{{count}} 分钟",
@@ -147,7 +147,7 @@ const cn = {
     },
   },
   login: {
-    title: "MonkeyCode 智能开发平台",
+    title: "Ai Lubricant 智能开发平台",
     tabs: {
       user: "普通用户",
       manager: "团队管理员",
@@ -456,11 +456,26 @@ const cn = {
       loadMoreRepositories: "加载更多（{{loaded}}/{{total}}）",
       noDescription: "暂无描述",
       refreshRepositoriesAria: "刷新仓库列表",
+      modeExisting: "选择已有仓库",
+      modeNew: "新建远程仓库",
+      newRepoUnsupported: "当前 Git 平台暂不支持远端建仓，请先在平台上创建后再选择",
+      newRepoName: "仓库名称",
+      newRepoNamePlaceholder: "例如：my-new-project",
+      newRepoDescription: "仓库描述（可选）",
+      newRepoDescriptionPlaceholder: "简要说明这个仓库的用途",
+      newRepoOwner: "组织 / Namespace（可选）",
+      newRepoOwnerPlaceholder: "留空则创建在当前账户下",
+      newRepoPrivate: "私有仓库",
+      newRepoPrivateHint: "关闭后创建公开仓库。",
       toast: {
         nameRequired: "请输入项目名称",
         identityRequired: "请选择身份",
         repositoryRequired: "请选择要关联的仓库",
         availableRepositoryRequired: "请选择可用仓库",
+        newRepoNameRequired: "请填写新仓库名称",
+        repoCreated: "远程仓库创建成功",
+        repoCreateFailed: "创建远程仓库失败",
+        repoCreatedButProjectFailed: "远程仓库已创建，但项目创建失败，请重试（仓库已存在，无需重复新建）。{{message}}",
         created: "项目创建成功",
         createFailed: "创建项目失败",
       },
@@ -505,7 +520,7 @@ const cn = {
       label: "自动 Review",
       enabled: "启用",
       disabled: "禁用",
-      description: "开启后会自动配置对应仓库的 Webhook，当提交新的 Pull Request 或 Merge Request 时，MonkeyCode 会自动启动 Review 任务。",
+      description: "开启后会自动配置对应仓库的 Webhook，当提交新的 Pull Request 或 Merge Request 时，Ai Lubricant 会自动启动 Review 任务。",
       toast: {
         enabled: "已开启自动 Review",
         disabled: "已关闭自动 Review",
@@ -537,7 +552,7 @@ const cn = {
       image: "系统镜像",
       selectImage: "选择系统镜像",
       content: "任务内容",
-      contentPlaceholder: "你想让 MonkeyCode 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
+      contentPlaceholder: "你想让 Ai Lubricant 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
       contentTooLong: "已超出 {{over}} 字，最多 {{max}} 字，无法发送。",
       start: "开始对话",
       toast: {
@@ -846,6 +861,8 @@ const cn = {
       identities: "Git 身份",
       "tools-mcp": "MCP 与工具",
       models: "AI 大模型",
+      nodes: "执行节点",
+      "project-prompts": "项目提示词",
       images: "系统镜像",
       hosts: "宿主机",
       vms: "开发环境",
@@ -1347,6 +1364,52 @@ const cn = {
         removeFailed: "移除身份失败: {{message}}",
       },
     },
+    projectPrompts: {
+      title: "项目提示词",
+      description: "在编辑器配置中切换后写入其工作目录的 CLAUDE.md / AGENTS.md。系统提示词由管理端维护，这里只查看。",
+      refresh: "刷新",
+      systemTitle: "系统提示词",
+      systemEmpty: "暂无系统提示词。",
+      mineTitle: "我的提示词",
+      mineEmpty: "还没有自己的提示词，点击「新建提示词」创建。",
+      create: "新建提示词",
+      createTitle: "新建提示词",
+      editTitle: "编辑提示词",
+      cancel: "取消",
+      save: "保存",
+      delete: "删除",
+      deleteTitle: "删除提示词",
+      deleteDescription: "确认删除「{{name}}」？已绑定该提示词的编辑器会保留已写入的文件，但不再可切换到它。",
+      field: {
+        name: "名称",
+        content: "提示词内容（Markdown）",
+        providers: "适用编辑器类型",
+        enabled: "启用",
+        enabledHint: "停用后不再出现在可选列表。",
+      },
+      error: {
+        nameRequired: "请填写名称",
+        contentRequired: "请填写内容",
+      },
+      toast: {
+        loadFailed: "加载项目提示词失败",
+        created: "已创建提示词",
+        updated: "已更新提示词",
+        deleted: "已删除提示词",
+        saveFailed: "保存失败",
+        deleteFailed: "删除失败",
+      },
+    },
+    nodes: {
+      title: "节点",
+      description: "你所属分组被授权的节点。管理节点归拢执行节点，创建任务时选择一个空闲执行节点运行。",
+      refresh: "刷新",
+      colNode: "节点",
+      colVersion: "版本",
+      colEditors: "支持的编辑器",
+      colStatus: "状态",
+      empty: "暂无可用节点，请联系管理员分配。",
+    },
   },
   consoleShell: {
     breadcrumbs: {
@@ -1367,7 +1430,6 @@ const cn = {
     sidebar: {
       brandSubtitle: "长亭百智云",
       globalBrandSubtitle: "CyberServal",
-      consultPurchase: "咨询采购",
       adminConsole: "管理后台",
       currentVersion: "当前版本",
       unknownVersion: "未知版本",
@@ -1433,7 +1495,7 @@ const cn = {
       feedback: {
         button: "提个建议",
         title: "提个建议",
-        description: "到 MonkeyCode 的 GitHub 提 Issue，并留下你的 UID。\nIssue 被采纳后你将获得 3 万积分的奖励。",
+        description: "到 Ai Lubricant 的 GitHub 提 Issue，并留下你的 UID。\nIssue 被采纳后你将获得 3 万积分的奖励。",
         templateLabel: "反馈模板",
         templateCopy: "复制模板",
         template: "反馈标题：\n\n反馈内容：\n\n期望效果：\n\n我的 UID：{{uid}}",
@@ -1906,8 +1968,8 @@ const cn = {
       console: "进入控制台",
     },
     footer: {
-      brandTitle: "MonkeyCode 智能开发平台",
-      brandDescription: "MonkeyCode 不是 AI 编程工具，是对传统研发模式的变革，是全新的 AI 编程体验，让你的研发团队效率 Max。",
+      brandTitle: "Ai Lubricant 智能开发平台",
+      brandDescription: "Ai Lubricant 不是 AI 编程工具，是对传统研发模式的变革，是全新的 AI 编程体验，让你的研发团队效率 Max。",
       description: "免费使用，无需安装，内置云端开发环境，并支持业内最全的顶尖大模型。无论是开发项目、做调研、写文档，还是分析数据、处理任务，打开浏览器就能随时开始，让 AI 持续帮你推进工作。",
       resources: "资源",
       about: "关于我们",
@@ -1918,8 +1980,8 @@ const cn = {
       baizhi: "长亭百智云",
       cyberserval: "CyberServal",
       safelineWaf: "SafeLine WAF",
-      copyright: "© 2026 MonkeyCode · 版权所有：北京长亭科技有限公司 · 本应用由 MonkeyCode 开发",
-      globalCopyright: "© 2026 MonkeyCode · 版权所有：CyberServal Co., Limited · 本应用由 MonkeyCode 开发",
+      copyright: "© 2026 Ai Lubricant · 版权所有：北京长亭科技有限公司 · 本应用由 Ai Lubricant 开发",
+      globalCopyright: "© 2026 Ai Lubricant · 版权所有：CyberServal Co., Limited · 本应用由 Ai Lubricant 开发",
       icp: "京ICP备2024055124号-12",
     },
     community: {
@@ -1927,7 +1989,7 @@ const cn = {
       feishu: "飞书群",
       dingtalk: "钉钉群",
       discord: "Discord 社区",
-      discordDescription: "加入 MonkeyCode Discord 社区，获取产品动态和技术支持。",
+      discordDescription: "加入 Ai Lubricant Discord 社区，获取产品动态和技术支持。",
       wechatAlt: "企业微信群二维码",
       feishuAlt: "飞书群二维码",
       dingtalkAlt: "钉钉群二维码",
@@ -1943,7 +2005,7 @@ const cn = {
   },
   welcomeHome: {
     banner: {
-      headlinePrefix: "MonkeyCode 是",
+      headlinePrefix: "Ai Lubricant 是",
       headlineMain: "在线 AI 编程平台",
       description: "支持不限额度免费使用，不需要连接本地开发机，也不需要先折腾复杂环境。你可以直接在平台里创建任务，让 AI 编码，在云端开发环境中使用终端、文件管理和预览，再把结果接回 Git 协作流程。",
       actions: {
@@ -1968,17 +2030,17 @@ const cn = {
         free: "不限额度免费使用",
         noLocalMachine: "无需连接本地开发机",
       },
-      mockAlt: "MonkeyCode 任务执行界面",
+      mockAlt: "Ai Lubricant 任务执行界面",
       mockInput: "输入需求就能开始，支持不限额度免费使用，不需要先在自己电脑上准备环境、装工具或连接本地工程机。",
       mockOutput: "AI 编码、终端操作、文件修改和 Git 协作都回到同一个在线工作台，而不是散落在多个工具之间。",
     },
     sdd: {
-      title: "三个关键词，概括 MonkeyCode 最值得宣传的点",
+      title: "三个关键词，概括 Ai Lubricant 最值得宣传的点",
       description: "首页不需要堆太多概念。把“它是什么”“为什么容易开始”“为什么值得信任”讲清楚，转化会比空泛口号更有效。",
       modules: {
         online: {
           title: "在线 AI 编程平台",
-          description: "MonkeyCode 的核心不是一个聊天框，也不是本地插件，而是一个支持不限额度免费使用、可以直接创建任务并持续推进的在线 AI 编程入口。",
+          description: "Ai Lubricant 的核心不是一个聊天框，也不是本地插件，而是一个支持不限额度免费使用、可以直接创建任务并持续推进的在线 AI 编程入口。",
         },
         cloud: {
           title: "云开发环境直接可用",
@@ -1992,11 +2054,11 @@ const cn = {
     },
     highlights: {
       title: "先把上手门槛降下来，再让 AI 真正参与编程",
-      description: "对开发者来说，很多 AI 工具真正卡住的不是不会生成代码，而是开始前还要先买额度、准备环境、接本地机器、切换一堆工具。MonkeyCode 把这些前置成本尽量收进平台里。",
+      description: "对开发者来说，很多 AI 工具真正卡住的不是不会生成代码，而是开始前还要先买额度、准备环境、接本地机器、切换一堆工具。Ai Lubricant 把这些前置成本尽量收进平台里。",
       items: {
         free: {
           title: "不限额度免费使用，先上手再判断",
-          description: "这是首页最该被看见的卖点之一。用户可以先用真实任务验证 MonkeyCode 是否适合自己，而不是一开始就被额度和试用门槛卡住。",
+          description: "这是首页最该被看见的卖点之一。用户可以先用真实任务验证 Ai Lubricant 是否适合自己，而不是一开始就被额度和试用门槛卡住。",
         },
         cloud: {
           title: "自带云开发环境，打开就能干活",
@@ -2004,13 +2066,13 @@ const cn = {
         },
         noLocal: {
           title: "不连接本地开发机，也能在线完成开发",
-          description: "MonkeyCode 更像一个随时可用的在线开发入口。无论是临时验证、远程协作还是快速演示，都不用先占用自己的本地机器。",
+          description: "Ai Lubricant 更像一个随时可用的在线开发入口。无论是临时验证、远程协作还是快速演示，都不用先占用自己的本地机器。",
         },
       },
     },
     gitBot: {
       title: "不只是在网页上在线写代码，还能接回真实协作",
-      description: "MonkeyCode 的价值不只是“在线生成代码”，还包括 Git Review、开源透明度、远程协作和私有化路径。这些才是开发者会长期关心的部分。",
+      description: "Ai Lubricant 的价值不只是“在线生成代码”，还包括 Git Review、开源透明度、远程协作和私有化路径。这些才是开发者会长期关心的部分。",
       streamHint: "让 AI 回到真实 PR 协作流",
       mockPrTitle: "feat: 新增用户登录态自动刷新机制",
       mockPrSummary: "xiaomakuaipao wants to merge 3 commits into main from feat/auto-refresh",
@@ -2038,10 +2100,10 @@ const cn = {
         },
         private: {
           title: "可走私有化部署方向",
-          description: "如果团队更看重数据边界和内网部署，MonkeyCode 也保留了离线版与私有化落地路径。",
+          description: "如果团队更看重数据边界和内网部署，Ai Lubricant 也保留了离线版与私有化落地路径。",
         },
       },
-      closing: "如果你真正关心的是能不能接入仓库、能不能协作、能不能离线部署，那 MonkeyCode 给出的不是抽象概念，而是明确的产品路径。",
+      closing: "如果你真正关心的是能不能接入仓库、能不能协作、能不能离线部署，那 Ai Lubricant 给出的不是抽象概念，而是明确的产品路径。",
       platformTags: {
         github: "GitHub",
         gitlab: "GitLab",
@@ -2066,7 +2128,7 @@ const cn = {
       },
     },
     finalCta: {
-      title: "先不限额度免费用，再判断 MonkeyCode 是否适合你",
+      title: "先不限额度免费用，再判断 Ai Lubricant 是否适合你",
       description: "它首先是在线 AI 编程平台，其次才是各种概念包装。先直接免费跑一次真实任务、用一次云开发环境，再决定要不要把它放进日常研发里。",
       actions: {
         start: "立即免费使用",
@@ -2086,7 +2148,7 @@ const cn = {
     },
     features: {
       title: "功能与特色",
-      subtitle: "你不需要自己拼工具、搭环境、来回切流程。把需求交给 MonkeyCode，它会从开发到验证一路接住，真正把 AI 编程变成可持续的工作流。",
+      subtitle: "你不需要自己拼工具、搭环境、来回切流程。把需求交给 Ai Lubricant，它会从开发到验证一路接住，真正把 AI 编程变成可持续的工作流。",
     },
     featureItems: {
       free: {
@@ -2111,12 +2173,12 @@ const cn = {
       },
       selfHost: {
         title: "私有化离线部署",
-        body: "对数据隐私要求高的企业和团队，可以把 MonkeyCode 独立部署到自己的内网中，数据不出本地。",
+        body: "对数据隐私要求高的企业和团队，可以把 Ai Lubricant 独立部署到自己的内网中，数据不出本地。",
       },
     },
     useCases: {
-      title: "能在 MonkeyCode 上做什么？",
-      subtitle: "从正经项目到灵感试验，从白天的工作任务到晚上的个人想法，只要你说清目标，MonkeyCode 就能陪你把它真正做出来。",
+      title: "能在 Ai Lubricant 上做什么？",
+      subtitle: "从正经项目到灵感试验，从白天的工作任务到晚上的个人想法，只要你说清目标，Ai Lubricant 就能陪你把它真正做出来。",
     },
     useCaseItems: {
       game: {
@@ -2164,7 +2226,7 @@ const cn = {
     },
     selfHosting: {
       title: "私有化部署",
-      subtitle: "当团队需要把 AI 开发能力放进企业内网，MonkeyCode 可以独立部署，统一管理研发团队、开发环境和模型配置。",
+      subtitle: "当团队需要把 AI 开发能力放进企业内网，Ai Lubricant 可以独立部署，统一管理研发团队、开发环境和模型配置。",
       action: "查看部署教程",
       cardTitle: "给团队一套可控的 AI 研发平台",
       cardBody: "私有化部署版适合企业研发团队在内网统一使用。管理员可以集中配置大模型、开发环境宿主机和成员权限，开发者只需要在浏览器里启动任务。",
@@ -2177,7 +2239,7 @@ const cn = {
     },
     compare: {
       title: "和其他 Coding 工具的区别",
-      subtitle: "和依赖本地 IDE、CLI 或开发环境的工具不同，MonkeyCode 打开浏览器就能随时开始开发，并支持围绕同一个项目持续迭代、长期管理与协作。",
+      subtitle: "和依赖本地 IDE、CLI 或开发环境的工具不同，Ai Lubricant 打开浏览器就能随时开始开发，并支持围绕同一个项目持续迭代、长期管理与协作。",
       dimension: "对比维度",
       rows: {
         online: "在线使用",
@@ -2205,37 +2267,37 @@ const cn = {
           role: "产品管理",
         },
         yitao: {
-          quote: "Vibe Coding 是一个全新的时代，告别闷热、逼窒的小格子，到更广阔的天地去，呼吸着自由的空气。即使是出差在路上，也只需带一个轻薄本或 iPad，使用 MonkeyCode，轻松在云端跑着复杂的编码工作。",
+          quote: "Vibe Coding 是一个全新的时代，告别闷热、逼窒的小格子，到更广阔的天地去，呼吸着自由的空气。即使是出差在路上，也只需带一个轻薄本或 iPad，使用 Ai Lubricant，轻松在云端跑着复杂的编码工作。",
           name: "弈韬",
           role: "和旭电商 · 电商运营",
         },
         full: {
-          quote: "MonkeyCode 的云开发环境体验出色，Agent 能连接终端自主思考执行，真正实现“甩手掌柜”式编程。免费提供 MiniMax 和千问模型，响应快、调用无限制，相比别家月底掐算 Token 的日子一去不复返。",
+          quote: "Ai Lubricant 的云开发环境体验出色，Agent 能连接终端自主思考执行，真正实现“甩手掌柜”式编程。免费提供 MiniMax 和千问模型，响应快、调用无限制，相比别家月底掐算 Token 的日子一去不复返。",
           name: "Full",
           role: "安全工程师",
         },
         liHongxi: {
-          quote: "MonkeyCode 是一款定位独特的 AI 编程平台，它不仅仅是一个代码补全工具，更致力于成为一个覆盖“需求 → 设计 → 开发 → 评审”全流程的 AI 研发基础设施。其核心价值在于通过自动化和云端环境，改变传统的研发工作流，尤其适合我们这种传统性开发公司，提供了全流程支撑。",
+          quote: "Ai Lubricant 是一款定位独特的 AI 编程平台，它不仅仅是一个代码补全工具，更致力于成为一个覆盖“需求 → 设计 → 开发 → 评审”全流程的 AI 研发基础设施。其核心价值在于通过自动化和云端环境，改变传统的研发工作流，尤其适合我们这种传统性开发公司，提供了全流程支撑。",
           name: "李宏喜",
           role: "零商界网络科技 · 总经理",
         },
         clever: {
-          quote: "很喜欢 MonkeyCode 这种云端轻量级开发模式，开发都不用打开本地 IDE，未跑完的任务手机打开也可以接着跑，满足随时随地都可以开发的需求，而且还内置了各种主流模型、Skills、MCP 等供开发者自由选择，这也是未来的趋势。",
+          quote: "很喜欢 Ai Lubricant 这种云端轻量级开发模式，开发都不用打开本地 IDE，未跑完的任务手机打开也可以接着跑，满足随时随地都可以开发的需求，而且还内置了各种主流模型、Skills、MCP 等供开发者自由选择，这也是未来的趋势。",
           name: "Clever",
           role: "中国电信 · 全栈工程师",
         },
         situBei: {
-          quote: "MonkeyCode 是我日常写项目、做课设的首选，AI 辅助生成效率很高，环境秒级启动，不用折腾本地配置。对学生党特别友好，很多复杂功能拖拽加描述就能搞定，节省了大量查文档的时间。",
+          quote: "Ai Lubricant 是我日常写项目、做课设的首选，AI 辅助生成效率很高，环境秒级启动，不用折腾本地配置。对学生党特别友好，很多复杂功能拖拽加描述就能搞定，节省了大量查文档的时间。",
           name: "司徒北",
           role: "独立开发者",
         },
         sinianLiu: {
-          quote: "之前让其他 AI 写代码还要自己不断测试，现在直接让 MonkeyCode 接入我的服务器自动进行写代码和测试就可以，还能自动根据测试的内容给我进行反馈，节省很多人为时间。",
+          quote: "之前让其他 AI 写代码还要自己不断测试，现在直接让 Ai Lubricant 接入我的服务器自动进行写代码和测试就可以，还能自动根据测试的内容给我进行反馈，节省很多人为时间。",
           name: "sinian-liu",
           role: "37VPS · 创始人",
         },
         timeTraveler: {
-          quote: "以往光配置环境就耗费大量时间，低效又繁琐。使用 MonkeyCode 后省去大量无效劳动，开箱即用，可直接专注业务开发，流程顺畅，大幅提升开发体验与效率。",
+          quote: "以往光配置环境就耗费大量时间，低效又繁琐。使用 Ai Lubricant 后省去大量无效劳动，开箱即用，可直接专注业务开发，流程顺畅，大幅提升开发体验与效率。",
           name: "时光旅人",
           role: "独立开发者",
         },
@@ -2245,12 +2307,12 @@ const cn = {
           role: "技术负责人",
         },
         xiaotantan: {
-          quote: "MonkeyCode 是一款 AI 本位的开发工具，提供可落地的 AI + Dev 全链路开发能力。它不仅能帮助我写代码，还能理解项目、执行任务、协助调试，让我把更多时间和精力留给创意。",
+          quote: "Ai Lubricant 是一款 AI 本位的开发工具，提供可落地的 AI + Dev 全链路开发能力。它不仅能帮助我写代码，还能理解项目、执行任务、协助调试，让我把更多时间和精力留给创意。",
           name: "小谈谈",
           role: "OPC 创业者",
         },
         nanshan: {
-          quote: "以前带新人做项目，第一步总是先花半天配环境。现在直接把需求和仓库交给 MonkeyCode，大家在同一套云端环境里推进，少了很多无意义的折腾，协作效率高很多。",
+          quote: "以前带新人做项目，第一步总是先花半天配环境。现在直接把需求和仓库交给 Ai Lubricant，大家在同一套云端环境里推进，少了很多无意义的折腾，协作效率高很多。",
           name: "南山",
           role: "阿里巴巴 · 技术负责人",
         },
@@ -2391,7 +2453,7 @@ const cn = {
         },
         difference: {
           question: "和 Cursor / Copilot / Codex 有什么不同？",
-          answer: "它们更偏本地 IDE 插件或 CLI，环境仍然由你自己维护。MonkeyCode 是云端 agent + 云端运行时，你只需要浏览器。",
+          answer: "它们更偏本地 IDE 插件或 CLI，环境仍然由你自己维护。Ai Lubricant 是云端 agent + 云端运行时，你只需要浏览器。",
         },
         production: {
           question: "我能用在生产项目上吗？",
@@ -2405,7 +2467,7 @@ const cn = {
       description: "无需本地环境，无需复杂配置。打开浏览器，你就可以立刻开始第一个 AI 开发任务。",
     },
     heroTerminal: {
-      title: "MonkeyCode · 开发一个网页版《我的世界》游戏",
+      title: "Ai Lubricant · 开发一个网页版《我的世界》游戏",
       planTitle: "计划分成 3 步：",
       steps: {
         terrain: {
@@ -2436,7 +2498,7 @@ const cn = {
     hero: {
       eyebrow: "SELF HOSTING",
       title: "私有化部署",
-      subtitle: "面向需要内网部署、数据边界和统一治理的研发团队。MonkeyCode 可以部署在企业自己的基础设施内，集中管理团队成员、模型接入、开发环境和 AI 任务流程。",
+      subtitle: "面向需要内网部署、数据边界和统一治理的研发团队。Ai Lubricant 可以部署在企业自己的基础设施内，集中管理团队成员、模型接入、开发环境和 AI 任务流程。",
     },
     actions: {
       docs: "免费部署使用",
@@ -2543,7 +2605,7 @@ const cn = {
     privacy: {
       eyebrow: "PRIVACY POLICY",
       title: "隐私政策",
-      subtitle: "我们重视您的个人信息与数据安全。本页面用于说明 MonkeyCode 在提供产品与服务过程中，如何收集、使用、存储、共享和保护与您相关的信息，以及您可以如何管理这些信息。",
+      subtitle: "我们重视您的个人信息与数据安全。本页面用于说明 Ai Lubricant 在提供产品与服务过程中，如何收集、使用、存储、共享和保护与您相关的信息，以及您可以如何管理这些信息。",
       tags: ["适用于官网与控制台服务", "建议定期查看更新内容"],
       contact: {
         prefix: "官方渠道：",
@@ -2646,7 +2708,7 @@ const cn = {
     userAgreement: {
       eyebrow: "USER AGREEMENT",
       title: "用户协议",
-      subtitle: "本协议用于说明您在使用 MonkeyCode 及相关服务时应遵守的规则，以及平台与您之间的权利义务关系。请在使用前认真阅读。",
+      subtitle: "本协议用于说明您在使用 Ai Lubricant 及相关服务时应遵守的规则，以及平台与您之间的权利义务关系。请在使用前认真阅读。",
       tags: ["适用于官网与控制台服务", "使用服务即视为同意本协议"],
       contact: {
         prefix: "官方渠道：",
@@ -2662,7 +2724,7 @@ const cn = {
           id: "scope",
           title: "协议适用范围",
           content: [
-            "本协议适用于您访问、注册、登录或使用 MonkeyCode 智能开发平台及其相关网站、控制台、工具和服务的全部行为。",
+            "本协议适用于您访问、注册、登录或使用 Ai Lubricant 智能开发平台及其相关网站、控制台、工具和服务的全部行为。",
             "您在使用平台前，应仔细阅读并理解本协议内容。您开始使用平台，即视为已阅读并同意接受本协议约束。",
           ],
         },
@@ -2696,9 +2758,9 @@ const cn = {
             "攻击、干扰、绕过或破坏平台系统、接口、安全机制或服务稳定性。",
             "利用平台从事未经授权的数据抓取、作弊刷量、恶意调用或其他不正当行为。",
             "侵犯他人的知识产权、商业秘密、个人信息或其他合法权益。",
-            "利用 MonkeyCode 制造、传播或协助开发带有网络攻击、入侵破坏、恶意控制、漏洞利用等性质的软件、脚本或工具。",
-            "直接使用 MonkeyCode 或借助平台生成内容发起网络攻击、渗透破坏、恶意扫描、批量漏洞利用、拒绝服务攻击或其他危害网络与信息系统安全的行为。",
-            "以盗取、冒用、转售、共享、绕过限制或其他未经授权的方式使用 MonkeyCode 的 API Token、账号能力或平台资源，并将其提供给其他 AI 工具、脚本、服务或第三方继续调用。",
+            "利用 Ai Lubricant 制造、传播或协助开发带有网络攻击、入侵破坏、恶意控制、漏洞利用等性质的软件、脚本或工具。",
+            "直接使用 Ai Lubricant 或借助平台生成内容发起网络攻击、渗透破坏、恶意扫描、批量漏洞利用、拒绝服务攻击或其他危害网络与信息系统安全的行为。",
+            "以盗取、冒用、转售、共享、绕过限制或其他未经授权的方式使用 Ai Lubricant 的 API Token、账号能力或平台资源，并将其提供给其他 AI 工具、脚本、服务或第三方继续调用。",
             "通过批量注册、伪造身份、作弊邀请、脚本刷量、异常设备或其他恶意方式套取、盗刷、骗取邀请注册积分、活动奖励、补贴或其他平台权益。",
           ],
         },
@@ -2739,7 +2801,7 @@ const cn = {
             "如您违反本协议或相关规则，平台有权视情节采取警示、限制功能、暂停服务、封禁账号等措施。",
             "您可依据平台提供的路径停止使用相关服务；账号注销后，平台将按规则处理相关数据。",
             "如平台认定您存在违规、滥用、欺诈、攻击、盗用资源或其他危害平台、用户或第三方安全与权益的行为，平台有权在不事先通知的情况下，对相关账号采取临时限制、永久封禁、冻结权益、清除异常奖励、终止服务等处理措施，并保留追究法律责任的权利。",
-            "前述可导致封号或其他处置的行为，包括但不限于：使用 MonkeyCode 制造带有网络攻击性质的软件，直接使用 MonkeyCode 发起网络攻击，盗取或冒用 MonkeyCode API Token 供其他 AI 工具继续调用，以及通过批量注册、作弊邀请、脚本刷量等恶意行为盗刷邀请注册积分或其他平台权益。",
+            "前述可导致封号或其他处置的行为，包括但不限于：使用 Ai Lubricant 制造带有网络攻击性质的软件，直接使用 Ai Lubricant 发起网络攻击，盗取或冒用 Ai Lubricant API Token 供其他 AI 工具继续调用，以及通过批量注册、作弊邀请、脚本刷量等恶意行为盗刷邀请注册积分或其他平台权益。",
           ],
         },
         {
@@ -2765,7 +2827,6 @@ const cn = {
       skills: "Skills",
       mcp: "MCP",
       settings: "设置",
-      license: "License",
       logs: "操作记录",
     },
     breadcrumb: {
@@ -3195,11 +3256,29 @@ const cn = {
     title: "对话",
     description: "查看团队对话输入、关联任务、创建人和附件数量。",
     loading: "正在加载对话",
+    tabs: {
+      project: "项目对话",
+      agent: "Agent 对话",
+      chat: "聊天",
+    },
     columns: {
       input: "用户输入",
       creator: "创建人",
       attachments: "附件",
       time: "时间",
+      actions: "操作",
+    },
+    actions: {
+      viewDetail: "查看详情",
+      detailUnavailable: "该对话未关联项目",
+    },
+    detail: {
+      title: "对话详情",
+      model: "模型",
+      status: "状态",
+      owner: "所属用户",
+      empty: "该对话暂无消息",
+      fetchFailed: "获取对话详情失败",
     },
     empty: {
       title: "暂无对话",
@@ -3207,6 +3286,7 @@ const cn = {
     },
     fallback: {
       unlinkedTask: "未关联任务",
+      untitled: "未命名对话",
     },
     toast: {
       fetchFailed: "获取对话列表失败",
@@ -3424,66 +3504,100 @@ const cn = {
       removeFailed: "移除镜像失败",
     },
   },
-  managerLicense: {
-    description: "查看当前私有化授权状态，复制机器码并导入 license.lic。",
-    states: {
-      missing: "未导入",
-      active: "有效",
-      expired: "已过期",
-      invalid: "无效",
-    },
-    actions: {
-      refresh: "刷新",
-    },
-    fields: {
-      status: "授权状态",
-      subject: "授权主体",
-      memberSeats: "成员席位",
-      concurrentTasks: "并发任务",
-      expiresAt: "到期时间",
-    },
-    machineCode: {
-      title: "机器码",
-      description: "将机器码提供给授权签发方，生成与当前私有化部署绑定的 license.lic。",
-      copy: "复制机器码",
-      emptyTitle: "暂无机器码",
-      emptyDescription: "获取机器码失败或当前接口没有返回机器码，请刷新页面后重试。",
-    },
-    import: {
-      title: "导入 License",
-      description: "上传签发后的 license.lic，导入成功后会自动刷新授权状态。",
-      fileLabel: "License 文件",
-      action: "导入 License",
-      noFile: "未选择文件",
-    },
-    toast: {
-      fetchStatusFailed: "获取 License 状态失败",
-      fetchMachineCodeFailed: "获取机器码失败",
-      noMachineCode: "暂无机器码",
-      machineCodeCopied: "机器码已复制",
-      copyFailed: "复制失败",
-      selectFile: "请选择 license.lic 文件",
-      imported: "License 已导入",
-      importFailed: "导入 License 失败",
-    },
-  },
   managerLogs: {
     columns: {
-      time: "时间",
-      user: "用户",
-      operation: "操作",
-      sourceIp: "来源IP",
-      actions: "操作",
+      time: "操作时间",
+      user: "操作者",
+      operation: "动作",
+      target: "具体值",
+      actions: "详情",
     },
     actions: {
-      viewRequest: "查看请求",
-      viewResponse: "查看响应",
+      viewDetails: "查看详情",
     },
     dialog: {
-      requestTitle: "查看请求",
-      responseTitle: "查看响应",
-      noRequest: "无请求内容",
-      noResponse: "无响应内容",
+      detailsTitle: "操作详情",
+      before: "变更前",
+      after: "变更后",
+    },
+    operations: {
+      // 团队用户/分组（mc_audits）。注意：动作码里的点号在查找前已被前端替换为下划线，
+      // 所以这里的 key 用下划线（i18next 默认把点号当嵌套路径，点号 key 查不到）。
+      user_create_with_password: "批量创建用户",
+      user_create: "创建用户",
+      user_update: "修改用户",
+      user_delete: "删除用户",
+      user_set_admin: "设置管理员权限",
+      user_change_password: "修改密码",
+      user_reset_password: "重置密码",
+      group_delete: "删除分组",
+      model_create: "创建模型",
+      model_update: "修改模型",
+      model_delete: "删除模型",
+      oidc_update: "更新 OIDC 配置",
+      mcp_delete: "删除 MCP 上游",
+      node_unbind: "解绑执行节点",
+      node_delete: "删除执行节点",
+      // 管理端（operation_logs）
+      add_api_key: "创建 API Key",
+      update_api_key: "修改 API Key",
+      delete_api_key: "删除 API Key",
+      disable_api_key: "禁用/启用 API Key",
+      toggle_api_keys: "开关 API Key 总开关",
+      create_provider: "创建渠道",
+      update_custom_provider: "修改渠道",
+      delete_provider: "删除渠道",
+      toggle_provider: "启用/停用渠道",
+      update_clear_conversation: "更新渠道会话清理",
+      update_limit_policy: "更新限流策略",
+      replace_provider_models: "替换渠道模型",
+      upsert_provider_model: "新增/更新渠道模型",
+      delete_provider_model: "删除渠道模型",
+      refresh_provider_models: "刷新渠道模型",
+      health_check_provider: "渠道健康检查",
+      check_provider_accounts: "检查渠道账号",
+      add_account: "添加渠道账号",
+      update_account: "修改渠道账号",
+      delete_account: "删除渠道账号",
+      toggle_account_switch: "开关渠道账号",
+      init_account: "初始化渠道账号",
+      start_account_auth: "发起账号授权",
+      cancel_account_auth: "取消账号授权",
+      refresh_account_auth: "刷新账号授权",
+      account_auth_callback: "账号授权回调",
+      device_code_auth_complete: "设备码授权完成",
+      clear_cooldown: "清除账号冷却",
+      clear_all_cooldowns: "清除渠道全部冷却",
+      batch_switch: "批量切换账号",
+      cleanup_account_routes: "清理账号模型路由",
+      create_model_group: "创建模型分组",
+      update_model_group: "修改模型分组",
+      delete_model_group: "删除模型分组",
+      update_model_routing: "更新模型路由",
+      update_proxies: "更新代理池",
+      update_model_metadata: "更新模型元数据",
+      update_model_metadata_default: "更新模型元数据默认值",
+      delete_model_metadata: "删除模型元数据",
+      sync_model_metadata_openrouter: "同步 OpenRouter 元数据",
+      sync_model_metadata_modelsdev: "同步 models.dev 元数据",
+      update_header_templates: "更新请求头模板",
+      update_security_config: "更新安全配置",
+      update_security_rules: "更新脱敏规则",
+      update_main_config: "更新主配置",
+      update_tokenizer_rules: "更新分词规则",
+      update_thinking_global: "更新思考全局配置",
+      update_server_config: "更新服务配置",
+      update_logging_config: "更新日志配置",
+      update_model_refresh: "更新模型刷新配置",
+      update_message_delete: "更新消息清理配置",
+      update_log_retention: "更新日志保留配置",
+      update_data_retention: "更新数据保留配置",
+      update_retry_config: "更新重试配置",
+      update_stream_config: "更新流式配置",
+      update_rate_limit_config: "更新限流配置",
+      update_system_config: "更新系统配置",
+      change_admin_password: "修改管理员密码",
+      update_admin_session: "更新管理员会话时长",
     },
     loading: "正在加载",
     empty: "无数据",
@@ -3558,6 +3672,43 @@ const cn = {
     createdAt: "创建于 {{time}}",
     toast: {
       fetchFailed: "获取项目列表失败",
+    },
+  },
+  managerProjectDetail: {
+    title: "项目详情",
+    back: "返回项目列表",
+    loading: "正在加载项目",
+    info: {
+      repo: "仓库",
+      noRepo: "暂无仓库地址",
+      fullName: "仓库全名",
+      createdAt: "创建时间",
+    },
+    tabs: {
+      tasks: "任务",
+      editors: "编辑器",
+    },
+    tasks: {
+      empty: "该项目暂无任务",
+      columns: {
+        title: "任务",
+        status: "状态",
+        time: "创建时间",
+      },
+    },
+    editors: {
+      empty: "该项目暂无编辑器",
+      columns: {
+        name: "编辑器",
+        provider: "类型",
+        status: "状态",
+        time: "更新时间",
+      },
+    },
+    toast: {
+      fetchProjectFailed: "获取项目详情失败",
+      fetchTasksFailed: "获取任务列表失败",
+      fetchEditorsFailed: "获取编辑器列表失败",
     },
   },
   managerOidc: {
@@ -3758,7 +3909,7 @@ const cn = {
     },
   },
   consoleTasks: {
-    title: "MonkeyCode 智能任务",
+    title: "Ai Lubricant 智能任务",
     hover: {
       taskName: "任务名称",
       taskContent: "任务内容",
@@ -3809,7 +3960,7 @@ const cn = {
   },
   taskWorkflow: {
     input: {
-      placeholder: "你想让 MonkeyCode 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
+      placeholder: "你想让 Ai Lubricant 做什么？例如：开发一个小游戏、实现一个新功能、做数据分析、做技术调研、写毕业论文等等。。。",
       code: "代码",
       clearSelection: "清空选择",
       zipFile: "ZIP 文件",
@@ -4010,7 +4161,7 @@ const cn = {
         publishWebsite: {
           button: "发布",
           title: "发布 Web 应用",
-          description: "发布会将当前任务所作的 Web 应用打包发布到 MonkeyCode 作品集，发布后将可以公开访问。",
+          description: "发布会将当前任务所作的 Web 应用打包发布到 Ai Lubricant 作品集，发布后将可以公开访问。",
           confirm: "确认发布",
         },
       },

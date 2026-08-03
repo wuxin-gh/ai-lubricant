@@ -110,11 +110,21 @@ async def test_agent_loop_single_tool_then_done():
     assert handler.calls[0][0] == "lookup"
     assert handler.calls[0][1] == {"q": "x"}
     assert handler.calls[0][3:] == (0, 1)
+    # 工具结果走标准 role=tool 消息，不再拼进 user content。
     second_messages = client.calls[1]["messages"]
-    assert second_messages[-1]["role"] == "user"
-    assert "Tool results:" in second_messages[-1]["content"]
-    assert '"answer": 42' in second_messages[-1]["content"]
-    assert "continue after lookup" in second_messages[-1]["content"]
+    assistant_msg = second_messages[-3]
+    tool_msg = second_messages[-2]
+    user_msg = second_messages[-1]
+    assert assistant_msg["role"] == "assistant"
+    assert assistant_msg["tool_calls"][0]["id"] == "call_1"
+    assert tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"] == "call_1"
+    assert tool_msg["name"] == "lookup"
+    assert '"answer": 42' in tool_msg["content"]
+    assert user_msg["role"] == "user"
+    assert user_msg["content"].startswith("continue after lookup")
+    assert "Tool results:" not in user_msg["content"]
+    assert "answer" not in user_msg["content"]
 
 
 @pytest.mark.asyncio
@@ -139,9 +149,50 @@ async def test_agent_loop_tool_without_next_prompt_continues_with_result():
     assert outputs[-1] == {"result": "CURRENT_TASK_DONE", "data": "final answer"}
     assert len(client.calls) == 2
     second_messages = client.calls[1]["messages"]
-    assert "Tool results:" in second_messages[-1]["content"]
-    assert '"answer": 42' in second_messages[-1]["content"]
-    assert "如果任务已经完成，请直接给出最终回答" in second_messages[-1]["content"]
+    tool_msg = second_messages[-2]
+    user_msg = second_messages[-1]
+    assert tool_msg["role"] == "tool"
+    assert '"answer": 42' in tool_msg["content"]
+    assert user_msg["role"] == "user"
+    assert "如果任务已经完成，请直接给出最终回答" in user_msg["content"]
+    assert "answer" not in user_msg["content"]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_generates_and_correlates_missing_tool_call_ids():
+    first = _tool_call("first")
+    second = _tool_call("second")
+    first.pop("id")
+    second.pop("id")
+    client = _stream_client(
+        _response("", [first, second]),
+        _response("done"),
+    )
+    handler = ScriptedHandler([
+        StepOutcome(data={"value": 1}),
+        StepOutcome(data={"value": 2}),
+    ])
+
+    outputs = await _collect_loop(
+        client,
+        "system",
+        "question",
+        handler,
+        tools_schema=[],
+        verbose=False,
+    )
+
+    assert outputs[-1]["data"] == "done"
+    second_messages = client.calls[1]["messages"]
+    assistant_msg = second_messages[-4]
+    tool_messages = second_messages[-3:-1]
+    call_ids = [call["id"] for call in assistant_msg["tool_calls"]]
+    assert call_ids == ["call_agent_1_0", "call_agent_1_1"]
+    assert [msg["tool_call_id"] for msg in tool_messages] == call_ids
+    assert [msg["name"] for msg in tool_messages] == ["first", "second"]
+    assert all(msg["role"] == "tool" for msg in tool_messages)
+    assert second_messages[-1]["role"] == "user"
+    assert "value" not in second_messages[-1]["content"]
 
 
 @pytest.mark.asyncio

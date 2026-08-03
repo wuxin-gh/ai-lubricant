@@ -27,12 +27,9 @@
     "paths": {
       "@/*": [
         "./src/*"
-      ],
-      "@admin/*": [
-        "../admin-frontend/src/*"
       ]
     }
 
   },
-  "include": ["src", "../admin-frontend/src"]
+  "include": ["src"]
 }

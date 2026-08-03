@@ -1,6 +1,6 @@
 import { useState, useRef } from "react"
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group"
-import { IconCommand, IconDots, IconLoader, IconPalette, IconReload, IconTrash, IconSend, IconSparkles, IconTerminal2, IconUpload } from "@tabler/icons-react"
+import { IconCommand, IconDots, IconLoader, IconReload, IconTrash, IconSend, IconSparkles, IconTerminal2, IconUpload } from "@tabler/icons-react"
 import React from "react"
 import { VoiceInputButton } from "./voice-input-button"
 import type { TaskMessageHandlerStatus } from "@/components/console/task/task-message-handler"
@@ -12,7 +12,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils"
 import { isCompressibleImageFile, MAX_TASK_UPLOAD_FILE_SIZE_BYTES, MAX_TASK_UPLOAD_FILE_SIZE_LABEL, TaskFileUploadDialog, TaskUploadedFileItem, type TaskUploadedFile } from "./task-file-upload"
 import { toast } from "sonner"
-import { TaskWhiteboardDialog } from "./task-whiteboard-dialog"
 import { TaskAttachmentPreviewDialog } from "./task-attachment-preview-dialog"
 import { IS_OFFLINE_EDITION } from "@/utils/edition"
 import { MAX_TASK_CONTENT_LENGTH } from "./task-content-limit"
@@ -57,7 +56,6 @@ interface TaskChatInputBoxProps {
   executionTimeMs?: number
   onCancel?: () => void
   onRequestRestartAgent?: (clearContext: boolean) => void
-  whiteboardPersistenceKey?: string
 }
 
 export interface TaskChatInputBoxHandle {
@@ -106,7 +104,7 @@ const removeTaskInputDraft = (taskId: string) => {
   writeTaskInputDraft(taskId, "")
 }
 
-export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskChatInputBoxProps>(function TaskChatInputBox({ taskId, streamStatus, availableCommands, onSend, sending, queueSize, executionTimeMs = 0, onCancel, onRequestRestartAgent, whiteboardPersistenceKey = "task-whiteboard" }, ref) {
+export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskChatInputBoxProps>(function TaskChatInputBox({ taskId, streamStatus, availableCommands, onSend, sending, queueSize, executionTimeMs = 0, onCancel, onRequestRestartAgent }, ref) {
   const { t } = useTranslation()
   const [content, setContent] = useState(() => readTaskInputDraft(taskId))
   const [isComposing, setIsComposing] = useState(false)
@@ -114,8 +112,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
   const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null)
   const [shouldAutoUpload, setShouldAutoUpload] = useState(false)
   const [isDragActive, setIsDragActive] = useState(false)
-  const [whiteboardDialogOpen, setWhiteboardDialogOpen] = useState(false)
-  const [whiteboardFileIndex, setWhiteboardFileIndex] = useState(1)
   const [previewFile, setPreviewFile] = useState<TaskUploadedFile | null>(null)
   const [uploadedFiles, setUploadedFiles] = useState<TaskUploadedFile[]>([])
   const [slashCommandConfirmOpen, setSlashCommandConfirmOpen] = useState(false)
@@ -265,7 +261,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
     setContent('')
     setUploadedFiles([])
     setPreviewFile(null)
-    setWhiteboardFileIndex(1)
     nextAttachmentFileIndexRef.current = 1
   }, [taskId])
 
@@ -582,11 +577,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
     setShouldAutoUpload(false)
   }
 
-  const handleWhiteboardUploaded = (file: TaskUploadedFile) => {
-    handleUploaded(file)
-    setWhiteboardFileIndex((prev) => prev + 1)
-  }
-
   const hasTransferFile = (dataTransfer: DataTransfer) => {
     return Array.from(dataTransfer.types).includes("Files")
   }
@@ -734,7 +724,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
   const contentTooLong = contentLength > MAX_TASK_CONTENT_LENGTH
   const canSend = content.trim() !== '' && !contentTooLong
   const canUploadMoreFiles = uploadedFiles.length < MAX_UPLOADED_FILES
-  const whiteboardFileName = `whiteboard-${whiteboardFileIndex}.png`
   const inputPlaceholder = isExecuting
     ? t("taskDetail.chat.placeholder.executing")
     : t("taskDetail.chat.placeholder.idle")
@@ -999,22 +988,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
                   <TooltipContent>{t("taskDetail.chat.uploadAttachment")}</TooltipContent>
                 </Tooltip>
               )}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    className="rounded-full"
-                    disabled={!canUseIdleControls}
-                    aria-label={t("taskDetail.chat.whiteboard")}
-                    onClick={() => setWhiteboardDialogOpen(true)}
-                  >
-                    <IconPalette />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("taskDetail.chat.whiteboard")}</TooltipContent>
-              </Tooltip>
               {uploadedFiles.map((uploadedFile) => (
                 <TaskUploadedFileItem
                   key={uploadedFile.accessUrl}
@@ -1102,14 +1075,6 @@ export const TaskChatInputBox = React.forwardRef<TaskChatInputBoxHandle, TaskCha
           }
         }}
         onUploaded={handleUploaded}
-      />
-      <TaskWhiteboardDialog
-        open={whiteboardDialogOpen}
-        canUploadAttachment={canUploadMoreFiles}
-        fileName={whiteboardFileName}
-        onOpenChange={setWhiteboardDialogOpen}
-        onUploaded={handleWhiteboardUploaded}
-        persistenceKey={whiteboardPersistenceKey}
       />
       <TaskAttachmentPreviewDialog
         open={!!previewFile}

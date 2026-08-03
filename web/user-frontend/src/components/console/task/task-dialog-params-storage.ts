@@ -1,8 +1,8 @@
 const TASK_PARAM_STORAGE_KEY = "task_input_dialog_params";
 
 export interface StoredTaskDialogParams {
-  hostId?: string;
-  imageId?: string;
+  /** Last-used node id. Runtime is now a chosen agent-compose node. */
+  nodeId?: string;
 }
 
 export function readStoredTaskDialogParams(): StoredTaskDialogParams {
@@ -14,8 +14,7 @@ export function readStoredTaskDialogParams(): StoredTaskDialogParams {
 
     const parsed = JSON.parse(raw) as StoredTaskDialogParams;
     return {
-      hostId: typeof parsed.hostId === "string" ? parsed.hostId : undefined,
-      imageId: typeof parsed.imageId === "string" ? parsed.imageId : undefined,
+      nodeId: typeof parsed.nodeId === "string" ? parsed.nodeId : undefined,
     };
   } catch {
     return {};

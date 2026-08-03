@@ -155,92 +155,64 @@ def test_constructor_with_config_and_tools_defers_llm(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ensure_llm_uses_main_agent_role_mapping(monkeypatch):
-    """主 agent 优先用 agent_llm_role_mappings 的 main_agent 映射。"""
-    config = AgentConfig(api_key="k", model="legacy-model", llm_config_id=5)
-    agent = GenericAgent(config, agent_id=42)
-    resolved = {
-        "llm_config_id": 7,
-        "model_name": "role-model",
-        "name": "role-llm",
-        "base_url": "https://role",
-        "chat_path": "/chat/completions",
-        "api_key": "sk-role",
-        "protocol": "openai",
-        "enabled": True,
-    }
+async def test_ensure_llm_builds_gateway_bridge_from_main_key(monkeypatch):
+    """主 agent 用绑定的网关 api_key_id + main_model 构造 GatewayLLMBridge。"""
+    from agent.llm_bridge import GatewayLLMBridge
 
-    fake_pc = SimpleNamespace(pool=object())
-    fake_pc.resolve_agent_llm_role = AsyncMock(return_value=resolved)
-    import db
-    monkeypatch.setattr(db, "PostgresClient", fake_pc, raising=False)
+    agent = GenericAgent(agent_id=42)
+    # 让 _ensure_config 直接给出网关绑定，跳过 DB。
+    agent.config = AgentConfig(main_api_key_id=3, main_model="gw-model")
+    agent._agent_owner = "user-1"
+
+    import agent.api as agent_api
+    monkeypatch.setattr(
+        agent_api,
+        "_resolve_caller_api_key",
+        AsyncMock(return_value={"id": 3, "key": "sk-gw", "name": "grp-key"}),
+    )
+    import config as config_mod
+    monkeypatch.setattr(
+        config_mod.Config,
+        "get_api_key_provider_filter",
+        AsyncMock(return_value=(set(), set())),
+    )
 
     llm = await agent._ensure_llm()
-    assert isinstance(llm, LLMBridge)
-    assert llm.model == "role-model"
-    assert llm.name == "role-llm"
-    fake_pc.resolve_agent_llm_role.assert_awaited_once_with(42, "main_agent")
+    assert isinstance(llm, GatewayLLMBridge)
+    assert llm.model == "gw-model"
+    assert llm.api_key == "sk-gw"
+    assert llm.api_key_name == "grp-key"
 
 
 @pytest.mark.asyncio
-async def test_ensure_llm_fallback_to_default_config(monkeypatch):
-    """无角色映射时回退到默认 LLM 配置 + config.model。"""
-    config = AgentConfig(api_key="k", model="fallback-model")
-    agent = GenericAgent(config, agent_id=42)
-    default_cfg = {
-        "id": 1,
-        "name": "default-llm",
-        "base_url": "https://default",
-        "chat_path": "/chat/completions",
-        "api_key": "sk-default",
-        "protocol": "openai",
-        "enabled": True,
-    }
-    fake_pc = SimpleNamespace(pool=object())
-    fake_pc.resolve_agent_llm_role = AsyncMock(return_value=None)
-    fake_pc.get_default_agent_llm_config = AsyncMock(return_value=default_cfg)
-    import db
-    monkeypatch.setattr(db, "PostgresClient", fake_pc, raising=False)
+async def test_ensure_llm_without_key_raises(monkeypatch):
+    """未绑定网关 key → Agent 使用失败（RuntimeError）。"""
+    agent = GenericAgent(agent_id=42)
+    agent.config = AgentConfig(main_api_key_id=None, main_model="")
+    agent._agent_owner = "user-1"
 
-    llm = await agent._ensure_llm()
-    assert llm.model == "fallback-model"
-    assert llm.name == "default-llm"
+    with pytest.raises(RuntimeError):
+        await agent._ensure_llm()
 
 
 @pytest.mark.asyncio
-async def test_spawn_subagent_async_uses_subagent_mapping(monkeypatch):
-    """spawn_subagent_async 在有 subagent 映射时使用独立的 LLM 配置+模型。"""
-    config = AgentConfig(api_key="k", model="main-model")
+async def test_spawn_subagent_async_forks_main_when_no_subagent_key(monkeypatch):
+    """子 agent 未绑定专用 key → fork 主桥（复用同一网关 key，仅可换模型）。"""
+    config = AgentConfig(main_api_key_id=3, main_model="main-model")
     parent_llm = Mock()
-    parent_llm.fork.return_value = SimpleNamespace(name="should-not-be-used")
+    forked = SimpleNamespace(name="forked-child")
+    parent_llm.fork.return_value = forked
     tools = Mock()
     tools.get_schema.return_value = []
     agent = GenericAgent(config, llm=parent_llm, tools=tools, agent_id=42)
-
-    sub_resolved = {
-        "llm_config_id": 9,
-        "model_name": "sub-model",
-        "name": "sub-llm",
-        "base_url": "https://sub",
-        "chat_path": "/chat/completions",
-        "api_key": "sk-sub",
-        "protocol": "openai",
-        "enabled": True,
-    }
-    fake_pc = SimpleNamespace(pool=object())
-    fake_pc.resolve_agent_llm_role = AsyncMock(return_value=sub_resolved)
-    fake_pc.get_agent_llm_model_with_config = AsyncMock(return_value=None)
-    import db
-    monkeypatch.setattr(db, "PostgresClient", fake_pc, raising=False)
+    agent._agent_owner = "user-1"
 
     async def fake_run_task(self, prompt):
         return [{"result": "CURRENT_TASK_DONE", "data": prompt}]
     monkeypatch.setattr(GenericAgent, "run_task", fake_run_task)
 
     handle = await agent.spawn_subagent_async("sub task")
-    assert isinstance(handle.llm, LLMBridge)
-    assert handle.llm.model == "sub-model"
-    assert handle.llm.name == "sub-llm"
-    parent_llm.fork.assert_not_called()
+    assert handle.llm is forked
+    parent_llm.fork.assert_called_once()
     await handle.asyncio_task
 

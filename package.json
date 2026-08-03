@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "expo-secure-store": "~55.0.14"
+  }
+}

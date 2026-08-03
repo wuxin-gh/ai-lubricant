@@ -15,7 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from .auth_service import AuthedUser, auth_service
-from .deps import get_current_user
+from .captcha_service import captcha_service
+from .config import settings as compat_settings
+from .deps import audit_user_action, get_current_user
 from .masking import mask_key as _mask_key
 from .models import User
 from .session import USER_SESSION_COOKIE, session_store
@@ -23,21 +25,32 @@ from .session import USER_SESSION_COOKIE, session_store
 router = APIRouter(prefix="/api/v1/users", tags=["monkeycode-users"])
 
 
+async def _require_captcha(token: str | None) -> None:
+    """Gate a pre-auth action on a valid cap.js verification token.
+
+    No-op when ``captcha_required`` is off (escape hatch for Redis outages).
+    Otherwise the token must be a live, single-use verification token issued by
+    ``/api/v1/public/captcha/redeem``; it is consumed on success. Any missing or
+    stale token raises 400 so the client re-solves.
+    """
+    if not compat_settings.captcha_required:
+        return
+    if not token or not await captcha_service.validate_token(token):
+        raise HTTPException(status_code=400, detail="人机验证失败，请重试")
+
+
 class PasswordLoginReq(BaseModel):
     email: str
     password: str
+    # cap.js PoW verification token (redeemed via /api/v1/public/captcha/*).
+    captcha_token: str | None = None
 
 
 class RegisterReq(BaseModel):
     email: str
     password: str
     name: str | None = None
-
-
-class RegisterReq(BaseModel):
-    email: str
-    password: str
-    name: str | None = None
+    captcha_token: str | None = None
 
 
 class UserResp(BaseModel):
@@ -62,6 +75,7 @@ def _user_resp(user: User) -> UserResp:
 
 @router.post("/password-login", response_model=UserResp)
 async def password_login(body: PasswordLoginReq, response: Response) -> UserResp:
+    await _require_captcha(body.captcha_token)
     try:
         authed, cookie = await auth_service.password_login(body.email, body.password)
     except ValueError as exc:
@@ -74,7 +88,8 @@ async def password_login(body: PasswordLoginReq, response: Response) -> UserResp
         value=cookie,
         max_age=session_store.expire_seconds,
         httponly=True,
-        samesite="lax",
+        samesite=compat_settings.session_cookie_samesite,
+        secure=compat_settings.session_cookie_secure,
         path="/",
     )
     return UserResp(
@@ -92,6 +107,7 @@ async def register(body: RegisterReq, response: Response) -> UserResp:
 
     Independent of ``/admin/*``. Never touches the model request pipeline.
     """
+    await _require_captcha(body.captcha_token)
     try:
         authed = await auth_service.create_user(
             email=body.email, password=body.password, name=body.name
@@ -112,7 +128,8 @@ async def register(body: RegisterReq, response: Response) -> UserResp:
         value=cookie,
         max_age=session_store.expire_seconds,
         httponly=True,
-        samesite="lax",
+        samesite=compat_settings.session_cookie_samesite,
+        secure=compat_settings.session_cookie_secure,
         path="/",
     )
     return UserResp(
@@ -177,6 +194,7 @@ async def logout(request: Request, response: Response, user: User = Depends(get_
     cookie = request.cookies.get(USER_SESSION_COOKIE) or ""
     await auth_service.logout(str(user.id), cookie)
     response.delete_cookie(key=USER_SESSION_COOKIE, path="/")
+    await audit_user_action(request, user, "user.logout", response={"ok": True})
     return {"ok": True}
 
 
@@ -224,7 +242,7 @@ class RuntimeKeyListItem(BaseModel):
 
 @router.post("/model-gateway/runtime-keys", response_model=RuntimeKeyResp)
 async def create_runtime_key(
-    body: IssueRuntimeKeyReq, user: User = Depends(get_current_user)
+    body: IssueRuntimeKeyReq, request: Request, user: User = Depends(get_current_user)
 ) -> RuntimeKeyResp:
     from db import PostgresClient
 
@@ -234,6 +252,12 @@ async def create_runtime_key(
             "vm_id": body.vm_id or None,
             "name": body.name or "runtime-key",
         }
+    )
+    # response omits the plaintext key (audit rows must not store issued secrets).
+    await audit_user_action(
+        request, user, "runtime_key.create",
+        request_body=body.model_dump(exclude_none=True),
+        response={"id": row["id"], "name": row.get("name") or ""},
     )
     return RuntimeKeyResp(
         id=row["id"],
@@ -267,11 +291,118 @@ async def list_runtime_keys(
 
 @router.delete("/model-gateway/runtime-keys/{key_id}")
 async def delete_runtime_key(
-    key_id: int, user: User = Depends(get_current_user)
+    key_id: int, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     from db import PostgresClient
 
     deleted = await PostgresClient.delete_runtime_api_key_for_user(key_id, str(user.id))
     if not deleted:
         raise HTTPException(status_code=404, detail="runtime key not found")
+    await audit_user_action(
+        request, user, "runtime_key.delete",
+        request_body={"key_id": key_id}, response={"deleted": True},
+    )
     return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# System keys (group-bound). A platform user need not configure their own key:
+# an admin binds a system ``api_keys`` row to one or more team groups, and every
+# member of those groups is authorized to use it directly. A user's effective
+# system keys are the union across all their groups (permission is a group-set
+# union — how many groups they are in does not matter).
+#
+# ``resolve_system_api_key_for_user`` is the shared resolver the request path
+# uses; the endpoint below surfaces the same set (key masked) for the console so
+# the UI can show "已由平台配置" instead of a self-config prompt.
+# ---------------------------------------------------------------------------
+
+
+async def resolve_system_api_key_for_user(user_id: str) -> list[dict]:
+    """The system keys a user may use via their group memberships (union).
+
+    Returns full ``api_keys`` rows (incl. plaintext ``key``) so the request path
+    can pick one and enter the main pipeline. Empty when the user is in no group
+    or none of their groups has a bound key — the caller then falls back to the
+    existing behavior (self-key / global default) rather than hard-failing.
+    """
+    from .models import TeamGroupMember
+
+    memberships = await TeamGroupMember.filter(user_id=user_id)
+    group_ids = [str(m.group_id) for m in memberships]
+    if not group_ids:
+        return []
+    from db import PostgresClient
+
+    return await PostgresClient.list_api_keys_for_groups(group_ids)
+
+
+class SystemKeyItem(BaseModel):
+    id: int
+    key_masked: str
+    name: str
+    disabled: bool = False
+
+
+class ParentKeyItem(SystemKeyItem):
+    source: str
+
+
+@router.get("/model-gateway/system-keys", response_model=list[SystemKeyItem])
+async def list_system_keys(user: User = Depends(get_current_user)) -> list[SystemKeyItem]:
+    """The system keys available to the caller via their group bindings.
+
+    Key values are masked — the console only needs to know a key exists (and its
+    name) to switch from "configure your own key" to "provided by the platform".
+    """
+    rows = await resolve_system_api_key_for_user(str(user.id))
+    return [
+        SystemKeyItem(
+            id=row["id"],
+            key_masked=_mask_key(row.get("key") or ""),
+            name=row.get("name") or "",
+            disabled=bool(row.get("disabled")),
+        )
+        for row in rows
+    ]
+
+
+@router.get("/model-gateway/parent-keys", response_model=list[ParentKeyItem])
+async def list_parent_keys(user: User = Depends(get_current_user)) -> list[ParentKeyItem]:
+    """Keys the caller may use as the parent of an editor-scoped key copy.
+
+    Unions the user's own runtime keys with the system keys reachable through
+    group bindings. Key values are masked; the editor create dialog only needs
+    the id + a displayable name + source to populate the parent selector.
+    """
+    from db import PostgresClient
+
+    seen: set[int] = set()
+    out: list[ParentKeyItem] = []
+    runtime_rows = await PostgresClient.list_api_keys_by_user(str(user.id))
+    for row in runtime_rows:
+        kid = int(row.get("id") or 0)
+        if not kid or kid in seen:
+            continue
+        seen.add(kid)
+        out.append(ParentKeyItem(
+            id=kid,
+            key_masked=_mask_key(row.get("key") or ""),
+            name=row.get("name") or "",
+            source="self",
+            disabled=bool(row.get("disabled")),
+        ))
+    system_rows = await resolve_system_api_key_for_user(str(user.id))
+    for row in system_rows:
+        kid = int(row.get("id") or 0)
+        if not kid or kid in seen:
+            continue
+        seen.add(kid)
+        out.append(ParentKeyItem(
+            id=kid,
+            key_masked=_mask_key(row.get("key") or ""),
+            name=row.get("name") or "",
+            source="platform",
+            disabled=bool(row.get("disabled")),
+        ))
+    return out

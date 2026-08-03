@@ -18,6 +18,51 @@ ROUTING_AUX_REDIS_TIMEOUT_SECONDS = 0.25
 ROUTING_RESERVE_REDIS_TIMEOUT_SECONDS = 1.0
 ACCOUNT_CONCURRENCY_LEASE_SECONDS = 900
 UNCERTAIN_RESERVATION_CLEANUP_DELAYS = (0.25, 1.0, 3.0)
+# 可降级辅助 Redis 操作（候选可靠性 / API-key 流量 / 后台扫描）的并发上限。
+# 达到上限立即走中性值降级，不进共享池排队——避免辅助读把连接占满、饿死账号原子
+# 预占与租约释放这类一致性操作。一致性路径绝不走这个 bulkhead。
+ROUTING_AUX_REDIS_MAX_CONCURRENCY = 32
+_aux_redis_semaphore: asyncio.Semaphore | None = None
+_aux_redis_rejected = 0
+
+
+def aux_redis_semaphore() -> asyncio.Semaphore:
+    """惰性创建辅助 Redis 并发闸（绑定当前事件循环）。"""
+    global _aux_redis_semaphore
+    if _aux_redis_semaphore is None:
+        _aux_redis_semaphore = asyncio.Semaphore(ROUTING_AUX_REDIS_MAX_CONCURRENCY)
+    return _aux_redis_semaphore
+
+
+def aux_redis_rejected_count() -> int:
+    return _aux_redis_rejected
+
+
+async def aux_redis_call(awaitable, *, stage: str, timeout: float = ROUTING_AUX_REDIS_TIMEOUT_SECONDS, default=None):
+    """辅助 Redis 调用：先过并发闸，再走既有硬截止。
+
+    闸满即刻降级（返回 ``default``），并把传入 awaitable 正确关闭，避免
+    "coroutine was never awaited" 告警与悬挂任务。
+    """
+    global _aux_redis_rejected
+    sem = aux_redis_semaphore()
+    # locked() 为真即当前无可用许可。检查与下面的 async with 之间无 await，
+    # 单线程事件循环里许可数不会被其它协程改动，故这里判定是可靠的即时拒绝。
+    if sem.locked():
+        _aux_redis_rejected += 1
+        if hasattr(awaitable, "cancel"):
+            awaitable.cancel()
+            if hasattr(awaitable, "add_done_callback"):
+                awaitable.add_done_callback(_consume_cancelled_task)
+        elif asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        _mark_routing_redis_degraded(stage, 0)
+        return default
+    async with sem:
+        return await routing_redis_call(
+            awaitable, stage=stage, timeout=timeout, default=default
+        )
+
 _PROCESS_BOOT_ID = uuid.uuid4().hex
 _routing_redis_state: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "routing_redis_state", default=None
@@ -31,6 +76,9 @@ def begin_routing_redis_scope(timing: dict | None = None):
         "timeout_stage": "",
         "reserve_uncertain": False,
         "timing": timing,
+        # 仅在本次请求选路作用域内复用可降级辅助读，避免模型组/重试重复访问 Redis。
+        # 不跨请求共享，因而不会把 RPM/可靠性值长期缓存为陈旧数据。
+        "cache": {},
     }
     return _routing_redis_state.set(state)
 
@@ -65,6 +113,62 @@ def _consume_cancelled_task(task: asyncio.Future) -> None:
         pass
 
 
+# 诊断告警限频：故障期间同一 stage 每秒最多打一条，避免日志 I/O 反过来加重事件循环压力。
+_REDIS_WARN_INTERVAL_SECONDS = 1.0
+_redis_warn_last: dict[str, float] = {}
+_redis_warn_suppressed: dict[str, int] = {}
+
+
+async def _measure_loop_lag() -> float:
+    """测量事件循环调度延迟（毫秒）：sleep(0) 的实际耗时即当前 loop 排队滞后。
+
+    用于区分「Redis 真慢」与「整个 asyncio loop 被阻塞」——后者会让所有基于
+    asyncio.wait 的业务截止一起虚高（250ms 截止却记录到 1-2s 就是这种情况）。
+    """
+    started = time.monotonic()
+    await asyncio.sleep(0)
+    return (time.monotonic() - started) * 1000
+
+
+def _classify_redis_failure(exc: BaseException | None) -> str:
+    """把 Redis 失败归类，便于定位是等连接、等回包还是连接本身出问题。"""
+    if exc is None:
+        return "deadline"
+    name = type(exc).__name__
+    if isinstance(exc, asyncio.TimeoutError) or name in ("TimeoutError", "CommandSyntaxError"):
+        return "command_timeout"
+    if name in ("ConnectionError", "ConnectionAbortedError", "ConnectionResetError", "RedisConnectionError"):
+        return "connection_error"
+    if "Pool" in name or "pool" in str(exc).lower():
+        return "pool_timeout"
+    return name
+
+
+def _log_redis_degraded(stage: str, elapsed_ms: int, kind: str, loop_lag_ms: float, exc: BaseException | None = None) -> None:
+    """限频输出带池状态/循环延迟/失败分类的诊断日志。"""
+    now = time.monotonic()
+    last = _redis_warn_last.get(stage, 0.0)
+    if now - last < _REDIS_WARN_INTERVAL_SECONDS:
+        _redis_warn_suppressed[stage] = _redis_warn_suppressed.get(stage, 0) + 1
+        return
+    _redis_warn_last[stage] = now
+    suppressed = _redis_warn_suppressed.pop(stage, 0)
+    try:
+        from rd import JdbcClient
+        pool = JdbcClient.pool_snapshot()
+    except Exception:
+        pool = {}
+    suffix = f" suppressed={suppressed}" if suppressed else ""
+    error_part = f" error={exc}" if exc is not None else ""
+    logger.warning(
+        "[routing] Redis {} stage={} elapsed={}ms loop_lag={:.1f}ms "
+        "pool_in_use={}/{} active={}{}{}",
+        kind, stage, elapsed_ms, loop_lag_ms,
+        pool.get("in_use"), pool.get("max"), pool.get("active"),
+        error_part, suffix,
+    )
+
+
 async def routing_redis_call(
     awaitable,
     *,
@@ -93,7 +197,8 @@ async def routing_redis_call(
             _mark_routing_redis_degraded(stage, elapsed_ms)
             task.cancel()
             task.add_done_callback(_consume_cancelled_task)
-            logger.warning("[routing] Redis timeout stage={} elapsed={}ms", stage, elapsed_ms)
+            loop_lag_ms = await _measure_loop_lag()
+            _log_redis_degraded(stage, elapsed_ms, "deadline", loop_lag_ms)
             return default
         return task.result()
     except asyncio.CancelledError:
@@ -103,7 +208,8 @@ async def routing_redis_call(
     except Exception as exc:
         elapsed_ms = max(1, int((time.monotonic() - started) * 1000))
         _mark_routing_redis_degraded(stage, elapsed_ms)
-        logger.warning("[routing] Redis error stage={} elapsed={}ms error={}", stage, elapsed_ms, exc)
+        loop_lag_ms = await _measure_loop_lag()
+        _log_redis_degraded(stage, elapsed_ms, _classify_redis_failure(exc), loop_lag_ms, exc)
         return default
 
 
