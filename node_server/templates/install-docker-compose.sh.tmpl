@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# agent-compose {{.RoleLabel}} node installer (docker-compose).
+# Writes ONE fixed compose project and brings the node up. A later start needs:
+#   ( cd ~/.agent-compose/compose && docker compose up -d )
+#
+# Usage:
+#   AGENT_COMPOSE_NODE_ID=<node_id> AGENT_COMPOSE_NODE_SECRET=<secret> \
+#     bash <(curl -fsSL {{.ScriptURL}})
+set -euo pipefail
+
+SERVER_URL="{{.ServerURL}}"
+NODE_ROLE="{{.Role}}"
+IMAGE="${AGENT_COMPOSE_AGENT_IMAGE:-{{.AgentImage}}}"
+NODE_ID="${AGENT_COMPOSE_NODE_ID:-}"
+NODE_SECRET="${AGENT_COMPOSE_NODE_SECRET:-}"
+DIR="${AGENT_COMPOSE_NODE_DIR:-$HOME/.agent-compose/compose}"
+
+if [ -z "$NODE_ID" ] || [ -z "$NODE_SECRET" ]; then
+  echo "error: AGENT_COMPOSE_NODE_ID and AGENT_COMPOSE_NODE_SECRET are required" >&2
+  exit 1
+fi
+if ! command -v docker >/dev/null 2>&1; then
+  echo "error: docker is required for the docker-compose install method" >&2
+  exit 1
+fi
+
+if [ -f "$DIR/.env" ]; then
+  if [ "${AGENT_COMPOSE_NODE_REPLACE:-}" != "1" ]; then
+    if [ -r /dev/tty ]; then
+      printf "A node compose project already exists in %s. Replace it? [y/N]: " "$DIR" >/dev/tty
+      IFS= read -r answer </dev/tty || true
+      case "${answer:-}" in y|Y|yes|YES) ;; *) echo "cancelled; existing project was left unchanged"; exit 0 ;; esac
+    else
+      echo "error: existing node compose project found; set AGENT_COMPOSE_NODE_REPLACE=1 for an approved non-interactive replacement" >&2
+      exit 1
+    fi
+  fi
+  ( cd "$DIR" && docker compose down >/dev/null 2>&1 ) || true
+fi
+
+mkdir -p "$DIR"
+umask 077
+cat > "$DIR/.env" <<EOF
+AGENT_COMPOSE_SERVER=$SERVER_URL
+AGENT_COMPOSE_NODE_ID=$NODE_ID
+AGENT_COMPOSE_NODE_SECRET=$NODE_SECRET
+AGENT_COMPOSE_NODE_ROLE=$NODE_ROLE
+AGENT_COMPOSE_AGENT_IMAGE=$IMAGE
+EOF
+
+cat > "$DIR/docker-compose.yml" <<'EOF'
+services:
+  agent-compose-node:
+    image: ${AGENT_COMPOSE_AGENT_IMAGE}
+    container_name: agent-compose-node
+    restart: always
+    env_file:
+      - ./.env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+EOF
+
+( cd "$DIR" && docker compose up -d )
+echo "agent-compose {{.RoleLabel}} node started via docker compose in $DIR"
+echo "future starts: ( cd $DIR && docker compose up -d )"

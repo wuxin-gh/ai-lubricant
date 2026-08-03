@@ -1,0 +1,459 @@
+// Package agent is the shared node-connection layer for the execution and
+// management node binaries. It owns everything that is identical across roles —
+// dialing the server, the h2c/TLS transport choice, the reconnect loop, the
+// NodeServerHello → NodeRegister handshake, the heartbeat, the stream send
+// primitives, and command-ack framing — and delegates the role-specific
+// downstream command dispatch to a DownstreamHandler.
+//
+// An execution node supplies a handler that runs sessions; a management node
+// supplies one that launches execution nodes. Neither imports the other.
+package agent
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"connectrpc.com/connect"
+	"golang.org/x/net/http2"
+
+	"model-api/nodes/common/auth/totp"
+	agentcomposev2 "model-api/nodes/common/proto/agentcompose/v2"
+	"model-api/nodes/common/proto/agentcompose/v2/agentcomposev2connect"
+)
+
+// Role names for the register frame. The two binaries are distinct, but the
+// server still distinguishes them on the wire by the role in NodeRegister.
+const (
+	RoleExecution  = "execution"
+	RoleManagement = "management"
+)
+
+// LookPath is indirected for testability; it also backs DockerAvailable and is
+// reused by the role packages for their own capability probes.
+var LookPath = exec.LookPath
+
+// Options are the connection/registration parameters shared by both roles. The
+// role packages hold their own extra options (work root, agent image) and build
+// this from them.
+type Options struct {
+	Server      string
+	NodeID      string
+	Secret      string
+	NodeName    string
+	Role        string
+	Version     string
+	Providers   []string
+	Labels      map[string]string
+	Docker      bool
+	TLSInsecure bool
+	MinBackoff  time.Duration
+	MaxBackoff  time.Duration
+	Heartbeat   time.Duration
+}
+
+// EmitFunc sends an upstream frame on whatever stream is currently live. It
+// returns ErrStreamGone when the connection is down; callers keep the payload
+// queued and retry after reconnect.
+type EmitFunc func(*agentcomposev2.NodeUpstreamFrame) error
+
+// ErrStreamGone is returned by EmitUpstream when no stream is currently live.
+var ErrStreamGone = fmt.Errorf("node stream is closed")
+
+// DownstreamHandler processes the downstream command frames for one node role.
+// The common client handles NodeServerHello, the registration ack, heartbeats,
+// and server Error frames itself; every other frame is passed to HandleFrame.
+type DownstreamHandler interface {
+	// HandleFrame processes one downstream command frame, using the client to
+	// send acks/output back on the live stream.
+	HandleFrame(ctx context.Context, c *Client, frame *agentcomposev2.NodeDownstreamFrame)
+	// ActiveSessionIDs is reported in each heartbeat.
+	ActiveSessionIDs() []string
+	// StopAll is called once the connection drops so the handler can quiesce.
+	StopAll()
+}
+
+// Client owns one node's connection lifetime across reconnects: the Connect
+// client, the live stream, and the node identity assigned at registration.
+type Client struct {
+	opts    Options
+	logger  *slog.Logger
+	client  agentcomposev2connect.NodeServiceClient
+	handler DownstreamHandler
+
+	mu            sync.Mutex
+	nodeID        string
+	currentStream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]
+}
+
+// NewClient builds a client for the given options. Call SetHandler before Run.
+func NewClient(opts Options, logger *slog.Logger) *Client {
+	httpClient := newNodeHTTPClient(opts)
+	return &Client{
+		opts:   opts,
+		logger: logger,
+		client: agentcomposev2connect.NewNodeServiceClient(httpClient, opts.Server),
+	}
+}
+
+// SetHandler installs the role-specific downstream handler. It is separate from
+// NewClient so the handler can be constructed with the client's stable
+// EmitUpstream closure.
+func (c *Client) SetHandler(h DownstreamHandler) { c.handler = h }
+
+// Logger exposes the client logger to handlers.
+func (c *Client) Logger() *slog.Logger { return c.logger }
+
+// newNodeHTTPClient builds an HTTP client for Connect. The NodeConnect RPC is a
+// long-lived bidi stream, so the client must never time out the request; per-op
+// deadlines are enforced at the session level instead. h2c (cleartext HTTP/2)
+// is used for http:// servers and local sockets; https:// uses real TLS.
+func newNodeHTTPClient(opts Options) *http.Client {
+	isHTTPS := strings.HasPrefix(strings.ToLower(opts.Server), "https://")
+	if isHTTPS {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		if opts.TLSInsecure {
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in dev flag
+		}
+		return &http.Client{Transport: transport}
+	}
+	// h2c: allow HTTP/2 over cleartext so Connect bidi streams work without TLS.
+	h2c := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	return &http.Client{Transport: h2c}
+}
+
+// Run drives the reconnect loop: dial, register, serve the stream until it
+// breaks, then back off and retry until the context is canceled.
+func (c *Client) Run(ctx context.Context) error {
+	backoff := c.opts.MinBackoff
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		startedAt := time.Now()
+		c.logger.Info("node connection attempt", "server", c.opts.Server)
+		serveErr := c.serve(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A connection that stayed up for a while resets the backoff so a
+		// long-lived session that eventually drops reconnects promptly.
+		if time.Since(startedAt) > c.opts.MaxBackoff {
+			backoff = c.opts.MinBackoff
+		}
+		c.logger.Warn("node connection lost; reconnecting", "error", serveErr, "backoff", backoff)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > c.opts.MaxBackoff {
+			backoff = c.opts.MaxBackoff
+		}
+	}
+}
+
+// serve opens the NodeConnect stream, registers, then runs the heartbeat and
+// downstream dispatch loops until the stream breaks or ctx is canceled.
+func (c *Client) serve(ctx context.Context) error {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	c.logger.Info("opening NodeConnect stream")
+	stream := c.client.NodeConnect(streamCtx)
+	defer func() { _ = stream.CloseRequest() }()
+
+	c.setCurrentStream(stream)
+	defer c.setCurrentStream(nil)
+
+	// CallBidiStream (unlike CallBidiStreamSimple) does NOT eagerly send the
+	// request headers — they're only emitted on the first Send. The server's
+	// NodeConnect sends ServerHello the moment it sees the request, so without
+	// an explicit header-send here the server never learns the stream exists
+	// and the Receive below blocks forever on responseReady. Send(nil) ships
+	// the headers with a zero-length body (connect-go's nopPayload), which is
+	// exactly the header-only kick CallBidiStreamSimple does internally.
+	if err := stream.Send(nil); err != nil {
+		return fmt.Errorf("send nodeconnect request headers: %w", err)
+	}
+
+	// The server sends its authoritative time first (NodeServerHello). We derive
+	// the TOTP code from that time rather than our own clock, so both sides
+	// validate against the same reference instant.
+	c.logger.Info("waiting for server hello")
+	hello, err := stream.Receive()
+	if err != nil {
+		return fmt.Errorf("await server hello: %w", err)
+	}
+	serverHello := hello.GetServerHello()
+	if serverHello == nil {
+		return fmt.Errorf("expected server hello, got %T", hello.GetFrame())
+	}
+	serverTime, err := time.Parse(time.RFC3339Nano, serverHello.GetServerTime())
+	if err != nil {
+		return fmt.Errorf("parse server time %q: %w", serverHello.GetServerTime(), err)
+	}
+	c.logger.Info("server hello received")
+
+	if err := c.register(ctx, stream, serverTime); err != nil {
+		return fmt.Errorf("register: %w", err)
+	}
+	c.logger.Info("registration frame sent", "node_id", c.opts.NodeID)
+	// Next downstream frame must be the registration ack carrying node_id.
+	c.logger.Info("waiting for registration ack")
+	first, err := stream.Receive()
+	if err != nil {
+		return fmt.Errorf("await registration ack: %w", err)
+	}
+	registered := first.GetRegistered()
+	if registered == nil {
+		return fmt.Errorf("expected registration ack, got %T", first.GetFrame())
+	}
+	c.setNodeID(registered.GetNodeId())
+	c.logger.Info("node registered",
+		"node_id", registered.GetNodeId(),
+		"status", registered.GetStatus().String(),
+		"online", registered.GetOnline())
+	if registered.GetStatus() == agentcomposev2.NodeStatus_NODE_STATUS_REVOKED {
+		return fmt.Errorf("node is revoked by the server")
+	}
+
+	// Heartbeat loop runs alongside the receive loop; both share streamCtx so
+	// either failing tears down the whole connection.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.heartbeatLoop(streamCtx, stream)
+	}()
+
+	dispatchErr := c.dispatchLoop(streamCtx, stream)
+	cancel()
+	wg.Wait()
+	c.handler.StopAll()
+	return dispatchErr
+}
+
+func (c *Client) register(ctx context.Context, stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame], serverTime time.Time) error {
+	secret, err := totp.DecodeSecret(c.opts.Secret)
+	if err != nil {
+		return fmt.Errorf("decode node secret: %w", err)
+	}
+	code := totp.Generate(secret, serverTime)
+	return stream.Send(&agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_Register{
+			Register: &agentcomposev2.NodeRegister{
+				NodeId:   c.opts.NodeID,
+				TotpCode: code,
+				NodeName: c.opts.NodeName,
+				Role:     nodeRoleToProto(c.opts.Role),
+				Capabilities: &agentcomposev2.NodeCapabilities{
+					Os:        runtime.GOOS,
+					Arch:      runtime.GOARCH,
+					Docker:    DockerAvailable(),
+					Providers: c.opts.Providers,
+					Editors:   EditorCapabilities(ctx),
+					Labels:    c.capabilityLabels(ctx),
+				},
+			},
+		},
+	})
+}
+
+// capabilityLabels merges the operator-supplied labels with the auto-probed
+// host specs (cpu / cpu_cores / memory_total, from SystemLabels), the node's
+// internal/public IP (from NetworkLabels), each supported editor CLI's
+// installed version (from EditorLabels), and the client build version.
+// Operator labels win on conflict so an explicit override always takes
+// precedence over a probe. The server stores these through
+// NodeCapabilities.labels, which the console renders as the node's machine info.
+func (c *Client) capabilityLabels(ctx context.Context) map[string]string {
+	labels := SystemLabels()
+	for k, v := range NetworkLabels(ctx) {
+		labels[k] = v
+	}
+	for k, v := range EditorLabels(ctx) {
+		labels[k] = v
+	}
+	if v := strings.TrimSpace(c.opts.Version); v != "" {
+		labels["client_version"] = v
+	}
+	for k, v := range c.opts.Labels {
+		labels[k] = v
+	}
+	// Terminal frames are part of the node protocol. This is a binary capability,
+	// not an operator label, so it must not be overridden by user configuration.
+	labels["terminal"] = "true"
+	// Structured host-exec frame: server pushes a NodeHostExecRequest and the
+	// node returns separated stdout/stderr/exit. Same override rule as terminal.
+	labels["host_exec"] = "true"
+	return labels
+}
+
+func (c *Client) heartbeatLoop(ctx context.Context, stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) {
+	ticker := time.NewTicker(c.opts.Heartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			frame := &agentcomposev2.NodeUpstreamFrame{
+				Frame: &agentcomposev2.NodeUpstreamFrame_Heartbeat{
+					Heartbeat: &agentcomposev2.NodeHeartbeat{
+						NodeId:           c.nodeIDValue(),
+						ActiveSessionIds: c.handler.ActiveSessionIDs(),
+					},
+				},
+			}
+			if err := stream.Send(frame); err != nil {
+				c.logger.Warn("heartbeat send failed", "error", err)
+				return
+			}
+		}
+	}
+}
+
+// dispatchLoop reads downstream commands and routes them to the handler. It
+// returns when the stream ends or errors. Server Error frames are handled here
+// (role-independent); everything else goes to the handler.
+func (c *Client) dispatchLoop(ctx context.Context, stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		frame, err := stream.Receive()
+		if err != nil {
+			return err
+		}
+		if errFrame := frame.GetError(); errFrame != nil {
+			c.logger.Warn("server error frame", "code", errFrame.GetCode(), "message", errFrame.GetMessage())
+			if errFrame.GetTerminal() {
+				return fmt.Errorf("server terminal error: %s", errFrame.GetMessage())
+			}
+			continue
+		}
+		c.handler.HandleFrame(ctx, c, frame)
+	}
+}
+
+// EmitUpstream sends on whatever stream is currently live. Handler goroutines
+// (session output pumps, tunnels) outlive individual dispatch calls, so they
+// reach the stream through this accessor; if the connection has dropped, output
+// stays queued and this returns ErrStreamGone.
+func (c *Client) EmitUpstream(frame *agentcomposev2.NodeUpstreamFrame) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.currentStream == nil {
+		return ErrStreamGone
+	}
+	return c.currentStream.Send(frame)
+}
+
+// SendAck acks a command with the optional session list (for ListSessions).
+func (c *Client) SendAck(frameID string, cmdErr error, sessions []*agentcomposev2.NodeSessionSummary) {
+	ack := &agentcomposev2.NodeCommandAck{
+		ServerFrameId: frameID,
+		Ok:            cmdErr == nil,
+		Sessions:      sessions,
+	}
+	if cmdErr != nil {
+		ack.Error = cmdErr.Error()
+	}
+	frame := &agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_CommandAck{CommandAck: ack},
+	}
+	if err := c.EmitUpstream(frame); err != nil {
+		c.logger.Warn("command ack send failed", "error", err)
+	}
+}
+
+// SendConfigAck acks a config command (Configure*/Apply*/Mode) with the revision
+// the node persisted and whether the running editor must be restarted to load it.
+func (c *Client) SendConfigAck(frameID string, cmdErr error, appliedRevision, effectiveRevision uint64, restartRequired bool) {
+	ack := &agentcomposev2.NodeCommandAck{
+		ServerFrameId:     frameID,
+		Ok:                cmdErr == nil,
+		AppliedRevision:   appliedRevision,
+		EffectiveRevision: effectiveRevision,
+		RestartRequired:   restartRequired,
+	}
+	if cmdErr != nil {
+		ack.Error = cmdErr.Error()
+	}
+	frame := &agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_CommandAck{CommandAck: ack},
+	}
+	if err := c.EmitUpstream(frame); err != nil {
+		c.logger.Warn("config ack send failed", "error", err)
+	}
+}
+
+// SendEditorAck acks a ManageEditor command (install/upgrade). On success
+// editorVersion carries the freshly probed version so the server can refresh
+// the node's advertised capabilities without waiting for the next heartbeat.
+func (c *Client) SendEditorAck(frameID string, cmdErr error, editorVersion string) {
+	ack := &agentcomposev2.NodeCommandAck{
+		ServerFrameId: frameID,
+		Ok:            cmdErr == nil,
+		EditorVersion: editorVersion,
+	}
+	if cmdErr != nil {
+		ack.Error = cmdErr.Error()
+	}
+	frame := &agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_CommandAck{CommandAck: ack},
+	}
+	if err := c.EmitUpstream(frame); err != nil {
+		c.logger.Warn("editor ack send failed", "error", err)
+	}
+}
+
+func (c *Client) setCurrentStream(stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) {
+	c.mu.Lock()
+	c.currentStream = stream
+	c.mu.Unlock()
+}
+
+func (c *Client) setNodeID(id string) {
+	c.mu.Lock()
+	c.nodeID = id
+	c.mu.Unlock()
+}
+
+func (c *Client) nodeIDValue() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.nodeID
+}
+
+// nodeRoleToProto maps the role string onto the wire enum.
+func nodeRoleToProto(role string) agentcomposev2.NodeRole {
+	switch role {
+	case RoleManagement:
+		return agentcomposev2.NodeRole_NODE_ROLE_MANAGEMENT
+	default:
+		return agentcomposev2.NodeRole_NODE_ROLE_EXECUTION
+	}
+}
+
+// DockerAvailable reports whether the docker CLI is on PATH.
+func DockerAvailable() bool {
+	_, err := LookPath("docker")
+	return err == nil
+}

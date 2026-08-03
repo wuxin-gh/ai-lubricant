@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# agent-compose {{.RoleLabel}} node installer (docker).
+# Runs ONE fixed host-wide node container. A later start only needs:
+#   docker start agent-compose-node
+#
+# Usage:
+#   AGENT_COMPOSE_NODE_ID=<node_id> AGENT_COMPOSE_NODE_SECRET=<secret> \
+#     bash <(curl -fsSL {{.ScriptURL}})
+set -euo pipefail
+
+SERVER_URL="{{.ServerURL}}"
+NODE_ROLE="{{.Role}}"
+IMAGE="${AGENT_COMPOSE_AGENT_IMAGE:-{{.AgentImage}}}"
+CONTAINER_NAME="${AGENT_COMPOSE_NODE_CONTAINER:-agent-compose-node}"
+NODE_ID="${AGENT_COMPOSE_NODE_ID:-}"
+NODE_SECRET="${AGENT_COMPOSE_NODE_SECRET:-}"
+
+if [ -z "$NODE_ID" ] || [ -z "$NODE_SECRET" ]; then
+  echo "error: AGENT_COMPOSE_NODE_ID and AGENT_COMPOSE_NODE_SECRET are required" >&2
+  exit 1
+fi
+if ! command -v docker >/dev/null 2>&1; then
+  echo "error: docker is required for the docker install method" >&2
+  exit 1
+fi
+
+if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+  if [ "${AGENT_COMPOSE_NODE_REPLACE:-}" != "1" ]; then
+    if [ -r /dev/tty ]; then
+      printf "Container '%s' already exists. Replace its local node data? [y/N]: " "$CONTAINER_NAME" >/dev/tty
+      IFS= read -r answer </dev/tty || true
+      case "${answer:-}" in y|Y|yes|YES) ;; *) echo "cancelled; existing container was left unchanged"; exit 0 ;; esac
+    else
+      echo "error: existing node container found; set AGENT_COMPOSE_NODE_REPLACE=1 for an approved non-interactive replacement" >&2
+      exit 1
+    fi
+  fi
+  docker rm -f "$CONTAINER_NAME" >/dev/null
+fi
+
+# A management node launches execution-node containers on this host, so it needs
+# access to the docker socket. An execution node with the docker driver also
+# needs it to run sandboxes; mounting it keeps one script for both roles.
+docker run -d \
+  --name "$CONTAINER_NAME" \
+  --restart always \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -e AGENT_COMPOSE_SERVER="$SERVER_URL" \
+  -e AGENT_COMPOSE_NODE_ID="$NODE_ID" \
+  -e AGENT_COMPOSE_NODE_SECRET="$NODE_SECRET" \
+  -e AGENT_COMPOSE_NODE_ROLE="$NODE_ROLE" \
+  "$IMAGE"
+
+echo "agent-compose {{.RoleLabel}} node container '$CONTAINER_NAME' started"
+echo "future starts: docker start $CONTAINER_NAME"
+echo "logs: docker logs -f $CONTAINER_NAME"
